@@ -409,6 +409,16 @@ pub struct AppState {
     /// run loads is the file, so what a page shows has to be the file too.
     pub config_path: Option<std::path::PathBuf>,
     pub profile: Option<String>,
+    /// Whether `config_path` came from `--config` rather than from `$ECLIPSE_CONFIG`. It decides
+    /// one thing: an explicit file is the file a write lands in, exactly as `config set` treats it
+    /// (`config::write_target`). A path the process merely defaulted to is not explicit, so a
+    /// served profile's overlay is where its writes go (`#571`).
+    pub config_explicit: bool,
+    /// Where `profiles/` lives — `[`eclipse_core::config::home_root`], the directory the config
+    /// layout hangs off. The served profile's overlay is under it, and so is the file a dashboard
+    /// write lands in (`#571`). `None` when this process has no home, and then there is nowhere to
+    /// write but the file it was started with.
+    pub profiles_root: Option<std::path::PathBuf>,
     /// The install root whose cron state is probed by /healthz. `None` in unit tests.
     pub cron_root: Option<std::path::PathBuf>,
     /// One writer at a time to `config_path` (`#399`). A setting is a read-edit-write over the
@@ -464,6 +474,8 @@ impl AppState {
             throttle: LoginThrottle::default(),
             config_path: None,
             profile: None,
+            config_explicit: false,
+            profiles_root: None,
             cron_root: None,
             config_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
@@ -563,6 +575,39 @@ impl AppState {
         self.config_path = path;
         self.profile = profile;
         self
+    }
+
+    /// Whether that path was given with `--config`, and where `profiles/` lives. See
+    /// [`AppState::config_explicit`] and [`AppState::profiles_root`].
+    pub fn with_config_targets(
+        mut self,
+        explicit: bool,
+        profiles_root: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.config_explicit = explicit;
+        self.profiles_root = profiles_root;
+        self
+    }
+
+    /// The file a write lands in: the served profile's own overlay, or the base file when there is
+    /// no profile — the same rule `config set` follows, from the same function (`#571`).
+    ///
+    /// It used to be `config_path` in both cases, so under `--profile` (or `[web] default_profile`)
+    /// every settings and MCP write edited the file every other profile reads, and a key the
+    /// overlay already pinned made the reload answer with the unchanged value.
+    pub(crate) fn write_path(&self) -> Option<std::path::PathBuf> {
+        let explicit = if self.config_explicit {
+            self.config_path.as_deref()
+        } else {
+            None
+        };
+        eclipse_core::config::write_target(
+            self.profiles_root.as_deref(),
+            explicit,
+            self.config_path.as_deref(),
+            self.profile.as_deref(),
+        )
+        .or_else(|| self.config_path.clone())
     }
 
     /// The config as the file says *now*.
@@ -2120,12 +2165,15 @@ pub(crate) async fn apply_setting(
     key: &str,
     value: Option<&str>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let Some(path) = st.config_path.clone() else {
+    let Some(path) = st.write_path() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "this dashboard was started without a config file".to_string(),
         ));
     };
+    // The base file, for the read-back: the loader reads base + overlay, so handing it the overlay
+    // would overlay the same file twice and answer with something no run would load.
+    let base = st.config_path.clone();
     let (key, value) = (key.to_string(), value.map(str::to_string));
     let edited_key = key.clone();
     // A free function rather than a clone of the state: the closure only needs the two fields
@@ -2142,12 +2190,19 @@ pub(crate) async fn apply_setting(
             let _one_writer = writes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let text = std::fs::read_to_string(&path).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("{}: {e}", path.display()),
-                )
-            })?;
+            // An overlay is written into existence by the first write that uses it, so a file that
+            // is not there yet is empty text rather than an error (`config set` reads it the same
+            // way).
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{}: {e}", path.display()),
+                    ))
+                }
+            };
             // `None` is `{"value": null}`: comment the line out, so the file reads what a default
             // file reads. `Some` is a value, read as TOML when it parses and as a string when it
             // does not — the rule `config set` follows, so the two cannot disagree.
@@ -2159,10 +2214,18 @@ pub(crate) async fn apply_setting(
                 None => eclipse_core::config::unset_in_text(&text, &edited_key),
             }
             .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{}: {e}", dir.display()),
+                    )
+                })?;
+            }
             eclipse_core::config::save_config_text(&path, &edited)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             eclipse_core::config::Config::load_with_profile(
-                Some(&path),
+                base.as_deref(),
                 profile.as_deref(),
                 &eclipse_core::config::process_env,
             )
@@ -3081,7 +3144,10 @@ struct LogsQuery {
 /// Which `config.toml` the `[[mcp]]` entries live in, or the refusal that says this process has
 /// none. The same shape as `cron_root`: one answer to "which file does this page mean".
 fn mcp_config_path(st: &AppState) -> Result<std::path::PathBuf, Refusal> {
-    st.config_path.clone().ok_or((
+    // The file a write lands in — the served profile's overlay, or the base (`#571`). The listing
+    // reports this one too, so `mcp add` in the page and `eclipse mcp add -p <profile>` put the
+    // entry in the same place.
+    st.write_path().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "this dashboard was started without a config file, so it has no `[[mcp]]` entries to \
          show or edit"
@@ -3163,23 +3229,40 @@ async fn mcp_edit(
     edit: impl FnOnce(&str) -> Result<String, (StatusCode, String)> + Send + 'static,
 ) -> Result<eclipse_core::config::Config, (StatusCode, String)> {
     let path = mcp_config_path(st)?;
+    let base = st.config_path.clone();
     let profile = st.profile.clone();
     let writes = st.config_writes.clone();
     let written = blocking(move || -> Result<_, (StatusCode, String)> {
         let _one_writer = writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("{}: {e}", path.display()),
-            )
-        })?;
+        // A profile's overlay is written into existence by the first write, so it reads as empty
+        // text until then.
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{}: {e}", path.display()),
+                ))
+            }
+        };
         let edited = edit(&text)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{}: {e}", dir.display()),
+                )
+            })?;
+        }
         eclipse_core::config::save_config_text(&path, &edited)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        // Read back through the loader, from the base file plus the served profile: handing it the
+        // overlay would apply the same file twice.
         eclipse_core::config::Config::load_with_profile(
-            Some(&path),
+            base.as_deref(),
             profile.as_deref(),
             &eclipse_core::config::process_env,
         )
@@ -4935,6 +5018,126 @@ mod tests {
         // The file, not a copy in memory: this is what the next run loads.
         let on_disk = std::fs::read_to_string(&config_path).unwrap();
         assert!(on_disk.contains("qwen3-coder"), "{on_disk}");
+    }
+
+    /// `#571`: under a profile, every dashboard config write landed in the shared base
+    /// `config.toml`. `apply_setting` and `mcp_edit` read and saved `config_path` directly, and
+    /// `config_path` is the base the process was started with — so a key the profile's overlay
+    /// pinned made the reload answer with the *unchanged* value while every other profile's file
+    /// was being edited. `config set` under the same profile writes the overlay; the page now asks
+    /// the same function.
+    #[tokio::test]
+    async fn a_settings_write_under_a_profile_lands_in_that_profiles_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home/.eclipse");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.join("config.toml");
+        let before = "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"seed\"\n";
+        std::fs::write(&base, before).unwrap();
+        let overlay = root.join("profiles/work/config.toml");
+
+        let st = match Arc::try_unwrap(state(dir.path(), true)) {
+            Ok(st) => st,
+            Err(_) => panic!("a state built here is not shared yet"),
+        }
+        .with_config_path(Some(base.clone()), Some("work".into()))
+        .with_config_targets(false, Some(root.clone()));
+        let app = router(Arc::new(st));
+        let (jar, csrf) = sign_in(&app).await;
+
+        let written = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::post("/api/settings")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .header("x-eclipse-csrf", &csrf)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"key":"provider.model","value":"work-model"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&written).expect("json")["key"],
+            "provider.model",
+            "the write answered for the key it was given: {written}"
+        );
+
+        // The overlay holds it, and the base file is byte-identical: no other profile moved.
+        let overlay_text = std::fs::read_to_string(&overlay).expect("the overlay was written");
+        assert!(overlay_text.contains("work-model"), "{overlay_text}");
+        assert_eq!(
+            std::fs::read_to_string(&base).unwrap(),
+            before,
+            "the shared base file was not touched"
+        );
+        // ...and the profile reads it: base + overlay is where this value now comes from. The
+        // loader is handed the same root the dashboard was, so this is the answer the page's own
+        // read-back gives on a machine where the process env is the one that built the state.
+        let home = root.parent().unwrap().display().to_string();
+        let env = |key: &str| match key {
+            "HOME" => Some(home.clone()),
+            _ => None,
+        };
+        let loaded =
+            eclipse_core::config::Config::load_with_profile(Some(&base), Some("work"), &env)
+                .expect("the profile loads");
+        assert_eq!(loaded.provider.model, "work-model");
+
+        // The MCP pane names the same file, because that is where the entry it writes would go.
+        let listing = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/api/mcp")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&listing).expect("json");
+        assert_eq!(parsed["config_path"], overlay.display().to_string());
+    }
+
+    /// The other half, so "writes go to the overlay" does not become "writes never go to the base":
+    /// with no profile served, the same write lands in the file the process was started with.
+    #[tokio::test]
+    async fn a_settings_write_with_no_profile_still_lands_in_the_file_it_was_started_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home/.eclipse");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.join("config.toml");
+        std::fs::write(
+            &base,
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"seed\"\n",
+        )
+        .unwrap();
+
+        let st = match Arc::try_unwrap(state(dir.path(), true)) {
+            Ok(st) => st,
+            Err(_) => panic!("a state built here is not shared yet"),
+        }
+        .with_config_path(Some(base.clone()), None)
+        .with_config_targets(false, Some(root.clone()));
+        let st = Arc::new(st);
+        let _app = router(st.clone());
+
+        let written = apply_setting(&st, "provider.model", Some("base-model")).await;
+        assert!(written.is_ok(), "{written:?}");
+        let on_disk = std::fs::read_to_string(&base).unwrap();
+        assert!(on_disk.contains("base-model"), "{on_disk}");
+        assert!(
+            !root.join("profiles").exists(),
+            "nothing was created for a profile nobody serves"
+        );
     }
 
     /// `#399`: a setting is a read-edit-write over the whole file, so two of them at once both read
