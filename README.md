@@ -22,8 +22,10 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 - **Asking is a menu, not a quiz:** an `ask` tool raises an arrow-key menu — allow once, allow
   this tool for the session, deny — with the cursor resting on deny; a pipe gets the `[y/s/N]`
   line so scripts keep working.
-- **Safe by default:** file reads are confined to a workspace; writes, shell and network
-  fetches require approval unless you set their policy to `allow`.
+- **Safe by default:** file reads are confined to a workspace and writes to the workspace and the
+  scripts directory, with a path outside them refused by name; shell, `execute_code`, `script` and
+  network fetches require approval unless you set their policy to `allow`. File writes are already
+  `allow` inside those two directories — the confinement is what makes that safe.
 - **Stoppable:** Ctrl-C (CLI) or Stop (dashboard) ends a run and keeps your prompt — the model
   request is dropped, a running command and everything it started is killed, and a subagent stops
   with its parent; one session is never run by two processes at once.
@@ -213,12 +215,15 @@ disagree, the code wins; please fix the README.
 
 ## Release packaging
 
-**No crate is published.** Nothing from this workspace is on crates.io or any other registry —
-`cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
-Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
-unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every tag from `v0.1.0` (2026-11-28)
-through `v0.12.3` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
-reason the binary crates cannot be verified until `eclipse-core` is in a registry:
+**All four crates are published.** `eclipse-core`, `eclipse-web`, `eclipse-cli` and
+`eclipse-gateway` are on crates.io at **0.13.2**, published 2026-12-03 from a clean worktree on
+the `v0.13.2` tag (`732d3df`). `eclipse-core` 0.13.1 went up alone before `eclipse-web` failed its
+verification, so the first version of the full set is 0.13.2.
+Release **binaries** were already a different story and were already done: `.github/workflows/release.yml`
+builds `eclipse-v<version>-x86_64-unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every
+tag from `v0.1.0` (2026-11-28) onward carries both. What follows is the *crate packaging* that had
+to be true first, and the reason the binary crates could not be verified until `eclipse-core` was
+in a registry:
 
 - The manifests carry `repository = "https://github.com/mmhorda/eclipse"` (workspace-wide) and a
   per-crate `readme`; there is no `homepage`/`documentation` URL, and cargo no longer warns about
@@ -250,7 +255,7 @@ cargo package --list -p eclipse-core            # also eclipse-cli, eclipse-web
 cargo package --workspace --allow-dirty        # drop --allow-dirty on a clean tree
 ```
 
-The three gaps that kept a published crate from being a good one are closed (#241):
+The four gaps that kept a published crate from being a good one are closed (#241):
 
 - **The licence text is in the tarball.** `LICENSE` lives once, at the root; each crate carries a
   symlink to it, so `cargo package --list -p <crate>` shows `LICENSE` and the packed file is
@@ -263,15 +268,27 @@ The three gaps that kept a published crate from being a good one are closed (#24
   `rusqlite` declares 1.89, but `rustyline` 19 uses `cfg_select!`, which is only stable in 1.95 — so
   the declared number is now 1.95 and the job keeps it true. The previous `1.75` was a claim nothing
   checked and nothing could have built with.
+- **The assets `eclipse-web` embeds are in its tarball.** `app.rs` read the mark and the favicon
+  through `../../../assets/logo/…`, which resolves inside the workspace and nowhere else — the
+  tarball carried neither, and verification died on `couldn't read …` before an upload byte left
+  the machine. The two files now sit in `crates/eclipse-web/static/` as symlinks to the single root
+  copies, the rule `LICENSE` already follows. Nothing caught it earlier because the strict publish
+  order could not run a packaging pass on `eclipse-web` until `eclipse-core` was live: the first
+  real publish is what found it, and it cost `eclipse-core` a 0.13.1 that stands alone.
 
-**The crate names are free as of 2026-12-01**: `eclipse-core`, `eclipse-cli`, `eclipse-web` and
-`eclipse-gateway` all answer 404 on the crates.io API. The set to publish is all four — the binary
-crates are useful only as `cargo install eclipse-cli` / `cargo install eclipse-gateway`, and each
-one's internal dependency gains a `version` beside its `path` on the day.
+**The names were free on 2026-12-01 and are now claimed.** `eclipse-core`, `eclipse-cli`,
+`eclipse-web` and `eclipse-gateway` all answered 404 on the crates.io API that day; all four
+resolve now. The published set is all four — the binary crates are useful only as
+`cargo install eclipse-cli` / `cargo install eclipse-gateway` — and each internal dependency
+carries a `version` beside its `path`: `eclipse-cli` and `eclipse-web` on `eclipse-core 0.13.2`,
+`eclipse-gateway` on `eclipse-core` and `eclipse-web` at the same version. A stale pin is what
+`crates/eclipse-cli/tests/packaging.rs` exists to catch.
 
-`cargo publish` itself has **not** been run: it needs a credential and a clean tree on the release
-tag, and it should be the step after the tag it publishes is the one that is public (see
-[TODO](#todo)).
+`cargo publish` ran on 2026-12-03 from a clean worktree on the `v0.13.2` tag, in dependency order,
+with each crate waited on until it resolved from the registry before the next one started. The
+order is not a preference: a dependent's verification build resolves its dependency from the
+**registry**, not from the sibling in the workspace, so publishing `eclipse-web` before
+`eclipse-core` exists fails with `no matching package named eclipse-core`.
 
 ## Working on it
 
@@ -443,12 +460,13 @@ Honest list of what is **not** implemented:
 - [ ] Any plugin runtime other than a command: no WASM, no embedded scripting, no plugin
       signing or registry. MCP servers are the one exception, and only over stdio — the HTTP/SSE
       transport, MCP resources, prompts, sampling and roots are all absent.
-- [ ] Published crates: the three packaging gaps are closed (#241) — the licence text is in every
-      tarball, each crate has its own README, and CI builds on the declared MSRV of 1.95 — and all
-      four names were free on crates.io on 2026-12-01. `cargo publish` itself has still not been
-      run: it needs a credential and a clean tree on the release tag. Release **binaries** are a
-      different story and are done: `.github/workflows/release.yml` builds a tarball and
-      `SHA256SUMS` on a tag, and the tags from `v0.1.0` through `v0.12.3` are public with both
+- [x] Published crates: all four are on crates.io at 0.13.2, published 2026-12-03 from the
+      `v0.13.2` tag (#241). The packaging gaps are closed — the licence text is in every tarball,
+      each crate has its own README, the assets `eclipse-web` embeds ship with it, and CI builds on
+      the declared MSRV of 1.95. `eclipse-core` 0.13.1 went up alone before `eclipse-web` failed
+      verification, so the first complete set is 0.13.2. Release **binaries** were a different
+      story and were already done: `.github/workflows/release.yml` builds a tarball and
+      `SHA256SUMS` on a tag, and the tags from `v0.1.0` through `v0.13.2` are public with both
       attached.
 - [ ] Real sandboxing for `shell`: `[tools] shell_isolate` ships with its own namespaces —
       `process` (default) isolates the process view, `fs` adds a read-only root, a hidden-path list

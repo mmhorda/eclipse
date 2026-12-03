@@ -3714,10 +3714,30 @@ async fn real_main() -> Result<()> {
                 let typed = eclipse_core::config::parse_value(value);
                 let edited = eclipse_core::config::set_in_text(&text, key, &typed)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
+                // The same rule `/set` follows (`settings_cli::set_one`, `#596`): the file is not
+                // replaced until a copy of it has loaded, because a `config set` that breaks the
+                // config leaves nothing to run `config set` with.
+                //
+                // Only for the base file: with `--profile` the target is the overlay, which the
+                // loader merges *over* the base at load, so a copy of it cannot be loaded the way
+                // the next run will — that would need "base plus this text", and the loader has no
+                // entry point for it. The overlay path keeps the read-back below.
+                let proved = match cli.profile {
+                    None => Some(
+                        settings_cli::load_before_saving(&path, &edited, |p| {
+                            let mut cfg = Config::load_with_profile(Some(p), None, &process_env)?;
+                            cfg.pin_route(cli.route.as_deref(), &process_env)?;
+                            Ok(cfg)
+                        })
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                    ),
+                    Some(_) => None,
+                };
                 config::save_config_text(&path, &edited)?;
-                // Read back from disk rather than trusting the string just written: the proof is
-                // that a fresh load agrees, which is what the next run will do.
-                let after = load_config(&cli)?;
+                let after = match proved {
+                    Some(cfg) => cfg,
+                    None => load_config(&cli)?,
+                };
                 println!(
                     "{} {} = {} in {}",
                     style.green("set"),
@@ -3739,8 +3759,26 @@ async fn real_main() -> Result<()> {
                 let text = config_text_or_empty(&path)?;
                 let edited = eclipse_core::config::unset_in_text(&text, key)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
+                // Proved before it is written, like `set` above and for the same reason: commenting
+                // a line out can still leave a file the loader refuses. Base file only — see the
+                // note on `set` for why a profile overlay cannot be proved this way.
+                let proved = match cli.profile {
+                    None => Some(
+                        settings_cli::load_before_saving(&path, &edited, |p| {
+                            let mut cfg = Config::load_with_profile(Some(p), None, &process_env)?;
+                            cfg.pin_route(cli.route.as_deref(), &process_env)?;
+                            Ok(cfg)
+                        })
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                    ),
+                    Some(_) => None,
+                };
                 config::save_config_text(&path, &edited)?;
-                match load_config(&cli)?.setting(key) {
+                let after = match proved {
+                    Some(cfg) => cfg,
+                    None => load_config(&cli)?,
+                };
+                match after.setting(key) {
                     // `now the default` when the key has one this build stands behind, rather than
                     // `(not set)`: after `#276` an absent `provider.reasoning_effort` reads as
                     // `medium`, and a message quoting the empty file would be the one surface
@@ -4446,11 +4484,16 @@ async fn real_main() -> Result<()> {
                     println!("{}", out.dim(&format!("nothing is waiting in {session}")));
                 }
                 for (n, row) in waiting.iter().enumerate() {
+                    // Both fields come from the model's own arguments, so they are escaped the same
+                    // way the approval prompt escapes them (`#588`): a `\r`, an ANSI sequence or a
+                    // newline in a summary could otherwise make row 2 read as part of row 1, or a
+                    // dangerous call as a harmless one, in the listing someone reads just before
+                    // typing `--all`.
                     println!(
                         "{:>2}. {}  {}",
                         n + 1,
-                        out.bold(&row.call.tool),
-                        row.call.summary
+                        out.bold(&sanitize(&row.call.tool, false)),
+                        sanitize(&row.call.summary, false)
                     );
                 }
                 return Ok(());

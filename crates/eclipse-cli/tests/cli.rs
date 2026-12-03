@@ -4423,6 +4423,39 @@ fn config_set_changes_one_key_and_leaves_the_rest_of_the_file_alone() {
     );
 }
 
+/// `#596` on the command line: `config set` saved the file and only then loaded it, so an edit the
+/// *loader* refuses — `provider.fallback` naming a route that does not exist, which `parse_text`
+/// does not check — left a config the next command could not read at all.
+#[test]
+fn config_set_refuses_a_value_the_loader_would_reject_and_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let path = home.path().join(".eclipse/config.toml");
+    assert!(
+        run(home.path(), &["config", "set", "provider.model", "kept"])
+            .status
+            .success()
+    );
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let out = run(
+        home.path(),
+        &["config", "set", "provider.fallback", "[\"nope\"]"],
+    );
+    assert!(!out.status.success(), "an unloadable value was accepted");
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(said.contains("nothing was saved"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        before,
+        "the file is untouched"
+    );
+    assert!(
+        stdout(&run(home.path(), &["config", "keys"])).contains("provider.model = \"kept\""),
+        "and the config still loads"
+    );
+}
+
 #[test]
 fn config_show_says_which_hooks_run_and_where_they_are_wired() {
     let home = tempfile::tempdir().unwrap();
@@ -5104,6 +5137,59 @@ fn repl_says_env(
     )
 }
 
+/// `#588`: the listing someone reads just before typing `--all` is built from the model's own
+/// arguments, so a control character in a path must not be able to redraw the terminal or fake a
+/// second row. `approve.rs` already escaped these in the prompt; the listing did not.
+#[cfg(unix)]
+#[test]
+fn the_approve_listing_escapes_what_the_model_wrote() {
+    let home = tempfile::tempdir().unwrap();
+    let waiting = home.path().join("waiting.json");
+    let config = "[tools]\nwrite_file = \"ask\"\n[cli]\napproval = \"ask\"\n";
+    let poisoned = "made\u{1b}[2K.txt\n 2. bash  rm -rf ~";
+
+    let (base, _bodies, _server) = serve_replies(vec![tool_call_reply(
+        "c1",
+        "write_file",
+        serde_json::json!({"path": poisoned, "content": "x"}),
+    )]);
+
+    let first = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "run",
+            "-s",
+            "s1",
+            "--approvals-out",
+            waiting.to_str().unwrap(),
+            "write made.txt",
+        ],
+    );
+    assert_eq!(
+        first.status.code(),
+        Some(3),
+        "a waiting run exits 3: {first:?}"
+    );
+
+    let listed = run_cmd(home.path(), config, &base, &["approve", "s1", "--list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let out = stdout(&listed);
+    assert!(
+        !out.contains('\u{1b}'),
+        "an escape sequence reached the terminal: {out:?}"
+    );
+    assert!(
+        !out.lines().any(|l| l.trim_start().starts_with("2. bash")),
+        "a newline in the summary faked a second row: {out:?}"
+    );
+    assert!(
+        out.contains("\\u{1b}") && out.contains("\\n"),
+        "the escapes are shown as text, so the row stays one row: {out:?}"
+    );
+}
+
 /// M13's done-when, end to end across two processes: a run that stops on a gate it cannot answer
 /// leaves the call on record, `approve` resolves it, the resumed run really executes it, and the
 /// transcript carries the approval as the tool result instead of "interrupted".
@@ -5549,6 +5635,188 @@ fn a_cron_job_refuses_a_workdir_that_is_not_a_directory() {
         !home.path().join(".eclipse/cron/jobs.toml").exists(),
         "nothing is written for a job that could never run where it was told"
     );
+}
+
+/// `#598`: two ticks over one state dir run each due job once, and the counters are the ones the
+/// tick that ran them wrote.
+///
+/// The tick read the state that decides what is due *before* it took the lock, so a tick could read
+/// just before another one recorded its run, wait for the lock, find it free, and decide from a
+/// snapshot that still said "never run": the same job went twice, and the second tick wrote its
+/// older copy of `cron.json` over the first one's counters. That window is microseconds wide in
+/// real life, so this test holds it open: the second tick's state read is a FIFO, and the first
+/// tick is frozen with `SIGSTOP` while the test installs it, so neither can get out of step while
+/// the window is being built.
+#[cfg(unix)]
+#[test]
+fn two_ticks_over_one_state_dir_run_each_job_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".eclipse");
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("cron/jobs.toml"),
+        "[[job]]\nname = \"alpha\"\nschedule = \"every 1m\"\nprompt = \"first\"\n\n\
+         [[job]]\nname = \"beta\"\nschedule = \"every 1m\"\nprompt = \"second\"\n",
+    )
+    .unwrap();
+    let cfg = home.path().join("c.toml");
+    std::fs::write(&cfg, "[provider]\nmax_retries = 0\n").unwrap();
+
+    // Answers arrive slowly, which is what gives the test time to build the window while the first
+    // tick is inside a job with the lock held.
+    let (base, asked, _server) = serve_slowly(Duration::from_millis(400));
+    let spawn = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_eclipse"))
+            .args(["--config", cfg.to_str().unwrap()])
+            .args(args)
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "xterm-256color")
+            .env("ECLIPSE_BASE_URL", &base)
+            .env("ECLIPSE_MODEL", "m")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let first = spawn(&["cron", "run"]);
+    asked
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the first tick never asked the model anything");
+    assert!(
+        root.join("state/cron.lock").exists(),
+        "the first tick is not holding the lock while it runs a job"
+    );
+    // Frozen, so it cannot save `cron.json` over the FIFO between the two lines below.
+    signal(first.id(), libc::SIGSTOP);
+
+    let state_path = root.join("state/cron.json");
+    std::fs::remove_file(&state_path).unwrap();
+    let fifo = std::ffi::CString::new(state_path.to_str().unwrap()).unwrap();
+    // SAFETY: a path in a directory this test made, passed as a NUL-terminated string.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o170000,
+        0o010000,
+        "the state path is not a FIFO"
+    );
+
+    let second = spawn(&["cron", "run"]);
+
+    // A writer's open of a FIFO returns only once a reader has it open: this is the second tick
+    // saying it is about to read its state, and it is now inside the window the audit described.
+    let (opened, seen_open) = mpsc::channel();
+    let fifo_for_thread = state_path.clone();
+    std::thread::spawn(move || {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_for_thread)
+            .unwrap();
+        let _ = opened.send(file);
+    });
+    let mut writer = seen_open
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the second tick never opened its state file");
+
+    // The first tick finishes both jobs, records them and lets go of the lock.
+    signal(first.id(), libc::SIGCONT);
+    let done = first.wait_with_output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+
+    // Only now does the second tick's read return — with the empty state a tick starting a moment
+    // before the first one would have taken, which says both jobs have still never run.
+    writer.write_all(b"{\"jobs\":{}}").unwrap();
+    drop(writer);
+
+    let second = second.wait_with_output().unwrap();
+    assert!(second.status.success(), "{second:?}");
+
+    let runs = |job: &str| {
+        std::fs::read_dir(root.join("cron/runs").join(job))
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        (runs("alpha"), runs("beta")),
+        (1, 1),
+        "a tick decided from a state it had read before the other tick recorded its run, so a job \
+         ran twice: {}",
+        stdout(&second)
+    );
+
+    // And the record is the record: one entry per run that happened, written by the tick that ran
+    // it rather than by the one holding the older snapshot.
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    for job in ["alpha", "beta"] {
+        assert_eq!(
+            state["jobs"][job]["runs"].as_u64(),
+            Some(1),
+            "{job}'s count does not match the one run it had: {state}"
+        );
+        assert_eq!(
+            state["jobs"][job]["last_outcome"].as_str(),
+            Some("ok"),
+            "{job}'s outcome was overwritten: {state}"
+        );
+        assert!(
+            state["jobs"][job]["last_finished_ms"].as_i64().is_some(),
+            "{job} finished but the record does not say when: {state}"
+        );
+    }
+}
+
+/// Answer chat requests after `delay`, and say when one arrives: the caller wants to know the
+/// moment a tick is inside a job, which `serve_turns` does not report.
+#[cfg(unix)]
+fn serve_slowly(delay: Duration) -> (String, mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { return };
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            if !(text.starts_with("POST")
+                && text.to_ascii_lowercase().contains("/chat/completions"))
+            {
+                let body = "{\"data\":[{ \"id\": \"m\" }]}";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                continue;
+            }
+            let _ = tx.send(());
+            std::thread::sleep(delay);
+            let body = serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]
+            })
+            .to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, rx, handle)
 }
 
 /// The pane and the terminal read one struct: `cron list --json` is the same shape the dashboard
@@ -6022,6 +6290,181 @@ fn gateway_install_fails_when_the_unit_cannot_be_enabled() {
     );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("did not enable it"), "{err}");
+}
+
+/// A `systemctl` that answers `is-active` and `is-enabled` from what the test says, and records every
+/// argv — so "did it restart" is an assertion about the calls, not an inference from the printed line.
+#[cfg(unix)]
+fn fake_systemd(
+    home: &std::path::Path,
+    active: bool,
+    enabled: bool,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = home.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = home.join("calls.txt");
+    let (active_word, active_code) = if active {
+        ("active", 0)
+    } else {
+        ("inactive", 3)
+    };
+    let (enabled_word, enabled_code) = if enabled {
+        ("enabled", 0)
+    } else {
+        ("disabled", 1)
+    };
+    std::fs::write(
+        bin.join("systemctl"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\n\
+             case \"$*\" in\n\
+             \t*is-active*) echo {active_word}; exit {active_code};;\n\
+             \t*is-enabled*) echo {enabled_word}; exit {enabled_code};;\n\
+             esac\nexit 0\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bin.join("systemctl"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    (bin, log)
+}
+
+#[cfg(unix)]
+fn run_gateway(home: &std::path::Path, bin: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap()
+}
+
+/// `#603`: `start` returned on `is_active()` alone, so a gateway that was running but never enabled
+/// printed "already up; nothing to do" and then vanished at the next reboot.
+#[cfg(unix)]
+#[test]
+fn gateway_start_enables_a_running_unit_that_was_never_enabled() {
+    let home = tempfile::tempdir().unwrap();
+    let unit = home
+        .path()
+        .join(".config/systemd/user/eclipse-gateway.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, "[Unit]\nDescription=test\n").unwrap();
+    let (bin, log) = fake_systemd(home.path(), true, false);
+
+    let out = run_gateway(home.path(), &bin, &["gateway", "start"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("enabled it so it survives a reboot"),
+        "an active gateway that was never enabled is not \"nothing to do\": {}",
+        stdout(&out)
+    );
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("--user enable eclipse-gateway.service"),
+        "the enable is the half that survives a reboot: {calls}"
+    );
+    assert!(
+        !calls.contains("--now") && !calls.contains("restart"),
+        "the process is already up; enabling must not bounce it: {calls}"
+    );
+}
+
+/// And the unchanged half: running *and* enabled is still a no-op, with no `enable` in the log.
+#[cfg(unix)]
+#[test]
+fn gateway_start_on_a_running_enabled_gateway_does_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let unit = home
+        .path()
+        .join(".config/systemd/user/eclipse-gateway.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, "[Unit]\nDescription=test\n").unwrap();
+    let (bin, log) = fake_systemd(home.path(), true, true);
+
+    let out = run_gateway(home.path(), &bin, &["gateway", "start"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("already up; nothing to do"));
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !calls.contains("--user enable eclipse-gateway.service")
+            && !calls.contains("--user restart eclipse-gateway.service"),
+        "nothing to do means nothing done: {calls}"
+    );
+}
+
+/// `#603`: `enable --now` is a no-op on an active unit, so re-running `install` after an upgrade left
+/// the *old* process serving the *old* binary while the command reported the new unit as up.
+#[cfg(unix)]
+#[test]
+fn gateway_install_restarts_a_running_gateway() {
+    let beside =
+        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
+    if !beside.is_file() {
+        eprintln!(
+            "skipped: {} is not built (run ./verify.sh)",
+            beside.display()
+        );
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (bin, log) = fake_systemd(home.path(), true, true);
+
+    let out = run_gateway(home.path(), &bin, &["gateway", "install"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("restarted"),
+        "an install over a running gateway says it replaced the process: {}",
+        stdout(&out)
+    );
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("--user restart eclipse-gateway.service"),
+        "the running process is still the old one without this: {calls}"
+    );
+    assert!(
+        calls.contains("--user enable --now eclipse-gateway.service"),
+        "the unit is still enabled: {calls}"
+    );
+}
+
+/// A stopped gateway was just started by `enable --now`; restarting it too would be a bounce nobody
+/// asked for, and on a oneshot-style start it would double the boot work.
+#[cfg(unix)]
+#[test]
+fn gateway_install_does_not_restart_a_stopped_gateway() {
+    let beside =
+        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
+    if !beside.is_file() {
+        eprintln!(
+            "skipped: {} is not built (run ./verify.sh)",
+            beside.display()
+        );
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (bin, log) = fake_systemd(home.path(), false, false);
+
+    let out = run_gateway(home.path(), &bin, &["gateway", "install"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("enabled"), "{}", stdout(&out));
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !calls.contains("restart"),
+        "nothing was running, so nothing is bounced: {calls}"
+    );
 }
 
 /// `--profile` used to change nothing about where the write went: `config set` edited the base file
@@ -6781,6 +7224,45 @@ fn passwd(home: &std::path::Path, args: &[&str], stdin: &str) -> Output {
         .write_all(stdin.as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
+}
+
+/// `#597`: the `(None, None)` arm prompted for a user *before* checking whether anything could
+/// answer, so `printf '%s\n' "$PASS" | eclipse web passwd --stdin` ate the password as the username —
+/// and then quoted it back at the reader in the rejection, into stderr and a CI log.
+#[test]
+fn web_passwd_piped_without_a_user_refuses_and_never_prints_the_password() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    let out = passwd(home.path(), &["--stdin"], "hunter2 #nope\n");
+    assert!(!out.status.success(), "{out:?}");
+    let said = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !said.contains("hunter2"),
+        "the password reached the output: {said}"
+    );
+    assert!(
+        said.contains("--user"),
+        "and the refusal says what to do instead: {said}"
+    );
+    assert!(
+        !dotenv_of(home.path()).contains("ECLIPSE_WEB_USER"),
+        "nothing was written"
+    );
+}
+
+/// ...and a stored user still means `--user` is not needed: the password alone is enough, which is
+/// the case the arm above exists for.
+#[test]
+fn web_passwd_piped_with_a_stored_user_keeps_it() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".env"), "ECLIPSE_WEB_USER=max\n").unwrap();
+    let out = passwd(home.path(), &["--stdin"], "open sesame please\n");
+    assert!(out.status.success(), "{out:?}");
+    let text = dotenv_of(home.path());
+    assert!(text.contains("ECLIPSE_WEB_USER=max"), "{text}");
+    assert!(text.contains("ECLIPSE_WEB_PASSWORD_HASH"), "{text}");
 }
 
 fn dotenv_of(home: &std::path::Path) -> String {

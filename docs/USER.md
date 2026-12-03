@@ -177,13 +177,18 @@ then:
    downloaded. A tarball for another platform, a truncated one, or one that is not what it says
    it is, is refused **before** anything is replaced.
 3. Copies the binaries into `<prefix>/bin` and renames each over its target, so there is no
-   moment where a binary is missing. The previous binary is kept beside it as `<name>.old`.
+   moment where a binary is missing. The previous binary is kept beside it as `<name>.old`, and
+   every one of those copies is taken **before** the first rename: a backup that cannot be kept is
+   a refusal with the install still whole, not a half-done swap.
    Replacing three files is three renames, not one: if one of them fails, the ones already
-   replaced are put back before the command returns, so a refused upgrade leaves the install as
-   it was. If even that restore fails, the error names the binary still carrying the new
-   version — a mixed install is reported, never silently left.
-4. Rewrites the install record last. A failure before this point leaves the marker naming the
-   version that is still installed.
+   replaced are put back — and a binary this upgrade *introduced* is removed again — before the
+   command returns, so a refused upgrade leaves the install as it was. If even that restore fails,
+   the error names the binary still carrying the new version — a mixed install is reported, never
+   silently left.
+4. Rewrites the install record last, and the record is the commit point: if it cannot be written,
+   the new binaries are put back too. A failure before this point leaves the marker naming the
+   version that is still installed — which is only true if the binaries go back with it, because
+   new binaries under an old marker are an install `upgrade` will call up to date for ever.
 
 **Rollback** is two steps, because the install record is part of the install. Every binary is kept
 as `<name>.old` beside it, and the record the upgrade replaced is kept as `install.json.old`:
@@ -519,9 +524,11 @@ $ eclipse config unset provider.model      # comments the line out; the default 
 
 Three things to know about a write:
 
-- **It is proved before it lands.** The edited document is parsed again, and if the loader would
-  reject the result the file is left exactly as it was and the command says why. A value that
-  cannot be loaded cannot be saved.
+- **It is proved before it lands.** The edited document is *loaded* — not merely parsed — from a
+  copy beside the file before it replaces the one that works, so every check a start makes runs
+  first (route names, context bounds, bot names, hooks), not just the ones a bare parse sees. If the
+  loader would reject the result the file is left exactly as it was and the command says why. A
+  value that cannot be loaded cannot be saved.
 - **A key nothing reads is refused by name**, with the closest keys this build does read. That is
   the same catalogue `config check` compares the file against, so the two cannot disagree.
 - **Comments survive.** The write edits the text rather than re-serialising the document, so the
@@ -1488,8 +1495,18 @@ processes get `ECLIPSE_SCRIPTS_DIR` as well, and nothing else changes in their e
 **Writing them.** `write_file` may write inside the workspace and inside the scripts directory,
 and nowhere else; a path outside both is refused with a message naming the two. The scripts
 directory is your own configuration directory, so this is one extra place the agent is meant to
-write, not a way out of the workspace. Because what is written there is later run, `write_file`
-keeps its `ask` policy: read the prompt.
+write, not a way out of the workspace. Because what is written there is later run, the directory is
+last on `PATH` (above) and `write_file` is confined to it — not asked about: `write_file` and
+`patch` are `allow` by default, which is why the confinement and the `PATH` order are the two things
+that hold. The policy is there to change if you want the prompt back:
+
+```console
+$ eclipse config keys | grep -E '^tools\.(write_file|patch|shell|fetch)'
+tools.fetch = "ask" (default)
+tools.patch = "allow" (default)
+tools.shell = "ask" (default)
+tools.write_file = "allow" (default)
+```
 
 **From the command line.**
 
@@ -1741,7 +1758,9 @@ done nothing. A job is therefore a standing grant to use the tools its prompt re
 write the prompt accordingly, and pin `route` when the work must not leave a particular server.
 
 One tick runs each due job at most once: a machine that was off for a day does not come back to
-twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and the
+twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and a
+tick reads the state it decides from, and picks what is due, only after it holds that lock, so a
+tick that started earlier cannot act on a snapshot another tick has already recorded over. The
 lock is refreshed between jobs, so a tick that legitimately runs long is not mistaken for a dead
 one and run beside. A lock left behind by a *killed* run is taken over after thirty minutes rather
 than wedging the schedule forever.
@@ -1906,10 +1925,13 @@ environment. A systemd user unit inherits nothing from the shell that installed 
 working directory is not yours, so a relative `--config` is resolved before it is written down.
 
 ```sh
-eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it
+eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it, and
+                            #   restart it if it was already running — `enable --now` is a no-op on
+                            #   an active unit, so the old process would keep serving the old build
 eclipse gateway run         # the foreground spelling of the same thing
 eclipse gateway status      # is the service up? exits 1 when it is not, and says which command fixes it
-eclipse gateway start       # start it and enable it: the inverse of stop
+eclipse gateway start       # start it and enable it: the inverse of stop. A gateway that is up but
+                            #   was never enabled gets enabled here, without being bounced
 eclipse gateway restart     # restart it without touching whether it is enabled
 eclipse gateway stop        # stop the service and disable the unit
 eclipse gateway uninstall   # stop, disable and remove the unit
@@ -4273,6 +4295,10 @@ and leaves the file `0600`. The password itself is never printed, never written 
 your shell history. Restart the dashboard; the form now asks for a user and a password, which a
 password manager can fill.
 
+The name is needed on the first run and remembered after: `--stdin` without `--user` and with no
+`ECLIPSE_WEB_USER` in `.env` is refused, because a pipe has nothing to answer a prompt with and the
+first line of it is the password.
+
 **With the token** (what every install has before that): the form asks for one thing, the value of
 `web.auth_token`. Once a password is set the token stops signing in at the form — the password is
 the human door now — but it stays the API's credential: `/v1` takes it in the `Authorization`
@@ -4363,7 +4389,7 @@ the top of this file).
   terminal uses, so a verb cannot mean one thing here and another there. A command is a row in the
   transcript, not a turn: no request goes to the model, no tokens are spent, and nothing is written
   to a session — `/archive` writes the one column it is named for and says so.
-  A verb the terminal has and this page does not — `/resume`, `/bg`, `/yolo` — says so in the table's
+  A verb the terminal has and this page does not — `/resume`, `/bg` — says so in the table's
   own words instead of becoming a question about resumes. `!command` is the one terminal *keystroke*
   this page refuses outright, and the refusal is deliberate: read the reasons in [the bang section](#command-a-shell-command-that-is-not-a-turn). A `/` word the table does not know is
   refused with `unknown command; try /help`, exactly as the REPL refuses it, so the two surfaces
@@ -4422,9 +4448,10 @@ the top of this file).
   allowed and sometimes exactly right, but it is a different act from writing `USER.md`: the agent
   deduplicates what it later learns against what is in there, so a stale line you leave behind gets
   refused as a duplicate when it tries to write the same thing again.
-- **`/yolo` is not here yet.** Turning the approval cards off is a promise that has to be *visible*
-  — the terminal paints an amber word on the bar — and this page has nowhere to show it, so the
-  verb stays in the terminal until the page can say so (#285).
+- **`/yolo` is here, and it says so.** The switch is server-side — one `eclipse-web` serves every
+  open tab — so the stats row carries a `YOLO` chip in the alert colour while it is on, and a reload
+  shows what is actually in force rather than forgetting a mode that still is. The chip is the
+  promise the terminal keeps with its amber word: approvals off *visibly*, or not at all (#285).
 - **One palette, two surfaces.** The dashboard is the terminal's amber, not a blue of its own:
   `crates/eclipse-core/src/palette.rs` is the only place a brand or semantic colour is written
   down. The full-screen interface converts those triples to terminal colours and the page is handed

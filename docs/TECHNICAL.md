@@ -377,7 +377,12 @@ config is not consent to lose them. `config show` prints which `.env` files were
 their values, and redacts by key name — anything matching `token`, `secret`, `password`,
 `api_key` or `*_key` — rather than by a list of known fields, so a new setting called
 `api_token` is covered the day it is added. Keys ending in `_env` are variable *names*, not
-values, and are printed as they are.
+values, and are printed as they are. A value whose key is a URL (`*_url`, `remote`, `releases`,
+and the bare `url` an `[[mcp]]` entry keeps its endpoint in) is printed as written — that is how
+you check what you configured — with its basic-auth userinfo and its secret-named query
+parameters scrubbed first, so `https://user:pw@host/mcp?token=…` reads
+`https://<redacted>@host/mcp?token=<redacted>`. The same scrubbing covers the `http <url>` line
+`mcp list` shows, because it is the same endpoint on another screen (`#539`).
 
 Other environment inputs: `ECLIPSE_HOME` (the root), `ECLIPSE_CONFIG` (path), `HOME`,
 `ECLIPSE_PROFILE`, `NO_COLOR` (CLI styling). **XDG variables are not consulted** — the root is
@@ -531,9 +536,13 @@ route's `api_key` resolved by `apply_key_env` was reported as a spelling nothing
 The manual (`eclipse-cli/src/docs_cli.rs`) renders `config docs`: `html` beside the config, `json`
 and `text` to stdout, plus `config explain <key>`. The words come from `settings::about` and
 `settings::choices` — the same two tables the settings window and `config keys` read — so a key
-cannot be explained one way in a page and another way in the program. `ENV_ABOUT` does the same for
-the variables, and a source scan (`every_environment_variable_the_build_reads_is_classified`) fails
-the build when a new `ECLIPSE_*` literal appears in no list.
+cannot be explained one way in a page and another way in the program. A secret's `now:` line goes
+through `settings_cli::shown`, the reader `/settings` uses, so it reads `(set)` or `(not set)`:
+`Setting::rendered` already withholds the value, and a redaction that cannot tell a key that is set
+from one that is not answers the only question that page is asked (`#595`). `ENV_ABOUT` does the
+same for the variables, and a source scan
+(`every_environment_variable_the_build_reads_is_classified`) fails the build when a new `ECLIPSE_*`
+literal appears in no list.
 
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
 `CONFIG_VERSION` is stamped as `config_version = 1` at the top of the file — the shape of the file,
@@ -1830,9 +1839,13 @@ call to the aux route before a person sees a card, and maps three answers onto t
 
 Decisions the shape is built around:
 
-- **The failure path is the feature.** Every doubt escalates. The only text that produces `Allow`
-  is a line whose first word is `allow`; `{"allow": true}`, `sure, go ahead` and an empty answer are
-  all escalations. `FAILURES_BEFORE_QUIET` (3, per run) stops the judge being consulted after that
+- **The failure path is the feature.** Every doubt escalates. The only text that produces `Allow` is
+  a line that *is* `allow` — the word, a full stop if it likes one, nothing else. The prompt gives
+  `deny` and `escalate` a reason after a colon and gives `allow` none, so anything after the word is
+  a judge that did not answer the question: `allowed: false`, `allow: but it deletes the repo`,
+  `allow-list check failed — deny`, `{"allow": true}`, `sure, go ahead` and an empty answer all
+  escalate. Reading the allow arm by its first word let a refusal in prose open the gate (`#551`).
+  `FAILURES_BEFORE_QUIET` (3, per run) stops the judge being consulted after that
   many *failures* — an explicit `escalate` is a working judge and is not counted — so a route that
   is down costs three timeouts and then ordinary prompts, not one timeout per call.
 - **It can narrow nothing and widen nothing.** `crate::judge::Judge` wraps the front's approver and
@@ -1852,8 +1865,9 @@ Decisions the shape is built around:
 - **Who decided is recorded.** `approvals.by` (`user` / `judge` / `policy`, added by the guarded
   `ALTER TABLE`) names the decider on a waiting row; `approval_log` is append-only and keeps every
   ruling after the waiting row is deleted — the rows are transient by design (`clear_call`), so the
-  log is the only place the question has an answer. A judge's `escalate` is not a decision and is
-  not logged as one.
+  log is the only place the question has an answer, and the answer and its log row are one
+  transaction so a ruling cannot exist in one without the other. A judge's `escalate` is not a
+  decision and is not logged as one.
 
 ## The loaders' report (#505)
 
@@ -1921,7 +1935,10 @@ agent changes, and nothing about it lives in the runtime's loop: **the goal is a
 - `goals` (one row per session, `PRIMARY KEY session_id` with `ON DELETE CASCADE`) holds the text,
   the optional gate, the budget and the turns used, the state (`active` / `paused` / `done` /
   `blocked` / `stopped`), the last note and a `garbage` flag. `goal_turns` holds one row per
-  judgement — turn number, verdict, the judge's own line, when.
+  judgement — turn number, verdict, the judge's own line, when. Setting a goal writes its session
+  row and the goal in one transaction, and clearing it deletes the goal and its judgements in one,
+  so a goal cannot appear with no session behind it and a cleared goal cannot leave its judgements
+  to be inherited by the next one.
 - **The judgement happens in the runtime**, at the end of `run_checked`, so the CLI, the interface
   and the gateway cannot disagree: one aux call per judged turn, carrying the goal's sentence and
   the reply (redacted, head and tail of it bounded) — not the transcript.
@@ -2044,9 +2061,11 @@ outcomes, each of them the table's own:
   sentence, because the two surfaces answering differently about the same keystroke was the split
   this closes. Anything else is a prompt, exactly as before.
 
-`/yolo` is deliberately **not** served here. `Yolo`'s promise is approvals off *visibly*, and the
-dashboard has no strip that shows it — a verb that stops the approval cards and says nothing is
-worse than one that says where it lives (#285).
+`/yolo` **is** served here (`#285`), and only because the page can now show it: `Yolo`'s promise is
+approvals off *visibly*, and the stats row carries a `YOLO` chip in the alert colour with the
+sentence as its tooltip, drawn from the server's state rather than the tab's. The verb declares
+`Front::Web` in the same table the terminal reads, so its row and its help sentence cannot drift
+from the terminal's.
 
 **The menu is the table, served (`#282`).** `GET /api/commands` answers `COMMANDS` filtered to
 `Front::Web`, in table order. The page fetches it once, keeps it, and filters by prefix as the word
@@ -2074,16 +2093,18 @@ written yet and the later one silently drops the earlier one's key.
 **An attachment is folded into the text, and the server does not read files (`#239`).** `POST
 /api/chat` takes `attachments: [{kind, name, value}]`, and `compose_attachments` turns them into
 blocks under the person's words — nothing else in the run changes, so a turn with a file is still
-one request, one `run_cancellable_with`, one stored user message. The kinds are three because the
-page cannot do more: `text` is a file the page read (a `File` object, which is bytes and not a
-path), `path` and `url` are *references* spelled into the message, deliberately, because
-`tools::confine` and `fetch` are the implementations of those rules and a web route that read a
-path itself would be a second, weaker one. `image` and `audio` are refused by name rather than
-accepted and dropped: the wire has no part for either (`docs/TODO.md`, "the auxiliaries"), so
-accepting one would hand the model a filename and let it answer as if it had seen the picture. Two
-caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and `MAX_ATTACHED_CHARS` (192 KiB per turn) — and
-every refusal is a 400 with a sentence naming the item, because each is something the page could
-have caught. A command line carrying an attachment is refused instead of run: the verb answers and
+one request, one `run_cancellable_with`, one stored user message. The kinds are four: `text` is a
+file the page read (a `File` object, which is bytes and not a path), `path` and `url` are
+*references* spelled into the message, deliberately, because `tools::confine` and `fetch` are the
+implementations of those rules and a web route that read a path itself would be a second, weaker
+one, and `image` is the one kind that is neither a reference nor text — it travels as the message's
+own part (`#346`), with a one-line block saying so in its place. `audio` and anything else are
+refused by name rather than accepted and dropped: the wire has no part for them (`docs/TODO.md`,
+"the auxiliaries"), so accepting one would hand the model a filename and let it answer as if it had
+heard something. Two caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and `MAX_ATTACHED_CHARS`
+(192 KiB per turn) — and every refusal is a 400 with a sentence naming the item, because each is
+something the page could have caught. A command line carrying an attachment is refused instead of
+run: the verb answers and
 the chip would vanish, and a chip that disappears is worse than one that is refused.
 
 **There is no `!command` in the browser, and the refusal is the feature.** `bang::Surface` has no
@@ -2962,7 +2983,9 @@ stdin; only `y`/`yes` approve, and end-of-input declines. `-y` swaps in `AllowAl
 Untested: what happens to an `ask` tool when stdin is not a terminal beyond "EOF
 declines" (a pipe whose next line happens to be `y` would approve). Tool names, arguments
 and results are passed through `sanitize` before being printed so model output cannot
-inject terminal escape sequences.
+inject terminal escape sequences — including the `approve --list` rows, which are the text a person
+reads immediately before typing `--all`: a newline in a path would otherwise print a second,
+invented row, and an escape sequence would redraw the screen (`#588`).
 
 ## Install marker, upgrade and the update notice
 
@@ -3044,21 +3067,30 @@ Then four checks, in this order, each of which leaves the install untouched when
    is the check that catches a wrong-platform or truncated tarball, and the one that would catch a
    mirror serving something else under the right name.
 4. **Swap.** Every binary is copied to a staging name beside its target (`.eclipse.new`), then each
-   is `rename`d over its target — atomic on one filesystem, so no moment has no binary — with the
-   previous file copied to `<name>.old` first. A failure while *staging* leaves every old binary in
-   place. Replacing is three renames and cannot be atomic across them, so a failure there puts the
-   binaries already replaced back (renaming `<name>.old` over the target) before returning; if that
-   restore also fails, the error names the binary still carrying the new version instead of
-   reporting a clean rollback that did not happen.
+   is `rename`d over its target — atomic on one filesystem, so no moment has no binary. Every
+   `<name>.old` is taken *before the first rename*, not as each target is reached, so a backup that
+   cannot be kept is a refusal while the install is still whole rather than a swap already under way
+   with nothing to put back; and it makes "did this target exist" a fact about the install rather
+   than about a `.old` an earlier upgrade left lying there. Replacing is three renames and cannot be
+   atomic across them, so a failure there puts the install back before returning: a target that was
+   there is restored by renaming `<name>.old` over it, and a target the swap *introduced* is removed
+   — it was not in this install before, and leaving it is a mixed set with an extra binary. If that
+   undo also fails, the error names the binary still carrying the new version instead of reporting a
+   clean rollback that did not happen.
 
-The record is rewritten last, atomically, with `version` set and `workspace`/`commit` null: an
-upgrade that died before this line is still reported as the version it replaced. The record it
-replaces is copied to `install.json.old` before the swap, beside the binaries' `.old` copies, because
-a rollback that restores the files but not the record leaves an install whose marker names the version
-it no longer runs — and `upgrade` then answers "already up to date" for that version for ever. The scratch tree
+The record is rewritten last, atomically, with `version` set and `workspace`/`commit` null, and it is
+the commit point: a record that cannot be written takes the swap back with it. An upgrade that died
+before this line is still reported as the version it replaced; an upgrade whose *record* failed with
+the new binaries already in place would be reported as up to date for ever, which is the one state
+nothing on the next run can see. The record it replaces is copied to `install.json.old` before the
+swap, beside the binaries' `.old` copies, because a rollback that restores the files but not the
+record leaves an install whose marker names the version it no longer runs — and `upgrade` then
+answers "already up to date" for that version for ever. The scratch tree
 is removed on both paths (the failed download is deliberately left for inspection). `--check`
 asks the question and stops; `--dry-run` asks it (it must, to know the tag) and then prints the
-plan without fetching an asset.
+plan without fetching an asset. An up-to-date install answers "already up to date" for both and
+stops there: the config migration that an ordinary run performs when no binary moves does not run
+behind a plan's back (`#601`).
 
 **No runtime inside the runtime.** The download and the release question run on a
 current-thread runtime of their own, on a scoped thread, so `release::run` stays synchronous
@@ -3281,6 +3313,15 @@ process's environment in `run` — because a user unit inherits nothing from the
 it and served the default profile under another name without saying so. `service_env` also resolves
 a relative `--config` against the install-time working directory, since the unit does not run in it.
 
+Two systemd no-ops are the reason `install` and `start` read state before they act (`#603`).
+`enable --now` does nothing to a unit that is already active, so re-running `install` after an
+upgrade left the process launched from the *previous* unit and binary serving while the command
+reported the freshly written one as up — `install` records `is_active()` first and `restart`s when
+it was, and only then (an inactive unit was just started by `enable --now`, and bouncing that is
+work nobody asked for). And `start` returned on `is_active()` alone, so a gateway that was running
+but never enabled answered "already up; nothing to do" and then vanished at the next reboot: it now
+consults `is_enabled()` and enables, without `--now`, because the process is already up.
+
 **`/gateway` and `/platforms`** (`crates/eclipse-cli/src/gateway_view.rs`, #229) report that process
 from inside a session, read-only. Four sources, each the one that owns the answer:
 
@@ -3466,10 +3507,13 @@ agree today.
   lines plus the newest run file's first line — the summary is the run's, not a re-render of it.
 - **The scheduler line is not the gateway's state.** `eclipse-gateway` does not tick cron
   (`schedule.rs`), so gateway-down and nothing-firing are different facts. `cron_cli::scheduler`
-  reads the timer unit and its `default.target.wants` symlink (installed is not enabled) and the
+  reads the timer unit and its enable symlink (installed is not enabled) and the
   newest `last_started_ms` (evidence of a tick, not an intent), all from disk — no subprocess, so it
-  still answers when systemd is not the thing that is broken. `scheduler_note` is pure over those
-  three states.
+  still answers when systemd is not the thing that is broken. The symlink is looked for in the
+  `.wants` directory the unit's own `WantedBy=` names — `timers.target` for the unit
+  `install-timer` writes, `default.target` for one an older build installed — because either one is
+  a symlink systemd follows, and reading only the second reported every healthy install as dead
+  (`#600`). `scheduler_note` is pure over those three states.
 - **`cron logs`'s existence check moved into `log_text`**, so `/cron logs` cannot print "no runs yet"
   for a job that does not exist.
 - A new command moves the same six assertions as every other one: `COMMANDS` plus its three order
@@ -3790,9 +3834,11 @@ Deliberately not implemented (the authoritative list is the README TODO):
   prompts, sampling or roots).
 - Plugin signing, a plugin registry, or any sandbox around plugin processes: a plugin is
   trusted local code.
-- Published crates (`cargo publish` has not been run). Release binaries and automation are
-  **done** — `release.yml` builds a tarball plus `SHA256SUMS` on a tag, and `v0.1.0` is public
-  with both attached.
+- Published crates: **done as of 0.13.2** (2026-12-03). All four are on crates.io, published from
+  the `v0.13.2` tag in dependency order. `eclipse-core` 0.13.1 went up alone before `eclipse-web`
+  failed verification on an asset path that resolved only inside the workspace, so the first
+  complete set is 0.13.2. Release binaries were already **done** — `release.yml` builds a tarball
+  plus `SHA256SUMS` on a tag, and `v0.1.0` through `v0.13.2` are public with both attached.
 - A complete `shell` sandbox: `[tools] shell_isolate` names a private process view (`process`) or
   a read-only root with a hidden-path list and an optional network switch (`fs`), both under
   bubblewrap — but no resource limits. The kill

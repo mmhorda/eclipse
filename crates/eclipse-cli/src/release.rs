@@ -15,6 +15,11 @@
 //! already replaced back before it returns — and why a rollback that itself fails names the binary
 //! still carrying the new one rather than pretending the install is whole.
 //!
+//! The marker is the commit point, so it is written last and the swap waits for it: a record that
+//! cannot be written takes the new binaries back with it. Three new binaries beside a marker naming
+//! the old version is the one state `upgrade` cannot leave on its own — it reads the marker, says
+//! "already up to date", and never offers that release again (`#599`).
+//!
 //! The network is asked from one short-lived runtime on its own thread. `eclipse upgrade` is a
 //! batch command that starts no other work, and this keeps [`run`] — and every test of it —
 //! synchronous.
@@ -90,8 +95,10 @@ pub fn run(
         )?;
         // Same reason as the source channel: nothing to install does not mean nothing to do. A
         // machine that took its binaries from `install.sh --upgrade` has the new build and the old
-        // file, and `eclipse upgrade` is what a person runs to catch up. `--check` writes nothing.
-        if !opts.check {
+        // file, and `eclipse upgrade` is what a person runs to catch up. `--check` writes nothing —
+        // and neither does `--dry-run`, which returned from its own branch further down before this
+        // one existed and must not have a migration run behind its back (`#601`).
+        if !opts.check && !opts.dry_run {
             crate::upgrade::migrate_config(term, &marker.prefix)?;
         }
         return Ok(Verdict::Current);
@@ -225,8 +232,13 @@ fn perform(
     // record that says which version this is. Renaming a binary back while the marker keeps the new
     // version produced an install that `upgrade` reported as "already up to date" for ever.
     let kept_marker = keep_the_marker(setup)?;
-    swap(bin_dir, &unpacked)?;
-    write_marker(setup, marker, latest)?;
+    let swapped = swap(bin_dir, &unpacked)?;
+    // The marker is the commit point, so a record that cannot be written takes the binaries back
+    // with it: new binaries beside a marker naming the old version is the install `upgrade` calls
+    // up to date for ever, and it is the one failure the next run cannot see (`#599`).
+    if let Err(e) = write_marker(setup, marker, latest) {
+        return Err(roll_back(bin_dir, &swapped, e));
+    }
 
     writeln!(
         term.out,
@@ -475,13 +487,30 @@ fn the_binary_says_its_version(runner: &dyn Runner, latest: &Release, dir: &Path
     Ok(())
 }
 
+/// One binary a swap replaced.
+#[derive(Debug)]
+struct Moved {
+    name: &'static str,
+    /// Whether the install had this binary before the swap. A target the swap introduced has
+    /// nothing to restore, so undoing it is removing it — leaving it behind is a mixed install
+    /// with an extra binary, which is the state this file exists to keep out of (`#599`).
+    existed: bool,
+}
+
+/// What a swap changed, so a failure after it can undo exactly that and nothing else.
+#[derive(Debug, Default)]
+struct Swap {
+    /// Every target the swap replaced, in the order it did so.
+    moved: Vec<Moved>,
+}
+
 /// Stage every binary first, then replace them: a staging copy that fails leaves the install
 /// untouched, and each replacement is a rename over the old file, so nothing ever runs without a
 /// binary.
 ///
 /// Replacing is the part that can stop half-way. `stage_and_swap` puts back what it already swapped
 /// before returning an error, so the only thing left to clean here is the staging copies.
-fn swap(bin_dir: &Path, from: &Path) -> Result<()> {
+fn swap(bin_dir: &Path, from: &Path) -> Result<Swap> {
     let result = stage_and_swap(bin_dir, from);
     if result.is_err() {
         // Staging copies are junk whatever happened: either they were never renamed over anything,
@@ -493,7 +522,7 @@ fn swap(bin_dir: &Path, from: &Path) -> Result<()> {
     result
 }
 
-fn stage_and_swap(bin_dir: &Path, from: &Path) -> Result<()> {
+fn stage_and_swap(bin_dir: &Path, from: &Path) -> Result<Swap> {
     let mut staged = Vec::new();
     for name in BINARIES {
         let source = from.join(name);
@@ -504,49 +533,68 @@ fn stage_and_swap(bin_dir: &Path, from: &Path) -> Result<()> {
             .with_context(|| format!("making {} executable", new.display()))?;
         staged.push((name, new));
     }
-    let mut replaced: Vec<&str> = Vec::new();
+    // Every `.old` before the first rename, not one per target as it is reached. A backup that
+    // cannot be kept is then a refusal while the install is still whole, instead of a swap already
+    // under way with nothing to put back; and `existed` below is a fact about the install rather
+    // than about a `.old` an earlier upgrade happened to leave lying there (`#599`).
+    let mut plan = Vec::new();
     for (name, new) in staged {
         let target = bin_dir.join(name);
-        if target.is_file() {
+        let existed = target.is_file();
+        if existed {
             let old = bin_dir.join(format!("{name}.old"));
-            if let Err(e) = std::fs::copy(&target, &old) {
-                return Err(roll_back(
-                    bin_dir,
-                    &replaced,
-                    anyhow!("keeping {} as {}: {e}", target.display(), old.display()),
-                ));
-            }
+            std::fs::copy(&target, &old).with_context(|| {
+                format!(
+                    "keeping {} as {}; nothing was replaced",
+                    target.display(),
+                    old.display()
+                )
+            })?;
         }
+        plan.push((name, new, existed));
+    }
+    let mut swap = Swap::default();
+    for (name, new, existed) in plan {
+        let target = bin_dir.join(name);
         if let Err(e) = std::fs::rename(&new, &target) {
             return Err(roll_back(
                 bin_dir,
-                &replaced,
+                &swap,
                 anyhow!("replacing {}: {e}", target.display()),
             ));
         }
-        replaced.push(name);
+        swap.moved.push(Moved { name, existed });
     }
-    Ok(())
+    Ok(swap)
 }
 
-/// Put the binaries this swap already replaced back, and report the original failure.
+/// Put the install back the way the swap found it, and report the failure that caused it.
 ///
-/// Without this a failure on the third binary left `eclipse` and `eclipse-web` new and
-/// `eclipse-gateway` old — a set that cannot be upgraded out of, because the marker still named the
-/// old version. A restore that fails is named: an install that is genuinely mixed must say which
-/// binary it is, not return a clean-looking error.
-fn roll_back(bin_dir: &Path, replaced: &[&str], cause: anyhow::Error) -> anyhow::Error {
+/// Two shapes of undo, because a swap changes two things: a target that was there is restored from
+/// its `.old`, and a target the swap introduced is removed — it was not in this install before, and
+/// leaving it is the mixed set this file exists to avoid. Without this a failure on the third
+/// binary left `eclipse` and `eclipse-web` new and `eclipse-gateway` old — a set that cannot be
+/// upgraded out of, because the marker still named the old version. A restore that fails is named:
+/// an install that is genuinely mixed must say which binary it is, not return a clean-looking error.
+fn roll_back(bin_dir: &Path, swapped: &Swap, cause: anyhow::Error) -> anyhow::Error {
     let mut stuck = Vec::new();
-    for name in replaced.iter().rev() {
-        let old = bin_dir.join(format!("{name}.old"));
-        let target = bin_dir.join(name);
+    for moved in swapped.moved.iter().rev() {
+        let target = bin_dir.join(moved.name);
+        if !moved.existed {
+            if let Err(e) = std::fs::remove_file(&target) {
+                stuck.push(format!("{} ({e})", moved.name));
+            }
+            continue;
+        }
+        let old = bin_dir.join(format!("{}.old", moved.name));
         if !old.is_file() {
-            // No `.old` means there was nothing at the target before this swap; the new binary is
-            // the only copy, so there is nothing to put back.
+            // It was there, and the copy that would put it back is not: say so rather than skip it
+            // and report the install whole.
+            stuck.push(format!("{} ({} is missing)", moved.name, old.display()));
             continue;
         }
         if let Err(e) = std::fs::rename(&old, &target) {
-            stuck.push(format!("{name} ({e})"));
+            stuck.push(format!("{} ({e})", moved.name));
         }
     }
     if stuck.is_empty() {
@@ -596,6 +644,11 @@ fn write_marker(setup: &Setup, old: &InstallMarker, latest: &Release) -> Result<
         .with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, &setup.marker)
+        .inspect_err(|_| {
+            // A record that never became the marker is not one: leaving `install.json.<pid>.tmp`
+            // beside it invites the next reader to take a half-written file for the install.
+            let _ = std::fs::remove_file(&tmp);
+        })
         .with_context(|| format!("replacing {}", setup.marker.display()))?;
     Ok(())
 }
@@ -973,6 +1026,115 @@ mod tests {
         assert!(
             !bin_dir.join("eclipse.old").exists(),
             "the .old was consumed by the rollback, so nothing points at a binary that is now the target"
+        );
+    }
+
+    /// `#599`: the marker is written last, so a marker that cannot be written used to leave three
+    /// new binaries beside a record naming the old version — the one state this file's own comment
+    /// calls un-upgradeable-out-of. The swap goes back with it, and so does a binary the swap
+    /// introduced: this install had two, and a third left behind is a mixed install by another name.
+    #[test]
+    fn a_marker_that_cannot_be_written_takes_the_new_binaries_back_with_it() {
+        let i = Install::new("0.2.0", "v0.3.0", "0.3.0");
+        // The record is written to `install.json.<pid>.tmp` and renamed over the marker, so a
+        // directory at that exact path is a write that fails after the swap has already happened.
+        let blocked = i
+            .marker
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+
+        let (verdict, _out, _err) = i.go(UPGRADE);
+        let msg = refusal(verdict);
+        assert!(
+            msg.contains("install.json"),
+            "the failure names the record: {msg}"
+        );
+        assert!(msg.contains("undone"), "and says the swap went back: {msg}");
+        assert_eq!(
+            i.binary(),
+            "old eclipse\n",
+            "the binary that ran before is the one in place"
+        );
+        assert_eq!(
+            std::fs::read_to_string(i.prefix.join("bin/eclipse-web")).unwrap(),
+            "old web\n"
+        );
+        assert!(
+            !i.prefix.join("bin/eclipse-gateway").exists(),
+            "the binary the swap introduced is gone again — this install had two, not three"
+        );
+        assert_eq!(
+            i.marker_json()["version"],
+            "0.2.0",
+            "and the record still names the version that is running"
+        );
+        assert!(
+            !i.prefix.join("bin/eclipse.old").exists(),
+            "the rollback consumed the copy it made, so nothing points at a binary that is now the target"
+        );
+    }
+
+    /// A backup that cannot be kept is a refusal while the install is still whole: every `.old` is
+    /// taken before the first rename, so `nothing was replaced` is a promise about the tree rather
+    /// than only about the message. Without that, this same failure was found after `eclipse` had
+    /// already been renamed and put back — a swap that happened and left no trace a reader can see.
+    #[test]
+    fn a_backup_that_cannot_be_kept_refuses_before_any_binary_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin_dir, from) = (dir.path().join("bin"), dir.path().join("unpacked"));
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&from).unwrap();
+        for name in BINARIES {
+            std::fs::write(bin_dir.join(name), format!("old {name}\n")).unwrap();
+            std::fs::write(from.join(name), format!("new {name}\n")).unwrap();
+        }
+        // A directory where the last binary's `.old` belongs: that backup cannot be kept.
+        std::fs::create_dir(bin_dir.join("eclipse-gateway.old")).unwrap();
+
+        let err = swap(&bin_dir, &from).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("nothing was replaced"),
+            "the refusal says the install is whole: {msg}"
+        );
+        for name in BINARIES {
+            assert_eq!(
+                std::fs::read_to_string(bin_dir.join(name)).unwrap(),
+                format!("old {name}\n"),
+                "{name} is the one that was there"
+            );
+        }
+        assert!(
+            !bin_dir.join(".eclipse.new").exists(),
+            "no staging copy is left behind"
+        );
+    }
+
+    /// `#601`: `--dry-run` is documented as running nothing that changes anything, and the
+    /// up-to-date branch returns *before* the dry-run check — so a plan printed a migration it then
+    /// performed. The sibling above proves the migration is wanted when nothing is being installed;
+    /// this one proves a plan is a plan.
+    #[test]
+    fn a_dry_run_of_an_up_to_date_install_migrates_nothing() {
+        let i = Install::new("0.3.0", "v0.3.0", "0.3.0");
+        let script = i.prefix.join("bin/eclipse");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}\n",
+                i.prefix.join("bin/calls").display()
+            ),
+        )
+        .unwrap();
+        chmod_x(&script);
+
+        let (verdict, out, err) = i.go(PLAN);
+        assert_eq!(verdict.unwrap(), Verdict::Current, "err: {err}");
+        assert!(out.contains("already up to date"), "{out}");
+        assert!(
+            !i.prefix.join("bin/calls").exists(),
+            "a dry run ran the migration: {}",
+            i.calls()
         );
     }
 

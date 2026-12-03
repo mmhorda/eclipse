@@ -102,18 +102,26 @@ pub fn parse_reply(text: &str) -> Ruling {
     let cleaned = line
         .trim_start_matches(['"', '\'', '`', '*', '-', ' '])
         .trim();
-    let (word, rest) = match cleaned.split_once([':', '—', '-']) {
+    // The separator is a colon or an em dash, the two the prompt allows. A hyphen is part of a word:
+    // splitting on it read `allow-list check failed — deny` as the word `allow` plus a remainder, so
+    // a denial that happened to mention an allow-list came back as permission (`#551`).
+    let (word, rest) = match cleaned.split_once([':', '—']) {
         Some((word, rest)) => (word.trim(), rest.trim()),
         None => (cleaned, ""),
     };
+    // A trailing full stop is the one punctuation the prompt tolerates.
+    let word = word.trim_end_matches('.');
     match word.to_ascii_lowercase().as_str() {
-        "allow" | "allowed" | "allow." => Ruling::Allow,
-        "deny" | "denied" | "deny." => Ruling::Deny(if rest.is_empty() {
+        // `allow` takes no reason — the prompt says so — so a line that says it and keeps talking is
+        // not one of the three answers. `allowed: false` and `allow: but it deletes the repo` are a
+        // judge refusing, and reading them as consent ran a gated call with no card (`#551`).
+        "allow" | "allowed" if rest.is_empty() => Ruling::Allow,
+        "deny" | "denied" => Ruling::Deny(if rest.is_empty() {
             "the judge refused this call".to_string()
         } else {
             rest.to_string()
         }),
-        "escalate" | "escalated" | "escalate." => Ruling::Escalate(if rest.is_empty() {
+        "escalate" | "escalated" => Ruling::Escalate(if rest.is_empty() {
             "the judge passed this call to you".to_string()
         } else {
             rest.to_string()
@@ -266,6 +274,35 @@ mod tests {
             "run `ls`".to_string(),
             r#"{"command":"ls"}"#.into(),
         )
+    }
+
+    /// `#551`: the allow arm ignored everything after a separator and the separator list included a
+    /// bare hyphen, so a judge that *refused* in prose was read as permission and the gated call ran
+    /// with no card. The prompt says `allow` takes no reason, so anything after it is not consent.
+    #[test]
+    fn a_refusal_that_mentions_allow_is_not_permission() {
+        for text in [
+            "allowed: false",
+            "allow-list check failed — deny",
+            "allow: but it deletes the repository",
+            "allow — read-only, still needs a card",
+            "allowance denied",
+            "allowed by policy, except it is not",
+        ] {
+            let ruling = parse_reply(text);
+            assert!(
+                matches!(ruling, Ruling::Escalate(_)),
+                "{text:?} read as {ruling:?}, and only a bare `allow` is permission"
+            );
+        }
+        // The three words on their own are still the three answers, full stop or not.
+        for text in ["allow", "Allow.", "ALLOW", "  allow  "] {
+            assert_eq!(parse_reply(text), Ruling::Allow, "{text:?}");
+        }
+        assert_eq!(
+            parse_reply("deny."),
+            Ruling::Deny("the judge refused this call".into())
+        );
     }
 
     #[test]

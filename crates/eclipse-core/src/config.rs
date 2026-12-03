@@ -2371,9 +2371,14 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
 /// A key whose value is a URL the user wrote. Those are printed as they are — a base URL is how you
 /// check what you configured — but a URL can carry a secret of its own, so its userinfo and its
 /// secret-named query parameters are scrubbed first.
+///
+/// A bare `url` counts (`#539`): an `[[mcp]]` entry keeps its endpoint there, so the key was skipped
+/// and `https://user:pw@host/mcp?token=…` went into a printout documented as safe to paste into an
+/// issue. Nothing is rewritten unless there is a credential in it — `redact_url` answers `None` for a
+/// plain URL — so the entry reads the same as before when there is nothing to hide.
 fn is_url_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    k.ends_with("_url") || k == "remote" || k == "releases"
+    k.ends_with("_url") || k == "url" || k == "remote" || k == "releases"
 }
 
 /// A URL with its secrets taken out, or `None` when there was nothing to take out.
@@ -2382,7 +2387,7 @@ fn is_url_key(key: &str) -> bool {
 /// (`https://user:pw@gw.internal/v1`) and a token in the query
 /// (`https://mirror/releases?access_token=…`). The URL keeps its shape — scheme, host, path and the
 /// *names* of its parameters — because that is what makes the printout useful.
-fn redact_url(text: &str) -> Option<String> {
+pub(crate) fn redact_url(text: &str) -> Option<String> {
     let (body, fragment) = match text.split_once('#') {
         Some((b, f)) => (b, Some(f)),
         None => (text, None),
@@ -3466,7 +3471,33 @@ pub fn parse_text(text: &str) -> Result<Config> {
 /// that key is replaced; every other line, comment included, is kept. Values are written raw:
 /// a `.env` is not TOML and the loader takes the rest of the line as the value.
 pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    // A line break is not part of a value: it would write a second line into the file, and in a
+    // `.env` a stray line is another secret (`#538`).
+    if key.contains(['\n', '\r']) || value.contains(['\n', '\r']) {
+        return Err(Error::Config(format!(
+            "{key:?} cannot be written to {}: a line break in a key or a value would make a second \
+             assignment",
+            path.display()
+        )));
+    }
+    // A read error is not an empty file. `unwrap_or_default()` collapsed `EACCES`, `EIO` and invalid
+    // UTF-8 into "", and the write that followed replaced `.env` with one line — taking every other
+    // secret in it with the read error (`#538`).
+    let existing = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
+            Error::Config(format!(
+                "{}: not valid UTF-8, so nothing was written — repair or remove it by hand",
+                path.display()
+            ))
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(Error::Config(format!(
+                "{}: {e}, so nothing was written — whatever else is in it is untouched",
+                path.display()
+            )))
+        }
+    };
     let line = format!("{key}={value}");
     let mut out = String::new();
     let mut replaced = false;
@@ -3492,16 +3523,43 @@ pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
         out.push_str(&line);
         out.push('\n');
     }
-    write_private(path, &out)
+    write_private(path, &out)?;
+    // And prove it with the parser the next run reads with. A line this wrote that reads back as
+    // something else — an inline `#`, a quote the loader honours and this writer does not — is how a
+    // saved secret silently becomes a different one (`#538`).
+    let back = crate::dotenv::load(path)
+        .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?
+        .into_iter()
+        .rfind(|a| a.key == key)
+        .map(|a| a.value);
+    match back {
+        Some(got) if got == value => Ok(()),
+        Some(got) => Err(Error::Config(format!(
+            "{}: {key} was written but reads back as {got:?}, not {value:?}; the rest of the file is \
+             intact, so fix that line by hand",
+            path.display()
+        ))),
+        None => Err(Error::Config(format!(
+            "{}: {key} was written but the loader does not see it",
+            path.display()
+        ))),
+    }
 }
 
 /// The value of `KEY` in a `.env` file, if it has one.
+///
+/// Answered by the loader that reads the file for real (`crate::dotenv`), so `export`, quotes and a
+/// repeated key mean here exactly what they mean there: last one wins, as in the loader, and an empty
+/// value is absence, as `#295` says everywhere else. The old reader took the first duplicate, kept
+/// the quotes and answered `Some("")` for `KEY=` — three ways to disagree with the run it was
+/// describing (`#538`).
 pub fn dotenv_var(path: &Path, key: &str) -> Option<String> {
-    std::fs::read_to_string(path).ok()?.lines().find_map(|l| {
-        let rest = l.trim_start().strip_prefix(key)?;
-        let value = rest.strip_prefix('=')?;
-        Some(value.trim().to_string())
-    })
+    crate::dotenv::load(path)
+        .ok()?
+        .into_iter()
+        .rfind(|a| a.key == key)
+        .map(|a| a.value)
+        .filter(|value| !value.is_empty())
 }
 
 /// Write a file that only its owner may read: created `0600` on Unix, and replaced in place
@@ -4040,6 +4098,40 @@ total_iterations = 2
         assert_eq!(
             c.config_version, CONFIG_VERSION,
             "the file stamps its shape"
+        );
+    }
+
+    /// `#539`: an `[[mcp]]` entry keeps its endpoint under the bare key `url`, which `is_url_key` did
+    /// not match — so basic-auth userinfo and a `?token=` went into a printout documented as safe to
+    /// paste into an issue.
+    #[test]
+    fn config_show_scrubs_credentials_carried_in_an_mcp_url() {
+        let c = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\n\n\
+             [[mcp]]\nname = \"gh\"\ntransport = \"http\"\n\
+             url = \"https://user:pw@example.test/mcp?token=abc&limit=5\"\n\n\
+             [[mcp]]\nname = \"plain\"\ntransport = \"http\"\n\
+             url = \"https://example.test/mcp\"\n",
+        )
+        .unwrap();
+        let shown = c.to_toml_redacted().unwrap();
+        assert!(!shown.contains("pw"), "the password is gone: {shown}");
+        assert!(!shown.contains("abc"), "the token is gone: {shown}");
+        assert!(
+            shown.contains("https://<redacted>@example.test/mcp"),
+            "the shape is kept, the credentials are not: {shown}"
+        );
+        assert!(
+            shown.contains("token=<redacted>"),
+            "the parameter name stays, its value does not: {shown}"
+        );
+        assert!(
+            shown.contains("limit=5"),
+            "a parameter that is not a secret is not touched: {shown}"
+        );
+        assert!(
+            shown.contains("url = \"https://example.test/mcp\""),
+            "an endpoint with no credentials in it reads exactly as written: {shown}"
         );
     }
 
@@ -4826,6 +4918,98 @@ total_iterations = 2
             Some("unlimited".to_string()),
             "the cap is written, and its off value is the word `unlimited`"
         );
+    }
+
+    /// `#538`: `read_to_string(..).unwrap_or_default()` collapsed every read error into "no file", so
+    /// the write that followed replaced `.env` with a single line. A directory at the path is the one
+    /// read error a test can produce without caring whether it runs as root.
+    #[test]
+    fn a_dotenv_that_cannot_be_read_is_not_treated_as_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::create_dir(&dotenv).unwrap();
+        std::fs::write(dotenv.join("ECLIPSE_WEB_AUTH_TOKEN"), "still here").unwrap();
+
+        let err = save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", "sk-1").unwrap_err();
+        let said = err.to_string();
+        assert!(
+            said.contains("nothing was written"),
+            "the refusal says the file is untouched: {said}"
+        );
+        assert!(
+            dotenv.is_dir(),
+            "a failed save must not have replaced the path"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dotenv.join("ECLIPSE_WEB_AUTH_TOKEN")).unwrap(),
+            "still here",
+            "and nothing under it was touched"
+        );
+    }
+
+    /// The other half of the same defect: a value with a line break wrote a second assignment.
+    #[test]
+    fn a_line_break_in_a_value_is_refused_before_it_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN=tok\n").unwrap();
+
+        let err = save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", "sk-1\nECLIPSE_ADMIN=1").unwrap_err();
+        assert!(err.to_string().contains("second assignment"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&dotenv).unwrap(),
+            "ECLIPSE_WEB_AUTH_TOKEN=tok\n",
+            "a refused save leaves the file byte for byte"
+        );
+    }
+
+    /// And the file that survives a save is the file the loader reads: comments, quotes, `export` and
+    /// a duplicate key all come through untouched.
+    #[test]
+    fn a_save_keeps_every_other_line_and_the_loader_still_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        let before = "# secrets\n\
+                      export ECLIPSE_WEB_USER='max h'\n\
+                      ECLIPSE_WEB_PASSWORD_HASH=\"pbkdf2$abc\"\n\
+                      ECLIPSE_API_KEY=first\n\
+                      ECLIPSE_API_KEY=second\n";
+        std::fs::write(&dotenv, before).unwrap();
+
+        save_dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN", "tok").unwrap();
+
+        let after = std::fs::read_to_string(&dotenv).unwrap();
+        for line in before.lines() {
+            assert!(after.contains(line), "{line:?} did not survive:\n{after}");
+        }
+        assert!(after.contains("ECLIPSE_WEB_AUTH_TOKEN=tok"), "{after}");
+    }
+
+    /// `#538`: the reader answered the first duplicate, kept the quotes, and called `KEY=` a value —
+    /// three disagreements with the loader that the same run then used.
+    #[test]
+    fn dotenv_var_answers_what_the_loader_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(
+            &dotenv,
+            "A=first\nA=second\nexport B='quoted value'\nC=\"also quoted\"\nD=\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            dotenv_var(&dotenv, "A").as_deref(),
+            Some("second"),
+            "the loader is last-wins, so the reader is too"
+        );
+        assert_eq!(dotenv_var(&dotenv, "B").as_deref(), Some("quoted value"));
+        assert_eq!(dotenv_var(&dotenv, "C").as_deref(), Some("also quoted"));
+        assert_eq!(
+            dotenv_var(&dotenv, "D"),
+            None,
+            "an empty value is absence, as everywhere else"
+        );
+        assert_eq!(dotenv_var(&dotenv, "MISSING"), None);
     }
 
     #[test]
