@@ -306,6 +306,10 @@ pub struct Agent {
     last_recorder: Mutex<Option<Arc<crate::cassette::RecordingProvider>>>,
     tools: Arc<ToolRegistry>,
     store: SessionStore,
+    /// `#499`: where an attached picture is kept at full size, beside the copy the wire carries.
+    /// `None` when the state directory could not be worked out — an attach then fails with a
+    /// sentence naming that, rather than silently dropping the original.
+    attachments: Option<crate::attachments::Store>,
     system_prompt: String,
     max_iterations: usize,
     context_budget_tokens: usize,
@@ -662,6 +666,7 @@ impl Agent {
             provider,
             tools,
             store,
+            attachments: None,
             system_prompt,
             max_iterations: max_iterations.max(1),
             context_budget_tokens: 0,
@@ -1689,6 +1694,13 @@ impl Agent {
             cfg.agent.max_iterations,
         )
         .with_context(ctx)
+        // `#499`: the picture store lives beside the session store, under the same state directory.
+        // A state directory that cannot be worked out leaves it `None`, and an attach then says so
+        // instead of pretending the original was kept.
+        .with_attachments(
+            cfg.attachments_dir(env)
+                .map(|dir| crate::attachments::Store::new(dir, cfg.attachments.max_total_bytes)),
+        )
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(selected.context_budget_tokens)
@@ -1772,6 +1784,21 @@ impl Agent {
 
     pub fn store(&self) -> &SessionStore {
         &self.store
+    }
+
+    /// `#499`: the picture store, or a sentence saying why there is none.
+    pub fn attachments(&self) -> std::result::Result<&crate::attachments::Store, String> {
+        self.attachments.as_ref().ok_or_else(|| {
+            "no state directory, so an attached picture cannot be kept — set `[attachments] dir` \
+             or `ECLIPSE_HOME`"
+                .to_string()
+        })
+    }
+
+    /// Where pictures are kept, when this agent keeps them at all.
+    pub fn with_attachments(mut self, store: Option<crate::attachments::Store>) -> Self {
+        self.attachments = store;
+        self
     }
 
     /// Serialises runs on the same session so concurrent prompts cannot interleave
@@ -2237,6 +2264,74 @@ Rules, and an answer that breaks them is thrown away whole:
         Ok(Some(goal))
     }
 
+    /// `#499`: keep the originals, and swap in a copy small enough for the wire.
+    ///
+    /// Returns the parts the request should carry, plus the sentence the user message gains — the
+    /// one that says it is looking at a copy and where the real file is. A picture already under the
+    /// wire limit is passed through untouched and uncopied: it *is* its own working copy, and the
+    /// store says so (`resized: false`).
+    ///
+    /// `#499`: keep the originals, and swap in a copy small enough for the wire.
+    ///
+    /// Returns the parts the request should carry, plus the sentence the user message gains — the
+    /// one that says the model is looking at a copy and where the real file is. A picture already
+    /// under the target is passed through untouched and uncopied: it *is* its own working copy, and
+    /// the store says so (`resized: false`).
+    ///
+    /// A picture that cannot be kept — no state directory, over the disk budget with nothing left to
+    /// prune, no helper installed to shrink an 18 MB photo — fails the turn with the store's own
+    /// sentence. Sending the original instead would put 54 MB of base64 into a request body, which
+    /// is the exact thing the wire limit exists to prevent.
+    fn settle_pictures(
+        &self,
+        session: &str,
+        images: &[crate::message::ImagePart],
+    ) -> Result<(Vec<crate::message::ImagePart>, String)> {
+        if images.is_empty() {
+            return Ok((Vec::new(), String::new()));
+        }
+        if session.is_empty() {
+            return Err(Error::Config(
+                "a picture needs a session to be kept in: give the run a session id".to_string(),
+            ));
+        }
+        let mut kept = Vec::with_capacity(images.len());
+        let mut notes = String::new();
+        for image in images {
+            // Already small: nothing to keep, nothing to say. This is the screenshot case, and it
+            // has to stay a no-op — otherwise every picture costs two copies on disk.
+            if image.payload_len() <= crate::attachments::COPY_TARGET_BYTES {
+                kept.push(image.clone());
+                continue;
+            }
+            let bytes = image.bytes().ok_or_else(|| {
+                Error::Vision(format!(
+                    "{}: the picture's data URL does not decode, so it cannot be kept or sent",
+                    image.name
+                ))
+            })?;
+            let stored = self
+                .attachments()
+                .map_err(Error::Config)?
+                .keep(session, &image.name, &image.mime, &bytes)
+                .map_err(Error::Vision)?;
+            if stored.resized {
+                let copy = std::fs::read(&stored.working).map_err(|e| {
+                    Error::Vision(format!(
+                        "the copy at {} could not be read back: {e}",
+                        stored.working.display()
+                    ))
+                })?;
+                kept.push(image.with_data(&image.mime, &copy));
+            } else {
+                kept.push(image.clone());
+            }
+            notes.push('\n');
+            notes.push_str(&stored.note(&image.name));
+        }
+        Ok((kept, notes))
+    }
+
     /// `#172`: the prompt the next turn should carry, when the session's goal owes one.
     ///
     /// A goal owes a turn when it is active and under its budget. The front that owns the session
@@ -2687,9 +2782,13 @@ Rules, and an answer that breaks them is thrown away whole:
                 // Nothing is stored: a run a hook refused before it began leaves no half-session.
                 return Err(Error::Stopped(reason));
             }
-            let mut user = Message::user(prompt);
-            if !opts.images.is_empty() {
-                user.images = opts.images.clone();
+            // `#499`: a picture over the wire limit is kept at full size and a copy is sent. Doing
+            // it here — before the message is stored — is what makes the history itself small: the
+            // stored turn carries the copy, and only the copy is replayed on every later turn.
+            let (pictures, note) = self.settle_pictures(session_id, &opts.images)?;
+            let mut user = Message::user(format!("{prompt}{note}"));
+            if !pictures.is_empty() {
+                user.images = pictures;
             }
             // `#360`: a picture the harness is about to refuse must not reach the store. `sight`
             // runs after the append — it rewrites the request, so it has to see what was stored —

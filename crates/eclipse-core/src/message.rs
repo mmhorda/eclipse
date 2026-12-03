@@ -124,6 +124,37 @@ fn decode_base64(payload: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Bytes to a `data:` URL — the other half of [`decode_base64`], and the only encoder this build
+/// has. Hand-rolled for the same reason: one picture per attach, not a hot path.
+pub fn data_url(mime: &str, bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(24 + bytes.len() / 3 * 4 + 4);
+    out.push_str("data:");
+    out.push_str(mime);
+    out.push_str(";base64,");
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 0x3F] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 0x3F] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 0x3F] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 0x3F] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Whether these bytes begin like the picture the header claims they are.
 fn looks_like_picture(mime: &str, bytes: &[u8]) -> bool {
     match mime {
@@ -142,7 +173,13 @@ fn looks_like_picture(mime: &str, bytes: &[u8]) -> bool {
 /// request body and in every later request's history, and the symptom months later is "the
 /// dashboard got slow" (`#346`, `#364`).
 pub const PICTURE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+/// What one picture may weigh *on the wire*: the request body and every later turn's history.
 pub const MAX_PICTURE_BYTES: usize = 2 * 1024 * 1024;
+/// What may be *attached* (`#499`). A camera photo is far over the wire limit and is exactly what
+/// someone wants to send; the original is kept on disk and a copy under [`MAX_PICTURE_BYTES`] is
+/// what the request carries. This is the absolute ceiling — past it the refusal stands, because a
+/// 200 MB file is not a picture anyone meant to attach.
+pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 impl ImagePart {
     /// A picture from a `data:` URL — the wire's own spelling, and the only one that *is* a
@@ -183,11 +220,13 @@ impl ImagePart {
         if decoded.is_empty() {
             return Err(format!("{name}: that data URL carries no picture"));
         }
-        if decoded.len() > MAX_PICTURE_BYTES {
+        // `#499`: the wire limit is not the attach limit. A picture over it is kept at full size
+        // and a copy is sent — so the only refusal left here is a file nobody meant to attach.
+        if decoded.len() > MAX_UPLOAD_BYTES {
             return Err(format!(
-                "{name}: about {} KB, and a picture may be at most {} KB",
+                "{name}: about {} KB, and a picture may be at most {} MB",
                 decoded.len() / 1024,
-                MAX_PICTURE_BYTES / 1024
+                MAX_UPLOAD_BYTES / (1024 * 1024)
             ));
         }
         // The header's word for the type is not evidence. A PNG renamed `image/jpeg` is a 400 from
@@ -198,6 +237,35 @@ impl ImagePart {
             ));
         }
         Ok(Self::new(name, mime, url))
+    }
+
+    /// The bytes behind a `data:` URL, or `None` when this part is not one.
+    ///
+    /// `#499` needs them twice — once to keep the original, once to know how big the copy has to
+    /// be — and the URL is the only place they live, so this is the one decoder in the product.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        let rest = self.url.trim().strip_prefix("data:")?;
+        let (_, payload) = rest.split_once(',')?;
+        decode_base64(payload)
+    }
+
+    /// This picture, carrying different bytes — what a working copy replaces.
+    pub fn with_data(&self, mime: &str, bytes: &[u8]) -> Self {
+        Self {
+            name: self.name.clone(),
+            mime: mime.to_string(),
+            url: data_url(mime, bytes),
+            seen: None,
+        }
+    }
+
+    /// How many bytes the payload holds, without decoding it.
+    pub fn payload_len(&self) -> usize {
+        self.url
+            .trim()
+            .split_once(',')
+            .map(|(_, payload)| payload.trim_end_matches('=').len() / 4 * 3)
+            .unwrap_or(0)
     }
 
     pub fn new(name: impl Into<String>, mime: impl Into<String>, url: impl Into<String>) -> Self {

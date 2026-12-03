@@ -1741,6 +1741,28 @@ beside it.
   schedule shows up without a reload. Nothing is written until you press something: the page never
   edits a job behind you.
 
+## Attaching a picture: the original stays, a copy is sent
+
+A picture you attach is kept at full size and the model is shown a smaller copy — so a photo
+straight off a camera works, and nothing about it is lost.
+
+- **What is kept**: the file exactly as you sent it, under
+  `~/.eclipse/state/attachments/<session>/`. Nothing rewrites it, ever: a later turn can crop it at
+  full resolution, hand it to a render as a reference, or send it as a file.
+- **What the model sees**: a copy at or under 1.5 MB (2048 px on the long edge, and smaller if that
+  is not enough). PNG stays PNG — a screenshot re-encoded as JPEG gets ringing artefacts right
+  around the text the model was asked to read — and JPEG stays JPEG. A picture already under the
+  limit is sent as it is, with no second file anywhere.
+- **What it is told**: one line in the message, naming the copy a copy and giving the original's
+  path, size and pixel dimensions, so `read_file` or a shell command can reach the real one.
+- **What shrinks it**: ImageMagick, Pillow (`python3 -m pip install pillow`) or `ffmpeg` —
+  whichever is installed. If none is, the original is still kept and the refusal names the three.
+- **The ceiling**: 32 MB per picture (past that the refusal stands), and 2 GiB of pictures on disk
+  in total. When that fills, the oldest files go first; an attach is only refused if pruning cannot
+  make room.
+- `[attachments] dir` puts them somewhere else, and `[attachments] max_total_bytes` raises or
+  lowers the disk budget. `eclipse sessions delete <id>` removes a session's pictures with it.
+
 ## A standing goal: `/goal`
 
 A loop re-sends a prompt on a clock. A **goal** is a sentence about what the work is *for*, and
