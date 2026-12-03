@@ -38,6 +38,16 @@ pub fn passwd(
         (Some(user), _) => user.clone(),
         (None, Some(user)) => user,
         (None, None) => {
+            // Nothing can answer a prompt when stdin is a pipe — and a piped `web passwd --stdin`
+            // has the password as its first line, so prompting read *that* as the username and then
+            // quoted it back in the rejection (`#597`).
+            if req.stdin || !is_tty() {
+                bail!(
+                    "no username: pass `--user <name>`, or set {} in .env. This invocation reads \
+                     its password from stdin, so it cannot also ask for a name",
+                    auth::USER_VAR
+                );
+            }
             let typed = prompt("User: ")?;
             if typed.trim().is_empty() {
                 bail!("a username is required: it is half of the sign-in");
@@ -46,12 +56,23 @@ pub fn passwd(
         }
     };
     // A name with a space or a `#` would need quoting in `.env`, and getting that wrong turns a
-    // working login into a file that silently says something else. Refused, with the reason.
-    if user
+    // working login into a file that silently says something else. Refused, with the reason — and
+    // with the offending *character*, never the value: this arm is reachable by something that was
+    // meant as a password, and printing what was typed is how it reached a CI log (`#597`).
+    if let Some(bad) = user
         .chars()
-        .any(|c| c.is_whitespace() || c == '#' || c == '"' || c == '\'')
+        .find(|c| c.is_whitespace() || *c == '#' || *c == '"' || *c == '\'')
     {
-        bail!("{user:?} is not usable: no spaces, quotes or `#` in a username");
+        let named = if bad.is_whitespace() {
+            "a space".to_string()
+        } else {
+            format!("`{bad}`")
+        };
+        bail!(
+            "the username is not usable: it contains {named}. No spaces, quotes or `#` in a \
+             username — they would need quoting in .env, and getting that wrong turns a working \
+             login into a file that says something else"
+        );
     }
 
     let password = if req.stdin || !is_tty() {

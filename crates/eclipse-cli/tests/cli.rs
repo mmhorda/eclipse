@@ -6816,6 +6816,45 @@ fn passwd(home: &std::path::Path, args: &[&str], stdin: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// `#597`: the `(None, None)` arm prompted for a user *before* checking whether anything could
+/// answer, so `printf '%s\n' "$PASS" | eclipse web passwd --stdin` ate the password as the username —
+/// and then quoted it back at the reader in the rejection, into stderr and a CI log.
+#[test]
+fn web_passwd_piped_without_a_user_refuses_and_never_prints_the_password() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    let out = passwd(home.path(), &["--stdin"], "hunter2 #nope\n");
+    assert!(!out.status.success(), "{out:?}");
+    let said = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !said.contains("hunter2"),
+        "the password reached the output: {said}"
+    );
+    assert!(
+        said.contains("--user"),
+        "and the refusal says what to do instead: {said}"
+    );
+    assert!(
+        !dotenv_of(home.path()).contains("ECLIPSE_WEB_USER"),
+        "nothing was written"
+    );
+}
+
+/// ...and a stored user still means `--user` is not needed: the password alone is enough, which is
+/// the case the arm above exists for.
+#[test]
+fn web_passwd_piped_with_a_stored_user_keeps_it() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".env"), "ECLIPSE_WEB_USER=max\n").unwrap();
+    let out = passwd(home.path(), &["--stdin"], "open sesame please\n");
+    assert!(out.status.success(), "{out:?}");
+    let text = dotenv_of(home.path());
+    assert!(text.contains("ECLIPSE_WEB_USER=max"), "{text}");
+    assert!(text.contains("ECLIPSE_WEB_PASSWORD_HASH"), "{text}");
+}
+
 fn dotenv_of(home: &std::path::Path) -> String {
     std::fs::read_to_string(home.join(".eclipse/.env")).unwrap_or_default()
 }
