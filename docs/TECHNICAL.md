@@ -3269,14 +3269,20 @@ password under 8 characters, and it prints the path and the two variable names, 
 
 | Method and path | Auth | Behaviour |
 |-----------------|------|-----------|
-| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: the bearer token is checked before the body is parsed (a malformed body from an unauthenticated caller is a 401 `auth_error`, and a bad body from a caller that does hold the token is a 400 `invalid_request_error`), flattened conversation, fresh session, `DenyAll` approvals,
+| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: the bearer token is checked as middleware, before the body is buffered (an unauthenticated caller is a 401 `auth_error` whatever its body holds, and a bad body from a caller that does hold the token is a 400 `invalid_request_error`), flattened conversation, fresh session, `DenyAll` approvals,
 the last message's `image_url` parts carried as pictures (a picture on an earlier message is named in the flattened text rather than dropped; a part that is not a `data:` picture is a 400), `stream:true` refused (400), `n` other than 1 refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard, the scheme matched case-insensitively per RFC 7235 (`#425`); the reply carries **no `usage`** (a whole agent run is not one completion's tokens) and always `finish_reason: "stop"` (nothing here can tell a provider-truncated reply from a finished one, so it never invents `length`) |
 | `GET /api/update` | cookie | the dashboard's badge, from the same `update.json` and `install.json` the CLI reads: `{installed, latest, behind, checked_at, channel}`, `behind` false when the answer is a week old or `[update] check = "off"`. Read-only — a `POST` to the path is a 405, and a badge is not an upgrade button |
 
 **Layering detail.** `eclipse_web::app::routes(state)` applies the login and origin layers to
 the dashboard routes only; a layer applied before a merge does not reach what is merged after
 it, so the gateway layers `guard_local_origin` onto its own sub-router before merging. Both
-halves therefore refuse a non-loopback `Host` and a foreign `Origin`.
+halves therefore refuse a non-loopback `Host` and a foreign `Origin`. The API sub-router carries
+two more: the bearer check as a middleware (`api::require_bearer`), because the handler's check
+runs after its `Bytes` extractor has already buffered the request — an unauthenticated caller with
+an oversized body used to be answered `413` by the limit instead of `401` by the token — and
+`DefaultBodyLimit::max(CHAT_BODY_LIMIT)`, the same ceiling the dashboard's chat route takes, so a
+legitimate base64 picture is not refused by axum's 2 MiB default on an endpoint that never had a
+limit of its own.
 
 **A failed run** (`#394`) is answered by its class, not by its `to_string()`: a provider failure is a
 502, a refusal the core words (`Error::Vision`, `Error::MaxIterations`) keeps its sentence — 400 and
@@ -3288,7 +3294,10 @@ that does not answer drives the route and asserts the address is not in the repl
 
 **Background work** (`crates/eclipse-gateway/src/schedule.rs`): a minute probe of the provider
 (`provider::advertised_context_window`, 2 s) cached on `AppState::model_probe` so `/healthz`
-is a read; `update::refresh` every `[gateway] check_interval_hours` (and once at startup, which
+is a read. The probe asks the route a run would use — `Agent::selected_config()`, with that
+route's own `api_key` — because `[provider].api_key` belongs to the default route, and sending it
+to a fallback host every minute is a leak as much as a wrong answer (a routes-only config used to
+be reported unreachable for a key it never had). `update::refresh` every `[gateway] check_interval_hours` (and once at startup, which
 is a file read when the cache is fresh), logging the verdict and never installing; and an hourly
 sweep of the sessions `/v1/chat/completions` left behind (see below).
 

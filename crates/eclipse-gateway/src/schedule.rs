@@ -6,8 +6,45 @@
 //! request.
 
 use eclipse_core::config::Config;
+use eclipse_core::runtime::Agent;
 use eclipse_web::app::Shared;
 use std::time::Duration;
+
+/// How long one probe may take. Long enough for a busy local server, short enough that the
+/// sixty-second tick never stacks two of them.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One probe of the endpoint a run would actually use.
+///
+/// The model, the endpoint **and the credential** come from the selected route (#575). Reading
+/// `[provider].api_key` while taking the endpoint from `route_infos()` sent the default route's
+/// key to whichever fallback host was picked, every minute — a leak as much as a wrong answer —
+/// and reported a healthy routes-only config as unreachable because the key it used belonged to
+/// a route that was not in the chain at all.
+async fn probe_reachable(agent: &Agent, cfg: &Config) -> bool {
+    let (endpoint, key, model) = match agent.selected_config() {
+        Some(route) => (
+            route.base_url.clone(),
+            route.api_key.clone(),
+            agent.model().unwrap_or_else(|| route.model.clone()),
+        ),
+        // No route config on the agent: a bare provider, where the configured endpoint is the
+        // only one there is and owns its own key.
+        None => (
+            cfg.provider.base_url.clone(),
+            cfg.provider.api_key.clone(),
+            cfg.provider.model.clone(),
+        ),
+    };
+    eclipse_core::provider::advertised_context_window(
+        &endpoint,
+        key.as_deref(),
+        &model,
+        PROBE_TIMEOUT,
+    )
+    .await
+    .is_some()
+}
 
 /// Probe the provider once a minute and cache the answer on the state. `/healthz` reads the
 /// cache, so a stopped model is reported as a fact rather than as a timeout inside a
@@ -20,18 +57,7 @@ pub fn spawn_model_probe(state: Shared, cfg: Config) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
-            let (model, endpoint) = match agent.route_infos().into_iter().next() {
-                Some(r) => (r.model, r.endpoint),
-                None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
-            };
-            let reachable = eclipse_core::provider::advertised_context_window(
-                &endpoint,
-                cfg.provider.api_key.as_deref(),
-                &model,
-                Duration::from_secs(2),
-            )
-            .await
-            .is_some();
+            let reachable = probe_reachable(&agent, &cfg).await;
             *state.model_probe.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((std::time::Instant::now(), reachable));
         }
@@ -171,5 +197,93 @@ mod tests {
         // Ordinary values are untouched — this fix is not a cap.
         assert_eq!(hours_as_ms(24), 86_400_000);
         assert_eq!(hours_as_secs(6), 21_600);
+    }
+
+    /// `#575`: the probe asks the route a run would use, with *that* route's credential.
+    ///
+    /// It used to take the endpoint from `route_infos()` and the key from `[provider]`, so a
+    /// routes-only config was reported unreachable for a key it never had, and a config with
+    /// both sent the default route's key to the fallback host every minute.
+    #[tokio::test]
+    async fn the_model_probe_sends_the_selected_routes_credential() {
+        use eclipse_core::message::Message;
+        use eclipse_core::provider::ChatProvider;
+        use eclipse_core::session::SessionStore;
+        use eclipse_core::tools::{ToolRegistry, ToolSpec};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Unused;
+        #[async_trait::async_trait]
+        impl ChatProvider for Unused {
+            async fn chat(
+                &self,
+                _: &[Message],
+                _: &[ToolSpec],
+            ) -> eclipse_core::error::Result<Message> {
+                Ok(Message::assistant("unused"))
+            }
+        }
+
+        // A stand-in for the route's endpoint: it records the Authorization header it is sent
+        // and answers the shape a llama.cpp server answers, so the probe reads it as reachable.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(line) = head
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                {
+                    record.lock().unwrap().push(line.to_string());
+                }
+                let body = r#"{"default_generation_settings":{"n_ctx":8192}}"#;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::new(
+            Arc::new(Unused),
+            Arc::new(ToolRegistry::default()),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            3,
+        )
+        .with_provider_config(eclipse_core::config::ProviderConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("route-key".into()),
+            model: "route-model".into(),
+            ..Default::default()
+        });
+        let mut cfg = Config::default();
+        // The default route lives somewhere else and owns a different key: nothing may send it
+        // to the endpoint above.
+        cfg.provider.base_url = "http://127.0.0.1:1/v1".into();
+        cfg.provider.api_key = Some("default-key".into());
+
+        assert!(
+            probe_reachable(&agent, &cfg).await,
+            "the selected route answered, so it is reachable"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|l| l.ends_with("route-key")),
+            "the route's own key: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|l| l.contains("default-key")),
+            "the default route's key never leaves its own endpoint: {seen:?}"
+        );
     }
 }
