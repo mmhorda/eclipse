@@ -11,7 +11,7 @@
 
 use crate::ui::Style;
 use anyhow::{bail, Result};
-use eclipse_core::config::{self, process_env, Config};
+use eclipse_core::config::{self, process_env, Config, EnvFn};
 use eclipse_core::cron::{self, Job, State};
 use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::session::now_ms;
@@ -628,12 +628,18 @@ pub fn names(root: &Path) -> Result<String> {
 const SERVICE_NAME: &str = "eclipse-cron.service";
 const TIMER_NAME: &str = "eclipse-cron.timer";
 
+/// The systemd user unit directory, from an injected environment so a test needs no `$HOME`.
+fn units_dir_in(env: EnvFn) -> Option<std::path::PathBuf> {
+    env("HOME").map(|home| {
+        std::path::PathBuf::from(home)
+            .join(".config")
+            .join("systemd")
+            .join("user")
+    })
+}
+
 fn units_dir() -> Result<std::path::PathBuf> {
-    let home = process_env("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
-    Ok(std::path::PathBuf::from(home)
-        .join(".config")
-        .join("systemd")
-        .join("user"))
+    units_dir_in(&process_env).ok_or_else(|| anyhow::anyhow!("HOME is not set"))
 }
 
 /// `eclipse cron install-timer`: write the units and enable the timer, as the current user.
@@ -829,17 +835,31 @@ pub struct Scheduler {
     pub last_tick_ms: Option<i64>,
 }
 
+/// Whether systemd will start the timer at boot, from the enable symlink.
+///
+/// `enable` creates that symlink in the `.wants` directory named by the unit's own `WantedBy=`,
+/// which is `timers.target` for the unit written above — and `default.target` for a timer installed
+/// by an older build. Both are symlinks systemd follows, so both mean it fires. Reading only
+/// `default.target` called every healthy install dead and told its owner to run the command they had
+/// already run (`#600`).
+fn enabled_in(units: &Path) -> bool {
+    ["timers.target.wants", "default.target.wants"]
+        .iter()
+        .any(|want| units.join(want).join(TIMER_NAME).exists())
+}
+
 /// What is scheduling these jobs, from the units on disk and the state file.
 pub fn scheduler(root: &Path) -> Scheduler {
-    let units = units_dir().ok();
+    scheduler_with(root, &process_env)
+}
+
+fn scheduler_with(root: &Path, env: EnvFn) -> Scheduler {
+    let units = units_dir_in(env);
     let timer = units
         .as_ref()
         .map(|dir| dir.join(TIMER_NAME))
         .filter(|path| path.is_file());
-    let enabled = units
-        .as_ref()
-        .map(|dir| dir.join("default.target.wants").join(TIMER_NAME))
-        .is_some_and(|path| path.exists());
+    let enabled = units.as_deref().is_some_and(enabled_in);
     let last_tick_ms = cron::load_state(root)
         .map(|state| {
             state
@@ -1216,6 +1236,62 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(unparsable.contains("-n nine"), "{unparsable}");
+    }
+
+    /// `#600`: `install_timer` writes `WantedBy=timers.target`, so systemd puts the enable symlink in
+    /// `timers.target.wants/` — and `scheduler()` read `default.target.wants/`, so every healthy
+    /// install was reported dead and told to run the command it had already run. Reproduced through
+    /// the REPL: a fake `$HOME` with a correct `timers.target.wants` symlink printed "installed but
+    /// not enabled, so nothing fires after a reboot".
+    #[test]
+    fn a_timer_enabled_under_timers_target_reads_as_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        let units = home.path().join(".config").join("systemd").join("user");
+        std::fs::create_dir_all(units.join("timers.target.wants")).unwrap();
+        std::fs::write(units.join(TIMER_NAME), "[Timer]\n").unwrap();
+        std::fs::write(
+            units.join("timers.target.wants").join(TIMER_NAME),
+            "[Install]\n",
+        )
+        .unwrap();
+
+        let env = |key: &str| (key == "HOME").then(|| home.path().to_string_lossy().into_owned());
+        let sched = scheduler_with(home.path(), &env);
+        assert!(
+            sched.enabled,
+            "a timer systemd will start read as disabled, so the table warns forever"
+        );
+    }
+
+    /// A timer installed by an older build declares `WantedBy=default.target`, and that symlink is
+    /// one systemd follows too — so it counts, and this fix does not trade one false warning for
+    /// another.
+    #[test]
+    fn a_timer_enabled_under_default_target_also_reads_as_enabled() {
+        let home = tempfile::tempdir().unwrap();
+        let units = home.path().join(".config").join("systemd").join("user");
+        std::fs::create_dir_all(units.join("default.target.wants")).unwrap();
+        std::fs::write(units.join(TIMER_NAME), "[Timer]\n").unwrap();
+        std::fs::write(
+            units.join("default.target.wants").join(TIMER_NAME),
+            "[Install]\n",
+        )
+        .unwrap();
+
+        let env = |key: &str| (key == "HOME").then(|| home.path().to_string_lossy().into_owned());
+        assert!(scheduler_with(home.path(), &env).enabled);
+    }
+
+    /// And the warning has to keep firing when it is true: a unit with no enable symlink anywhere.
+    #[test]
+    fn a_timer_with_no_enable_symlink_reads_as_disabled() {
+        let home = tempfile::tempdir().unwrap();
+        let units = home.path().join(".config").join("systemd").join("user");
+        std::fs::create_dir_all(&units).unwrap();
+        std::fs::write(units.join(TIMER_NAME), "[Timer]\n").unwrap();
+
+        let env = |key: &str| (key == "HOME").then(|| home.path().to_string_lossy().into_owned());
+        assert!(!scheduler_with(home.path(), &env).enabled);
     }
 
     /// `~/notes` is what a person types, and `add` accepts it — so `run` has to expand it too, or
