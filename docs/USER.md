@@ -2914,9 +2914,25 @@ spent. The lead's own usage line never absorbs a child's.
 after it has paid for its first turn. The parent run's own cancellation reaches every flare it
 started: a cancelled run stops its children at their next boundary.
 
-The `eclipse flares` verbs — `run -n`, `--dry-run`, `list`, `show`, `cancel` — and the dashboard's
-Flares tab are the next slices; today the tool is reachable by the agent and the ledger is already
-written by every run it starts.
+### `eclipse flares`
+
+```sh
+eclipse flares run "audit the retry paths across crates/" -n 4
+eclipse flares run "audit the retry paths across crates/" -n 4 --dry-run   # the split, printed
+eclipse flares list                       # runs: state, age, routes, jobs, tokens
+eclipse flares show <run>                 # the run, one line per child, and how to open one
+eclipse flares cancel <run>               # drop the queued children, stop the running ones
+```
+
+`-n` is one planning turn on the run's own route: the model splits the task into N **disjoint** jobs
+and then calls the `flares` tool with them — the CLI never invents a split of its own. `--dry-run`
+asks for the split and prints it, and dispatches nothing, so the ledger gains no run: it is the
+tool call that starts a run, and a dry run makes no call. `--merge lead` returns the children's
+answers labelled instead of concatenated, for a lead that writes the merge itself.
+
+`list` reads the ledger, so a run started by a dashboard session or another shell is listed here
+too, and `cancel` reaches it — the run checks between children and drops the ones that have not
+started. The dashboard's Flares tab is the next slice.
 
 ## Sessions
 

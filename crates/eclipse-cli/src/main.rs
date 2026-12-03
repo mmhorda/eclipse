@@ -195,6 +195,12 @@ enum Cmd {
         #[command(subcommand)]
         action: SessionsCmd,
     },
+
+    /// Run several read-only agents on one task, and read the runs that were started (`#171`)
+    Flares {
+        #[command(subcommand)]
+        action: FlaresCmd,
+    },
     /// Inspect plugins: what is installed, what is enabled, what failed to load
     Plugins {
         #[command(subcommand)]
@@ -609,6 +615,46 @@ enum ConfigCmd {
         /// Machine-readable: one JSON object per key, with the file and the hint
         #[arg(long)]
         json: bool,
+    },
+}
+
+/// A token count as a run prints it: `?` when the server did not report one, rather than a zero
+/// that reads like "it was free".
+fn count_tokens(tokens: Option<u64>) -> String {
+    tokens.map_or_else(|| "?".to_string(), |n| n.to_string())
+}
+
+#[derive(Subcommand)]
+enum FlaresCmd {
+    /// Split a task into N jobs and run them as read-only agents on their own routes
+    Run {
+        /// The task, in one sentence. It is split, then each part is handed to one agent
+        task: Vec<String>,
+        /// How many jobs to split it into (default: [flares] count)
+        #[arg(long, short = 'n', value_name = "N")]
+        count: Option<usize>,
+        /// Print the split and dispatch nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// How the answers come back: `concat` (default) or `lead` (the lead writes the merge)
+        #[arg(long, value_name = "concat|lead")]
+        merge: Option<String>,
+    },
+    /// The runs that were started: state, routes, jobs, tokens
+    List {
+        /// How many to show, newest first
+        #[arg(long, value_name = "N", default_value = "20")]
+        limit: usize,
+    },
+    /// One run, its answers and one line per child
+    Show {
+        /// The run id, as `flares list` prints it
+        run: String,
+    },
+    /// Ask a run to stop: queued children are dropped, running ones stop at their next boundary
+    Cancel {
+        /// The run id
+        run: String,
     },
 }
 
@@ -3943,6 +3989,164 @@ async fn real_main() -> Result<()> {
                             }
                         }
                     }
+                }
+            }
+        }
+        Some(Cmd::Flares { action }) => {
+            let cfg = load_config(&cli)?;
+            let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+            match action {
+                FlaresCmd::Run {
+                    task,
+                    count,
+                    dry_run,
+                    merge,
+                } => {
+                    let text = task.join(" ");
+                    if text.trim().is_empty() {
+                        bail!("a flare run needs a task to split");
+                    }
+                    let merge = match merge.as_deref() {
+                        None => "concat".to_string(),
+                        Some(m) => match eclipse_core::flares::Merge::parse(m) {
+                            Some(parsed) => match parsed {
+                                eclipse_core::flares::Merge::Concat => "concat".to_string(),
+                                eclipse_core::flares::Merge::Lead => "lead".to_string(),
+                            },
+                            None => bail!("`--merge` is `concat` or `lead`, not {m:?}"),
+                        },
+                    };
+                    let n = count.unwrap_or(cfg.flares.count).max(1);
+                    // The split is one ordinary turn on the main route. `--dry-run` asks for the
+                    // split and nothing else, so the ledger gains no run: the run is what the
+                    // model's `flares` call starts, and a dry run makes no call.
+                    let prompt = if *dry_run {
+                        format!(
+                            "Split this task into exactly {n} disjoint jobs for independent \
+                             read-only agents. Each job must stand alone: it is given to an agent \
+                             that sees nothing else. Print the split as a numbered list of {} \
+                             one-paragraph jobs and do not call any tool.\n\nTask: {text}",
+                            n
+                        )
+                    } else {
+                        format!(
+                            "This is a flare run. Split the task below into exactly {n} disjoint \
+                             jobs that can be read in parallel — disjoint means no two agents read \
+                             the same thing and no job depends on another's answer — then call the \
+                             `flares` tool with them (merge = \"{merge}\") and report what came \
+                             back. Name every job; never pass a count.\n\nTask: {text}"
+                        )
+                    };
+                    let agent = Agent::from_config(&cfg)?;
+                    if let Some(model) = cli.model.clone() {
+                        agent.set_model(Some(model))?;
+                    }
+                    warn_about_plugins(&agent);
+                    warn_about_skills(&agent);
+                    startup_auto_prune(&cfg, None);
+                    let gate = if allow_all(cli.yes, &cfg) {
+                        Gate::Everything
+                    } else {
+                        Gate::Terminal(SessionAllows::new())
+                    };
+                    run_prompt(
+                        &agent,
+                        &cfg,
+                        cli.session.as_deref(),
+                        &prompt,
+                        TurnSpec {
+                            gate,
+                            shape: None,
+                            turn: Turn::Ask { title: false },
+                            task: None,
+                        },
+                    )
+                    .await?;
+                }
+                FlaresCmd::List { limit } => {
+                    let runs = store.flare_runs(*limit)?;
+                    if runs.is_empty() {
+                        println!("no flare runs yet — `eclipse flares run \"…\"` starts one");
+                    }
+                    for run in runs {
+                        let state = match run.state.as_str() {
+                            "done" => style.green(&run.state),
+                            "failed" | "cancelled" => style.amber(&run.state),
+                            _ => style.dim(&run.state),
+                        };
+                        let age = eclipse_core::session::ago_words(run.started_ms);
+                        let cost = format!(
+                            "{} iteration{}, {} prompt / {} completion tokens",
+                            run.iterations,
+                            if run.iterations == 1 { "" } else { "s" },
+                            count_tokens(run.prompt_tokens),
+                            count_tokens(run.completion_tokens),
+                        );
+                        // A run still going says so in words, because its numbers are so far a
+                        // partial sum and reading them as the total would be wrong.
+                        let open = if run.finished() { "" } else { "  (running)" };
+                        println!(
+                            "{}  {}  {}  {} job{} on {}  {cost}{open}",
+                            run.id,
+                            state,
+                            age,
+                            run.jobs,
+                            if run.jobs == 1 { "" } else { "s" },
+                            run.routes.join(", "),
+                        );
+                    }
+                }
+                FlaresCmd::Show { run } => {
+                    let Some((row, jobs)) = store.flare_run(run)? else {
+                        bail!("no flare run {run:?}");
+                    };
+                    println!("{}  {}", row.id, row.state);
+                    println!("task: {}", row.task);
+                    println!("routes: {}", row.routes.join(", "));
+                    if let Some(parent) = &row.parent {
+                        println!("led from: {parent}");
+                    }
+                    println!(
+                        "cost: {} iteration{}, {} prompt / {} completion tokens",
+                        row.iterations,
+                        if row.iterations == 1 { "" } else { "s" },
+                        count_tokens(row.prompt_tokens),
+                        count_tokens(row.completion_tokens),
+                    );
+                    for job in jobs {
+                        println!(
+                            "  {}. {} on {} \u{b7} {}{}",
+                            job.n,
+                            job.state,
+                            job.route,
+                            job.session_id.as_deref().unwrap_or("-"),
+                            match (&job.why, job.iterations) {
+                                (Some(why), _) => format!(" \u{b7} {why}"),
+                                (None, 0) => String::new(),
+                                (None, n) => format!(
+                                    " \u{b7} {n} iteration{}, {} prompt / {} completion tokens",
+                                    if n == 1 { "" } else { "s" },
+                                    count_tokens(job.prompt_tokens),
+                                    count_tokens(job.completion_tokens),
+                                ),
+                            }
+                        );
+                    }
+                    println!();
+                    println!(
+                        "`eclipse sessions show <id>` opens a flare's transcript; \
+                         `eclipse flares cancel {}` asks the run to stop",
+                        row.id
+                    );
+                }
+                FlaresCmd::Cancel { run } => {
+                    if !store.cancel_flare_run(run)? {
+                        bail!("no flare run {run:?}");
+                    }
+                    println!(
+                        "cancelled {run}: queued flares are dropped, running ones stop at their \
+                         next boundary"
+                    );
                 }
             }
         }

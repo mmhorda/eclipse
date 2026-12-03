@@ -7378,3 +7378,48 @@ fn a_server_that_exits_instantly_is_a_failed_row_not_a_dead_process() {
         );
     }
 }
+
+/// `#171`: the run ledger has a surface, and it is honest about an empty one. The engine is
+/// covered in `eclipse-core`; here is the verb a person types.
+#[cfg(unix)]
+#[test]
+fn flares_list_and_cancel_say_what_they_found() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let out = run(home.path(), &["flares", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = stdout(&out);
+    assert!(
+        listed.contains("no flare runs yet"),
+        "an empty ledger says so instead of printing nothing: {listed}"
+    );
+    assert!(
+        listed.contains("eclipse flares run"),
+        "and names the verb that starts one: {listed}"
+    );
+
+    // A cancel for a run that does not exist is a refusal, not a silent success: the caller
+    // asked for something to stop, and it did not stop.
+    let out = run(home.path(), &["flares", "cancel", "no-such-run"]);
+    assert!(
+        !out.status.success(),
+        "a missing run was reported as cancelled"
+    );
+    assert!(stderr(&out).contains("no flare run"), "{}", stderr(&out));
+
+    // `show` on one is the same refusal.
+    let out = run(home.path(), &["flares", "show", "no-such-run"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no flare run"), "{}", stderr(&out));
+
+    // `-n` is read, and a bad `--merge` is refused before any model is asked.
+    let out = run(
+        home.path(),
+        &["flares", "run", "split me", "-n", "2", "--merge", "nope"],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("concat"), "{}", stderr(&out));
+}
