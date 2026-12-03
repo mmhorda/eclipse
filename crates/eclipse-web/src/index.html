@@ -466,6 +466,34 @@
     font:13px/1.5 ui-monospace, monospace; }
   #mcpform input:focus, #mcpform select:focus { outline:1px solid var(--accent); }
   #mcpform .row { display:flex; gap:8px; margin-top:8px; }
+  /* `#505`: the problems pane. One row per complaint, grouped by which loader said it. */
+  #problems { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
+    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
+  #problems:hover, #problems.on { color:var(--fg); border-color:var(--accent); }
+  #problems.has { color:var(--warn); border-color:var(--warn); }
+  main.problems #log, main.problems #stats, main.problems #status, main.problems #form,
+  main.problems #thinkbar, main.problems #notice, main.problems #open { display:none; }
+  #problemspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
+  main.problems #problemspane { display:block; }
+  #problemspane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
+  #problemspane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  #problemspane header small { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
+  #problemspane header .grow { flex:1; }
+  #problemspane button { background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:6px; padding:3px 9px; cursor:pointer; font:12px/1.4 inherit; }
+  #problemspane button:hover { color:var(--fg); border-color:var(--accent); }
+  #problemsmsg { font-size:12px; min-height:1.2em; margin:0 0 10px; color:var(--dim); }
+  #problemsmsg.bad { color:var(--bad); }
+  #problemstable { width:100%; border-collapse:collapse; font-size:13px; }
+  #problemstable th { text-align:left; color:var(--dim); font-weight:normal; font-size:11px;
+    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
+  #problemstable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
+  #problemstable td.kind { color:var(--warn); white-space:nowrap; font-family:ui-monospace, monospace; }
+  #problemstable td.what { overflow-wrap:anywhere; }
+  #problemstable td.path { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
+  #problemstable td.none { color:var(--ok); }
+  #problemschecked { color:var(--dim); font:11px ui-monospace, monospace; white-space:pre-wrap;
+    margin-top:14px; overflow-wrap:anywhere; }
 </style>
 </head>
 <body>
@@ -511,6 +539,8 @@
           title="the jobs the timer runs — the same ones `eclipse cron` shows">scheduled jobs</button>
   <button id="mcp" type="button" aria-expanded="false"
           title="the MCP servers — the same ones `eclipse mcp list` shows">mcp servers</button>
+  <button id="problems" type="button" aria-expanded="false"
+          title="what the loaders complained about — the same warnings the CLI prints">problems</button>
   <form id="logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
@@ -566,6 +596,20 @@
       </div>
     </form>
     <div id="cronlogs" hidden></div>
+  </section>
+  <section id="problemspane" hidden aria-label="problems">
+    <header>
+      <h2>problems</h2>
+      <small id="problemssummary"></small>
+      <span class="grow"></span>
+      <button id="problemsrefresh" type="button">refresh</button>
+    </header>
+    <div id="problemsmsg"></div>
+    <table id="problemstable">
+      <thead><tr><th>from</th><th>what</th><th>where</th></tr></thead>
+      <tbody id="problemsrows"></tbody>
+    </table>
+    <div id="problemschecked"></div>
   </section>
   <section id="mcppane" hidden aria-label="mcp servers">
     <header>
@@ -3350,19 +3394,126 @@
   function setView(view) {
     const cron = view === 'cron';
     const mcp = view === 'mcp';
+    const problems = view === 'problems';
     cronOpen = cron;
     mcpOpen = mcp;
+    problemsOpen = problems;
     cronPane.hidden = !cron;
     mcpPane.hidden = !mcp;
+    problemsPane.hidden = !problems;
     document.querySelector('main').classList.toggle('cron', cron);
     document.querySelector('main').classList.toggle('mcp', mcp);
+    document.querySelector('main').classList.toggle('problems', problems);
     cronBtn.classList.toggle('on', cron);
     mcpBtn.classList.toggle('on', mcp);
+    problemsBtn.classList.toggle('on', problems);
     cronBtn.setAttribute('aria-expanded', String(cron));
     mcpBtn.setAttribute('aria-expanded', String(mcp));
+    problemsBtn.setAttribute('aria-expanded', String(problems));
     if (cron) loadCron(); else cancelForm();
     if (mcp) loadMcp(); else cancelMcpForm();
+    if (problems) loadProblems();
   }
+
+  // ---------------------------------------------------------------------------------------
+  // `#505`: the problems pane. Every manifest, skill and context warning the loaders produce —
+  // the ones this build used to print to stderr and nowhere else. Read-only, re-read on opening
+  // and on the refresh button; the badge beside the sidebar button tells you there is something
+  // to read without opening anything.
+  // ---------------------------------------------------------------------------------------
+  const problemsBtn = document.getElementById('problems');
+  const problemsPane = document.getElementById('problemspane');
+  const problemsRows = document.getElementById('problemsrows');
+  const problemsMsg = document.getElementById('problemsmsg');
+  const problemsSummary = document.getElementById('problemssummary');
+  const problemsChecked = document.getElementById('problemschecked');
+  let problemsOpen = false;
+  let problemsCount = 0;
+
+  function problemsSay(text, bad) {
+    problemsMsg.textContent = text || '';
+    problemsMsg.className = bad ? 'bad' : '';
+  }
+
+  /// The button carries the count, so a broken skill is visible from any view. `has` colours it
+  /// while there is something to fix, and it goes quiet again when the list is empty.
+  function problemsBadge(count) {
+    problemsCount = count;
+    problemsBtn.textContent = count ? 'problems (' + count + ')' : 'problems';
+    problemsBtn.classList.toggle('has', count > 0);
+  }
+
+  function renderProblems(data) {
+    problemsRows.textContent = '';
+    const problems = data.problems || [];
+    const configError = data.config_error;
+    problemsSummary.textContent = data.summary || '';
+    problemsBadge(problems.length + (configError ? 1 : 0));
+    if (configError) {
+      // The loudest row: the config did not load, so the loaders below it did not really run.
+      const tr = document.createElement('tr');
+      const kind = document.createElement('td');
+      kind.className = 'kind';
+      kind.textContent = 'config';
+      const what = document.createElement('td');
+      what.className = 'what';
+      what.textContent = configError;
+      const where = document.createElement('td');
+      where.className = 'path';
+      tr.appendChild(kind); tr.appendChild(what); tr.appendChild(where);
+      problemsRows.appendChild(tr);
+    }
+    if (!problems.length && !configError) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 3;
+      td.className = 'none';
+      td.textContent = data.summary || 'nothing to fix';
+      tr.appendChild(td);
+      problemsRows.appendChild(tr);
+    }
+    for (const p of problems) {
+      const tr = document.createElement('tr');
+      const kind = document.createElement('td');
+      kind.className = 'kind';
+      kind.textContent = p.kind || '';
+      const what = document.createElement('td');
+      what.className = 'what';
+      what.textContent = p.text || '';
+      const where = document.createElement('td');
+      where.className = 'path';
+      where.textContent = p.path || '';
+      tr.appendChild(kind); tr.appendChild(what); tr.appendChild(where);
+      problemsRows.appendChild(tr);
+    }
+    // What was looked at and found nothing wrong with: without it, an empty pane is
+    // indistinguishable from a search that never happened.
+    const checked = data.checked || [];
+    problemsChecked.textContent = checked.length
+      ? 'checked:\n  ' + checked.join('\n  ')
+      : 'nothing to check — no plugin directory and no skills root was found';
+  }
+
+  async function loadProblems(quiet) {
+    let r;
+    try { r = await fetch('/api/problems'); } catch (e) {
+      if (!quiet) problemsSay('the dashboard is not answering', true);
+      return;
+    }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      problemsSay(data.error || ('could not read the loaders\' report (' + r.status + ')'), true);
+      return;
+    }
+    if (!quiet) problemsSay('');
+    renderProblems(data);
+  }
+
+  function showProblems(open) { setView(open ? 'problems' : 'session'); }
+
+  problemsBtn.addEventListener('click', () => showProblems(!problemsOpen));
+  document.getElementById('problemsrefresh').addEventListener('click', () => loadProblems());
 
   function showCron(open) { setView(open ? 'cron' : 'session'); }
 
@@ -3556,6 +3707,9 @@
   // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
   // read back once on load and from then on it is the API's.
   refreshSessions();
+  // `#505`: the count on the sidebar button, so a broken skill is visible without opening the
+  // pane. Quiet: it must not put an error line on a dashboard that opened fine.
+  loadProblems(true);
 })();
 </script>
 </body>

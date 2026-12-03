@@ -580,6 +580,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // MCP: the same `[[mcp]]` entries `eclipse mcp list` prints, seen and edited from the
         // page (#352). Every write goes through the `config::mcp_*` writers the CLI calls, under
         // the same config write lock (`#399`), so the two surfaces cannot drift.
+        // `#505`: what the loaders complained about. Read-only and re-read on every call, so a
+        // fixed skill disappears without a restart — the same `Report` the CLI prints, one shape.
+        .route("/api/problems", get(list_problems))
         .route("/api/mcp", get(list_mcp).post(add_mcp))
         .route("/api/mcp/:name", delete(remove_mcp))
         .route("/api/mcp/:name/enabled", post(set_mcp_enabled))
@@ -2695,6 +2698,60 @@ async fn mcp_row_after(
                 format!("the entry was written but `{name}` does not read back"),
             )
         })
+}
+
+/// `GET /api/problems` — every manifest, skill and context warning the loaders produced.
+///
+/// The dashboard had no surface for these at all, so they existed only on the terminal of whoever
+/// started the process (`#505`). This is the same `problems::collect` that a run's loaders perform,
+/// re-read per call: nothing is cached, which is what makes a fix visible without a reload.
+async fn list_problems(State(st): State<Shared>) -> Response {
+    // A config this process cannot load is answered rather than refused, and it is the first thing
+    // the answer says: the loaders below it did not really run, and a 500 with a bare sentence would
+    // hide the one fact worth showing. The pane puts that line above the table for the same reason.
+    let cfg = match st.reload_config() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return Json(json!({
+                "summary": format!("the config could not be loaded: {e}"),
+                "config_error": st.config_error.clone().unwrap_or_else(|| e.clone()),
+                "problems": [],
+                "checked": [],
+            }))
+            .into_response()
+        }
+    };
+    let report =
+        blocking(move || eclipse_core::problems::collect(&cfg, &eclipse_core::config::process_env))
+            .await;
+    let Some(report) = report else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    let problems: Vec<serde_json::Value> = report
+        .problems
+        .iter()
+        .map(|p| {
+            json!({
+                "kind": p.kind.as_str(),
+                "text": p.text,
+                "path": p.path.as_ref().map(|p| p.display().to_string()),
+            })
+        })
+        .collect();
+    Json(json!({
+        "summary": report.summary(),
+        // A config this process could not load at all is the loudest problem there is, and it is
+        // not the loaders': it stopped them from running. Reported first, in its own field, so the
+        // pane can put it at the top rather than in a list of lesser complaints.
+        "config_error": st.config_error.clone(),
+        "problems": problems,
+        "checked": report.checked,
+    }))
+    .into_response()
 }
 
 /// `GET /api/mcp` — every server the load would start, with where it is declared, what it
@@ -10369,6 +10426,60 @@ for line in sys.stdin:
             .as_array()
             .expect("a servers array")
             .clone()
+    }
+
+    /// `#505`: the endpoint the problems pane reads. Its shape is the contract with the page —
+    /// `summary`, `problems[]` with a kind, and `checked[]` so an empty list is visibly a search
+    /// that found nothing rather than one that never ran.
+    #[tokio::test]
+    async fn the_problems_endpoint_answers_the_shape_the_pane_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(dir.path(), "[provider]\nmodel = \"m\"\n"));
+        let body = body_text(
+            app.oneshot(cron_req("GET", "/api/problems", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert!(parsed["summary"].is_string(), "{body}");
+        assert!(parsed["problems"].is_array(), "{body}");
+        let checked = parsed["checked"].as_array().expect("checked is an array");
+        assert!(
+            checked
+                .iter()
+                .any(|c| c.as_str().is_some_and(|s| s.starts_with("skill root:"))),
+            "the readout says what was searched: {body}"
+        );
+        // Every problem that is there carries the two fields the table has columns for.
+        for problem in parsed["problems"].as_array().expect("an array") {
+            assert!(problem["kind"].is_string(), "{problem}");
+            assert!(problem["text"].is_string(), "{problem}");
+        }
+    }
+
+    /// A config this process could not load is the loudest problem of all, and it is not one of
+    /// the loaders': it stopped them from running. The pane puts it first, so it is its own field.
+    #[tokio::test]
+    async fn a_config_that_did_not_load_is_reported_beside_the_loader_problems() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let app = router(Arc::new(authed(
+            None,
+            store,
+            "test-<model>",
+            Some("provider.base_url is not set".into()),
+        )));
+        let body = body_text(
+            app.oneshot(cron_req("GET", "/api/problems", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            body.contains("provider.base_url is not set"),
+            "the loader line is carried: {body}"
+        );
     }
 
     #[tokio::test]
