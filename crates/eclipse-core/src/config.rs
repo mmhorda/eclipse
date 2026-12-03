@@ -3057,6 +3057,154 @@ pub fn mcp_set_disabled(
     readback_mcp(&join_lines(lines), name, |spec| spec.disabled == disabled)
 }
 
+/// Change the `[[mcp]]` entry called `name` in place (`#517`).
+///
+/// `change` is handed **the entry the file declares**, not a shape from a form: a key the surface
+/// does not show (`disabled`, `env`, `policies`, `override`, `cwd`) is not a key the person cleared.
+/// The text that comes back differs only in the lines whose *value* changed, which is why both
+/// renderings are compared: a hand-written entry keeps its own quoting, its own order and every
+/// comment, and a field set back to its default loses its line rather than gaining a default one.
+/// The rename is refused rather than done, because a rename is a remove and an add.
+pub fn mcp_update(
+    text: &str,
+    name: &str,
+    change: impl FnOnce(&mut crate::mcp::Spec),
+) -> std::result::Result<String, String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = mcp_spans(&lines);
+    let Some(span) = spans.iter().find(|s| s.name.as_deref() == Some(name)) else {
+        let known: Vec<&str> = spans.iter().filter_map(|s| s.name.as_deref()).collect();
+        return Err(if known.is_empty() {
+            format!("no `[[mcp]]` entry for `{name}` in this file")
+        } else {
+            format!(
+                "no `[[mcp]]` entry for `{name}`; this file declares {}",
+                known.join(", ")
+            )
+        });
+    };
+    let body = lines[span.start + 1..span.end].join("\n");
+    let before: crate::mcp::Spec = toml::from_str(&body).map_err(|e| {
+        format!(
+            "the entry for `{name}` at line {} does not read as it stands, so nothing was saved: {}",
+            span.start + 1,
+            crate::config::settings::one_line(&e.to_string())
+        )
+    })?;
+    let mut after = before.clone();
+    change(&mut after);
+    if after.name != name {
+        return Err(format!(
+            "an edit does not rename: `{name}` stays `{name}` — remove the entry and add the new \
+             name instead"
+        ));
+    }
+    after
+        .validate()
+        .map_err(|why| format!("that entry is not usable, so nothing was saved: {why}"))?;
+    let rendered = |spec: &crate::mcp::Spec| -> BTreeMap<String, String> {
+        render_mcp_entry(spec)
+            .lines()
+            .skip(1) // the `[[mcp]]` header, which stays where it is
+            .filter_map(|line| key_of(line).map(|key| (key, line.to_string())))
+            .collect()
+    };
+    let (old, new) = (rendered(&before), rendered(&after));
+    let (mut start, mut end) = (span.start + 1, span.end);
+    // Walk the block one key (plus its continuation lines) at a time and keep everything the new
+    // entry still says in the same place.
+    let block: Vec<String> = lines[start..end].to_vec();
+    let mut rebuilt: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < block.len() {
+        let line = &block[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            rebuilt.push(line.clone());
+            i += 1;
+            continue;
+        }
+        let first = i;
+        let mut depth = bracket_depth(line);
+        i += 1;
+        while depth > 0 && i < block.len() {
+            depth += bracket_depth(&block[i]);
+            i += 1;
+        }
+        match key_of(&block[first]) {
+            Some(key) => {
+                seen.push(key.clone());
+                match (old.get(&key), new.get(&key)) {
+                    // Unchanged: the file's own line, byte for byte.
+                    (Some(was), Some(is)) if was == is => {
+                        rebuilt.extend(block[first..i].iter().cloned())
+                    }
+                    (_, Some(is)) => rebuilt.push(is.clone()),
+                    // Cleared to its default: the line goes, and nothing else moves.
+                    (_, None) => {}
+                }
+            }
+            // A line that names no key is somebody's text; it is never dropped.
+            None => rebuilt.extend(block[first..i].iter().cloned()),
+        }
+    }
+    for (key, line) in &new {
+        if !seen.contains(key) {
+            rebuilt.push(line.clone());
+        }
+    }
+    start = start.min(lines.len());
+    end = end.min(lines.len());
+    lines.splice(start..end, rebuilt);
+    let out = join_lines(lines);
+    readback_mcp(&out, name, |spec| spec == &after)
+}
+
+/// The `key` of a `key = value` line, or `None` for a comment, a blank line or a continuation.
+fn key_of(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    let (key, _) = trimmed.split_once('=')?;
+    let key = key.trim();
+    let plain = !key.is_empty()
+        && !key.contains(char::is_whitespace)
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    plain.then(|| key.to_string())
+}
+
+/// How many brackets a line opens: a value that ends above zero continues on the next line.
+/// Quotes are honoured, so an `args = ["a=b"]` is still one line.
+fn bracket_depth(line: &str) -> i32 {
+    let mut depth = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in line.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth -= 1,
+            '#' => break, // a trailing comment is prose, not value
+            _ => {}
+        }
+    }
+    depth
+}
+
 /// The guard every writer here shares, in `set_in_text`'s voice: the text must load, and the entry
 /// it names must read back as what was asked. Anything else means nothing is written.
 fn readback_mcp(
@@ -5611,6 +5759,82 @@ policy = "allow"
         let off = mcp_set_disabled(CONFIG, "first", true).unwrap();
         assert!(off.contains("command = \"one\"\ndisabled = true"), "{off}");
         assert!(parse_text(&off).unwrap().mcp[0].disabled);
+    }
+
+    /// `#517`: an edit is a line-level splice inside one block. The neighbours — and this entry's
+    /// own comments and ordering — round trip byte for byte; only the lines whose value changed
+    /// move, which is the whole reason this is not a remove followed by an add.
+    #[test]
+    fn an_edit_changes_the_changed_line_and_leaves_every_other_byte_alone() {
+        let out = mcp_update(CONFIG, "second", |entry| entry.prefix = "t_".into()).unwrap();
+        parse_text(&out).unwrap();
+        assert_eq!(
+            out,
+            CONFIG.replace(
+                "command = \"two\"\npolicy = \"allow\"",
+                "command = \"two\"\npolicy = \"allow\"\nprefix = \"t_\""
+            ),
+            "one added line, and not one other character moved:\n{out}"
+        );
+    }
+
+    /// A field set back to its default loses its line rather than gaining a default one, and a
+    /// new one is appended in the renderer's order — again, nothing else moves.
+    #[test]
+    fn an_edit_sets_and_clears_token_env_without_touching_the_rest() {
+        let on = mcp_update(CONFIG, "second", |entry| {
+            entry.token_env = Some("HA_TOKEN".into())
+        })
+        .unwrap();
+        assert_eq!(
+            on,
+            CONFIG.replace(
+                "command = \"two\"\npolicy = \"allow\"",
+                "command = \"two\"\npolicy = \"allow\"\ntoken_env = \"HA_TOKEN\""
+            ),
+            "{on}"
+        );
+        let off = mcp_update(&on, "second", |entry| entry.token_env = None).unwrap();
+        assert_eq!(
+            off, CONFIG,
+            "clearing a field removes its line and nothing else"
+        );
+    }
+
+    /// A comment written *inside* a block belongs to that block, so it survives an edit to a
+    /// neighbouring line of the same entry.
+    #[test]
+    fn an_edit_keeps_a_comment_written_inside_the_block() {
+        let inner = "[[mcp]]\nname = \"a\"\n# the endpoint is on the box\ncommand = \"x\"\n";
+        let out = mcp_update(inner, "a", |entry| {
+            entry.args = vec!["--y".into()];
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            "[[mcp]]\nname = \"a\"\n# the endpoint is on the box\ncommand = \"x\"\n\
+             args = [\"--y\"]\n",
+            "{out}"
+        );
+    }
+
+    /// A rename is a remove and an add, and the writer says so rather than doing half of one.
+    #[test]
+    fn an_edit_refuses_a_rename_and_names_what_the_file_declares() {
+        let err = mcp_update(CONFIG, "second", |entry| entry.name = "renamed".into()).unwrap_err();
+        assert!(err.contains("an edit does not rename"), "{err}");
+
+        let err = mcp_update(CONFIG, "nope", |_| {}).unwrap_err();
+        assert!(err.contains("declares first, second"), "{err}");
+
+        // And an unusable result is the validator's sentence, before anything is written.
+        let err = mcp_update(CONFIG, "second", |entry| {
+            entry.transport = crate::mcp::Transport::Http;
+            entry.url = Some("http://h/mcp".into());
+        })
+        .unwrap_err();
+        assert!(err.starts_with("that entry is not usable"), "{err}");
+        assert!(err.contains("belong to the stdio transport"), "{err}");
     }
 
     #[test]

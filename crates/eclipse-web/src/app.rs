@@ -8,7 +8,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::commands::{Front, Parsed};
@@ -680,7 +680,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // fixed skill disappears without a restart — the same `Report` the CLI prints, one shape.
         .route("/api/problems", get(list_problems))
         .route("/api/mcp", get(list_mcp).post(add_mcp))
-        .route("/api/mcp/:name", delete(remove_mcp))
+        // `put` beside the `delete` (`#517`): the path is the one the pane already knows, and an
+        // edit is not a remove followed by an add — the writer keeps the entry's own lines.
+        .route("/api/mcp/:name", put(update_mcp).delete(remove_mcp))
         .route("/api/mcp/:name/enabled", post(set_mcp_enabled))
         .route("/api/mcp/:name/test", post(test_mcp))
         // A message body is text a person pasted, not a file: the cap is generous enough for a long
@@ -3100,6 +3102,14 @@ fn mcp_row(s: &eclipse_core::plugins::McpServerState) -> serde_json::Value {
         "prefix": s.prefix,
         "timeout_secs": s.timeout_secs,
         "disabled": s.disabled,
+        // `#517`: the entry as the file declares it, so the form can open with what is there,
+        // and the word for whether its token resolves — never the value.
+        "transport": s.transport.as_str(),
+        "program": s.program,
+        "args": s.args,
+        "url": s.url,
+        "token_env": s.token_env,
+        "token": s.token.as_str(),
         "tools": s.tools,
         // A disabled entry is never started (`mcp_report` does not spawn it), so "no error" is
         // not the same thing as "it ran": the pane would show a green row for something it chose
@@ -3292,11 +3302,14 @@ async fn list_mcp(State(st): State<Shared>) -> Response {
 /// `Spec::token_env` states in core), and the alias keeps that visible where it is written.
 type TokenEnv = Option<String>;
 
-/// What `POST /api/mcp` accepts: the two transports' fields as one shape, because the entry
-/// decides which belong to it (`Spec::validate` is the judge, and its sentence is the refusal).
+/// What `POST /api/mcp` and `PUT /api/mcp/:name` accept: the two transports' fields as one shape,
+/// because the entry decides which belong to it (`Spec::validate` is the judge, and its sentence is
+/// the refusal). `name` is optional because a `PUT` takes it from the path (`#517`) and refuses a
+/// body that disagrees, rather than silently renaming.
 #[derive(Deserialize)]
-struct McpAdd {
-    name: String,
+struct McpEntry {
+    #[serde(default)]
+    name: Option<String>,
     /// `stdio` or `http`. Left out, the entry says which it is: a `url` and no `command` is an
     /// HTTP server — the same inference `eclipse mcp add` makes.
     #[serde(default)]
@@ -3324,8 +3337,8 @@ fn filled(v: Option<&String>) -> bool {
 /// `POST /api/mcp` — one new `[[mcp]]` entry, through `config::mcp_add`. A duplicate name or a
 /// nonsense entry comes back as the writer's own sentence, naming the line or the field, because
 /// that is the sentence that says what to fix.
-async fn add_mcp(State(st): State<Shared>, Json(body): Json<McpAdd>) -> Response {
-    let name = body.name.trim();
+async fn add_mcp(State(st): State<Shared>, Json(body): Json<McpEntry>) -> Response {
+    let name = body.name.clone().unwrap_or_default().trim().to_string();
     if name.is_empty() {
         return error(
             StatusCode::BAD_REQUEST,
@@ -3333,39 +3346,16 @@ async fn add_mcp(State(st): State<Shared>, Json(body): Json<McpAdd>) -> Response
         )
         .into_response();
     }
-    let transport = match body.transport.as_deref() {
-        None | Some("") => {
-            if filled(body.url.as_ref()) && !filled(body.command.as_ref()) {
-                eclipse_core::mcp::Transport::Http
-            } else {
-                eclipse_core::mcp::Transport::Stdio
-            }
-        }
-        Some("stdio") => eclipse_core::mcp::Transport::Stdio,
-        Some("http") => eclipse_core::mcp::Transport::Http,
-        Some(other) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                format!("`{other}` is not a transport: this build speaks `stdio` and `http`"),
-            )
-            .into_response();
-        }
+    let transport = match mcp_transport(&body) {
+        Ok(transport) => transport,
+        Err((status, why)) => return error(status, why).into_response(),
     };
-    let policy = match body.policy.as_deref() {
-        None | Some("") => eclipse_core::config::Policy::Ask,
-        Some(raw) => match serde_json::from_value::<eclipse_core::config::Policy>(json!(raw)) {
-            Ok(policy) => policy,
-            Err(_) => {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    format!("`{raw}` is not a policy: `ask`, `allow` or `deny`"),
-                )
-                .into_response();
-            }
-        },
+    let policy = match mcp_policy(&body) {
+        Ok(policy) => policy,
+        Err((status, why)) => return error(status, why).into_response(),
     };
     let spec = eclipse_core::mcp::Spec {
-        name: name.to_string(),
+        name: name.clone(),
         transport,
         command: body.command.unwrap_or_default(),
         args: body.args.unwrap_or_default(),
@@ -3388,8 +3378,131 @@ async fn add_mcp(State(st): State<Shared>, Json(body): Json<McpAdd>) -> Response
         Ok(cfg) => cfg,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    match mcp_row_after(cfg, name).await {
+    match mcp_row_after(cfg, &name).await {
         Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
+        Err((status, why)) => error(status, why).into_response(),
+    }
+}
+
+/// The transport a body asks for. Left out, the entry says which it is: a `url` and no `command`
+/// is an HTTP server — the same inference `eclipse mcp add` makes. One parser, because `POST` and
+/// `PUT` must not disagree about what `transport = ""` means.
+fn mcp_transport(body: &McpEntry) -> Result<eclipse_core::mcp::Transport, (StatusCode, String)> {
+    match body.transport.as_deref() {
+        None | Some("") => {
+            if filled(body.url.as_ref()) && !filled(body.command.as_ref()) {
+                Ok(eclipse_core::mcp::Transport::Http)
+            } else {
+                Ok(eclipse_core::mcp::Transport::Stdio)
+            }
+        }
+        Some("stdio") => Ok(eclipse_core::mcp::Transport::Stdio),
+        Some("http") => Ok(eclipse_core::mcp::Transport::Http),
+        Some(other) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("`{other}` is not a transport: this build speaks `stdio` and `http`"),
+        )),
+    }
+}
+
+/// The policy a body asks for, parsed by serde so the words are the config's own (`ask`, `allow`,
+/// `deny`) rather than a second list that can drift from the parser.
+fn mcp_policy(body: &McpEntry) -> Result<eclipse_core::config::Policy, (StatusCode, String)> {
+    match body.policy.as_deref() {
+        None | Some("") => Ok(eclipse_core::config::Policy::Ask),
+        Some(raw) => {
+            serde_json::from_value::<eclipse_core::config::Policy>(json!(raw)).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("`{raw}` is not a policy: `ask`, `allow` or `deny`"),
+                )
+            })
+        }
+    }
+}
+
+/// What a `PUT` writes: the fields the form shows, and nothing else. A key the form has no input
+/// for is not a key the person cleared — `disabled`, `env`, `policies`, `override` and `cwd` stay
+/// exactly as the file had them, because `mcp_update` starts from the entry the file declares.
+struct McpFields {
+    transport: eclipse_core::mcp::Transport,
+    command: String,
+    args: Vec<String>,
+    url: Option<String>,
+    prefix: String,
+    policy: eclipse_core::config::Policy,
+    token_env: Option<String>,
+    /// `None` means "not sent", which means "leave it": the form has no field for it.
+    timeout_secs: Option<u64>,
+}
+
+/// `PUT /api/mcp/:name` — change one entry, through `config::mcp_update` (`#517`).
+///
+/// The path is the one the pane already knows, beside the `delete`. An unknown name is the
+/// writer's own 404 sentence; a body that would produce an unusable entry is its 400, with the
+/// field named; a malformed body never reaches the writer at all, so the file is untouched.
+async fn update_mcp(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Json(body): Json<McpEntry>,
+) -> Response {
+    if let Some(named) = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        if named != name {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "this is the entry for `{name}`, and an edit does not rename it — remove it                      and add `{named}` instead"
+                ),
+            )
+            .into_response();
+        }
+    }
+    let transport = match mcp_transport(&body) {
+        Ok(transport) => transport,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let policy = match mcp_policy(&body) {
+        Ok(policy) => policy,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let edit = McpFields {
+        transport,
+        command: body.command.unwrap_or_default(),
+        args: body.args.unwrap_or_default(),
+        url: body.url.filter(|u| !u.trim().is_empty()),
+        prefix: body.prefix.unwrap_or_default(),
+        policy,
+        token_env: body.token_env.filter(|t| !t.trim().is_empty()),
+        timeout_secs: body.timeout_secs,
+    };
+    let for_writer = name.clone();
+    let wrote = mcp_edit(&st, move |text| {
+        eclipse_core::config::mcp_update(text, &for_writer, move |spec| {
+            spec.transport = edit.transport;
+            spec.command = edit.command;
+            spec.args = edit.args;
+            spec.url = edit.url;
+            spec.prefix = edit.prefix;
+            spec.policy = edit.policy;
+            spec.token_env = edit.token_env;
+            if edit.timeout_secs.is_some() {
+                spec.timeout_secs = edit.timeout_secs;
+            }
+        })
+        .map_err(mcp_writer_error)
+    })
+    .await;
+    let cfg = match wrote {
+        Ok(cfg) => cfg,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    match mcp_row_after(cfg, &name).await {
+        Ok(row) => Json(row).into_response(),
         Err((status, why)) => error(status, why).into_response(),
     }
 }
@@ -11169,6 +11282,188 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `#517`: the pane calls itself an editor and can now edit. One field changes, and every
+    /// other byte of the file — the neighbouring entry, both comments, the entry's own policy
+    /// line — is what it was.
+    #[tokio::test]
+    async fn editing_an_entry_changes_one_field_and_leaves_the_neighbours_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "# the ghost\n[[mcp]]\nname = \"ghost\"\ncommand = \"/nonexistent/one\"\n\n\
+                      # the other one\n[[mcp]]\nname = \"other\"\n\
+                      command = \"/nonexistent/two\"\npolicy = \"allow\"\n";
+        let app = router(mcp_state(dir.path(), before));
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "PUT",
+                "/api/mcp/other",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "name": "other",
+                    "command": "/nonexistent/three",
+                    "policy": "allow",
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+        let after = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert_eq!(
+            after,
+            before.replace("/nonexistent/two", "/nonexistent/three"),
+            "an edit is not a remove and an add:\n{after}"
+        );
+
+        // The row the page adopts is the row the listing gives.
+        let listed = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/mcp", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let row = servers_of(&listed)
+            .into_iter()
+            .find(|r| r["name"] == "other")
+            .expect("the edited entry is still listed");
+        assert_eq!(row["program"], "/nonexistent/three", "{listed}");
+        assert_eq!(row["args"], json!([]), "{listed}");
+    }
+
+    /// `token_env` is a field of the form now, and the value written is the *variable name*. The
+    /// listing says in one word whether that variable resolves — this is where a server that
+    /// cannot authenticate is visible without pressing anything.
+    #[tokio::test]
+    async fn a_token_env_typed_in_the_form_is_written_and_the_listing_says_whether_it_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        // The variable lives in the process environment: that is the half of the lookup a test can
+        // set without touching the machine's own `~/.eclipse`. The `.env` half is `mcp.rs`'s.
+        // A name built at runtime keeps this a test detail rather than a variable the build reads.
+        let key = format!("ECLIPSE_TEST_WEB_MCP_TOKEN{}", "_SET");
+        std::env::set_var(&key, "kept-here");
+        let before = "[[mcp]]\nname = \"ha\"\ntransport = \"http\"\n\
+                      url = \"http://127.0.0.1:9/api/mcp\"\n";
+        let app = router(mcp_state(dir.path(), before));
+        let put = |token: String| {
+            json!({
+                "name": "ha",
+                "transport": "http",
+                "url": "http://127.0.0.1:9/api/mcp",
+                "token_env": token,
+            })
+        };
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "PUT",
+                "/api/mcp/ha",
+                Some(TEST_CSRF),
+                Some(put(key.clone())),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = body_text(r).await;
+        let row: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(row["token_env"], key.as_str(), "{body}");
+        assert_eq!(row["token"], "env", "it resolves: {body}");
+        assert!(
+            !body.contains("kept-here"),
+            "the row carries the word, never the value: {body}"
+        );
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            text.contains(&format!("token_env = \"{key}\"")),
+            "the variable name is what the file carries: {text}"
+        );
+
+        // A variable nothing sets is `unset` in the row, beside the entry it dooms.
+        let absent = format!("{key}_UNSET");
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "PUT",
+                "/api/mcp/ha",
+                Some(TEST_CSRF),
+                Some(put(absent.clone())),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = body_text(r).await;
+        let row: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(row["token"], "unset", "{body}");
+        assert_eq!(row["token_env"], absent.as_str(), "{body}");
+        std::env::remove_var(&key);
+    }
+
+    /// An edit that names nothing is a 404 with a sentence, a body that is not JSON never reaches
+    /// the writer, and a rename is refused rather than done — none of the three touches the file.
+    #[tokio::test]
+    async fn an_unknown_entry_is_a_404_a_bad_body_and_a_rename_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "[[mcp]]\nname = \"ghost\"\ncommand = \"/nonexistent/one\"\n";
+        let app = router(mcp_state(dir.path(), before));
+        let config = dir.path().join("config.toml");
+
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "PUT",
+                "/api/mcp/nope",
+                Some(TEST_CSRF),
+                Some(json!({"command": "/nonexistent/any"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let body = body_text(r).await;
+        assert!(body.contains("no `[[mcp]]` entry for `nope`"), "{body}");
+
+        // A body axum cannot parse: the handler never runs, so the writer cannot have run either.
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("PUT")
+                    .uri("/api/mcp/ghost")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "null")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header(CSRF_HEADER, TEST_CSRF)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"command\": "))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !r.status().is_success(),
+            "a malformed body is not a saved entry: {}",
+            body_text(r).await
+        );
+
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "PUT",
+                "/api/mcp/ghost",
+                Some(TEST_CSRF),
+                Some(json!({"name": "renamed", "command": "/nonexistent/one"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(r).await;
+        assert!(body.contains("an edit does not rename"), "{body}");
+
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            before,
+            "three refusals, and the file is exactly what it was"
+        );
     }
 
     // ---------------------------------------------------------------------------------------

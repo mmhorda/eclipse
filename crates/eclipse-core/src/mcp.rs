@@ -192,23 +192,68 @@ impl Spec {
     /// refusal names the variable and never the value — a token in an error message is a token in
     /// a log. An empty value is absent, exactly as `Dotenv::load` treats it.
     fn token(&self, secrets: &Secrets) -> Result<Option<String>, String> {
-        let Some(key) = self
-            .token_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        else {
+        let Some(key) = self.token_key() else {
             return Ok(None);
         };
-        let value = std::env::var(key)
-            .ok()
-            .or_else(|| secrets.get(key).cloned());
-        match value {
-            Some(value) if !value.trim().is_empty() => Ok(Some(value)),
-            _ => Err(format!(
+        match self.token_source(secrets) {
+            TokenSource::NotUsed => Ok(None),
+            TokenSource::Env => Ok(std::env::var(key).ok()),
+            TokenSource::Dotenv => Ok(secrets.get(key).cloned()),
+            TokenSource::Unset => Err(format!(
                 "`token_env = {key:?}` names a variable that is set neither in the environment nor \
                  in `.env` (or is empty); this build never reads a token from the manifest itself"
             )),
+        }
+    }
+
+    /// The variable `token_env` names, trimmed, or `None` when the entry asks for no token.
+    fn token_key(&self) -> Option<&str> {
+        self.token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+    }
+
+    /// Where [`Self::token`] would read the token from — the one-word answer a listing shows
+    /// (`#517`), so a server that cannot authenticate says so where it is listed rather than only
+    /// when somebody presses *test*. Never the value.
+    pub fn token_source(&self, secrets: &Secrets) -> TokenSource {
+        let Some(key) = self.token_key() else {
+            return TokenSource::NotUsed;
+        };
+        // The same order, and the same "empty is absent" rule, as `token`: one lookup, described.
+        if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
+            TokenSource::Env
+        } else if secrets.get(key).is_some_and(|v| !v.trim().is_empty()) {
+            TokenSource::Dotenv
+        } else {
+            TokenSource::Unset
+        }
+    }
+}
+
+/// Where a `token_env` variable resolves, as a word (`#517`). The value itself is never carried
+/// past [`Spec::token`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenSource {
+    /// The entry asks for no token.
+    NotUsed,
+    /// It resolves from the process environment.
+    Env,
+    /// It resolves from the `.env` the config loaded.
+    Dotenv,
+    /// It is named and resolves nowhere: this server cannot authenticate as configured.
+    Unset,
+}
+
+impl TokenSource {
+    /// The word a listing prints. `unset` is the one that means "this will fail".
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TokenSource::NotUsed => "none",
+            TokenSource::Env => "env",
+            TokenSource::Dotenv => ".env",
+            TokenSource::Unset => "unset",
         }
     }
 }
