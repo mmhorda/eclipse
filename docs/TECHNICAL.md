@@ -79,6 +79,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
+| `problems` | `#505`: one `Report` of everything the loaders complained about — plugin manifests, broken skills, the context notes a request is built from — each with a kind and the file it names. A re-read, not a cache: `collect` runs the same `plugins::load` / `skills::discover` / `context_files::for_config` a run does, so a fixed file disappears from the next answer. Read by `GET /api/problems` and the dashboard's problems pane. See *The loaders' report*. |
 | `attachments` | `#499`: pictures on disk — the original at full size under `<state_dir>/attachments/<session>/<sha256[:16]>-<name>.<ext>` and a working copy at or under 1.5 MiB for the wire, the header-only size reader for PNG/JPEG/WebP/GIF, the ImageMagick/Pillow/ffmpeg probe and its three command lines, and the least-recently-used byte budget. See *A picture keeps both its facts*. |
 | `goals` | `/goal` (`#172`): the typed line as a `Request`, the `Goal` record, the three-word judgement (`continue` / `done` / `blocked`), its prompt and its strict reader, and `manage` — the verb handling every front shares. Pure: the judgement call is `Agent::goal_after_turn`, the row is in `sessions.db`. See *`/goal`*. |
 | `loops` | `/loop` (`#173`): the typed line as a `Request`, one record per session (`State` in `<root>/state/loops/<session>.json`), and the decisions that need no clock of their own — `due`, `record`, `pause`/`resume`, the `--until` verdict and its prompt, and `manage` (the verb handling every front shares). No agent, no provider: the run belongs to the front, and `loop_tick_begin`/`loop_tick_end` in `runtime` are the two calls it makes back into the record. See *`/loop`*. |
@@ -1795,6 +1796,31 @@ install keeps its sessions when profiles are introduced. `[sessions] dir`, when 
 wins over both, and `sessions.dir` is not profile-aware (an explicit path is explicit).
 `Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
 prints `# profile: <name>` as a comment instead.
+
+## The loaders' report (#505)
+
+Every manifest, skill and context warning this build produced went to stderr and nowhere else: the
+CLI printed it at startup, `doctor` could show it, and a person using the dashboard saw none of it —
+not a broken skill, not a manifest that failed to parse, not an over-budget skills index (`#350`
+assumed a surface that did not exist).
+
+`problems::collect(cfg, env)` is that surface's answer, and it is deliberately a *collection* rather
+than a second implementation: the plugin problems are the ones `plugins::load` produced, the broken
+skills are the ones `skills::discover` marked (with their own reasons), the context notes are
+`context_files`' own. A problem no loader produced cannot appear.
+
+- **It is a re-read, not a cache.** The loaders are file walks with no process spawning, so `GET
+  /api/problems` runs them per call — which is what makes a fixed skill disappear without a restart.
+- **`checked` is part of the answer.** "Nothing to fix" over zero directories is a different
+  statement from "nothing to fix" over four, so the report also lists the plugin directories and
+  skills roots it searched and the things that loaded. An empty list is then visibly a search that
+  found nothing.
+- **A config that did not load is its own field.** It is the loudest problem of all and it is not
+  the loaders': it stopped them running. The endpoint answers with it rather than 500-ing, and the
+  pane puts that line above the table.
+- **The pane** (`#problemspane`) is a plain table — from, what, where — with the count on the
+  sidebar button so a broken skill is visible without opening anything, and a refresh button. It is
+  behind the same login as every other route.
 
 ## A picture keeps both its facts (#499)
 

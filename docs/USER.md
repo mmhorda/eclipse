@@ -1741,6 +1741,26 @@ beside it.
   schedule shows up without a reload. Nothing is written until you press something: the page never
   edits a job behind you.
 
+## The problems pane: what the loaders complained about
+
+Every warning this build produces about its own loading — a plugin manifest that does not parse, a
+skill whose `SKILL.md` is missing its frontmatter, a skills index that had to drop entries to fit its
+budget — used to be printed to the terminal that started the process, and nowhere else. The
+dashboard now has a **problems** pane in the sidebar: one row per complaint, saying which loader said
+it, what it said, and which file it is about.
+
+- The button carries the count (`problems (3)`), so you see there is something to read without
+  opening anything; it goes back to plain `problems` when the list is empty.
+- The list is re-read every time you open the pane or press **refresh** — nothing is cached, so a
+  skill you just fixed is gone from the next look with no restart.
+- Under the table it lists **what was searched**: the plugin directories and skills roots. "Nothing
+  found" over four directories is a stronger statement than "nothing found" over none.
+- A config file that could not be loaded at all is shown first, above the table, because that is why
+  the loaders produced so little.
+
+The same warnings are still printed at startup by `eclipse run`, `eclipse --plain` and the gateway —
+the pane is a second place to read them, not a replacement for the terminal.
+
 ## Attaching a picture: the original stays, a copy is sent
 
 A picture you attach is kept at full size and the model is shown a smaller copy — so a photo
