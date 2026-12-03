@@ -2371,9 +2371,14 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
 /// A key whose value is a URL the user wrote. Those are printed as they are — a base URL is how you
 /// check what you configured — but a URL can carry a secret of its own, so its userinfo and its
 /// secret-named query parameters are scrubbed first.
+///
+/// A bare `url` counts (`#539`): an `[[mcp]]` entry keeps its endpoint there, so the key was skipped
+/// and `https://user:pw@host/mcp?token=…` went into a printout documented as safe to paste into an
+/// issue. Nothing is rewritten unless there is a credential in it — `redact_url` answers `None` for a
+/// plain URL — so the entry reads the same as before when there is nothing to hide.
 fn is_url_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    k.ends_with("_url") || k == "remote" || k == "releases"
+    k.ends_with("_url") || k == "url" || k == "remote" || k == "releases"
 }
 
 /// A URL with its secrets taken out, or `None` when there was nothing to take out.
@@ -2382,7 +2387,7 @@ fn is_url_key(key: &str) -> bool {
 /// (`https://user:pw@gw.internal/v1`) and a token in the query
 /// (`https://mirror/releases?access_token=…`). The URL keeps its shape — scheme, host, path and the
 /// *names* of its parameters — because that is what makes the printout useful.
-fn redact_url(text: &str) -> Option<String> {
+pub(crate) fn redact_url(text: &str) -> Option<String> {
     let (body, fragment) = match text.split_once('#') {
         Some((b, f)) => (b, Some(f)),
         None => (text, None),
@@ -4093,6 +4098,40 @@ total_iterations = 2
         assert_eq!(
             c.config_version, CONFIG_VERSION,
             "the file stamps its shape"
+        );
+    }
+
+    /// `#539`: an `[[mcp]]` entry keeps its endpoint under the bare key `url`, which `is_url_key` did
+    /// not match — so basic-auth userinfo and a `?token=` went into a printout documented as safe to
+    /// paste into an issue.
+    #[test]
+    fn config_show_scrubs_credentials_carried_in_an_mcp_url() {
+        let c = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\n\n\
+             [[mcp]]\nname = \"gh\"\ntransport = \"http\"\n\
+             url = \"https://user:pw@example.test/mcp?token=abc&limit=5\"\n\n\
+             [[mcp]]\nname = \"plain\"\ntransport = \"http\"\n\
+             url = \"https://example.test/mcp\"\n",
+        )
+        .unwrap();
+        let shown = c.to_toml_redacted().unwrap();
+        assert!(!shown.contains("pw"), "the password is gone: {shown}");
+        assert!(!shown.contains("abc"), "the token is gone: {shown}");
+        assert!(
+            shown.contains("https://<redacted>@example.test/mcp"),
+            "the shape is kept, the credentials are not: {shown}"
+        );
+        assert!(
+            shown.contains("token=<redacted>"),
+            "the parameter name stays, its value does not: {shown}"
+        );
+        assert!(
+            shown.contains("limit=5"),
+            "a parameter that is not a secret is not touched: {shown}"
+        );
+        assert!(
+            shown.contains("url = \"https://example.test/mcp\""),
+            "an endpoint with no credentials in it reads exactly as written: {shown}"
         );
     }
 
