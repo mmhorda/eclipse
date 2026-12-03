@@ -3069,7 +3069,9 @@ record leaves an install whose marker names the version it no longer runs — an
 answers "already up to date" for that version for ever. The scratch tree
 is removed on both paths (the failed download is deliberately left for inspection). `--check`
 asks the question and stops; `--dry-run` asks it (it must, to know the tag) and then prints the
-plan without fetching an asset.
+plan without fetching an asset. An up-to-date install answers "already up to date" for both and
+stops there: the config migration that an ordinary run performs when no binary moves does not run
+behind a plan's back (`#601`).
 
 **No runtime inside the runtime.** The download and the release question run on a
 current-thread runtime of their own, on a scoped thread, so `release::run` stays synchronous
