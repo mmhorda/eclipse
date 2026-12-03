@@ -133,6 +133,25 @@ impl Approver for TtyApprover {
     }
 }
 
+/// One line from the person, from the terminal they are actually at.
+///
+/// `eclipse run -` reads the task from stdin to EOF, so the first gate after it reads an empty
+/// line and reports "declined at the prompt" — a refusal nobody made, told to the model as fact
+/// (`#594`). When stdin is not a terminal but the process has one, the question goes to `/dev/tty`
+/// and the answer comes from there. With no terminal at all the read returns nothing, which is a
+/// refusal for the right reason: nobody was asked.
+fn answer_line() -> std::io::Result<String> {
+    let mut line = String::new();
+    if !std::io::stdin().is_terminal() {
+        if let Ok(tty) = std::fs::File::open("/dev/tty") {
+            std::io::BufReader::new(tty).read_line(&mut line)?;
+            return Ok(line);
+        }
+    }
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line)
+}
+
 /// The `[y/s/N]` question, for a pipe or a terminal without raw mode.
 fn line_prompt(style: &Style, tool: &str, summary: &str) -> Choice {
     let prompt = format!(
@@ -145,10 +164,11 @@ fn line_prompt(style: &Style, tool: &str, summary: &str) -> Choice {
     let mut err = std::io::stderr();
     let _ = write!(err, "{prompt}");
     let _ = err.flush();
-    let mut line = String::new();
-    match std::io::stdin().lock().read_line(&mut line) {
-        Ok(_) => Choice::from_line(&line),
-        // No answer readable (a closed stdin, a script that died): refusal, never consent.
+    match answer_line() {
+        // A line, or the end of one: a person who pressed enter without a word is a refusal, and
+        // `from_line` says so.
+        Ok(line) => Choice::from_line(&line),
+        // No answer readable (no terminal, a script that died): refusal, never consent.
         Err(_) => Choice::Deny,
     }
 }
