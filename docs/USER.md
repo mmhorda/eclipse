@@ -633,7 +633,7 @@ this check says nothing about them.
 [cli]
 # color = true        # unset: colour on a terminal, none when piped
 # markdown = true     # unset: follows colour, so piped output keeps its `**`
-approval = "ask"      # "auto" never prompts, exactly like always passing --yes
+approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux route first
 history_size = 1000   # arrow-up entries the REPL keeps
 
 [web]
@@ -645,6 +645,43 @@ history_size = 1000   # arrow-up entries the REPL keeps
 it means a tool whose policy is `ask` runs without showing you what it is about to do. With
 `ask` and no terminal to prompt on (a script, a pipe), the call is **refused** rather than
 allowed — nobody was there to say yes.
+
+### `approval = "smart"`: a cheap model answers the card
+
+```toml
+[cli]
+approval = "smart"
+```
+
+Every call that would have been a card is put to the **aux route** (`[provider] aux`, the same
+lane the housekeeping uses) with exactly four things: the tool, its arguments, the one-line
+summary you would have been shown, and your current ask. Not the transcript — the judge answers
+about a call, not about a session.
+
+It answers with one line:
+
+- `allow` — the call runs. No card, no wait.
+- `deny: <reason>` — the call does not run, and the reason reaches the model as the tool result,
+  which is the point of a denial: it teaches the model something.
+- anything else — `escalate`, a word it was not asked for, a timeout, a route that is down — is
+  **your card**, exactly as if the mode were `ask`.
+
+**Every doubt comes to you.** That is the design, not a fallback: this is the one call in the
+system where a timeout must never read as "carry on". After three failures in one turn the judge
+stops being consulted for the rest of that turn, so a route that is down costs three timeouts and
+then a normal prompt, not one timeout per call.
+
+Two limits worth knowing:
+
+- It cannot widen a policy. A tool whose policy is `deny` stays denied; the judge only settles
+  calls that were already going to be asked about.
+- It is never a default, and it is never silent. While it is on, the status line says
+  `approvals: judged` (and the dashboard shows a `judged` word beside `yolo`), because a mode
+  that decides without asking has to be visible while it is deciding.
+
+Who decided is recorded: `eclipse approve` answers are stored as `by = user`, the judge's as
+`by = judge`, and every ruling is kept in `approval_log` in `sessions.db` even after the waiting
+row is gone — so "what did the model wave through last week" is a question with an answer.
 
 ### Approvals off for a while: `/yolo`
 

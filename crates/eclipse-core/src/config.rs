@@ -1043,6 +1043,12 @@ pub enum Approval {
     Ask,
     /// Never prompt: behave as if `--yes` were always passed.
     Auto,
+    /// Ask the aux route (`#340`). An `ask`-policy call is put to a cheap model as **allow**,
+    /// **deny** or **escalate**; only the escalate costs a card. A `deny` policy is untouched —
+    /// the judge may clear a call that was going to be asked about, never widen the registry —
+    /// and every doubt (a dead route, a timeout, an answer in the wrong words) escalates, because
+    /// a timeout that read as "carry on" would be a command nobody approved.
+    Smart,
 }
 
 /// Terminal behaviour. Every field here is read by the CLI; a setting nothing reads is a lie
@@ -1054,7 +1060,8 @@ pub struct CliConfig {
     pub color: Option<bool>,
     /// Markdown in replies. `None` means on when colour is on, off when piping.
     pub markdown: Option<bool>,
-    /// What an `ask` policy does. `"ask"` prompts, `"auto"` never does.
+    /// What an `ask` policy does. `"ask"` prompts, `"auto"` never does, `"smart"` asks the aux
+    /// route first and escalates to you when it is unsure.
     pub approval: Approval,
     /// How many commands the REPL remembers for arrow-up.
     pub history_size: usize,

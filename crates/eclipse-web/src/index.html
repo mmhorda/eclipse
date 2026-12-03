@@ -30,6 +30,12 @@
     text-transform:uppercase; color:var(--bad); border:1px solid var(--bad);
     border-radius:3px; padding:0 5px; }
   #statsrow #yolo[hidden] { display:none; }
+  /* `#340`: `smart` approvals, in the same alert colour for the same reason — some calls run
+     without a card, and the row has to say so before the first one does. */
+  #statsrow #judge { font:600 11px/1.4 ui-monospace, monospace; letter-spacing:.08em;
+    text-transform:uppercase; color:var(--bad); border:1px dashed var(--bad);
+    border-radius:3px; padding:0 5px; }
+  #statsrow #judge[hidden] { display:none; }
   /* The way back down (#339). Floated over the transcript's bottom corner like the model menu, in
      the accent while it is only activity and in the alert colour once an approval is waiting. */
   #jump { position:absolute; right:20px; bottom:calc(100% + 8px); z-index:19;
@@ -672,6 +678,9 @@
          the effort, in the alert colour, and it is on screen before the first card it does not
          show. The server owns it: a reload shows what is really in force. -->
     <span id="yolo" {{YOLO_ATTR}} title="{{YOLO_DETAIL}}">yolo</span>
+    <!-- `#340`: the aux route decides `ask`-policy calls in `smart` mode, so some run without a
+         card. Same row, same rule as `yolo`: a mode that decides without asking says so. -->
+    <span id="judge" {{JUDGE_ATTR}} title="`[cli] approval = &quot;smart&quot;`: a cheap model rules allow, deny or escalate on each call that would have been a card, and only escalate asks you">judged</span>
     <!-- `#339`: the pane follows the run only while the reader is following it. This is the way
          back down when they are not, and it says how much is waiting there. It sits in this row
          (already `position:relative`) for the same reason the model menu does. -->

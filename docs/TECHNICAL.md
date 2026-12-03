@@ -1797,6 +1797,45 @@ wins over both, and `sessions.dir` is not profile-aware (an explicit path is exp
 `Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
 prints `# profile: <name>` as a comment instead.
 
+## A third approval mode: the aux route decides (#340)
+
+The gate had two settings and neither read the call. `smart` (`[cli] approval`) puts an `ask`-policy
+call to the aux route before a person sees a card, and maps three answers onto the three-valued
+`Decision` that was already there:
+
+| judge | `Decision` | what happens |
+|---|---|---|
+| `allow` | `Allow` | the call runs, no card |
+| `deny: <reason>` | `Deny(reason)` | refused, and the sentence is the tool result the model reads |
+| `escalate`, anything else, a timeout, a dead route, an unparsable body | the front's own gate | the call is a card, exactly as in `ask` |
+
+Decisions the shape is built around:
+
+- **The failure path is the feature.** Every doubt escalates. The only text that produces `Allow`
+  is a line whose first word is `allow`; `{"allow": true}`, `sure, go ahead` and an empty answer are
+  all escalations. `FAILURES_BEFORE_QUIET` (3, per run) stops the judge being consulted after that
+  many *failures* — an explicit `escalate` is a working judge and is not counted — so a route that
+  is down costs three timeouts and then ordinary prompts, not one timeout per call.
+- **It can narrow nothing and widen nothing.** `crate::judge::Judge` wraps the front's approver and
+  is only reached from `ToolRegistry::dispatch_scoped`, which already required `ask` + 
+  `needs_approval`. A `deny` policy never reaches it: a judge that can override the registry turns
+  the registry into advice.
+- **It is installed per run, not per gate.** `Agent::run_checked` wraps the caller's approver when
+  `judge_approvals` is set, because the context the judge needs — the user's ask — is a run's, and
+  because every front (REPL, interface, dashboard, gateway, a loop tick) then gets the same
+  behaviour with an escalate landing on that front's own card.
+- **The judge sees the call, not the session.** Tool name, arguments (bounded), the summary the
+  person would have seen, and the ask (bounded). A judge fed the transcript is a second model
+  billing for context and a new place private content goes.
+- **It is on screen.** `approvals: judged` on the CLI's status row next to `approvals: auto`, and a
+  `judged` word beside `yolo` in the dashboard, read from the config per page — the same rule
+  `/yolo` follows (#285).
+- **Who decided is recorded.** `approvals.by` (`user` / `judge` / `policy`, added by the guarded
+  `ALTER TABLE`) names the decider on a waiting row; `approval_log` is append-only and keeps every
+  ruling after the waiting row is deleted — the rows are transient by design (`clear_call`), so the
+  log is the only place the question has an answer. A judge's `escalate` is not a decision and is
+  not logged as one.
+
 ## The loaders' report (#505)
 
 Every manifest, skill and context warning this build produced went to stderr and nowhere else: the
