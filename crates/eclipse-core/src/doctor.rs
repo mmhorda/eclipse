@@ -659,7 +659,8 @@ fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 /// the loader that contributed it, plus the knob that moves a source behind `tool_search`.
 fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     let loaded = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
-        .with_mcp(crate::plugins::McpSettings::from_config(cfg));
+        .with_mcp(crate::plugins::McpSettings::from_config(cfg))
+        .with_config_mcp(cfg.mcp.clone());
     let workspace = cfg.workspace_root(env);
     let mut problems = Vec::new();
     let registry = crate::runtime::registry_for(cfg, &loaded, &workspace, &env, &mut problems);

@@ -199,6 +199,12 @@ enum Cmd {
         #[command(subcommand)]
         action: PluginsCmd,
     },
+
+    /// MCP servers: what is configured, where, and whether it actually starts
+    Mcp {
+        #[command(subcommand)]
+        action: McpCmd,
+    },
     /// Inspect profiles
     Profiles {
         #[command(subcommand)]
@@ -393,7 +399,21 @@ enum ToolsCmd {
 #[derive(Subcommand)]
 enum PluginsCmd {
     /// List every plugin directory and whether it loads
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Every server, where it is declared, and what it contributed (`#352`)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start one server and report the handshake, not the promise
+    Test { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1644,7 +1664,8 @@ fn warn_about_skills(agent: &Agent) {
 fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<String>) {
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
         .with_scripts_dir(cfg.scripts_dir(&process_env))
-        .with_mcp(plugins::McpSettings::from_config(cfg));
+        .with_mcp(plugins::McpSettings::from_config(cfg))
+        .with_config_mcp(cfg.mcp.clone());
     let workspace = cfg.workspace_root(&process_env);
     let mut problems = loaded.problems.clone();
     let registry =
@@ -1783,9 +1804,224 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
 }
 
 /// The first line only: a description is prose, and a table wants one row.
-fn print_plugins(cfg: &Config, style: &Style) {
+/// One line on what a manifest carries. A plugin whose content is a server used to read
+/// `0 tool(s), 0 prompt fragment(s), …` — indistinguishable from an empty one — so a part is
+/// named only when it is there, and a manifest with nothing to say says `nothing` (`#352`).
+fn manifest_summary(m: &plugins::Manifest) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !m.tools.is_empty() {
+        parts.push(format!("{} tool(s)", m.tools.len()));
+    }
+    if !m.mcp.is_empty() {
+        parts.push(format!("{} MCP server(s)", m.mcp.len()));
+    }
+    if !m.prompts.is_empty() {
+        parts.push(format!("{} prompt fragment(s)", m.prompts.len()));
+    }
+    if !m.hooks.is_empty() {
+        parts.push(format!("{} hook(s)", m.hooks.len()));
+    }
+    if !m.provider_profiles.is_empty() {
+        parts.push(format!("{} provider profile(s)", m.provider_profiles.len()));
+    }
+    if parts.is_empty() {
+        "nothing — a manifest with no tool, server, prompt, hook or profile".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// `plugins list --json`: the same rows, for a script.
+fn print_plugins_json(cfg: &Config, dirs: &[std::path::PathBuf], loaded: &plugins::Plugins) {
+    let rows: Vec<serde_json::Value> = plugins::discover_all(dirs)
+        .into_iter()
+        .map(|(name, dir)| {
+            let enabled = cfg.plugins.enabled.iter().any(|e| e == &name);
+            match loaded.get(&name) {
+                Some(p) => serde_json::json!({
+                    "name": p.name,
+                    "version": p.version,
+                    "description": p.description,
+                    "dir": p.dir,
+                    "enabled": enabled,
+                    "loaded": true,
+                    "tools": p.manifest.tools.len(),
+                    "mcp_servers": p.manifest.mcp.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                    "prompts": p.manifest.prompts.len(),
+                    "hooks": p.manifest.hooks.len(),
+                    "provider_profiles": p.manifest.provider_profiles.len(),
+                }),
+                None => serde_json::json!({
+                    "name": name,
+                    "dir": dir,
+                    "enabled": enabled,
+                    "loaded": false,
+                }),
+            }
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+    );
+}
+
+/// `mcp list` / `mcp test` (`#352`). One table, built from the same load the agent does, so what
+/// it says a server contributes is what the registry got.
+fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
+    let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
+        .with_scripts_dir(cfg.scripts_dir(&process_env))
+        .with_mcp(plugins::McpSettings::from_config(cfg))
+        .with_config_mcp(cfg.mcp.clone());
+    let workspace = cfg.workspace_root(&process_env);
+    let (servers, problems) = loaded.mcp_report(&workspace);
+    if json {
+        let rows: Vec<serde_json::Value> = servers
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "name": s.name,
+                    "source": s.source.label(),
+                    "owner": s.owner,
+                    "command": s.command,
+                    "policy": format!("{:?}", s.policy).to_lowercase(),
+                    "prefix": s.prefix,
+                    "timeout_secs": s.timeout_secs,
+                    "disabled": s.disabled,
+                    "tools": s.tools,
+                    "started": s.error.is_none(),
+                    "error": s.error,
+                    "protocol": s.protocol,
+                    "server_name": s.server_name,
+                    "server_version": s.server_version,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+        );
+        return;
+    }
+    for problem in &problems {
+        eprintln!("{} {problem}", style.yellow("warning:"));
+    }
+    if let Some(name) = only {
+        let Some(server) = servers.iter().find(|s| s.name == name) else {
+            eprintln!(
+                "{} no MCP server is called `{name}` — `eclipse mcp list` shows what is configured",
+                style.red("error:")
+            );
+            std::process::exit(1);
+        };
+        print_mcp_test(server, style);
+        return;
+    }
+    if servers.is_empty() {
+        println!(
+            "no MCP server is configured — add a `[[mcp]]` entry to {} or to a plugin manifest",
+            style.dim("config.toml")
+        );
+        return;
+    }
+    println!(
+        "{} {} server(s), {} declared in config.toml",
+        style.dim("mcp:"),
+        servers.len(),
+        servers
+            .iter()
+            .filter(|s| s.source.label().starts_with("config:"))
+            .count()
+    );
+    println!();
+    let width = servers
+        .iter()
+        .map(|s| s.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!(
+        "{:<width$}  {}  {}  {}",
+        style.dim("NAME"),
+        style.dim("SOURCE"),
+        style.dim("TOOLS"),
+        style.dim("COMMAND"),
+        width = width
+    );
+    for s in &servers {
+        let tools = match (s.error.is_none(), s.disabled) {
+            (true, true) => "off".to_string(),
+            (false, _) => style.red("failed").to_string(),
+            (true, false) => s.tools.to_string(),
+        };
+        println!(
+            "{:<width$}  {}  {:<6}  {}",
+            style.cyan(&s.name),
+            s.source.label(),
+            tools,
+            s.command,
+            width = width
+        );
+        if let Some(why) = &s.error {
+            println!("{} {why}", style.dim("          "));
+        }
+    }
+}
+
+/// `mcp test <name>`: what the server answered, not what the file promised.
+fn print_mcp_test(server: &plugins::McpServerState, style: &Style) {
+    println!(
+        "{} {} ({})",
+        style.dim("server:"),
+        style.cyan(&server.name),
+        server.source.label()
+    );
+    println!("{} {}", style.dim("command:"), server.command);
+    println!("{} {}", style.dim("declared by:"), server.owner);
+    println!(
+        "{} {}",
+        style.dim("policy:"),
+        format!("{:?}", server.policy).to_lowercase()
+    );
+    if server.disabled {
+        println!(
+            "{} disabled in its entry — it contributes nothing until that is cleared",
+            style.yellow("note:")
+        );
+    }
+    match &server.error {
+        Some(why) => {
+            println!("{} {why}", style.red("failed:"));
+            std::process::exit(1);
+        }
+        None => {
+            println!(
+                "{} protocol {}, {} tool(s)",
+                style.green("ok:"),
+                server.protocol.as_deref().unwrap_or("(not reported)"),
+                server.tools
+            );
+            if let (Some(name), version) = (&server.server_name, &server.server_version) {
+                println!(
+                    "{} {}{}",
+                    style.dim("identifies as:"),
+                    name,
+                    version
+                        .as_ref()
+                        .map(|v| format!(" v{v}"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
+}
+
+fn print_plugins(cfg: &Config, style: &Style, json: bool) {
     let dirs = cfg.plugins_dirs(&process_env);
     let loaded = plugins::load(&dirs, &cfg.plugins.enabled);
+    if json {
+        return print_plugins_json(cfg, &dirs, &loaded);
+    }
     println!(
         "{} {}",
         style.dim("profile:"),
@@ -1820,14 +2056,7 @@ fn print_plugins(cfg: &Config, style: &Style) {
                     sanitize(&p.description, false)
                 );
                 let m = &p.manifest;
-                println!(
-                    "          {} tool(s), {} prompt fragment(s), {} hook(s), {} provider \
-                     profile(s)",
-                    m.tools.len(),
-                    m.prompts.len(),
-                    m.hooks.len(),
-                    m.provider_profiles.len()
-                );
+                println!("          {}", manifest_summary(m));
                 let tools: Vec<&str> = m.tools.iter().map(|t| t.name.as_str()).collect();
                 if !tools.is_empty() {
                     println!("          tools: {}", tools.join(", "));
@@ -2479,11 +2708,20 @@ async fn real_main() -> Result<()> {
         }
 
         Some(Cmd::Plugins { action }) => match action {
-            PluginsCmd::List => {
+            PluginsCmd::List { json } => {
                 let cfg = load_config(&cli)?;
-                print_plugins(&cfg, &style);
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                print_plugins(&cfg, &style, *json);
             }
         },
+        Some(Cmd::Mcp { action }) => {
+            let cfg = load_config(&cli)?;
+            let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+            match action {
+                McpCmd::List { json } => print_mcp(&cfg, &style, *json, None),
+                McpCmd::Test { name } => print_mcp(&cfg, &style, false, Some(name)),
+            }
+        }
         Some(Cmd::Web { action }) => {
             let style = Style::for_stdout()
                 .with_color_pref(load_config(&cli).map(|c| c.cli.color).unwrap_or_default());
@@ -3120,7 +3358,8 @@ async fn real_main() -> Result<()> {
             ContextCmd::Show => {
                 let cfg = load_config(&cli)?;
                 let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
-                    .with_mcp(plugins::McpSettings::from_config(&cfg));
+                    .with_mcp(plugins::McpSettings::from_config(&cfg))
+                    .with_config_mcp(cfg.mcp.clone());
                 let ctx = context_files::for_config(&cfg, &process_env, &loaded);
                 println!("# profile: {}", cfg.profile_name());
                 // `#244`: the blocks below are not files and have no budget of their own, so the

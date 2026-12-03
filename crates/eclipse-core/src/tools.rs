@@ -179,17 +179,22 @@ pub enum ToolSource {
     Builtin,
     /// A `kind = "tool"` plugin. The name is the plugin directory's name.
     Plugin(String),
+    /// A server `config.toml` declares under `[[mcp]]` (`#352`). The name is `mcp:<server>`, so the
+    /// label reads `config:mcp:<server>` — beside `plugin:mcp:<server>`, because which file the
+    /// entry lives in is exactly what this label is for.
+    Config(String),
     /// A tool a skill provides. Nothing registers one: M4 skills are Markdown the model reads,
     /// not code Eclipse runs, so the variant is kept for the listing and left unused.
     Skill(String),
 }
 
 impl ToolSource {
-    /// `builtin`, `plugin:<name>` or `skill:<name>` — one spelling, used everywhere.
+    /// `builtin`, `plugin:<name>`, `config:<name>` or `skill:<name>` — one spelling, everywhere.
     pub fn label(&self) -> String {
         match self {
             Self::Builtin => "builtin".to_string(),
             Self::Plugin(name) => format!("plugin:{name}"),
+            Self::Config(name) => format!("config:{name}"),
             Self::Skill(name) => format!("skill:{name}"),
         }
     }

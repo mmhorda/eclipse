@@ -1566,6 +1566,30 @@ on itself: `request` holds the state mutex and `ensure` runs inside it, and `std
 not reentrant. Publishing after the handshake is also better behaviour — a server that cannot say
 hello is one problem at startup, not a mystery on the first call.
 
+**Two providers for one entry, and the config wins** (`#352`). `[[mcp]]` is a `mcp::Spec` wherever it
+appears — a plugin manifest, or `config.toml` — and `Plugins::servers()` merges the two into one list
+of `ServerRef`s (spec, base directory, owner, source) that `mcp_tools` and `mcp_report` both consume.
+That is why there is exactly one place that knows how a server is started, and why `mcp list` cannot
+describe a different set than the registry got.
+
+Precedence is decided once, in `servers()`: a config entry whose name matches a manifest entry
+*replaces* it, and the shadowed entry is a problem string naming the plugin. The rule is not
+arbitrary — a config file is a decision about this machine and a manifest is what a plugin shipped —
+and it is also the only workable one, since two servers with one name would collide on every tool
+name and `override` would decide it by accident. A source filter that matches nothing stays legal
+(`plugin:mcp:*` on a box with no server), but a *duplicate* is never silent.
+
+`ToolSource::Config("mcp:<name>")` (label `config:mcp:<name>`) is the report side of the same fact:
+`PluginTool` carries a `ToolSource` rather than a plugin name, so a row in `tools list` says which
+file the server came from without a lookup. `config check` needed no change for the new section —
+its schema is the loaded config serialised back to TOML, so a field is known the moment it exists.
+
+`mcp::Server` keeps the `initialize` result (`handshake()`), captured at both transports' handshake
+sites, because `mcp test` is asked to prove a server *works* and "it listed three tools" says nothing
+about which protocol it speaks. `McpServerState` flattens that into protocol/server name/version, and
+a server that will not start is a row with an `error` rather than a zero — the distinction the issue
+was filed about.
+
 **Two transports, and `Conn` is where they meet** (`#502`). `Conn` became an enum:
 `Conn::Pipe(Pipe)` keeps the child, its stdin and the reader channel exactly as they were, and
 `Conn::Http(Http)` holds a client, the URL, the token and — once the server issues one — the

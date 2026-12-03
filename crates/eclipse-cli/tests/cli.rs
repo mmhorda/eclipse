@@ -7163,3 +7163,66 @@ fn doctor_names_the_migration_when_the_file_is_a_shape_behind() {
     assert!(text.contains("written for shape v0"), "{text}");
     assert!(text.contains("eclipse config migrate --dry-run"), "{text}");
 }
+
+/// `#352`: a server that will not start is *failed*, with the reason — not zero tools, which is
+/// what a reader had to interpret before (and could not tell from "never configured").
+#[cfg(unix)]
+#[test]
+fn mcp_list_says_where_a_server_is_declared_and_whether_it_started() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [[mcp]]\nname = \"ghost\"\ncommand = \"/nonexistent/eclipse-mcp-binary\"\n\
+         prefix = \"ghost_\"\n",
+    );
+    let out = run(home.path(), &["mcp", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = stdout(&out);
+    // The source says which file declared it, and the row says it did not start.
+    assert!(listed.contains("ghost"), "{listed}");
+    assert!(listed.contains("config:mcp:ghost"), "{listed}");
+    assert!(listed.contains("failed"), "{listed}");
+    assert!(listed.contains("1 declared in config.toml"), "{listed}");
+
+    // `test` is the verb that proves it: non-zero, and the reason.
+    let out = run(home.path(), &["mcp", "test", "ghost"]);
+    assert!(!out.status.success(), "a failed server must not exit 0");
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(said.contains("failed:"), "{said}");
+    assert!(said.contains("nonexistent"), "{said}");
+
+    // And a name nobody configured is an error, not an empty table.
+    let out = run(home.path(), &["mcp", "test", "nope"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no MCP server is called"), "{out:?}");
+}
+
+/// A plugin whose whole content is a server used to be summarised as contributing nothing.
+#[cfg(unix)]
+#[test]
+fn plugins_list_counts_a_server_only_plugin_as_a_server() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [plugins]\nenabled = [\"notes-pack\"]\n",
+    );
+    let dir = home.path().join(".eclipse/plugins/notes-pack");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        "name = \"notes-pack\"\nversion = \"0.1.0\"\ndescription = \"a server\"\n\n\
+         [[mcp]]\nname = \"notes\"\ncommand = \"/nonexistent/eclipse-mcp-binary\"\n",
+    )
+    .unwrap();
+    let listed = stdout(&run(home.path(), &["plugins", "list"]));
+    assert!(
+        listed.contains("1 MCP server(s)"),
+        "a server-only plugin must not read as empty: {listed}"
+    );
+    // The same row, for a script.
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout(&run(home.path(), &["plugins", "list", "--json"]))).unwrap();
+    assert_eq!(json[0]["mcp_servers"][0], "notes", "{json}");
+}

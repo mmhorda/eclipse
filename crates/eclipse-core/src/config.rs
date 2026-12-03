@@ -890,7 +890,7 @@ fn default_hidden_paths() -> Vec<PathBuf> {
 /// tool's source label (`plugin:mcp:<server>`), not its name — MCP tools keep the name the server
 /// published (`#373`), so `mcp_*` would match nothing.
 fn default_deferred() -> Vec<String> {
-    vec!["plugin:mcp:*".to_string()]
+    vec!["plugin:mcp:*".to_string(), "config:mcp:*".to_string()]
 }
 
 fn default_rewrite_guard() -> usize {
@@ -1254,6 +1254,12 @@ pub struct Config {
     /// serialised: values are exactly what must not be printed.
     #[serde(skip)]
     pub dotenv: Dotenv,
+    /// `[[mcp]]`: MCP servers declared in `config.toml` (`#352`). The same spec a plugin manifest
+    /// carries — one loader, two providers — and the one a name clash with a manifest wins, because
+    /// this file is somebody's decision about this machine while a manifest is what a plugin
+    /// shipped. Tools they list are reported as `config:mcp:<server>`.
+    #[serde(default)]
+    pub mcp: Vec<crate::mcp::Spec>,
     /// `--no-mcp`: start no MCP server for this process. Not part of the file — it is a decision
     /// about one invocation, and it exists because a server that hangs at startup must not be
     /// able to lock someone out of their own agent.

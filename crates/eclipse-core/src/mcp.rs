@@ -49,7 +49,7 @@ pub const PROTOCOL: &str = "2024-11-05";
 const STDERR_KEEP: usize = 4_000;
 
 /// How this build reaches a server (`#502`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Transport {
     /// A process this build starts, spoken to over its stdin/stdout in newline-delimited JSON-RPC.
@@ -68,8 +68,11 @@ impl Transport {
     }
 }
 
-/// One `[[mcp]]` entry in a plugin manifest.
-#[derive(Debug, Clone, Deserialize)]
+/// One `[[mcp]]` entry — in a plugin manifest, or in `config.toml` (`#352`).
+///
+/// Serializing it back out is what lets `config show` print the file it loaded, and what lets
+/// `eclipse mcp add` write an entry the loader reads again.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     /// The server's name in `source = "plugin:mcp:<name>"` and in messages.
@@ -322,6 +325,10 @@ pub struct Server {
     timeout: Duration,
     next_id: AtomicI64,
     state: Mutex<Option<Conn>>,
+    /// What the server answered `initialize` with — `protocolVersion`, and its own name and
+    /// version. Kept because `eclipse mcp test` is asked to *prove* a server works, and "it listed
+    /// three tools" says nothing about which protocol it speaks (`#352`).
+    handshake: Mutex<Option<Value>>,
     stderr: Arc<Mutex<String>>,
 }
 
@@ -359,6 +366,7 @@ impl Server {
             timeout,
             next_id: AtomicI64::new(1),
             state: Mutex::new(None),
+            handshake: Mutex::new(None),
             stderr: Arc::new(Mutex::new(String::new())),
         });
         let tools = server.list_tools()?;
@@ -371,6 +379,23 @@ impl Server {
 
     pub fn prefix(&self) -> &str {
         &self.spec.prefix
+    }
+
+    /// The `initialize` result, if the handshake got that far.
+    pub fn handshake(&self) -> Option<Value> {
+        self.handshake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Remember the handshake for `mcp test`. First answer wins: a server is started once per
+    /// process, so nothing legitimately writes a second one.
+    fn keep_handshake(&self, result: &Value) {
+        let mut slot = self.handshake.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(result.clone());
+        }
     }
 
     pub fn override_builtin(&self) -> bool {
@@ -667,6 +692,7 @@ impl Server {
                 {
                     return Err("`initialize` answered without a protocolVersion".into());
                 }
+                self.keep_handshake(&result);
             }
             Answer::Failed(why) => return Err(why),
             Answer::Unparsable(why) => {
@@ -865,6 +891,7 @@ impl Server {
             {
                 return Err("`initialize` answered without a protocolVersion".into());
             }
+            self.keep_handshake(result);
         }
         // Required by the protocol once the client is satisfied, and servers do wait for it before
         // answering `tools/list`.
@@ -2078,6 +2105,7 @@ sys.exit(3)
                 timeout: Duration::from_secs(5),
                 next_id: AtomicI64::new(1),
                 state: Mutex::new(None),
+                handshake: Mutex::new(None),
                 stderr: Arc::new(Mutex::new(String::new())),
             }),
             (),
