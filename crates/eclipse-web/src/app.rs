@@ -87,10 +87,17 @@ pub const CHAT_BODY_LIMIT: usize = MAX_ATTACHMENTS
 /// The logo's geometry, as committed. Its colours are *not* the ones served: `mark_svg` replaces
 /// them with the palette, so the brand is written down in one place (`eclipse_core::palette`) and
 /// the file keeps the radii, the filters and the layering that make it an eclipse.
-const MARK_SVG: &str = include_str!("../../../assets/logo/eclipse-mark.svg");
+///
+/// Both assets are reached through `static/`, which holds symlinks to the single copies at the
+/// repository root. `cargo package` only ships files *inside* the crate directory, so the old
+/// `../../../assets/...` paths compiled in the workspace and then failed the publish of `eclipse-web`
+/// itself: the tarball carried no assets, and verification died on `couldn't read` before upload
+/// ('#'241). Symlinks are dereferenced into the tarball, so the packed copies stay byte-identical to
+/// the root ones — the same rule `LICENSE` follows.
+const MARK_SVG: &str = include_str!("../static/eclipse-mark.svg");
 
 /// The multi-size icon, byte for byte — the geometry of the same mark, already rasterised.
-const FAVICON_ICO: &[u8] = include_bytes!("../../../assets/logo/eclipse.ico");
+const FAVICON_ICO: &[u8] = include_bytes!("../static/eclipse.ico");
 
 /// `GET /logo.svg`: the mark in this build's colours.
 ///
