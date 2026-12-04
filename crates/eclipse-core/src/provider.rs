@@ -150,8 +150,8 @@ pub struct OpenAiProvider {
 /// How a request is shaped for one backend dialect. Everything here is wire detail: the
 /// conversation, the tools and the prompt never depend on it.
 ///
-/// Built in: `openai` and `llamacpp`. A plugin may declare more, and a plugin profile with a
-/// built-in's name replaces it, so a backend quirk needs no code change.
+/// Built in: `openai`, `llamacpp` and `ollama-cloud`. A plugin may declare more, and a plugin
+/// profile with a built-in's name replaces it, so a backend quirk needs no code change.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderProfile {
     pub name: String,
@@ -285,13 +285,23 @@ impl ProviderProfile {
                 p.reasoning = Some(crate::reasoning::Policy::openai());
                 Some(p)
             }
-            // llama.cpp (and most local servers) accept `tools` but choke on
-            // `stream_options`; they have no `tool_choice` knob worth sending.
-            "llamacpp" => {
-                let mut p = Self::make("llamacpp", false, false, json!({}));
+            // The conservative dialect every local OpenAI-compatible server speaks — llama.cpp,
+            // llama-swap, vLLM, LM Studio, KoboldCpp. `llamacpp` was the old name for this same
+            // wire; it still loads as an alias, and `config check` names the new word (#641).
+            "custom" | "llamacpp" => {
+                let mut p = Self::make("custom", false, false, json!({}));
                 // Measured on the local builds (see the shipped manifest): a graded dial on some
                 // models, `none` as the off switch, and `minimal` mapping to nothing at all.
-                p.reasoning = Some(crate::reasoning::Policy::llamacpp());
+                p.reasoning = Some(crate::reasoning::Policy::custom());
+                Some(p)
+            }
+            // Ollama Cloud: the cloud's OpenAI-compatible wire. `xhigh` is `max`, `minimal` is
+            // `low`, thinking defaults on, the only off switch is a top-level
+            // `reasoning_effort: "none"`, and the native `think: false` rides along only on an
+            // Ollama-looking host — the host matcher, not the manifest, decides.
+            "ollama-cloud" => {
+                let mut p = Self::make("ollama-cloud", true, true, json!({}));
+                p.reasoning = Some(crate::reasoning::Policy::ollama_cloud());
                 Some(p)
             }
             _ => None,
@@ -304,12 +314,34 @@ impl ProviderProfile {
         if let Some(p) = from_plugins.iter().find(|p| p.name == name) {
             return Ok(p.clone());
         }
+        // `llamacpp` is the pre-0.19.0 spelling of `custom` (`#641`), and the name a plugin carries
+        // is whatever its manifest says. Matching the canonical word as a second pass means a
+        // config written against the old name still finds a profile someone ships under the new
+        // one (and the other way round), while an exact match — the plugin's own name, spelled the
+        // way its manifest spells it — always wins, so a tuned manifest is never shadowed by its
+        // differently-named twin.
+        let wanted = Self::canonical(name);
+        if let Some(p) = from_plugins
+            .iter()
+            .find(|p| Self::canonical(&p.name) == wanted)
+        {
+            return Ok(p.clone());
+        }
         Self::builtin(name).ok_or_else(|| {
             crate::Error::Config(format!(
-                "unknown provider profile {name:?}; built in: openai, llamacpp, or one a \
-                 plugin declares"
+                "unknown provider profile {name:?}; built in: openai, custom (or its alias \
+                 llamacpp), ollama-cloud, or one a plugin declares"
             ))
         })
+    }
+
+    /// The name a profile is the same wire under: two spellings, one profile (`#641`).
+    fn canonical(name: &str) -> &str {
+        match name {
+            "" => "openai",
+            "llamacpp" => "custom",
+            other => other,
+        }
     }
 }
 
@@ -2348,9 +2380,22 @@ mod tests {
     /// a profile that ships has to be the thing the tests run against, or the manifest is untested
     /// prose.
     fn shipped(name: &str) -> ProviderProfile {
+        // The profile was called `llamacpp` before 0.19.0 (#641). An install may still carry the
+        // old directory; these tests are about the wire, so the old name resolves to the renamed
+        // manifest when the old directory is gone.
+        let dir = if name == "provider-profile-llamacpp"
+            && !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../plugins")
+                .join(name)
+                .exists()
+        {
+            "provider-profile-custom"
+        } else {
+            name
+        };
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../plugins")
-            .join(name)
+            .join(dir)
             .join("plugin.toml");
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} is not readable: {e}", path.display()));
@@ -2541,6 +2586,175 @@ mod tests {
             native.get("reasoning_effort").is_none(),
             "which is not the cloud's: {native}"
         );
+    }
+
+    /// `#642` done-when: the built-in `ollama-cloud`, reachable on a fresh install with no plugin
+    /// directory at all, produces the same request body the shipped manifest describes. Asserted
+    /// against a stub that records the body, not against a real endpoint.
+    #[test]
+    fn the_built_in_ollama_cloud_sends_the_manifests_rules() {
+        let profile =
+            ProviderProfile::builtin("ollama-cloud").expect("ollama-cloud is a built-in profile");
+        // And it resolves with no plugin directory in hand, the fresh-install path.
+        let resolved = ProviderProfile::resolve("ollama-cloud", &[]).unwrap();
+        assert_eq!(resolved, profile);
+        assert_eq!(resolved.name, "ollama-cloud");
+
+        let mut c = cfg("https://ollama.com/v1");
+        c.profile = Some("ollama-cloud".into());
+        let body = |asked: Option<&str>| {
+            let dial = std::sync::Arc::new(crate::reasoning::Dial::new(asked.map(str::to_string)));
+            OpenAiProvider::with_dial(&c, &[], Some(dial))
+                .unwrap()
+                .request_body(&[Message::user("hi")], &[])
+        };
+        assert_eq!(
+            body(Some("minimal"))["reasoning_effort"],
+            json!("low"),
+            "minimal is a 400 on this wire, so it arrives as low"
+        );
+        assert_eq!(
+            body(Some("xhigh"))["reasoning_effort"],
+            json!("max"),
+            "xhigh is max, this wire's own top rung"
+        );
+        assert_eq!(
+            body(Some("none"))["reasoning_effort"],
+            json!("none"),
+            "off is a top-level reasoning_effort: none"
+        );
+        assert_eq!(
+            body(None)["reasoning_effort"],
+            json!("medium"),
+            "nothing asked resolves the profile's declared default (#276)"
+        );
+        assert!(
+            body(None).get("think").is_none(),
+            "the cloud never sees the native flag: {}",
+            body(None)
+        );
+        // The headline shape: the cloud sends `tool_choice` with its tools and asks for
+        // `stream_options` on the streaming path — the two things llamacpp refuses — while
+        // `request_body` itself stays tool-only. Both halves are the profile's, not the
+        // per-turn body's.
+        let tools = vec![crate::tools::ToolSpec {
+            kind: "function",
+            function: crate::tools::ToolSpecFunction {
+                name: "t".into(),
+                description: "d".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let p = OpenAiProvider::new(&c).unwrap();
+        assert_eq!(p.profile_name(), "ollama-cloud");
+        assert_eq!(
+            p.request_body(&[Message::user("hi")], &tools)["tool_choice"],
+            json!("auto"),
+            "the cloud sends tool_choice: {}",
+            p.request_body(&[Message::user("hi")], &tools)
+        );
+        assert!(
+            p.request_body(&[Message::user("hi")], &tools)
+                .get("stream_options")
+                .is_none(),
+            "only sent when streaming, like every profile"
+        );
+        let built = ProviderProfile::builtin("ollama-cloud").unwrap();
+        assert!(built.tool_choice, "tool_choice is on");
+        assert!(built.stream_usage, "stream_options is on");
+    }
+
+    /// The same built-in on a native Ollama host: the off switch follows the URL, not the profile.
+    #[test]
+    fn the_built_in_ollama_cloud_sends_think_false_only_where_ollama_is() {
+        let mut c = cfg("http://127.0.0.1:11434/v1");
+        c.profile = Some("ollama-cloud".into());
+        let dial = std::sync::Arc::new(crate::reasoning::Dial::new(Some("none".into())));
+        let native = OpenAiProvider::with_dial(&c, &[], Some(dial))
+            .unwrap()
+            .request_body(&[Message::user("hi")], &[]);
+        assert_eq!(
+            native["think"],
+            json!(false),
+            "a local Ollama on the same profile sends the native flag: {native}"
+        );
+        assert!(
+            native.get("reasoning_effort").is_none(),
+            "the cloud's off switch is not sent here: {native}"
+        );
+
+        let mut c2 = cfg("https://ollama.com/v1");
+        c2.profile = Some("ollama-cloud".into());
+        let dial = std::sync::Arc::new(crate::reasoning::Dial::new(Some("none".into())));
+        let cloud = OpenAiProvider::with_dial(&c2, &[], Some(dial))
+            .unwrap()
+            .request_body(&[Message::user("hi")], &[]);
+        assert_eq!(cloud["reasoning_effort"], json!("none"));
+        assert!(cloud.get("think").is_none(), "{cloud}");
+    }
+
+    /// The built-in and the shipped manifest are one pair: a drift between the two is the exact
+    /// thing `doctor` exists to catch, so the pair must agree field by field.
+    #[test]
+    fn the_built_in_and_the_shipped_manifest_agree_on_ollama_cloud() {
+        let shipped = shipped("provider-profile-ollama-cloud");
+        let builtin = ProviderProfile::builtin("ollama-cloud").expect("built in");
+        assert_eq!(builtin.tool_choice, shipped.tool_choice, "tool_choice");
+        assert_eq!(builtin.stream_usage, shipped.stream_usage, "stream_usage");
+        assert_eq!(
+            builtin.max_tokens_field, shipped.max_tokens_field,
+            "max_tokens_field"
+        );
+        assert_eq!(
+            builtin.supports_tools, shipped.supports_tools,
+            "supports_tools"
+        );
+        assert_eq!(
+            builtin.send_reasoning, shipped.send_reasoning,
+            "send_reasoning"
+        );
+        assert_eq!(builtin.vision, shipped.vision, "vision");
+        assert_eq!(
+            builtin.reasoning, shipped.reasoning,
+            "the reasoning policy is the whole point of the pair"
+        );
+        assert_eq!(builtin.request, shipped.request, "request policy");
+    }
+
+    /// `#641`: `llamacpp` is the old spelling of `custom`, not a second dialect. Every field has to
+    /// be the same one — an upgrade that silently changed how requests are shaped would be a
+    /// rename nobody could trust.
+    #[test]
+    fn the_custom_profile_and_its_llamacpp_alias_are_the_same_profile_field_by_field() {
+        let custom = ProviderProfile::builtin("custom").expect("custom is built in");
+        let alias = ProviderProfile::builtin("llamacpp").expect("the alias still loads");
+        assert_eq!(
+            custom, alias,
+            "the alias is the same profile, not a near-copy"
+        );
+        assert_eq!(custom.name, "custom", "both answer the new word");
+        assert_eq!(
+            ProviderProfile::resolve("llamacpp", &[]).unwrap().name,
+            "custom",
+            "a config written against the old name resolves to the new one"
+        );
+        // A plugin that ships `custom` still serves a config written against `llamacpp` — the
+        // resolution matches the canonical word after an exact name, so an upgrade does not
+        // silently abandon a manifest somebody tuned under the old name.
+        let mut tuned = ProviderProfile::builtin("custom").unwrap();
+        tuned.request.num_ctx = Some(1234);
+        let found = ProviderProfile::resolve("llamacpp", &[tuned]).unwrap();
+        assert_eq!(
+            found.request.num_ctx,
+            Some(1234),
+            "the plugin's own profile, not a fresh built-in"
+        );
+
+        // The shipped manifest is the same wire, under its new name.
+        let shipped = shipped("provider-profile-custom");
+        assert_eq!(shipped.name, "custom");
+        assert_eq!(shipped.reasoning, custom.reasoning);
+        assert_eq!(shipped.tool_choice, custom.tool_choice);
     }
 
     /// The standing request policy: a context size where the manifest says it goes, a reply cap that

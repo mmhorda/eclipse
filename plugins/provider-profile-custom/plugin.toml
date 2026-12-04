@@ -1,13 +1,15 @@
-# The llama.cpp wire profile: what a llama.cpp / llama-swap server on this fleet actually accepts,
-# with the reasoning control each model was measured to have. Edit this file to teach Eclipse about a
-# new model or a new build — nothing here needs a rebuild, and a manifest that only declares provider
-# profiles is loaded without being listed in `[plugins] enabled`.
+# The `custom` wire profile: the conservative OpenAI-compatible dialect every local server speaks —
+# llama.cpp, llama-swap, vLLM, LM Studio, KoboldCpp — with the reasoning control each model on this
+# fleet was measured to have. It was called `llamacpp` before 0.19.0; that name still loads, as an
+# alias for `custom`. Edit this file to teach Eclipse about a new model or a new build — nothing here
+# needs a rebuild, and a manifest that only declares provider profiles is loaded without being listed
+# in `[plugins] enabled`.
 #
 # Point a provider at it with:
 #
 #   [provider]
 #   base_url = "https://llama.mhnets.com/v1"
-#   profile  = "llamacpp"
+#   profile  = "custom"   # `llamacpp` is the old name and still loads
 #
 # How a reasoning level is chosen (see `crates/eclipse-core/src/reasoning.rs`):
 #   * `levels` are the graded levels this wire accepts, weakest first. A level outside this list is
@@ -17,13 +19,13 @@
 #   * `off` is how thinking is turned off: a level (`"none"`), a bool (`false` for a bool field), or a
 #     whole body fragment when the switch lives somewhere else. No `off` = cannot be switched off.
 #   * `default` is sent when nothing was set. Absent = send nothing and let the server decide.
-name = "provider-profile-llamacpp"
+name = "provider-profile-custom"
 version = "0.2.0"
 api = 1
-description = "llama.cpp wire profile: no tool_choice, no stream_options, with measured reasoning levels"
+description = "Custom wire profile: no tool_choice, no stream_options, with measured reasoning levels"
 
 [[provider_profile]]
-name = "llamacpp"
+name = "custom"
 tool_choice = false
 stream_usage = false
 max_tokens_field = "max_tokens"

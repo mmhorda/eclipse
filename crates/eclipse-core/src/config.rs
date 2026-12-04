@@ -3000,6 +3000,37 @@ pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
     None
 }
 
+/// One `[[provider.route]]` block, as the wizard collects it (`#641`).
+pub struct NewRoute<'a> {
+    pub name: &'a str,
+    pub base_url: &'a str,
+    pub model: &'a str,
+    pub profile: &'a str,
+    /// The `.env` variable for this route's key; `None` leaves the route on `ECLIPSE_API_KEY`.
+    pub api_key_env: Option<&'a str>,
+}
+
+/// Append one route block to the end of the file.
+///
+/// `toml_set_string` edits one line inside one section; an array-of-tables entry is a block, and the
+/// only safe place for it is the end of the file: a `[[provider.route]]` written directly under the
+/// `[provider]` header makes every key that follows a key of the route table, and TOML then refuses
+/// the file with `duplicate key`. Appending changes nothing above it, which is the same rule the
+/// line writer keeps — the file a person edited, comments and order included, survives byte for
+/// byte.
+pub fn append_route(text: &str, route: &NewRoute<'_>) -> String {
+    let mut out = text.trim_end().to_string();
+    out.push_str("\n\n[[provider.route]]\n");
+    out.push_str(&format!("name = \"{}\"\n", escape_toml(route.name)));
+    out.push_str(&format!("base_url = \"{}\"\n", escape_toml(route.base_url)));
+    out.push_str(&format!("model = \"{}\"\n", escape_toml(route.model)));
+    out.push_str(&format!("profile = \"{}\"\n", escape_toml(route.profile)));
+    if let Some(var) = route.api_key_env {
+        out.push_str(&format!("api_key_env = \"{}\"\n", escape_toml(var)));
+    }
+    out
+}
+
 /// Set `[section] key = "value"` in this TOML text and return the whole text back.
 ///
 /// Everything the wizard does not ask about survives untouched — comments, ordering, other
@@ -6501,5 +6532,72 @@ policy = "allow"
             out.contains("policy = \"allow\"\n\n[[mcp]]\nname = \"third\""),
             "{out}"
         );
+    }
+
+    /// `#641`: a second endpoint is appended, and every line above it survives byte for byte — the
+    /// same rule `toml_set_string` keeps for a single key. It goes at the END of the file, because a
+    /// `[[provider.route]]` under the `[provider]` header would make every following key a key of the
+    /// route table.
+    #[test]
+    fn appending_a_route_leaves_every_other_line_untouched() {
+        let before = "# a person's note\nconfig_version = 2\n\n[provider]\n\
+                  base_url = \"http://a/v1\" # the box\nmodel = \"a\"\nprofile = \"custom\"\n\n\
+                  [web]\nport = 8787\n";
+        let after = append_route(
+            before,
+            &NewRoute {
+                name: "aux",
+                base_url: "http://b/v1",
+                model: "b",
+                profile: "custom",
+                api_key_env: Some("AUX_API_KEY"),
+            },
+        );
+        assert!(
+            after.starts_with(before),
+            "nothing above the block may change:\n{after}"
+        );
+        let cfg = Config::from_toml_str(&after).expect("the appended file parses");
+        assert_eq!(
+            cfg.provider.base_url, "http://a/v1",
+            "[provider] is untouched"
+        );
+        assert_eq!(cfg.web.port, 8787, "[web] still reads");
+        let route = cfg.provider.route.first().expect("one route");
+        assert_eq!(route.name, "aux");
+        assert_eq!(route.config.base_url, "http://b/v1");
+        assert_eq!(route.config.model, "b");
+        assert_eq!(route.config.profile.as_deref(), Some("custom"));
+        assert_eq!(route.config.api_key_env.as_deref(), Some("AUX_API_KEY"));
+    }
+
+    /// Two routes appended in one run: the second block is still one entry, not a key of the first.
+    #[test]
+    fn two_appended_routes_are_two_entries() {
+        let base = "[provider]\nmodel = \"a\"\n";
+        let one = append_route(
+            base,
+            &NewRoute {
+                name: "aux",
+                base_url: "http://b/v1",
+                model: "b",
+                profile: "custom",
+                api_key_env: None,
+            },
+        );
+        let two = append_route(
+            &one,
+            &NewRoute {
+                name: "other",
+                base_url: "http://c/v1",
+                model: "c",
+                profile: "openai",
+                api_key_env: None,
+            },
+        );
+        let cfg = Config::from_toml_str(&two).unwrap();
+        let names: Vec<&str> = cfg.provider.route.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["aux", "other"]);
+        assert!(cfg.provider.route[0].config.api_key_env.is_none());
     }
 }

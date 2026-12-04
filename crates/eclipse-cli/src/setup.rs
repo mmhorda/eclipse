@@ -62,6 +62,62 @@ pub enum Outcome {
     Cancelled,
 }
 
+/// Where the model lives: the presets `setup` offers (#642, #641).
+///
+/// A preset is an address, the wire profile that spells requests for it, and — for a cloud — the
+/// variable its key lives in. `Server` is the shape the wizard always had: the person names the
+/// URL and picks the profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+enum Home {
+    Server,
+    OllamaLocal,
+    OllamaCloud,
+}
+
+impl Home {
+    const ALL: [Home; 3] = [Home::Server, Home::OllamaLocal, Home::OllamaCloud];
+    const LABELS: [&'static str; 3] = ["server", "ollama", "ollama-cloud"];
+    const OLLAMA_LOCAL: &'static str = "http://127.0.0.1:11434/v1";
+    const OLLAMA_CLOUD: &'static str = "https://ollama.com/v1";
+
+    /// What a config's current `base_url` says about where it lives, so Enter keeps it.
+    fn of(url: Option<&str>) -> Self {
+        match url.map(|u| u.trim_end_matches('/')) {
+            Some(Self::OLLAMA_CLOUD) => Self::OllamaCloud,
+            Some(Self::OLLAMA_LOCAL) => Self::OllamaLocal,
+            _ => Self::Server,
+        }
+    }
+
+    fn base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Server => None,
+            Self::OllamaLocal => Some(Self::OLLAMA_LOCAL),
+            Self::OllamaCloud => Some(Self::OLLAMA_CLOUD),
+        }
+    }
+
+    /// The profile a preset writes; `None` means the wizard asks.
+    fn profile(self) -> Option<&'static str> {
+        match self {
+            Self::Server => None,
+            // A local Ollama speaks the plain OpenAI dialect on `/v1`; its reasoning knob is a
+            // separate question and no config here needs the cloud profile for it.
+            Self::OllamaLocal => Some("openai"),
+            Self::OllamaCloud => Some("ollama-cloud"),
+        }
+    }
+
+    /// The `.env` variable a preset's key belongs in; `None` keeps whatever the config names.
+    fn key_env(self) -> Option<&'static str> {
+        match self {
+            Self::OllamaCloud => Some("OLLAMA_API_KEY"),
+            _ => None,
+        }
+    }
+}
+
 /// How much the model may do without asking.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Preset {
@@ -113,6 +169,138 @@ fn policy_word(p: config::Policy) -> &'static str {
         config::Policy::Ask => "ask",
         config::Policy::Allow => "allow",
     }
+}
+
+/// A second endpoint the wizard collected, owned (the `[[provider.route]]` block is built from it
+/// at write time).
+struct RouteDraft {
+    name: String,
+    base_url: String,
+    model: String,
+    profile: String,
+    api_key_env: Option<String>,
+    typed_key: Option<String>,
+}
+
+/// The optional last question: a second endpoint, as a named `[[provider.route]]` (`#641`).
+///
+/// EOF here means "no", not "cancel": everything above was answered, and a script written before
+/// this question existed must still get its config — the question is last for exactly that reason.
+/// The name is checked against the names the config already uses, the endpoint is probed for its
+/// models, and the block is appended, never written over a line somebody wrote.
+async fn ask_second_endpoint(dotenv: &Path, existing: &[String]) -> Result<Option<RouteDraft>> {
+    let Ok(Some(wanted)) = ask_yes_no("\nAdd another machine as a named provider? [y/N]", false)
+    else {
+        return Ok(None);
+    };
+    if !wanted {
+        return Ok(None);
+    }
+    let name = loop {
+        let Some(answer) = ask("Name for this provider (e.g. aux)", Some("aux"))? else {
+            return Ok(None);
+        };
+        let name = answer.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            println!("  a name is letters, digits, `-` and `_` — it is written into a URL path");
+            continue;
+        }
+        if name == config::DEFAULT_ROUTE || existing.contains(&name) {
+            println!("  `{name}` is already a route; pick another name");
+            continue;
+        }
+        break name;
+    };
+    let base_url = loop {
+        let Some(answer) = ask("\nIts URL (OpenAI-compatible, up to the /v1)", None)? else {
+            return Ok(None);
+        };
+        let url = answer.trim().trim_end_matches('/').to_string();
+        if valid_url(&url) {
+            break url;
+        }
+        println!("  that needs http:// or https://");
+    };
+    let Some(answer) = ask("\nAPI key for it (empty = none)", None)? else {
+        return Ok(None);
+    };
+    let typed_key = match answer.trim() {
+        "" => None,
+        t => Some(t.to_string()),
+    };
+    // Its own variable, derived from the name: two providers under one `ECLIPSE_API_KEY` is a key
+    // that overwrites the other (#642's rule, one endpoint further along).
+    let api_key_env = typed_key
+        .as_ref()
+        .map(|_| format!("{}_API_KEY", name.replace('-', "_").to_ascii_uppercase()));
+    // A key the person did not type may already be in `.env` under the default variable; the probe
+    // uses it rather than pretending the server needs nothing.
+    let probe_key = typed_key
+        .clone()
+        .or_else(|| config::dotenv_var(dotenv, "ECLIPSE_API_KEY"));
+    let models: Option<Vec<String>> = match eclipse_core::provider::list_models(
+        &base_url,
+        probe_key.as_deref(),
+        std::time::Duration::from_secs(4),
+    )
+    .await
+    {
+        Ok(list) if !list.is_empty() => {
+            println!("\n  {base_url} says it serves:");
+            for (i, m) in list.iter().take(12).enumerate() {
+                println!("    {}) {m}", i + 1);
+            }
+            Some(list)
+        }
+        Ok(_) => {
+            println!("\n  {base_url} answered but listed no models; type one by hand.");
+            None
+        }
+        Err(why) => {
+            println!("\n  {base_url} did not answer: {why}");
+            println!(
+                "  the route is written anyway; a machine you have not started is not an error"
+            );
+            None
+        }
+    };
+    let model = loop {
+        let Some(answer) = ask("Model", None)? else {
+            return Ok(None);
+        };
+        let a = answer.trim().to_string();
+        if a.is_empty() {
+            println!("  a model name is required");
+            continue;
+        }
+        match (&models, a.parse::<usize>()) {
+            (Some(list), Ok(n)) if n >= 1 && n <= list.len() => break list[n - 1].clone(),
+            _ => break a,
+        }
+    };
+    let Some(p) = ask_choice(
+        "\nWire profile for it (1 = custom: any local server, 2 = the full OpenAI dialect)",
+        &["custom", "openai"],
+        0,
+    )?
+    else {
+        return Ok(None);
+    };
+    let profile = ["custom", "openai"][p].to_string();
+    Ok(Some(RouteDraft {
+        name,
+        base_url,
+        model,
+        profile,
+        api_key_env,
+        typed_key,
+    }))
 }
 
 /// One answered question, or `None` when stdin ended (Ctrl-D, or a script that gave fewer
@@ -221,8 +409,6 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         }
         .filter(|v| !v.is_empty())
     };
-    // No `.filter` here: an empty value in `.env` is already absent (one rule, in `Dotenv::load`).
-    let saved_key = config::dotenv_var(&dotenv, "ECLIPSE_API_KEY");
 
     println!();
     match (&target.profile, existing.is_none()) {
@@ -241,28 +427,67 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         ),
     }
 
-    // 1. Where the model lives.
+    // 1. Where the model lives. A preset writes the address and the wire profile; only a server
+    // the person runs needs a URL typed (#642, #641).
     let url_default = current("provider", "base_url")
         .or_else(|| std::env::var("ECLIPSE_BASE_URL").ok())
         .filter(|u| !u.is_empty());
-    let base_url = loop {
-        let Some(answer) = ask(
-            "\nModel server URL (OpenAI-compatible, up to the /v1)",
-            url_default.as_deref(),
-        )?
-        else {
-            return Ok(Outcome::Cancelled);
-        };
-        let a = answer.trim().trim_end_matches('/').to_string();
-        if valid_url(&a) {
-            break a;
+    let saved_home = Home::of(url_default.as_deref());
+    let home_default = saved_home as usize;
+    let Some(h) = ask_choice(
+        "\nWhere does the model live? (1 = a server I run, 2 = Ollama on this machine, \
+         3 = Ollama Cloud)",
+        &Home::LABELS,
+        home_default,
+    )?
+    else {
+        return Ok(Outcome::Cancelled);
+    };
+    let home = Home::ALL[h];
+    // `ECLIPSE_BASE_URL` wins over a preset's address: the same variable has always been the
+    // wizard's default URL, and a fleet script (or a test) needs to name the host while keeping
+    // the preset's profile and key variable.
+    let preset_url = std::env::var("ECLIPSE_BASE_URL")
+        .ok()
+        .filter(|u| !u.is_empty());
+    let base_url = match home.base_url() {
+        Some(fixed) => {
+            let fixed = preset_url.unwrap_or_else(|| fixed.to_string());
+            println!("  {fixed}");
+            fixed
         }
-        println!("  that needs http:// or https://, e.g. http://127.0.0.1:8080/v1");
+        None => loop {
+            let Some(answer) = ask(
+                "\nModel server URL (OpenAI-compatible, up to the /v1)",
+                url_default.as_deref(),
+            )?
+            else {
+                return Ok(Outcome::Cancelled);
+            };
+            let a = answer.trim().trim_end_matches('/').to_string();
+            if valid_url(&a) {
+                break a;
+            }
+            println!("  that needs http:// or https://, e.g. http://127.0.0.1:8080/v1");
+        },
     };
 
-    // 2. A key, if the server wants one. Asked before the model so the model list can use it.
+    // 2. A key, if the server wants one. Asked before the model so the model list can use it, and
+    // the variable is derived from the preset: two cloud providers with one `ECLIPSE_API_KEY`
+    // overwrote each other (#642).
+    let key_env = match home.key_env() {
+        Some(fixed) => fixed.to_string(),
+        None => current("provider", "api_key_env")
+            .filter(|v| v != "OLLAMA_API_KEY")
+            .unwrap_or_else(|| "ECLIPSE_API_KEY".to_string()),
+    };
+    let saved_key = config::dotenv_var(&dotenv, &key_env);
     let keep_note = saved_key.as_ref().map(|_| "(keep the saved key)");
-    let Some(answer) = ask("\nAPI key (empty = none)", keep_note)? else {
+    let key_prompt = match home {
+        Home::OllamaCloud => "\nOllama Cloud token (empty = none)",
+        _ => "\nAPI key (empty = none)",
+    };
+    let Some(answer) = ask(key_prompt, keep_note)? else {
         return Ok(Outcome::Cancelled);
     };
     let typed_key = match answer.trim() {
@@ -273,7 +498,9 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     };
     let key_to_use = typed_key.clone().or_else(|| saved_key.clone());
 
-    // 3. Which model. Offer the server's own list when it answers.
+    // 3. Which model. Offer the server's own list when it answers. A cloud probe with no token
+    // simply fails, and that is reported and never blocks the write: an install that cannot
+    // reach the endpoint yet is still an install.
     let (models, unreachable) = match eclipse_core::provider::list_models(
         &base_url,
         key_to_use.as_deref(),
@@ -316,24 +543,35 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         }
     };
 
-    // 4. Wire profile: how the request is spelled for this backend.
-    let profile_labels = ["openai", "llamacpp"];
+    // 4. Wire profile: how the request is spelled for this backend. A preset that names its own
+    // profile does not ask, and Enter on the preset a config already used keeps the profile the
+    // file names — a plugin's, or a hand-picked alias (#586).
     let saved_profile = current("provider", "profile");
-    let profile_default = usize::from(saved_profile.as_deref() == Some("llamacpp"));
-    let Some(p) = ask_choice(
-        "\nWire profile (1 = any OpenAI-compatible server, 2 = llama.cpp)",
-        &profile_labels,
-        profile_default,
-    )?
-    else {
-        return Ok(Outcome::Cancelled);
-    };
-    // Enter is not an answer. `[provider] profile` also accepts a name a plugin declares, and
-    // this question can only offer the two this build knows, so writing the label back replaced
-    // a working profile with `openai` on a second run (#586).
-    let profile = match (&saved_profile, p == profile_default) {
-        (Some(saved), true) => saved.clone(),
-        _ => profile_labels[p].to_string(),
+    let profile = match home.profile() {
+        Some(preset) if home == saved_home => saved_profile.unwrap_or_else(|| preset.to_string()),
+        Some(preset) => preset.to_string(),
+        None => {
+            let profile_labels = ["openai", "custom"];
+            let profile_default = usize::from(matches!(
+                saved_profile.as_deref(),
+                Some("custom" | "llamacpp")
+            ));
+            let Some(p) = ask_choice(
+                "\nWire profile (1 = the full OpenAI dialect, 2 = custom: any local server)",
+                &profile_labels,
+                profile_default,
+            )?
+            else {
+                return Ok(Outcome::Cancelled);
+            };
+            // Enter is not an answer. `[provider] profile` also accepts a name a plugin declares,
+            // and this question can only offer the two this build knows, so writing the label
+            // back replaced a working profile with `openai` on a second run (#586).
+            match (&saved_profile, p == profile_default) {
+                (Some(saved), true) => saved.clone(),
+                _ => profile_labels[p].to_string(),
+            }
+        }
     };
 
     // 5. How much the model may do on its own.
@@ -485,6 +723,15 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         answer
     };
 
+    // 8. A second endpoint as a named route (#641). Last on purpose: an install with one server
+    // presses Enter here and is done, a script whose answers ended above is not cancelled by a
+    // question it never knew about, and nothing already collected shifts by a line.
+    let route_names: Vec<String> = effective
+        .as_ref()
+        .map(|c| c.declared_routes().into_iter().map(|r| r.name).collect())
+        .unwrap_or_default();
+    let second = ask_second_endpoint(&dotenv, &route_names).await?;
+
     // Nothing is written until the whole result loads the way the real loader loads it.
     let mut text = base.clone();
     text = config::toml_set_string(&text, "provider", "base_url", &base_url);
@@ -499,12 +746,24 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     if key_to_use.is_some() {
         // The secret stays in .env; the config only names the variable, so the file remains
         // safe to paste into a bug report.
-        text = config::toml_set_string(&text, "provider", "api_key_env", "ECLIPSE_API_KEY");
+        text = config::toml_set_string(&text, "provider", "api_key_env", &key_env);
     }
     if rewrite_policies {
         for (name, policy) in preset.policies() {
             text = config::toml_set_string(&text, "tools", name, policy);
         }
+    }
+    if let Some(route) = &second {
+        text = config::append_route(
+            &text,
+            &config::NewRoute {
+                name: &route.name,
+                base_url: &route.base_url,
+                model: &route.model,
+                profile: &route.profile,
+                api_key_env: route.api_key_env.as_deref(),
+            },
+        );
     }
     // Nothing is written until the result parses the way the loader parses a file. For a
     // profile the overlay wins over the base, so a key the overlay carries is the key the
@@ -520,8 +779,14 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         .with_context(|| format!("writing {}", config_path.display()))?;
 
     if let Some(key) = &typed_key {
-        config::save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", key)
+        config::save_dotenv_var(&dotenv, &key_env, key)
             .with_context(|| format!("writing {}", dotenv.display()))?;
+    }
+    if let Some(route) = &second {
+        if let (Some(var), Some(key)) = (&route.api_key_env, &route.typed_key) {
+            config::save_dotenv_var(&dotenv, var, key)
+                .with_context(|| format!("writing {}", dotenv.display()))?;
+        }
     }
     // The starter config refers to `${ECLIPSE_WEB_AUTH_TOKEN}`, so a missing token makes the
     // whole config unloadable — "no dashboard" must not mean "eclipse refuses to start". The
@@ -600,6 +865,17 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
                 format!(" ({why})")
             } else {
                 String::new()
+            }
+        );
+    }
+    if let Some(route) = &second {
+        println!(
+            "    route     {} → {}{}",
+            route.name,
+            route.base_url,
+            match &route.api_key_env {
+                Some(var) => format!(" (key in .env as {var})"),
+                None => String::new(),
             }
         );
     }
@@ -700,5 +976,30 @@ mod tests {
             None,
             "no base means the loader's own default, not the overlay read twice"
         );
+    }
+
+    /// `#642`: the Ollama Cloud preset is the whole recipe — the cloud's address, the profile that
+    /// knows its reasoning wire, and its own `.env` variable so a second provider's key cannot
+    /// overwrite it. The wizard writes these; nothing about them is typed.
+    #[test]
+    fn the_ollama_cloud_preset_names_the_cloud_its_profile_and_its_own_key_variable() {
+        let cloud = Home::OllamaCloud;
+        assert_eq!(cloud.base_url(), Some("https://ollama.com/v1"));
+        assert_eq!(cloud.profile(), Some("ollama-cloud"));
+        assert_eq!(cloud.key_env(), Some("OLLAMA_API_KEY"));
+
+        // A config already on either address offers that preset on Enter.
+        assert_eq!(Home::of(Some("https://ollama.com/v1/")), cloud);
+        assert_eq!(
+            Home::of(Some("http://127.0.0.1:11434/v1")),
+            Home::OllamaLocal
+        );
+        assert_eq!(Home::of(Some("http://127.0.0.1:8080/v1")), Home::Server);
+        assert_eq!(Home::of(None), Home::Server);
+
+        // The server preset asks, and writes `ECLIPSE_API_KEY` as it always has.
+        assert_eq!(Home::Server.base_url(), None);
+        assert_eq!(Home::Server.profile(), None);
+        assert_eq!(Home::Server.key_env(), None);
     }
 }

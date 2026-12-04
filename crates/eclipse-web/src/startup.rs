@@ -199,7 +199,9 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
     // profile's: an install belongs to the machine user. A read only — the gateway's schedule
     // is what asks the repository.
     if let Some(dir) = eclipse_core::config::state_dir(&process_env) {
-        state.update = Some(eclipse_core::update::Watch::at(dir, &cfg.update));
+        state.update = Some(eclipse_core::update::Watch::at(dir.clone(), &cfg.update));
+        // `#713`: the background registry reads the same state directory `/bg` writes to.
+        state = state.with_task_root(dir);
     }
     Ok(Prepared {
         cfg,
