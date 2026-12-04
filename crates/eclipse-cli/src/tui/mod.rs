@@ -76,6 +76,13 @@ pub enum UiEvent {
     /// A loop tick's own line (`#173`): skipped, ended, or the `--until` check's verdict. Sent
     /// after the record has been written, so what the screen says is what the file says.
     LoopNote(String),
+    /// `#714`: the model asked a question. The panel owns the keyboard until it is answered, the
+    /// way an approval does — one or the other, never both, because the loop asks nothing else
+    /// while a turn is stopped on a gate.
+    Question {
+        asked: eclipse_core::question::Asked,
+        reply: tokio::sync::oneshot::Sender<eclipse_core::question::Answer>,
+    },
     /// Nothing happened; exists so the spinner turns and the elapsed time moves.
     Tick,
 }
@@ -116,6 +123,23 @@ impl Approver for UiApprover {
             Choice::Deny => Decision::Deny("declined in the panel".to_string()),
             _ => Decision::Allow,
         }
+    }
+
+    /// `#714`: the same panel, with words for an answer. The interface is gone means the same thing
+    /// here as there — nobody answered, so the run stops waiting rather than inventing a choice.
+    async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(UiEvent::Question {
+                asked: asked.clone(),
+                reply: tx,
+            })
+            .is_err()
+        {
+            return eclipse_core::question::Answer::Deferred;
+        }
+        rx.await.unwrap_or(eclipse_core::question::Answer::Deferred)
     }
 }
 
@@ -470,7 +494,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     }
                 }
                 // Only worth a repaint when something is actually moving.
-                redraw = redraw || app.busy() || app.approval.is_some();
+                redraw = redraw || app.busy() || app.approval.is_some() || app.asking.is_some();
             }
             Ok(UiEvent::Agent(e)) => {
                 // `#657`: a `plan` result is the list changing, so the panel above the prompt is
@@ -561,6 +585,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 reply,
             }) => {
                 app.approval = Some(Approval::new(tool, summary, reply));
+                redraw = true;
+            }
+            Ok(UiEvent::Question { asked, reply }) => {
+                app.asking = Some(app::Asking::new(asked, reply));
                 redraw = true;
             }
             Ok(UiEvent::Models(route, Ok(models))) => {
@@ -1230,6 +1258,85 @@ fn spawn_input(tx: Sender<UiEvent>) {
 /// as an [`Action`] rather than being done here.
 pub fn act(app: &mut App, key: KeyEvent) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    // `#714`: a question owns the keyboard the way an approval does, and comes first because only
+    // one of them can be up. The typed line takes every printable key — a label that begins with
+    // `e` must be typeable — and escape leaves the line rather than the question.
+    if app.asking.is_some() {
+        let typing = app.asking.as_ref().is_some_and(|a| a.text.is_some());
+        if typing {
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(a) = app.asking.as_mut() {
+                        a.text = None;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(answer) = app.asking.as_ref().and_then(|a| a.answer()) {
+                        app.answer_asking(answer);
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(text) = app.asking.as_mut().and_then(|a| a.text.as_mut()) {
+                        text.pop();
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    if let Some(text) = app.asking.as_mut().and_then(|a| a.text.as_mut()) {
+                        text.push(c);
+                    }
+                }
+                _ => {}
+            }
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(a) = app.asking.as_mut() {
+                    a.move_by(-1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(a) = app.asking.as_mut() {
+                    a.move_by(1);
+                }
+            }
+            // `e` is the free-text row, and it is offered before the cursor is used: the model's
+            // options are a suggestion, and the person's words are the answer.
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                if let Some(a) = app.asking.as_mut() {
+                    a.text = Some(String::new());
+                }
+            }
+            KeyCode::Enter => {
+                let toggled = app
+                    .asking
+                    .as_ref()
+                    .is_some_and(|a| a.asked.multi && a.at < a.asked.options.len());
+                if toggled {
+                    if let Some(a) = app.asking.as_mut() {
+                        a.toggle();
+                    }
+                } else if let Some(answer) = app.asking.as_ref().and_then(|a| a.answer()) {
+                    app.answer_asking(answer);
+                }
+            }
+            KeyCode::Esc => {
+                app.answer_asking(eclipse_core::question::Answer::Declined(
+                    "escape was pressed in the panel".to_string(),
+                ));
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                if let Some(a) = app.asking.as_mut() {
+                    // Jumping to a row is a jump, not an answer: the digits are printed on the
+                    // rows so a person can reach one without counting arrows.
+                    a.jump(c.to_digit(10).unwrap_or(1) as usize);
+                }
+            }
+            _ => {}
+        }
+        return Action::None;
+    }
 
     // An approval owns the keyboard while it is up: a stray key must not answer it. It comes
     // before the session list and the command list, and neither opens over it.

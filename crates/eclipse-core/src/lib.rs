@@ -40,6 +40,7 @@ pub mod plugins;
 pub mod problems;
 pub mod prompt_blocks;
 pub mod provider;
+pub mod question;
 pub mod reasoning;
 pub mod redact;
 pub mod risk;

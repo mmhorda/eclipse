@@ -83,7 +83,11 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     composer(f, app, rows[5]);
     readout(f, app, rows[6]);
 
-    if let Some(p) = &app.picker {
+    if let Some(a) = &app.asking {
+        // `#714`: the question takes the frame before the picker and the approval, because it is
+        // the only one of the three a run can be stopped on with no other key meaning anything.
+        asking(f, area, a);
+    } else if let Some(p) = &app.picker {
         picker(f, area, p);
     } else if let Some(a) = &app.approval {
         approval(f, area, &a.tool, &a.summary, a.choice);
@@ -1422,6 +1426,140 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     spans.push(Span::raw(" ".repeat(pad)));
     spans.extend(right);
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// `#714`: the model's question, in the approval's shape and the approval's frame.
+///
+/// Numbered rows, `e` for a line of your own, escape to decline with the cursor already resting
+/// there. The frame is ten rows tall, so a nine-option question is shown as a window around the
+/// cursor rather than a box that pushes the decline row off the bottom — the same lesson `#609`
+/// taught the approval.
+fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) {
+    let w = (area.width as f32 * 0.7) as u16;
+    let inner = w.saturating_sub(2) as usize;
+    let rows = a.rows();
+    // Two borders, the question, a blank, the rows, a blank and one line of keys. Whatever is left
+    // is the window the rows get.
+    let chrome = 6u16;
+    let room = area.height.saturating_sub(chrome).max(1); // rows that fit
+    let shown = (rows as u16).min(room) as usize;
+    let h = chrome + shown as u16;
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+
+    // The window follows the cursor: the row it is on is always drawn.
+    let first = if a.at >= shown {
+        (a.at + 1).saturating_sub(shown)
+    } else {
+        0
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate(&a.asked.question, inner),
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    for n in first..(first + shown).min(rows) {
+        let is_option = n < a.asked.options.len();
+        let at = n == a.at;
+        let lead = if at {
+            Span::styled("  › ", Style::default().fg(ACCENT))
+        } else {
+            Span::raw("    ")
+        };
+        let style = if at {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DIM)
+        };
+        if is_option {
+            let o = &a.asked.options[n];
+            // The tick is what a `multi` question toggles; a single answer has none, because a box
+            // that can never be filled is a lie about how the question works.
+            let tick = if a.asked.multi {
+                if a.chosen[n] {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
+            } else {
+                ""
+            };
+            let mut row = vec![
+                lead,
+                Span::styled(format!("{}. ", n + 1), Style::default().fg(ACCENT)),
+                Span::styled(format!("{tick}{}", o.label), style),
+            ];
+            if let Some(description) = &o.description {
+                row.push(Span::styled(
+                    format!("  {}", truncate(description, inner.saturating_sub(12))),
+                    Style::default().fg(FAINT),
+                ));
+            }
+            lines.push(Line::from(row));
+        } else if Some(n) == a.done_row() {
+            lines.push(Line::from(vec![
+                lead,
+                Span::styled("done — send what is ticked", style),
+            ]));
+        } else {
+            // The decline row, and the typed line when it is open: they are the same row, because a
+            // person who wants to say something else and a person who wants to say nothing are one
+            // keypress apart.
+            match &a.text {
+                Some(text) if at => lines.push(Line::from(vec![
+                    lead,
+                    Span::styled("type your answer: ", Style::default().fg(WARN)),
+                    Span::styled(text.clone(), Style::default()),
+                    Span::styled("▏", Style::default().fg(ACCENT)),
+                ])),
+                _ => lines.push(Line::from(vec![lead, Span::styled("decline", style)])),
+            }
+        }
+    }
+    if a.text.is_some() && a.at != a.decline_row() {
+        // The line is open and the cursor is elsewhere: say what is being typed.
+        lines.push(Line::from(Span::styled(
+            truncate(
+                &format!("type your answer: {}", a.text.clone().unwrap_or_default()),
+                inner,
+            ),
+            Style::default().fg(WARN),
+        )));
+    }
+    lines.push(Line::from(""));
+    // The keys line is the one row of the frame that may be cut, and a cut key line is a key
+    // nobody knows about: the short form says the same thing without the row that is printed on
+    // every option anyway.
+    let full = if a.asked.multi {
+        "↑↓ move · 1-9 jump · enter tick · e type · esc decline"
+    } else {
+        "↑↓ move · 1-9 jump · enter answer · e type · esc decline"
+    };
+    let short = if a.asked.multi {
+        "↑↓ · enter tick · e type · esc"
+    } else {
+        "↑↓ · enter answer · e type · esc"
+    };
+    let hint = if full.chars().count() <= inner {
+        full
+    } else {
+        short
+    };
+    lines.push(Line::from(Span::styled(hint, Style::default().fg(FAINT))));
+    let block = Box_::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(" question ", Style::default().fg(ACCENT)));
+    f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
 }
 
 fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice) {
@@ -2853,6 +2991,58 @@ mod tests {
                 "{want:?} is clipped out of: {screen}"
             );
         }
+    }
+
+    /// `#714`: the panel draws the question, its numbered rows and the decline, and escape answers
+    /// it as declined — the key that means "no" everywhere else in this interface.
+    #[test]
+    fn the_question_panel_draws_its_rows_and_escape_declines() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let asked = eclipse_core::question::Asked::parse(&serde_json::json!({
+            "question": "Which crate owns the retry?",
+            "options": [
+                { "label": "eclipse-core", "description": "the loop's own retries" },
+                { "label": "eclipse-gateway" },
+            ],
+        }))
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        app.asking = Some(crate::tui::app::Asking::new(asked, tx));
+        let mut term =
+            ratatui::Terminal::new(TestBackend::new(70, crate::tui::LIVE_HEIGHT)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let screen = rows_of(&term).join("\n");
+        for want in [
+            "Which crate owns the retry?",
+            "1. eclipse-core",
+            "2. eclipse-gateway",
+            "decline",
+            "enter answer",
+            "esc",
+        ] {
+            assert!(screen.contains(want), "{want:?} is missing from:\n{screen}");
+        }
+        assert!(
+            !screen.contains(" › 1."),
+            "the cursor does not rest on option 1:\n{screen}"
+        );
+
+        // Escape answers it, and the answer is a decline with a reason.
+        crate::tui::act(
+            &mut app,
+            ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Esc),
+        );
+        assert!(app.asking.is_none(), "the panel closed");
+        assert_eq!(
+            rx.try_recv().expect("an answer"),
+            eclipse_core::question::Answer::Declined("escape was pressed in the panel".to_string())
+        );
     }
 
     /// `#609`, the picker half: the frame is seven lines, not six, and the row count now spends

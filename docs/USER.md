@@ -770,6 +770,9 @@ a browser that may be open in a tab somebody forgot about. If you are not watchi
 
 ### When nobody can answer: pending approvals
 
+(The *other* gate — the one whose answer is words rather than a yes or a no — is [the question
+tool](#asking-a-question-the-model-can-stop-and-ask).)
+
 A refusal is not always what you want. A cron job, a script, a dashboard tab you closed — in
 each case the model asked for something, and neither "yes" nor "no" was ever said. `run
 --approvals-out <file>` says so explicitly: instead of deciding for you, the run records the
@@ -833,6 +836,57 @@ on record and `approve` is how it gets settled.
 
 `default_profile` applies to the dashboard only. `--profile` and `ECLIPSE_PROFILE` still win,
 and the CLI keeps using the `default` profile unless you name one.
+
+### Asking a question: the model can stop and ask
+
+An approval is a yes or a no about one tool call. There is a second gate, and it takes **words**.
+When an instruction is ambiguous and a guess written to disk would be worse than a question, the
+model calls `question`:
+
+```json
+{
+  "question": "Which crate owns the retry?",
+  "options": [
+    { "label": "eclipse-core", "description": "the loop's own retries" },
+    { "label": "eclipse-gateway" }
+  ]
+}
+```
+
+Two to nine options, each a label and an optional line of explanation. Every front also offers a
+typed answer and a way to decline, so a list that guesses wrong still gets a usable answer. The
+result the model reads is the **words** a person chose — never `2`, never `B`, because a model
+reading a position cannot tell a reordered list from the same list.
+
+The three answers are the gate's own:
+
+- **answered** — the labels chosen, and any text typed. One choice arrives as the label itself;
+  several arrive as a list.
+- **declined** — the reason, and the instruction to proceed on a stated assumption instead. A
+  dismissal is never option 1.
+- **deferred** — nobody answered. The run stops `waiting`, exactly like an unanswered approval.
+
+**In the interface.** A modal in the approval's shape: numbered rows, `↑↓` to move, `1`-`9` to jump,
+`enter` to answer, `e` to type your own line, `esc` to decline. The cursor rests on **decline**, so
+an accidental enter answers nothing. A `multi` question ticks its rows and sends from its `done`
+row.
+
+**In the REPL.** A numbered prompt. A number is the row it names, a label typed in full is that
+label, anything else is your own words, and enter alone declines.
+
+**In the dashboard.** A card at the bottom of the transcript, immediately above the composer, with
+a button per option, an input for words the model did not offer, and a decline. It posts the label,
+not a boolean.
+
+**When nobody can answer.** `eclipse run`, `eclipse cron` and the gateway have no front to draw a
+card on, so the tool answers in one sentence that says so — `--yes` approves tool calls; it does not
+pick an answer — and the run carries on from that sentence. Being told you are alone is a different
+thing from being told the answer is A.
+
+A question whose process is killed is recorded as a waiting call, the way a pending approval is, and
+`eclipse approve <session>` lists it. This build cannot hand it words from there: a question has to
+be asked again by a front that can draw it. The rest of the feature — the three fronts, the refusal
+and the durable refusal — is what this section describes.
 
 ### Secrets live in `.env`
 
