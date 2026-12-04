@@ -1,5 +1,6 @@
 # Shape v3 — every key `starter_config()` writes, live or commented.
-# Added over v2: gateway.telegram_poll_timeout_secs (#509 slice 3).
+# #242 added tools.shell_memory_max_mb and tools.shell_pids_max over v2, and #509's
+# gateway.telegram_poll_timeout_secs.
 # A change to this list is a change to the file's shape: bump CONFIG_VERSION and add the
 # next file beside this one; do not edit a shape that has already shipped.
 agent.context_file_max_chars
@@ -96,6 +97,8 @@ tools.shell_isolate
 tools.shell_isolate_hide
 tools.shell_isolate_network
 tools.shell_isolate_writable
+tools.shell_memory_max_mb
+tools.shell_pids_max
 tools.shell_timeout_secs
 tools.tool_call
 tools.tool_describe

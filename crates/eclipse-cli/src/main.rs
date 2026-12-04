@@ -2128,7 +2128,7 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
         let text = sandbox.status();
         // A mode that promised containment and cannot deliver it is the one line worth
         // colouring: it is the difference between "protected" and "believed protected".
-        if sandbox.degraded() || sandbox.refuses() {
+        if sandbox.degraded() || sandbox.cgroup_degraded() || sandbox.refuses() {
             style.yellow(&text)
         } else {
             text
@@ -2961,6 +2961,23 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
             "{} {}",
             style.dim("prompt blocks:"),
             cfg.agent.prompt_blocks.summary(&cfg.provider.model)
+        );
+        // `#242`: report the shell isolation mode, bubblewrap and cgroups v2 probe results out
+        // loud alongside the rest of the config summary.
+        let sandbox = eclipse_core::sandbox::Sandbox::new(
+            &cfg.tools,
+            &cfg.workspace_root(&process_env),
+            cfg.scripts_dir(&process_env).as_deref(),
+        );
+        let iso = sandbox.status();
+        println!(
+            "{} {}",
+            style.dim("shell isolation:"),
+            if sandbox.degraded() || sandbox.cgroup_degraded() || sandbox.refuses() {
+                style.yellow(&iso)
+            } else {
+                iso
+            }
         );
         println!();
     }

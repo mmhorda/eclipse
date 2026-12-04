@@ -605,6 +605,7 @@ impl Tool for ScriptTool {
             self.timeout,
             self.max_bytes,
             self.kill_grace,
+            &self.sandbox,
         )
         .await
     }
@@ -633,6 +634,7 @@ impl Tool for ScriptTool {
             self.max_bytes,
             self.timeout,
             self.kill_grace,
+            &self.sandbox,
             scope,
         )
         .await

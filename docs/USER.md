@@ -51,11 +51,13 @@ repository; where something is approximate or missing, it says so.
 - multi-user. The dashboard has exactly one shared token and no user accounts;
 - network-facing. The dashboard refuses to bind to anything but loopback and speaks
   plain HTTP (no TLS). Do not put it behind a reverse proxy or tunnel;
-- a sandbox. The `shell` tool has a timeout, an output cap and (optionally) an
-  allowlist, and `[tools] shell_isolate` gives it a private process view (`process`,
-  the default) or a read-only root, a hidden-path list and an optional network switch
-  (`fs`, under bubblewrap). Still not a complete sandbox: no resource limits, and a
-  double-forked daemon survives the kill;
+- a complete sandbox. The `shell` tool has a timeout, an output cap and (optionally) an
+  allowlist; `[tools] shell_isolate` gives it a private process view (`process`, the default) or
+  a read-only root, a hidden-path list and an optional network switch (`fs`, under bubblewrap),
+  and per-call cgroups v2 ceilings (`shell_memory_max_mb` and `shell_pids_max`, plus `cgroup.kill`
+  on exit so even a double-forked daemon reparented to init dies with the call). It is still not
+  a complete sandbox: there is no seccomp filter or CPU quota, and without a writable cgroup v2
+  hierarchy (or on non-Linux hosts) memory/pids ceilings and `cgroup.kill` do not apply;
 - a multi-channel bot framework (no chat, email or messaging gateways), and it speaks
   only the OpenAI-compatible protocol (no native Anthropic/Gemini/etc. APIs);
 - published. No crate is on crates.io; the install this document describes is a build from
@@ -1591,10 +1593,12 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   - **The model request.** The request is dropped, which closes the connection — a server
     streaming a long answer finds out when it next writes. A server that ignores a closed socket
     and keeps generating anyway is beyond a client's reach; nothing here pretends otherwise.
-  - **A running `shell` command**, and everything it started: the process group *and* every
-    descendant still linked to it by its parent, which includes a command that ran `setsid` or
-    `daemonize`d itself into another session. A double-forked daemon that has already been
-    reparented to init cannot be found without cgroups, and is the one case that survives.
+  - **A running `shell` command**, and everything it started: with a writable cgroup v2 hierarchy,
+    `cgroup.kill` stops every process in the call's cgroup — including a daemon that double-forked
+    and was reparented to init. Without cgroups v2, the kill falls back to the process group *and*
+    every descendant still linked to it by its parent (which covers `setsid`), and a double-forked
+    daemon already reparented to init is the one case that survives unless `bwrap`'s private PID
+    namespace is in force.
   - **A `delegate` child.** The subagent gets the same flag, so it stops at its next checkpoint
     too, rather than finishing a job whose answer nobody will read.
   - **An MCP tool call** that is still waiting for its server: the wait stops within a tenth of a
@@ -2757,18 +2761,30 @@ what the agent wrote is not a policy:
 
 | `shell_isolate` | What the command gets | Needs |
 |---|---|---|
-| `off` | a plain process: your files, your network, and anything it starts outlives the call | — |
-| `process` *(default)* | a private PID namespace. The filesystem is unchanged, but nothing it starts outlives the call: when the run ends the namespace's init dies and the kernel takes the rest with it | `bwrap`; without it the command runs plainly and the result says so |
-| `fs` | the same namespace, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied — a *file* among them (`~/.netrc`, a `.env`) bound over with `/dev/null`, since a file cannot be emptied — and the network optional | `bwrap`, and it **refuses** to run without it |
+| `off` | a plain process: your files, your network, no cgroup limits, and anything it starts outlives the call | — |
+| `process` *(default)* | a private PID namespace (via `bwrap`), plus a per-call cgroup v2 with `memory.max` (`[tools] shell_memory_max_mb`, default `4096` MiB), `pids.max` (`[tools] shell_pids_max`, default `512`), and `cgroup.kill` on exit. The filesystem is unchanged, memory and process count are bounded, and nothing the command starts — even a double-forked daemon reparented to init — outlives the call | `bwrap` and a writable cgroup v2 hierarchy (`memory`, `pids`, `cgroup.kill`); without either, the command still runs and the result appends a sentence naming what was missing |
+| `fs` | the same PID namespace and per-call cgroup v2 limits, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied — a *file* among them (`~/.netrc`, a `.env`) bound over with `/dev/null`, since a file cannot be emptied — and the network optional | `bwrap` (it **refuses** to run without it); a writable cgroup v2 hierarchy for memory/pids ceilings and `cgroup.kill` (without it the command runs under `bwrap` with no resource limits and appends a sentence saying so) |
 
 bubblewrap is a system package, not something Eclipse ships: `apt install bubblewrap` on
-Debian/Ubuntu, `dnf install bubblewrap` on Fedora, `pacman -S bubblewrap` on Arch. The two modes
-differ in what they do when it is missing, on purpose. `fs` refuses — it promised a read-only
-machine, and running anyway is the one outcome that mode exists to prevent. `process` runs the
-command plainly and appends a sentence to the result saying it was uncontained: a default that
-broke every command on a fresh machine would be an outage wearing safety's clothes. Install the
-package and the sentence stops. `eclipse tools list` and `config check` report the mode in force
-and whether `bwrap` is really on `PATH`.
+Debian/Ubuntu, `dnf install bubblewrap` on Fedora, `pacman -S bubblewrap` on Arch. Cgroups v2 is
+probed the same way at startup — present or absent, never bundled: on Linux under a systemd user
+session with `memory` and `pids` delegated, each `shell`, `script` and `execute_code` call gets
+its own leaf cgroup (`memory.max`, `memory.swap.max = 0`, `memory.oom.group = 1`, `pids.max`), is
+migrated into it before `exec`, and is torn down with `cgroup.kill` when the call returns, times
+out, or is cancelled. If a call hits `memory.max` or `pids.max`, the tool result names which
+ceiling it hit and the rest of the process is unaffected. Both `[tools] shell_memory_max_mb`
+(16–1 048 576 MiB, default `4096`) and `[tools] shell_pids_max` (4–1 048 576, default `512`) are
+validated by the config loader so absurd values are refused at load rather than mid-run.
+
+The modes differ in what they do when a mechanism is missing, on purpose. `fs` refuses without
+`bwrap` — it promised a read-only machine, and running anyway is the one outcome that mode exists
+to prevent. `process` without `bwrap` runs plainly and appends a sentence saying so. Without a
+writable cgroup v2 hierarchy (or on non-Linux hosts), `process` and `fs` still run with their
+existing timeout, output cap and `/proc` descendant cleanup (plus `bwrap`'s PID namespace when
+present), and append one sentence to the result naming the missing cgroup v2 mechanism — memory
+and process-count limits are not enforced, and a double-forked daemon reparented to init can
+survive if `bwrap` is also absent. `eclipse tools list`, `eclipse config check` and `eclipse
+doctor` report the mode in force, whether `bwrap` is on `PATH`, and whether cgroups v2 is writable.
 
 Two consequences worth knowing before you switch to `fs`:
 
