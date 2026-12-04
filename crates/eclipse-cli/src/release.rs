@@ -100,6 +100,9 @@ pub fn run(
         // one existed and must not have a migration run behind its back (`#601`).
         if !opts.check && !opts.dry_run {
             crate::upgrade::migrate_config(term, &marker.prefix)?;
+            // `#602`: the release channel never rewrote the manual, so an install that only ever
+            // upgraded from tarballs kept the page the tarball shipped with.
+            crate::upgrade::refresh_manual(term, &marker.prefix)?;
         }
         return Ok(Verdict::Current);
     }
@@ -193,6 +196,9 @@ pub fn run(
         // The binaries just changed, so the file may be a shape behind: the same step the source
         // channel takes after installing, through the binary that was just put in place.
         crate::upgrade::migrate_config(term, &marker.prefix)?;
+        // `#602`: the release channel never rewrote the manual, so an install that only ever
+        // upgraded from tarballs kept the page the tarball shipped with.
+        crate::upgrade::refresh_manual(term, &marker.prefix)?;
     }
     // The unpacked tree is scaffolding either way; the tarball is the only trace worth keeping,
     // and it is not worth keeping.
@@ -1259,8 +1265,8 @@ mod tests {
         assert!(out.contains("already up to date"), "{out}");
         assert_eq!(
             i.calls().trim(),
-            "config migrate",
-            "the config catches up even when no binary moved"
+            "config migrate\nconfig docs",
+            "the config catches up, and the manual is the new binary's, even when no binary moved"
         );
 
         // `--check` is a question and writes nothing.
@@ -1282,8 +1288,8 @@ mod tests {
         assert_eq!(verdict.unwrap(), Verdict::Upgraded, "out: {out} err: {err}");
         assert_eq!(
             i.calls().trim(),
-            "config migrate",
-            "the binary that was just installed is asked to bring the file forward: {out}"
+            "config migrate\nconfig docs",
+            "the binary that was just installed brings the file forward and writes the manual: {out}"
         );
     }
 

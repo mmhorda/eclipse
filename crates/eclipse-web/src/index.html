@@ -395,7 +395,7 @@
   #cron, #bots { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
     border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
   #cron:hover, #cron.on, #bots:hover, #bots.on { color:var(--fg); border-color:var(--accent); }
-  main.cron #log, main.cron #stats, main.cron #status, main.cron #form,
+  main.cron #log, main.cron #statsrow, main.cron #status, main.cron #form,
   main.cron #thinkbar, main.cron #notice, main.cron #open { display:none; }
   #cronpane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.cron #cronpane { display:block; }
@@ -439,7 +439,7 @@
   #mcp { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
     border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
   #mcp:hover, #mcp.on { color:var(--fg); border-color:var(--accent); }
-  main.mcp #log, main.mcp #stats, main.mcp #status, main.mcp #form,
+  main.mcp #log, main.mcp #statsrow, main.mcp #status, main.mcp #form,
   main.mcp #thinkbar, main.mcp #notice, main.mcp #open { display:none; }
   #mcppane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.mcp #mcppane { display:block; }
@@ -483,7 +483,7 @@
     border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
   #problems:hover, #problems.on { color:var(--fg); border-color:var(--accent); }
   #problems.has { color:var(--warn); border-color:var(--warn); }
-  main.problems #log, main.problems #stats, main.problems #status, main.problems #form,
+  main.problems #log, main.problems #statsrow, main.problems #status, main.problems #form,
   main.problems #thinkbar, main.problems #notice, main.problems #open { display:none; }
   #problemspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.problems #problemspane { display:block; }
@@ -509,7 +509,7 @@
   /* `#509`: the Bots tab. The same pane shape as cron and mcp — a header, one message line, a
      table — because a bot row answers the same three questions a job row does: what is it, where
      does it live, when did it last do something. */
-  main.bots #log, main.bots #stats, main.bots #status, main.bots #form,
+  main.bots #log, main.bots #statsrow, main.bots #status, main.bots #form,
   main.bots #thinkbar, main.bots #notice, main.bots #open { display:none; }
   #botspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.bots #botspane { display:block; }
@@ -540,7 +540,7 @@
      what it cost. A run expands *in place*: its children are a row of this same table, so the run
      stays in view while you read them. The pane is spliced into the page only when the ledger
      holds a run, so `main.flares` is never toggled on a page that has no pane. */
-  main.flares #log, main.flares #stats, main.flares #status, main.flares #form,
+  main.flares #log, main.flares #statsrow, main.flares #status, main.flares #form,
   main.flares #thinkbar, main.flares #notice, main.flares #open { display:none; }
   #flarespane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
   main.flares #flarespane { display:block; }
@@ -1439,7 +1439,13 @@
   // the same thing — and the rows that stay are the same elements, with their menus and their
   // listeners, ready to come back untouched.
   function groupList() {
-    if (!master.length) return;
+    // `#577`: returning early left the previous draw on screen, so deleting or archiving the last
+    // session — or unchecking *show archived* until nothing is left — left rows that 404 when
+    // clicked. An empty store is a list with nothing in it, not a list from before.
+    if (!master.length) {
+      list.replaceChildren();
+      return;
+    }
     const now = Date.now();
     const pinned = [];
     const archived = [];
@@ -3245,7 +3251,11 @@
   let cronOpen = false;
   let cronJobs = [];
   let cronNow = 0;
-  let cronBusy = new Set();   // job names whose run has not started yet
+  // `#578`: name -> the server's `now_ms` when *run* was clicked. The clock is the server's
+  // because `last_finished_ms` is, and the entry is cleared by a finish at or after it — a run
+  // that began and ended inside one 2.5 s poll used to leave the button saying *running…*
+  // until reload, because the old test asked for a finish that came *after* a start it never saw.
+  let cronBusy = new Map();
   let cronEditingName = null; // null = the form is creating
 
   // A write with a verb: the same CSRF header as `post`, and a body only when there is one.
@@ -3274,8 +3284,11 @@
     return 'in ' + Math.floor(hours / 24) + 'd ' + (hours % 24) + 'h';
   }
 
+  // The server's `now_ms` when the Cron tab was drawn. `#576` — the Bots column used to measure
+  // against this too, and before Scheduled Jobs had ever been opened it was 0, so every bot said
+  // "just now"; the browser's clock is the fallback so a caller that comes first is still right.
   function agoWords(ms) {
-    const delta = cronNow - ms;
+    const delta = (cronNow || Date.now()) - ms;
     if (delta < 60000) return 'just now';
     const mins = Math.floor(delta / 60000);
     if (mins < 60) return mins + 'm ago';
@@ -3327,7 +3340,7 @@
       const acts = document.createElement('td');
       acts.className = 'acts';
       const running = cronBusy.has(job.name) ||
-        (job.last_started_ms && job.last_finished_ms && job.last_started_ms > job.last_finished_ms);
+        (job.last_started_ms && (!job.last_finished_ms || job.last_started_ms > job.last_finished_ms));
       const run = rowButton(running ? 'running…' : 'run', 'run it now, whether or not it is due',
         () => runNow(job.name), 'go');
       run.disabled = Boolean(running);
@@ -3354,12 +3367,14 @@
     cronJobs = data.jobs || [];
     cronNow = data.now_ms || Date.now();
     cronFile.textContent = data.jobs_file || '';
-    // A run that has started is no longer pending: the state moved between two polls.
+    // `#578`: the click is answered by a *finish* — the run may have started and ended between two
+    // polls, and then there is no `started > finished` to see. Anything the tick reports as
+    // finished since the click clears the entry; a job that is still mid-run keeps it.
     if (cronBusy.size) {
       for (const job of cronJobs) {
-        if (cronBusy.has(job.name) && job.last_started_ms && job.last_started_ms > job.last_finished_ms) {
-          cronBusy.delete(job.name);
-        }
+        const clicked = cronBusy.get(job.name);
+        if (clicked === undefined) continue;
+        if (job.last_finished_ms && job.last_finished_ms >= clicked) cronBusy.delete(job.name);
       }
     }
     renderCron();
@@ -3367,7 +3382,7 @@
   }
 
   async function runNow(name) {
-    cronBusy.add(name);
+    cronBusy.set(name, cronNow || Date.now());
     renderCron();
     let r;
     try { r = await write('POST', '/api/cron/' + encodeURIComponent(name) + '/run'); }
@@ -3705,7 +3720,7 @@
       const lane = document.createElement('td');
       lane.textContent = bot.lane;
       const last = document.createElement('td');
-      last.textContent = bot.last_activity_ms ? agoWords(bot.last_activity_ms) : 'never';
+      last.textContent = bot.last_activity_ms ? ago(bot.last_activity_ms) : 'never';
       const said = document.createElement('td');
       if (bot.problem) {
         // A declaration that cannot run says why, in the row, instead of offering a button that

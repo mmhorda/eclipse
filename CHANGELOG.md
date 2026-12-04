@@ -6,6 +6,44 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-04
+
+The last twelve findings of the audit, and every one of them a place where the tool or its
+dashboard said something it could not know.
+
+### Fixed
+
+- **the dashboard read three things wrongly** (`#576`, `#577`, `#582`). The Bots column measured
+  against the Cron tab's clock, so before Scheduled Jobs had been opened every bot said "just now";
+  emptying the session list left the rows from the previous draw on screen, and clicking one was a
+  404; and the five non-chat panes hid `#stats` — one badge inside `#statsrow` — so the model picker
+  and every other badge stayed at the foot of the Cron, MCP, Problems, Bots and Flares panes.
+- **two ticks could both hold the cron lock** (`#566`). The takeover of an abandoned lock was a
+  check-then-act: read the age, decide, write. Two ticks in the same millisecond both proceeded and
+  ran every due job. The file is held with an OS `flock` now, so a holder is displaced only by
+  ending.
+- **the run button lied about both ends of a run** (`#578`). A job's first-ever run re-enabled its
+  button while it ran, and a run that started and finished inside one poll left the row saying
+  *running…* until reload.
+- **a rename threw away the value it had just moved, and three documented spellings were refused**
+  (`#536`, `#545`). The rename wrote the value under the new name in the text but not in the parsed
+  file, so the settings loop took the new key for a missing one and wrote the shipped default over
+  it. And `context.compact_at 0`, `agent.max_iterations 0`/`-1` and a comma list for
+  `agent.prompt_blocks` were each refused with a message about kinds.
+- **`approval = "smart"` was invisible, the dial forgot what `--global` wrote, and `/retry` trusted
+  the last record** (`#593`, `#604`, `#605`). The one mode that settles calls without asking was the
+  one the panel called `ask`; a `/reasoning --global` write left the dial reporting the old level;
+  and a turn with two tool calls and one answer passed the parked-run guard and sent a history every
+  provider rejects.
+- **the manual was rewritten by the old binary, and never on the release channel** (`#602`). The
+  page describing the new build was written by the one being replaced. It is written by
+  `<prefix>/bin/eclipse config docs` now, from both channels.
+- **`compact verify --json` could not say whether anything would be dropped** (`#606`). `messages`
+  is the size of the middle, which for a short session is the whole transcript; the measurement
+  carries `total_messages` and `drops`, and `compare` prints the "nothing is over the rail" sentence
+  `verify` already had.
+
+
 ## [0.14.0] — 2026-12-04
 
 The rest of the same audit, again in batches: twenty-five findings, and every one of them a place

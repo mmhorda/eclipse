@@ -141,6 +141,12 @@ pub struct Measurement {
     pub session: String,
     /// Rows in the middle window — the ones the handoff stands in for.
     pub messages: usize,
+    /// Rows in the whole session. `messages` alone cannot answer "was anything dropped": a short
+    /// session's middle is the whole transcript (`#606`).
+    pub total_messages: usize,
+    /// Whether the middle is narrower than the session — i.e. whether a compaction would happen at
+    /// all. False means the document is what one *would* say, not what happened.
+    pub drops: bool,
     /// Characters of transcript the handoff replaces (content plus tool-call arguments).
     pub middle_chars: usize,
     pub handoff_chars: usize,
@@ -204,6 +210,10 @@ pub fn measure(
     Measurement {
         session: session.to_string(),
         messages: dropped.len(),
+        // `#606`: the middle a short session is given is the whole transcript, so the two numbers
+        // are equal exactly when nothing was over the rail.
+        total_messages: rows.len(),
+        drops: dropped.len() < rows.len(),
         middle_chars: raw_chars(dropped),
         handoff_chars: first.chars().count(),
         budget_chars: budget,
