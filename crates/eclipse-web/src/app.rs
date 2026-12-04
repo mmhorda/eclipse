@@ -714,6 +714,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // ids, never a path (#268).
         .route("/api/context", get(list_context).post(write_context))
         .route("/api/models", get(list_models))
+        .route("/api/providers", get(list_providers))
         .route("/api/commands", get(list_commands))
         .route("/api/model", post(choose_model))
         .route("/api/reasoning", get(read_reasoning).post(choose_reasoning))
@@ -2129,16 +2130,80 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
     .into_response()
 }
 
-/// `GET /api/models` — what the endpoint says it serves, for the header's picker.
+/// `GET /api/providers` — the provider step of the dashboard's model menu (#641).
 ///
-/// The list comes from the provider (`GET <base_url>/models`), not from a config file, because a
-/// name the endpoint does not serve cannot be asked for. `model` is what the next turn would use
-/// (a runtime choice included) and `configured` what the file names, so the page can offer "back
-/// to the configured one" only when the two differ.
-///
-/// An endpoint that answers with nothing usable gives an empty list; one that cannot be reached
-/// gives 502 with the reason, because "no models" and "wrong address" are different problems and
-/// the picker has to say which happened.
+/// One row per route a turn could use: the default route and every `[[provider.route]]`, in the
+/// order `Agent::route_infos()` lists them — the same call the interface's own provider step makes,
+/// so the two surfaces cannot disagree about names or order. `reachable` is a TCP connect with a
+/// short bound: the question is whether anything answers on that address, not whether the key is
+/// right, and a dead endpoint is a fact the picker should show before a turn finds it.
+async fn list_providers(State(st): State<Shared>) -> Response {
+    let Some(agent) = st.agent.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
+    };
+    let infos = agent.route_infos();
+    let mut rows = Vec::with_capacity(infos.len());
+    for info in &infos {
+        rows.push(json!({
+            "name": info.name,
+            "base_url": info.endpoint,
+            "model": info.model,
+            "reachable": reachable(&info.endpoint).await,
+        }));
+    }
+    Json(json!({
+        "current": infos.first().map(|r| r.name.clone()),
+        "providers": rows,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ModelsQuery {
+    route: Option<String>,
+}
+
+/// Whether anything answers on the host and port `endpoint` names. The connect runs on the
+/// blocking pool: a `base_url` may be a name that needs DNS, and a resolver must not stall the
+/// runtime that serves every other request.
+async fn reachable(endpoint: &str) -> bool {
+    let Some(addr) = endpoint_addr(endpoint) else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        use std::net::{TcpStream, ToSocketAddrs};
+        let Ok(addrs) = addr.to_socket_addrs() else {
+            return false;
+        };
+        addrs
+            .into_iter()
+            .any(|a| TcpStream::connect_timeout(&a, std::time::Duration::from_millis(400)).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// `http://127.0.0.1:8080/v1` → `127.0.0.1:8080`. The port defaults by scheme, because a
+/// `base_url` written as `https://ollama.com/v1` is the common case and means 443.
+fn endpoint_addr(endpoint: &str) -> Option<String> {
+    let (rest, default_port) = if let Some(rest) = endpoint.strip_prefix("http://") {
+        (rest, 80)
+    } else if let Some(rest) = endpoint.strip_prefix("https://") {
+        (rest, 443)
+    } else {
+        (endpoint, 80)
+    };
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return None;
+    }
+    Some(if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    })
+}
+
 /// `GET /api/commands` — the composer's `/` menu, as a render of the table (`#282`).
 ///
 /// The page owns no names: this route and the server's parse read the same `COMMANDS`, so a row the
@@ -2169,11 +2234,22 @@ async fn list_commands() -> Json<serde_json::Value> {
     }))
 }
 
-async fn list_models(State(st): State<Shared>) -> Response {
+/// `GET /api/models` — what the endpoint says it serves, for the header's picker.
+///
+/// The list comes from the provider (`GET <base_url>/models`), not from a config file, because a
+/// name the endpoint does not serve cannot be asked for. `model` is what the next turn would use
+/// (a runtime choice included) and `configured` what the file names, so the page can offer "back
+/// to the configured one" only when the two differ.
+///
+/// An endpoint that answers with nothing usable gives an empty list; one that cannot be reached
+/// gives 502 with the reason, because "no models" and "wrong address" are different problems and
+/// the picker has to say which happened.
+async fn list_models(State(st): State<Shared>, Query(q): Query<ModelsQuery>) -> Response {
     let Some(agent) = st.agent.clone() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
-    match agent.list_models().await {
+    let route = q.route.filter(|r| !r.trim().is_empty());
+    match agent.list_models_for(route.as_deref()).await {
         Ok(models) => Json(json!({
             "model": st.current_model(),
             "configured": st.configured_model(),
@@ -2193,6 +2269,10 @@ struct ModelChoice {
     /// so the field is a double option and `some_option` keeps the null that arrived.
     #[serde(default, deserialize_with = "some_option")]
     model: Option<Option<String>>,
+    /// The route to use for that model (#641). `None` keeps the route in force; a route is chosen
+    /// before the model, because a model name is validated against the endpoint that will serve it.
+    #[serde(default)]
+    route: Option<String>,
 }
 
 /// `Option<String>` in, `Some(Option<String>)` out: a null that is present becomes `Some(None)`,
@@ -2500,14 +2580,15 @@ async fn write_context(State(st): State<Shared>, Json(body): Json<ContextWrite>)
 /// goes back to the configured one. Nothing is written to the config file, and a run already in
 /// flight keeps the provider it started with — the same rule `/model` follows in the terminal.
 async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>) -> Response {
-    let Some(choice) = choice.model else {
+    let ModelChoice { model, route } = choice;
+    let Some(choice) = model else {
         return error(
             StatusCode::BAD_REQUEST,
             "name a model: {\"model\": \"name\"}, or {\"model\": null} to go back to the configured one",
         )
         .into_response();
     };
-    match apply_model(&st, choice).await {
+    match apply_model(&st, choice, route).await {
         Ok(answer) => Json(answer).into_response(),
         Err((code, why)) => error(code, why).into_response(),
     }
@@ -2521,6 +2602,7 @@ async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>)
 pub(crate) async fn apply_model(
     st: &AppState,
     picked: Option<String>,
+    route: Option<String>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let Some(agent) = st.agent.clone() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
@@ -2535,6 +2617,13 @@ pub(crate) async fn apply_model(
         }
         None => None,
     };
+    // The route first: a model name is validated against the endpoint that will serve it, and
+    // setting it the other way round would check the name against the route being left (#641).
+    if let Some(name) = route.as_deref().filter(|n| !n.trim().is_empty()) {
+        if let Err(e) = agent.set_route(Some(name)) {
+            return Err((StatusCode::BAD_REQUEST, e.to_string()));
+        }
+    }
     match agent.set_model(picked) {
         Ok(()) => {
             // The window belongs to the model, not to the process: ask the endpoint again, in the
@@ -2553,6 +2642,9 @@ pub(crate) async fn apply_model(
             Ok(json!({
                 "model": st.current_model(),
                 "configured": st.configured_model(),
+                // The route the next turn will use, so the readout can say which provider answered
+                // rather than only which model was typed (#641).
+                "route": agent.route_infos().first().map(|r| r.name.clone()),
             }))
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
@@ -6749,6 +6841,7 @@ mod tests {
             ("GET", "/api/sessions"),
             ("GET", "/api/sessions/s1"),
             ("GET", "/api/models"),
+            ("GET", "/api/providers"),
             ("GET", "/api/update"),
             ("POST", "/api/model"),
             ("POST", "/api/chat"),
@@ -9102,6 +9195,127 @@ mod tests {
         assert_eq!(v["configured"], "small", "{body}");
     }
 
+    /// `#641`: the dashboard's provider step and the terminal's are one resolver — the default route
+    /// and every `[[provider.route]]`, in `Agent::route_infos` order — and a pick reaches the wire,
+    /// not only the screen.
+    #[tokio::test]
+    async fn the_provider_step_lists_every_route_and_the_pick_reaches_the_wire() {
+        async fn recorder(seen: Arc<Mutex<Vec<serde_json::Value>>>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        Json(json!({
+                            "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                        }))
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}/v1")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main_seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let aux_seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let main = recorder(Arc::clone(&main_seen)).await;
+        let aux = recorder(Arc::clone(&aux_seen)).await;
+
+        let route = |name: &str, base: &str, model: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.to_string(),
+                model: model.to_string(),
+                ..Default::default()
+            };
+            let provider = Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap());
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                config: cfg,
+                provider,
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![
+                    route("default", &main, "main-model"),
+                    route("aux", &aux, "aux-model"),
+                ],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let st = Arc::new(authed(Some(agent.clone()), store, "main-model", None));
+        let app = router(st);
+
+        // The step itself: both providers, in the order the terminal's `/model` lists them, with
+        // the endpoint and the model each is on.
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = v["providers"].as_array().expect("a list");
+        let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["default", "aux"], "{v}");
+        assert_eq!(
+            v["current"],
+            json!("default"),
+            "the cursor starts where you are"
+        );
+        assert_eq!(rows[1]["base_url"], json!(aux), "{v}");
+        assert_eq!(rows[1]["model"], json!("aux-model"), "{v}");
+        assert_eq!(rows[1]["reachable"], json!(true), "the stub answers: {v}");
+        assert_eq!(rows[0]["reachable"], json!(true), "{v}");
+
+        // The pick, through the same endpoint the page posts to.
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({ "model": "aux-model", "route": "aux" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", text(r).await);
+        assert_eq!(
+            agent.route_infos().first().map(|r| r.name.as_str()),
+            Some("aux"),
+            "the route moved, not only the model"
+        );
+
+        // ...and the next turn's request body lands on that endpoint and not the other.
+        agent
+            .run(None, "hi", &eclipse_core::tools::DenyAll, &|_| {})
+            .await
+            .unwrap();
+        assert!(
+            main_seen.lock().unwrap().is_empty(),
+            "the default route was left alone"
+        );
+        assert_eq!(
+            aux_seen.lock().unwrap().len(),
+            1,
+            "the picked provider answered the turn"
+        );
+        assert_eq!(
+            aux_seen.lock().unwrap()[0]["model"],
+            json!("aux-model"),
+            "and the model on the wire is the one from that route"
+        );
+    }
+
     #[tokio::test]
     async fn choosing_a_model_changes_the_next_turn_and_leaves_the_file_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -10346,6 +10560,22 @@ mod tests {
     fn the_page_has_a_model_picker_wired_to_its_routes() {
         assert!(INDEX_HTML.contains("id=\"model\""), "the label is a button");
         assert!(INDEX_HTML.contains("/api/models"), "asked for the list");
+        // #641: the provider step comes before the list, from the endpoint the terminal reads, and
+        // its pick carries the route as well as the model — a model name alone cannot say where.
+        let providers_at = INDEX_HTML
+            .find("/api/providers")
+            .expect("the page asks which providers there are");
+        let list_at = INDEX_HTML
+            .find("async function loadModels")
+            .expect("and then lists that provider's models");
+        assert!(
+            providers_at < list_at,
+            "the provider step is drawn before the model list"
+        );
+        assert!(
+            INDEX_HTML.contains("body.route = route"),
+            "the pick names the route it came from"
+        );
         assert!(
             INDEX_HTML.contains("'/api/model'"),
             "and tells the server a choice"
