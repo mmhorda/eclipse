@@ -23,8 +23,10 @@ pub const APP_DIR: &str = "eclipse";
 /// A file with no stamp was written before the stamp existed (`0`), which is what makes the
 /// migration in [`config::migrate`] able to run against every install that ever shipped rather
 /// than only the ones made after this line was added. Bump it when the *shape* changes — a key
-/// added, renamed or given a different shipped default — not for every release.
-pub const CONFIG_VERSION: u32 = 1;
+/// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
+/// freezes the shipped key set per version, so a shape change that leaves this number alone fails
+/// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
+pub const CONFIG_VERSION: u32 = 2;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1108,6 +1110,10 @@ pub struct WebConfig {
     /// names one. `None` means the `default` profile.
     #[serde(deserialize_with = "empty_is_none")]
     pub default_profile: Option<String>,
+    /// How reasoning is drawn in the page: `folded` (default), `full` or `hidden`. `hidden`
+    /// draws no block at all while the text stays in the session; the page's own fold-all
+    /// control still opens what is drawn.
+    pub reasoning_display: ReasoningDisplay,
 }
 
 impl Default for WebConfig {
@@ -1118,6 +1124,7 @@ impl Default for WebConfig {
             auth_token: None,
             session_ttl_hours: DEFAULT_SESSION_TTL_HOURS,
             default_profile: None,
+            reasoning_display: ReasoningDisplay::default(),
         }
     }
 }
@@ -1186,6 +1193,11 @@ pub struct CliConfig {
     pub history_size: usize,
     /// What an interactive exit does to the screen.
     pub clear_on_exit: ClearOnExit,
+    /// How reasoning is drawn: `folded` (default), `full` or `hidden`. `folded` reads exactly like
+    /// the interfaces drew before the key existed; `hidden` draws no block at all while the text
+    /// stays in the session. `/reasoning` still overrides it for the process, and never writes
+    /// back to the file.
+    pub reasoning_display: ReasoningDisplay,
 }
 
 impl Default for CliConfig {
@@ -1197,6 +1209,37 @@ impl Default for CliConfig {
             // Matches the constant the REPL used before this was configurable.
             history_size: 1000,
             clear_on_exit: ClearOnExit::Screen,
+            reasoning_display: ReasoningDisplay::default(),
+        }
+    }
+}
+
+/// How reasoning is drawn: `[cli] reasoning_display` and `[web] reasoning_display`.
+///
+/// A display choice is not behaviour, so it is never what a run *does* — but it is a
+/// per-surface default a person sets once and keeps, which is the whole reason the key exists.
+/// `folded` is the default and is exactly what the interfaces did before the key landed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningDisplay {
+    /// Folded to a preview with a count — the default, byte-for-byte what every surface drew
+    /// before the key existed.
+    #[default]
+    Folded,
+    /// Every block drawn whole, never folded.
+    Full,
+    /// No block at all. The text is still stored in the session and in the request history,
+    /// just not on screen — hiding a display is not discarding what the model said.
+    Hidden,
+}
+
+impl ReasoningDisplay {
+    /// The word a front end draws, in the same words `/reasoning` speaks.
+    pub fn word(self) -> &'static str {
+        match self {
+            ReasoningDisplay::Folded => "folded",
+            ReasoningDisplay::Full => "full",
+            ReasoningDisplay::Hidden => "hidden",
         }
     }
 }
@@ -4475,6 +4518,29 @@ timeout_secs = 900
         // not prompting someone who asked to be. Refuse instead.
         let err = Config::from_toml_str("[cli]\napproval = \"sometimes\"\n").unwrap_err();
         assert!(err.contains("approval"), "{err}");
+    }
+
+    /// `[cli] reasoning_display` and `[web] reasoning_display`: the file's own default for
+    /// what a surface draws. `folded` is the default and means exactly what every surface drew
+    /// before the key existed.
+    #[test]
+    fn reasoning_display_parses_the_three_words_and_refuses_the_fourth() {
+        let c = Config::from_toml_str("[cli]\nreasoning_display = \"hidden\"\n").unwrap();
+        assert_eq!(c.cli.reasoning_display, ReasoningDisplay::Hidden);
+        let c = Config::from_toml_str("[web]\nreasoning_display = \"full\"\n").unwrap();
+        assert_eq!(c.web.reasoning_display, ReasoningDisplay::Full);
+
+        let d = Config::from_toml_str("").unwrap();
+        assert_eq!(d.cli.reasoning_display, ReasoningDisplay::Folded);
+        assert_eq!(d.web.reasoning_display, ReasoningDisplay::Folded);
+
+        // An unknown word is refused, naming the three the key takes — the same sentence the
+        // settings form and `config set` echo.
+        let err = Config::from_toml_str("[cli]\nreasoning_display = \"hide\"\n").unwrap_err();
+        assert!(err.contains("reasoning_display"), "{err}");
+        assert!(err.contains("folded"), "{err}");
+        assert!(err.contains("hidden"), "{err}");
+        assert!(err.contains("full"), "{err}");
     }
 
     #[test]

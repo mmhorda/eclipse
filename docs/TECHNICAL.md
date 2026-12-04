@@ -549,9 +549,11 @@ same for the variables, and a source scan
 literal appears in no list.
 
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
-`CONFIG_VERSION` is stamped as `config_version = 1` at the top of the file — the shape of the file,
-not the release, and metadata rather than a setting (`config set` refuses it). `plan(ours, base,
-theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
+`CONFIG_VERSION` is stamped as `config_version = 2` at the top of the file — the shape of the file,
+not the release, and metadata rather than a setting (`config set` refuses it). It moved to 2 when
+0.16.0 added `[search]`; `tests/config_shape.rs` freezes the shipped key list per version, so a key
+added without the bump fails the suite instead of shipping as a `1 -> 1` no-op (`#702`).
+`plan(ours, base, theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
 
 - a key *theirs* sets that *ours* does not → added at the shipped value;
 - a key with no shipped value → added as a comment, which is how the file says "present, not in use"
@@ -3459,6 +3461,16 @@ owned by the front end: the TUI keeps it in `App`, the plain REPL prints no reas
 and says so. `App::frozen_display` freezes the mode per printed block exactly as `fold` freezes the
 open state — a terminal only appends, so `/reasoning hide` must not retract lines already in the
 scrollback. `view::clamp_chars` turns a character budget into whole wrapped lines plus one ellipsis.
+
+The display is also the file's answer, at the per-surface default the process starts with: `[cli]
+reasoning_display` for the terminal and `[web] reasoning_display` for the page, folded by default
+(byte-for-byte what every build drew before the key existed), with `full` drawing every block open
+and `hidden` drawing none. The key is read once at startup and lives in the front end; a
+`/reasoning` display change is a session override that never writes the file — a keypress is still
+not a write, and the file is edited by `eclipse config set` or by hand. The report names the file as
+its source while no session override is in force, and names the session's override and the file's
+value when one is. The dashboard reads the same key through the same catalogue `/settings` writes,
+so the page and the file cannot disagree about the words.
 
 **The profile sees the model and the endpoint** (#245). `ProviderProfile` carries a
 `RequestPolicy` alongside the reasoning control: `num_ctx` (and `num_ctx_field`, because

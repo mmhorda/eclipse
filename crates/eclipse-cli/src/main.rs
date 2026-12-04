@@ -1381,8 +1381,14 @@ async fn repl(
     // that answered it, or the menu is a longer way of typing `y`.
     let session_allows = SessionAllows::new();
     // `/reasoning show|hide|...` is a decision about this process's screen, so it has to outlive
-    // the line that made it.
-    let mut reasoning_mode = reasoning_cli::Mode::Folded;
+    // the line that made it. The file's own default is what the process starts with: the key
+    // outlives the process, a keypress does not.
+    let mut reasoning = reasoning_cli::Live::new(
+        agent.reasoning(),
+        place.config.clone(),
+        place.profile.clone(),
+        reasoning_cli::mode_from_display(cfg.cli.reasoning_display),
+    );
     let budget = resolved_budget_tokens(&agent, cfg).await;
     let mut status = build_status(&agent, cfg, budget);
     status.session = session.clone();
@@ -1583,12 +1589,6 @@ async fn repl(
         // already stored. Both kinds reach the run through the call below, so how a result is
         // reported cannot drift between them.
         let mut again: Option<String> = None;
-        let mut reasoning = reasoning_cli::Live::new(
-            agent.reasoning(),
-            place.as_ref().and_then(|at| at.config.clone()),
-            place.as_ref().and_then(|at| at.profile.clone()),
-        );
-        reasoning.display = reasoning_mode;
         let step = repl_command(
             line,
             &mut session,
@@ -1602,7 +1602,6 @@ async fn repl(
             &|level| agent.describe_effort(level),
             &|| agent.reasoning_report(),
         );
-        reasoning_mode = reasoning.display;
         match step {
             None => {}
             Some(ReplStep::Quit) => break,
@@ -4990,12 +4989,15 @@ async fn real_main() -> Result<()> {
                 let setup = tui::Setup {
                     status,
                     // `/reasoning`: the dial the agent's providers read, and what the route offers
-                    // as data — this interface never sees the agent, on purpose.
+                    // as data — this interface never sees the agent, on purpose. The fifth entry is
+                    // the display the file names, so a `/reasoning` that never touched the display
+                    // draws what the file says.
                     reasoning: Some((
                         agent.reasoning(),
                         agent.reasoning_control(),
                         read_from.clone(),
                         cfg.profile.clone(),
+                        reasoning_cli::mode_from_display(cfg.cli.reasoning_display),
                     )),
                     groups: by_source.into_iter().collect(),
                     skills: skills_found.by_source(),

@@ -455,20 +455,23 @@ have to be set in the shell because they are read before `.env` is opened
 The file starts with a line that is not a setting:
 
 ```toml
-config_version = 1
+config_version = 2
 ```
 
 It is the *shape* of the file — not the release you are running — and it exists so a newer build can
 tell what an older one wrote. A file without the line is version 0, which is every config written
-before this key existed.
+before this key existed. The number moves whenever the shipped file gains, loses or renames a key
+(0.16.0's `[search]` section is what made it 2), and the suite freezes the shipped key list per
+version so a shape change cannot ship without the bump.
 
 `eclipse config migrate` brings the file forward:
 
 ```console
 $ eclipse config migrate --dry-run
-/home/you/.eclipse/config.toml: config_version 0 -> 1
-  added    tools.read_file = "allow"
-  added    # provider.temperature =   (not set)
+/home/you/.eclipse/config.toml: config_version 1 -> 2
+  added    search.url = ""
+  added    search.results = 5
+  added    tools.search = "ask"
   91 other key(s) left as they are (a value you set stays yours)
 dry run: nothing was written
 
@@ -501,7 +504,7 @@ installed, printing only what changed. An install upgraded with `install.sh --up
 that needs the command by hand — and `eclipse doctor` says so:
 
 ```
-warn    config      the config file was written for shape v0 and this build writes v1: a setting
+warn    config      the config file was written for shape v1 and this build writes v2: a setting
                     added since then is filled by its default and never appears in the file
         fix: eclipse config migrate --dry-run  # shows what it would add; then run it without
 ```
@@ -2305,12 +2308,18 @@ note: this session only — `--global high` writes config.toml and starts the ne
   declares a vocabulary and a clamp, and the report says `xhigh → sends high` rather than echoing
   the request. A backend that only switches thinking on and off says `no levels`; one that was
   never described says `sent as-is`.
-- **Display is this process's screen.** `show` (also `full`) draws reasoning whole, `hide` draws
-  none of it, `clamp 200` folds to 200 characters and one ellipsis, and the default folds to five
-  lines with a count. None of it is written to `config.toml`; the dashboard keeps its own default,
-  because it is read on a different screen. A block already in the terminal's scrollback keeps the
-  shape it was printed at — `/reasoning` governs what comes next, for the same reason `^T` prints
-  an old block again instead of reaching back into it.
+- **Display is this process's screen, but it has a file default.** `show` (also `full`) draws
+  reasoning whole, `hide` draws none of it, `clamp 200` folds to 200 characters and one ellipsis,
+  and the default folds to five lines with a count. The file names the default for each surface:
+  `[cli] reasoning_display = "hidden"` for the terminal and `[web] reasoning_display = "hidden"`
+  for the page, with `folded` (the default), `full` and `hidden` as the three words. Those are
+  display keys, not effort keys — `reasoning_effort` decides what the model *does*, more or less
+  thinking, and `reasoning_display` only what a surface *draws*, which is the difference between
+  "stop the model thinking" and "stop showing you the thinking". A keypress overrides the file for
+  the process (it is never written back); `/reasoning` names the source of what is drawn, and a
+  block already in the terminal's scrollback keeps the shape it was printed at — `/reasoning`
+  governs what comes next, for the same reason `^T` prints an old block again instead of reaching
+  back into it. The dashboard reads the same key, so the page and the file agree.
 - `/status` says `effort: high (this session; config.toml says low)` only while the two differ.
 
 ### Where the per-backend knowledge lives

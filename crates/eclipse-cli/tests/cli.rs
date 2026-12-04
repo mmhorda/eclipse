@@ -7674,9 +7674,11 @@ fn an_older_config(home: &std::path::Path) -> std::path::PathBuf {
     assert!(out.status.success(), "{out:?}");
     let path = home.join(".eclipse/config.toml");
     let text = std::fs::read_to_string(&path).unwrap();
-    let older = text
-        .replace("config_version = 1\n", "")
-        .replace("max_retries = 3\n", "");
+    let stamp = format!(
+        "config_version = {}\n",
+        eclipse_core::config::CONFIG_VERSION
+    );
+    let older = text.replace(&stamp, "").replace("max_retries = 3\n", "");
     std::fs::write(&path, &older).unwrap();
     path
 }
@@ -7690,7 +7692,13 @@ fn config_migrate_says_what_it_would_do_and_writes_nothing() {
     let out = run(home.path(), &["config", "migrate", "--dry-run"]);
     assert!(out.status.success(), "{out:?}");
     let text = stdout(&out);
-    assert!(text.contains("config_version 0 -> 1"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "config_version 0 -> {}",
+            eclipse_core::config::CONFIG_VERSION
+        )),
+        "{text}"
+    );
     assert!(text.contains("added    provider.max_retries"), "{text}");
     assert!(text.contains("dry run: nothing was written"), "{text}");
     assert_eq!(
@@ -7719,7 +7727,13 @@ fn config_migrate_adds_the_missing_key_stamps_the_file_and_keeps_a_backup() {
         after.contains("max_retries = 3"),
         "the key is back: {after}"
     );
-    assert!(after.contains("config_version = 1"), "and it is stamped");
+    assert!(
+        after.contains(&format!(
+            "config_version = {}",
+            eclipse_core::config::CONFIG_VERSION
+        )),
+        "and it is stamped"
+    );
     assert_eq!(
         std::fs::read_to_string(home.path().join(".eclipse/config.toml.bak")).unwrap(),
         before,
