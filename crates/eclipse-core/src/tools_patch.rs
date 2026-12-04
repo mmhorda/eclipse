@@ -274,13 +274,35 @@ impl Tool for Patch {
         }
 
         let path = self.files.resolve(path_arg)?;
-        let bytes = tokio::fs::read(&path).await.map_err(|e| match e.kind() {
+        // Stat before reading: `ReadFile` refuses a non-regular file and caps the size up front
+        // (#416), and `patch` is the same class of reader. Without this, a FIFO in the workspace
+        // blocks the call for ever and a multi-gigabyte file reaches memory before the limit below
+        // is applied.
+        let md = tokio::fs::metadata(&path).await.map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => ToolError::Failed(format!(
                 "{}: no such file. `patch` edits a file that exists; use `write_file` to create one",
                 path.display()
             )),
             _ => ToolError::Failed(format!("{}: {e}", path.display())),
         })?;
+        if !md.is_file() {
+            return Err(ToolError::Failed(format!(
+                "{}: not a regular file; `patch` edits files",
+                path.display()
+            )));
+        }
+        if md.len() > MAX_BYTES as u64 {
+            return Err(ToolError::Failed(format!(
+                "{}: {} bytes, over the {MAX_BYTES}-byte limit for `patch`",
+                path.display(),
+                md.len()
+            )));
+        }
+        // The stat above is the gate; this read can still fail, or the file can grow between the
+        // two, so the cap stays here as well.
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| ToolError::Failed(format!("{}: {e}", path.display())))?;
         if bytes.len() > MAX_BYTES {
             return Err(ToolError::Failed(format!(
                 "{}: {} bytes, over the {MAX_BYTES}-byte limit for `patch`",
@@ -364,6 +386,41 @@ mod tests {
 
     async fn contents(dir: &std::path::Path, name: &str) -> String {
         tokio::fs::read_to_string(dir.join(name)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_non_regular_file_is_refused_before_it_is_read() {
+        // A FIFO in the workspace used to block `patch` for ever: the read happened before any
+        // check on the file's type (#744).
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tool(dir.path()).call(json!({"path": "pipe", "old_string": "a", "new_string": "b"})),
+        )
+        .await
+        .expect("`patch` blocked on a FIFO")
+        .unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_cap_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_BYTES as u64 + 1).unwrap();
+        drop(f);
+        let err = tool(dir.path())
+            .call(json!({"path": "big.bin", "old_string": "a", "new_string": "b"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("over the"), "{err}");
     }
 
     #[tokio::test]
