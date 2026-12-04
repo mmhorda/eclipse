@@ -320,6 +320,11 @@ struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
         let _ = ratatui::crossterm::terminal::disable_raw_mode();
+        // `#590`: the cursor is hidden before the first read and shown again on the way out of the
+        // normal path only. Three unreadable events, a `?` on the way out, or a panic left it
+        // hidden for the rest of the session — and after exit, in a shell that never asks for it
+        // back. `Show` is idempotent, so the normal path's own write costs nothing.
+        let _ = write!(std::io::stderr(), "{}", ratatui::crossterm::cursor::Show);
     }
 }
 
