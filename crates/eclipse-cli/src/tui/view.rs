@@ -49,20 +49,17 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     // the one region that is reliably on screen, and the readout below is already full at 80
     // columns with the context bar, the cache share and the keys.
     let badge_row = u16::from(app.update.is_some());
-    // `#657`: the plan owns a row above the prompt, and only while there is one. It is laid out
-    // here rather than drawn into the transcript because it is a read-out — the same list, at the
-    // same place, every frame — and a `plan` call that printed its list would scroll away and grow
-    // a second copy of itself on the next read.
-    let panel = plan_lines(app, area.width as usize);
-    // `#713`: a background run gets a row above the plan, and none at all when the registry is
-    // empty — the same rule the plan keeps. It is a read-out, so it is laid out here rather than
-    // printed into the transcript, which would scroll the count away exactly when it changed.
-    let tasks_panel = task_lines(app, area.width as usize);
+    // `#723`: one region above the prompt holds all four sections of what the run is doing — the
+    // plan (`#657`), the background runs (`#713`), the messages waiting for it and the children
+    // it delegated — in a fixed order and inside one height budget. It is laid out here rather
+    // than printed into the transcript because it is a read-out: the same stack, at the same
+    // place, every frame, and a list printed into the transcript would scroll away exactly when
+    // it changed. An empty section costs nothing, so an install with none of them gains no line.
+    let panel = panel_lines(app, area.width as usize, panel_budget(area.height));
     let rows = Layout::vertical([
         Constraint::Length(badge_row),
         Constraint::Min(0), // the running turn, as far as it fits
-        Constraint::Length(tasks_panel.len() as u16), // the background runs, when there are any
-        Constraint::Length(panel.len() as u16), // the plan, when the session has one
+        Constraint::Length(panel.len() as u16), // the four sections, as many as fit
         Constraint::Length(1), // rule
         Constraint::Length(1), // composer
         Constraint::Length(1), // readout
@@ -73,15 +70,12 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
         badge(f, app, rows[0]);
     }
     transcript(f, app, rows[1], committed, room);
-    if !tasks_panel.is_empty() {
-        f.render_widget(Paragraph::new(tasks_panel), rows[2]);
-    }
     if !panel.is_empty() {
-        f.render_widget(Paragraph::new(panel), rows[3]);
+        f.render_widget(Paragraph::new(panel), rows[2]);
     }
-    rule(f, rows[4]);
-    composer(f, app, rows[5]);
-    readout(f, app, rows[6]);
+    rule(f, rows[3]);
+    composer(f, app, rows[4]);
+    readout(f, app, rows[5]);
 
     if let Some(a) = &app.asking {
         // `#714`: the question takes the frame before the picker and the approval, because it is
@@ -92,111 +86,102 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     } else if let Some(a) = &app.approval {
         approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(m) = &app.menu {
-        menu(f, area, rows[4], m);
+        menu(f, area, rows[3], m);
     }
 }
 
-/// `#713`: the background runs, as the rows they occupy above the prompt.
+/// The share of the live region the panel may take, with a floor so a section with news can still
+/// name its row.
 ///
-/// Collapsed it is one line — `▸ 2 background · 1 running · 1 died` — because a run someone
-/// started and forgot is a fact, not a pane. `/tasks` expands it to one row per run; the words in
-/// those rows are `Registry::rows`'s, the same ones the REPL's table and the dashboard's table
-/// print, so no two surfaces can name a different state for the same entry.
+/// `#723`: one budget for the whole stack — never one per section — and it is the frame's third,
+/// because the transcript is the work and the panel is the read-out of it. At `LIVE_HEIGHT` that is
+/// six lines; at the thirty rows the geometry is specified at, ten, which leaves the transcript
+/// seventeen of its thirty.
+fn panel_budget(height: u16) -> usize {
+    let share = ((height as usize) / 3).max(6);
+    share.min((height as usize).saturating_sub(4))
+}
+
+/// The region above the prompt: the plan, the background runs, the words waiting for the run and
+/// the children it delegated, in that order, inside one height budget (`#723`).
 ///
-/// Nothing at all when the registry is empty: an install that has never used `/bg` must not gain
-/// a line above its prompt.
-fn task_lines(app: &App, width: usize) -> Vec<Line<'static>> {
-    if app.tasks.is_empty() {
-        return Vec::new();
-    }
-    let running = app.tasks.iter().filter(|t| t.alive).count();
-    let died = app.tasks.iter().filter(|t| t.state == "died").count();
-    let mut counts = format!("{} background · {} running", app.tasks.len(), running);
-    if died > 0 {
-        counts.push_str(&format!(" · {died} died"));
-    }
-    let room = width.saturating_sub(5);
-    let mut out = vec![Line::from(vec![
-        Span::styled(" ▸ ", Style::default().fg(ACCENT)),
-        Span::styled(truncate(&counts, room), Style::default().fg(DIM)),
-    ])];
-    if !app.tasks_open {
-        return out;
-    }
-    for t in &app.tasks {
-        let state_style = if t.state == "died" || t.state == "failed" {
-            Style::default().fg(BAD)
-        } else if t.alive {
-            Style::default().fg(ACCENT)
-        } else {
-            Style::default().fg(DIM)
-        };
+/// Everything here comes from [`eclipse_core::panel`], the same module the dashboard's page reads,
+/// so the two fronts cannot draw a different count for the same session or invent a second
+/// spelling for a state. An empty section draws nothing at all.
+fn panel_lines(app: &App, width: usize, budget: usize) -> Vec<Line<'static>> {
+    let sections =
+        eclipse_core::panel::sections(app.plan.as_ref(), &app.tasks, &app.queued, &app.children);
+    let stack = eclipse_core::panel::stack(sections, |k| app.section_open(k), budget);
+    let room = width.saturating_sub(3);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for drawn in &stack.drawn {
+        // `▸` is one line with nothing behind it, `▾` is rows: the marks the transcript's folds
+        // already use, because they mean the same thing.
+        let mark = if drawn.rows.is_empty() { '▸' } else { '▾' };
         out.push(Line::from(vec![
-            Span::raw("   "),
-            Span::styled(
-                format!("{:12}  ", truncate(&t.session, 12)),
-                Style::default().fg(DIM),
-            ),
-            Span::styled(format!("{:9}  ", t.state), state_style),
-            Span::styled(format!("{:5}  ", t.age), Style::default().fg(DIM)),
-            Span::styled(
-                truncate(&t.last, room.saturating_sub(4)),
-                Style::default().fg(DIM),
-            ),
+            Span::styled(format!(" {mark} "), Style::default().fg(ACCENT)),
+            Span::styled(truncate(&drawn.header, room), Style::default().fg(DIM)),
         ]));
-    }
-    out
-}
-
-/// How many steps the panel lists before the count takes over. Two lines of list and the summary
-/// above them is a panel, not a second transcript: the full list is what `/plan` is for.
-const PLAN_STEPS_SHOWN: usize = 3;
-
-/// The plan, as the rows it occupies above the prompt: `plan 3/8 · next #550`, then the steps still
-/// to do.
-///
-/// The words are `Plan::summary`'s, the same string the REPL's status line prints and the dashboard
-/// draws, so no two surfaces can name a different step as the one in progress. Finished steps are
-/// left out and counted, exactly as the handoff leaves them out — with `PLAN_STEPS_SHOWN` deciding
-/// how many fit before `/plan` is the honest answer.
-fn plan_lines(app: &App, width: usize) -> Vec<Line<'static>> {
-    let Some(plan) = &app.plan else {
-        return Vec::new();
-    };
-    if plan.items.is_empty() {
-        return Vec::new();
-    }
-    let room = width.saturating_sub(5);
-    let mut out = vec![Line::from(vec![
-        Span::styled(" ▸ ", Style::default().fg(ACCENT)),
-        Span::styled(truncate(&plan.summary(), room), Style::default().fg(DIM)),
-    ])];
-    for item in plan.active().take(PLAN_STEPS_SHOWN) {
-        // The one being done is the one the eye should land on; the rest are the list.
-        let colour = if item.status == eclipse_core::plans::Status::InProgress {
-            ACCENT
-        } else {
-            DIM
-        };
-        out.push(Line::from(vec![
-            Span::styled(
-                format!("   {} ", item.status.mark()),
-                Style::default().fg(FAINT),
-            ),
-            Span::styled(
-                truncate(&format!("{} {}", item.label(), item.content), room),
+        let widths = column_widths(&drawn.rows, room);
+        for row in &drawn.rows {
+            let colour = if row.bad {
+                BAD
+            } else if row.current {
+                ACCENT
+            } else {
+                DIM
+            };
+            out.push(Line::from(Span::styled(
+                format!("   {}", cells_line(&row.cells, &widths, room)),
                 Style::default().fg(colour),
-            ),
-        ]));
+            )));
+        }
     }
-    let hidden = plan.active().count().saturating_sub(PLAN_STEPS_SHOWN);
-    if hidden > 0 {
+    if let Some(line) = stack.more_line() {
         out.push(Line::from(Span::styled(
-            format!("   +{hidden} more step(s) · /plan lists them"),
+            format!(" {line}"),
             Style::default().fg(FAINT),
         )));
     }
+    out.truncate(budget);
     out
+}
+
+/// Each column's width in a section: as wide as its widest cell, so a table of rows lines up
+/// without any front hard-coding a number that a longer session id would break.
+fn column_widths(rows: &[eclipse_core::panel::PanelRow], room: usize) -> Vec<usize> {
+    let cols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+    let cap = room / cols.max(1);
+    (0..cols)
+        .map(|i| {
+            rows.iter()
+                .filter_map(|r| r.cells.get(i))
+                .map(|c| c.chars().count())
+                .max()
+                .unwrap_or(0)
+                .min(cap)
+        })
+        .collect()
+}
+
+/// One row's cells, padded to `widths` and joined by two spaces, cut to `room`.
+fn cells_line(cells: &[String], widths: &[usize], room: usize) -> String {
+    let mut out = String::new();
+    for (i, cell) in cells.iter().enumerate() {
+        if i > 0 {
+            out.push_str("  ");
+        }
+        out.push_str(cell);
+        if i + 1 < cells.len() {
+            let pad = widths
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(cell.chars().count());
+            out.push_str(&" ".repeat(pad));
+        }
+    }
+    truncate(&out, room)
 }
 
 /// The update badge: `↑ 0.6.1 available · eclipse upgrade`, right-aligned on its own row at the
@@ -999,7 +984,7 @@ fn has_detail(kind: app::PickerKind, item: &app::Picked) -> bool {
         // A model is a name and nothing else; `current` already rides beside it.
         app::PickerKind::Model => false,
         app::PickerKind::Provider => !item.preview.trim().is_empty(),
-        app::PickerKind::Tasks | app::PickerKind::Sessions => true,
+        app::PickerKind::Tasks | app::PickerKind::Sessions | app::PickerKind::Children => true,
     }
 }
 
@@ -1101,9 +1086,9 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
                     app::PickerKind::Sessions => "Resume",
                     app::PickerKind::Provider => "Ask",
                     app::PickerKind::Model => "Switch",
-                    // Opening a task opens the session it runs in: the same verb, and the one the
-                    // reader is about to do.
-                    app::PickerKind::Tasks => "Open",
+                    // Opening a task or a child opens the session it runs in: the same verb, and
+                    // the one the reader is about to do.
+                    app::PickerKind::Tasks | app::PickerKind::Children => "Open",
                 },
                 picker.title,
                 picker.count_label()
@@ -1135,6 +1120,9 @@ fn detail_of(kind: app::PickerKind, item: &app::Picked) -> String {
             },
             item.id
         ),
+        // A child's second line is what it cost: the route and the session are on the name row,
+        // because those are what a person reads a child by.
+        app::PickerKind::Children => item.preview.clone(),
         app::PickerKind::Model => String::new(),
     }
 }
@@ -1313,12 +1301,12 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     }
     // `#646`: words typed while the run works that it has not read yet. On the bar for as long as
     // they wait, because a message the model has not seen must never look like one it has.
-    if app.queued > 0 {
+    if !app.queued.is_empty() {
         left.push(Span::styled(
-            if app.queued == 1 {
+            if app.queued.len() == 1 {
                 " · 1 message queued for this run".to_string()
             } else {
-                format!(" · {} messages queued for this run", app.queued)
+                format!(" · {} messages queued for this run", app.queued.len())
             },
             Style::default().fg(WARN),
         ));
@@ -2186,7 +2174,7 @@ mod tests {
 
     #[test]
     fn the_menu_shows_the_command_its_arguments_and_its_help_with_the_cursor_marked() {
-        let lines = menu_lines(&menu_of(8, 2), 8, 100);
+        let lines = menu_lines(&menu_of(8, 7), 8, 100);
         let text = text_of(&lines);
         assert_eq!(
             lines.len(),
@@ -2213,8 +2201,8 @@ mod tests {
             .collect();
         assert_eq!(marked.len(), 1);
         assert!(
-            marked[0].spans[0].content.contains("/retry"),
-            "row 2 is /retry now: {:?}",
+            marked[0].spans[0].content.contains("/model"),
+            "the window follows the cursor, which is on /model: {:?}",
             marked[0].spans[0].content
         );
     }
@@ -2744,7 +2732,7 @@ mod tests {
     /// lines of chrome plus seven rows, so it ends exactly where the rule begins and the composer
     /// band keeps its three rows. Before the fix it drew three command rows and seven of chrome.
     #[test]
-    fn twenty_five_commands_on_a_thirteen_row_region_draw_seven_rows_and_count_the_rest() {
+    fn the_command_list_on_a_thirteen_row_region_draws_seven_rows_and_counts_the_rest() {
         use ratatui::backend::TestBackend;
         let mut app = App::new(
             status::Status::new("m", "h:1", 1000, "/w".into()),
@@ -2756,7 +2744,7 @@ mod tests {
         app.cursor = 1;
         app.refilter_menu();
         let total = app.menu.as_ref().expect("the menu is up").items.len();
-        assert_eq!(total, 25, "the command list this issue was written against");
+        assert_eq!(total, 26, "the command list, /activity included");
 
         let mut term =
             ratatui::Terminal::new(TestBackend::new(100, crate::tui::LIVE_HEIGHT)).expect("term");
@@ -2772,7 +2760,7 @@ mod tests {
             "seven command rows, not three and seven of chrome:\n{screen}"
         );
         assert!(
-            screen.contains("… 18 more"),
+            screen.contains("… 19 more"),
             "the eighteen that did not fit are counted:\n{screen}"
         );
         // The band under the box is untouched: the rule, the composer and the readout.
@@ -2919,7 +2907,7 @@ mod tests {
             .count();
         assert_eq!(command_rows, 6, "one row fewer than at thirteen:\n{screen}");
         assert!(
-            screen.contains("… 19 more"),
+            screen.contains("… 20 more"),
             "the count stays true:\n{screen}"
         );
         assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");
@@ -3364,8 +3352,8 @@ mod tests {
             },
             eclipse_core::tasks::Row {
                 session: "222-2-0".into(),
-                state: "died",
-                alive: false,
+                state: "running",
+                alive: true,
                 pid: 43,
                 age: "1h".into(),
                 last: "replied".into(),
@@ -3376,7 +3364,7 @@ mod tests {
         term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen = rows_of(&term).join("\n");
         assert!(
-            screen.contains("2 background · 1 running · 1 died"),
+            screen.contains("background · 2 · 2 running"),
             "the collapsed line counts what it holds: {screen}"
         );
         assert!(
@@ -3384,7 +3372,7 @@ mod tests {
             "collapsed is one line, not the rows: {screen}"
         );
 
-        app.tasks_open = true;
+        app.set_section_open(eclipse_core::panel::Kind::Background, true);
         term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen = rows_of(&term).join("\n");
         assert!(
@@ -3392,7 +3380,7 @@ mod tests {
             "opened, the row is there: {screen}"
         );
         assert!(
-            screen.contains("running") && screen.contains("died"),
+            screen.contains("running") && screen.contains("2 running"),
             "{screen}"
         );
         assert!(
@@ -3416,7 +3404,7 @@ mod tests {
             None,
         );
         a.blocks.clear();
-        assert!(plan_lines(&a, 80).is_empty(), "no plan, no panel");
+        assert!(panel_lines(&a, 80, 8).is_empty(), "no plan, no panel");
 
         // The call row: one line, and its prose output is kept for the log, not the pane.
         a.blocks.push(Block::Tool {
@@ -3441,7 +3429,7 @@ mod tests {
             ],
         }));
 
-        let panel = text_of(&plan_lines(&a, 80));
+        let panel = text_of(&panel_lines(&a, 80, 8));
         assert!(
             panel.contains("plan 1/5 \u{00b7} next #551"),
             "the same words the status line prints: {panel}"
@@ -3478,6 +3466,306 @@ mod tests {
             None,
         );
         a.set_plan(Some(eclipse_core::plans::Plan::default()));
-        assert!(plan_lines(&a, 80).is_empty(), "an empty plan is no panel");
+        assert!(
+            panel_lines(&a, 80, 8).is_empty(),
+            "an empty plan is no panel"
+        );
+    }
+
+    // ---- `#723`: the panel above the composer ------------------------------------------------
+
+    fn panel_task(session: &str, state: &'static str, alive: bool) -> eclipse_core::tasks::Row {
+        eclipse_core::tasks::Row {
+            session: session.into(),
+            state,
+            alive,
+            pid: 42,
+            age: "2m".into(),
+            last: "tool shell".into(),
+            prompt: "watch the build".into(),
+            detail: String::new(),
+        }
+    }
+
+    fn panel_child(
+        route: &str,
+        session: &str,
+        failed: bool,
+    ) -> eclipse_core::tools_delegate::ChildRun {
+        eclipse_core::tools_delegate::ChildRun {
+            route: route.into(),
+            session_id: session.into(),
+            prompt_tokens: Some(100),
+            completion_tokens: Some(10),
+            iterations: 2,
+            failed,
+        }
+    }
+
+    /// Eight steps, `done` of them finished — the shape the geometry is specified at.
+    fn panel_plan(steps: usize, done: usize) -> eclipse_core::plans::Plan {
+        use eclipse_core::plans::Status as Step;
+        eclipse_core::plans::Plan {
+            revision: 1,
+            items: (0..steps)
+                .map(|i| {
+                    eclipse_core::plans::Item::new(
+                        &format!("{}", 550 + i),
+                        &format!("#{} the step", 550 + i),
+                        if i < done { Step::Done } else { Step::Pending },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// A session with one of everything: a plan, background runs, two waiting messages and two
+    /// children, one of which failed.
+    fn panel_app() -> App {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.set_plan(Some(panel_plan(8, 1)));
+        app.set_task_rows(vec![
+            panel_task("111-1-0", "running", true),
+            panel_task("222-2-0", "died", false),
+        ]);
+        app.queued = vec![
+            "check the tests first".into(),
+            "and then the changelog".into(),
+        ];
+        app.children = vec![
+            panel_child("fast", "333-3-0", false),
+            panel_child("big", "444-4-0", true),
+        ];
+        app
+    }
+
+    fn frame_of(app: &App, width: u16, height: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).expect("term");
+        term.draw(|f| draw(f, app, 0, usize::MAX)).expect("draw");
+        rows_of(&term)
+    }
+
+    /// `#723`: four headers, in the fixed order, for a session that has one of everything — and a
+    /// session with one section draws one header and no empty ones.
+    #[test]
+    fn the_panel_draws_four_headers_in_the_fixed_order_and_only_the_ones_with_content() {
+        let app = panel_app();
+        let rows = frame_of(&app, 110, 30);
+        let screen = rows.join("\n");
+        let at = |needle: &str| {
+            rows.iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle:?} header:\n{screen}"))
+        };
+        assert!(
+            at("plan 1/8") < at("background ·")
+                && at("background ·") < at("queued ·")
+                && at("queued ·") < at("delegates ·"),
+            "the fixed order is plan, background, queued, delegates:\n{screen}"
+        );
+        // The four counts, in the words the surfaces already use.
+        for want in [
+            "plan 1/8 · next #551",
+            "background · 2 · 1 running · 1 died",
+            "queued · 2",
+            "delegates · 2 · 1 failed",
+        ] {
+            assert!(screen.contains(want), "{want:?} is missing:\n{screen}");
+        }
+
+        // One section, one header: the other three draw nothing at all.
+        let mut one = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        one.set_plan(Some(panel_plan(3, 0)));
+        let screen = frame_of(&one, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(screen.contains("plan 0/3"), "{screen}");
+        for empty in ["background", "queued", "delegates"] {
+            assert!(
+                !screen.contains(empty),
+                "an empty {empty} section drew a header:\n{screen}"
+            );
+        }
+    }
+
+    /// `#723`: the geometry the issue names — thirty rows, an eight-step plan, five background
+    /// runs, three children and two queued messages — asserted on the frame, not by eyeballing.
+    /// The composer, the rule and the readout are on screen and the transcript keeps a third.
+    #[test]
+    fn thirty_rows_keep_the_composer_the_rule_the_readout_and_a_third_for_the_transcript() {
+        let mut app = panel_app();
+        app.set_plan(Some(panel_plan(8, 0)));
+        app.set_task_rows(
+            (0..5)
+                .map(|i| panel_task(&format!("{i}11-1-0"), "running", true))
+                .collect(),
+        );
+        app.children = (0..3)
+            .map(|i| panel_child("fast", &format!("{i}33-3-0"), i == 2))
+            .collect();
+        // Everything asked for: the whole stack, at its tallest.
+        app.panel_open = [true; 4];
+
+        let rows = frame_of(&app, 120, 30);
+        let screen = rows.join("\n");
+        let composer = rows
+            .iter()
+            .position(|r| r.contains("❯"))
+            .unwrap_or_else(|| panic!("the composer is off screen:\n{screen}"));
+        let rule_at = rows[..composer]
+            .iter()
+            .rposition(|r| r.trim_start().starts_with('─'))
+            .unwrap_or_else(|| panic!("the rule is off screen:\n{screen}"));
+        assert!(
+            rows.iter().skip(composer + 1).any(|r| r.contains("ctx ")),
+            "the readout is off screen:\n{screen}"
+        );
+        let panel_top = rows
+            .iter()
+            .position(|r| r.contains("plan 0/8"))
+            .unwrap_or_else(|| panic!("the panel is off screen:\n{screen}"));
+        assert!(
+            panel_top >= 10,
+            "the transcript keeps at least a third of thirty rows, and got {panel_top}:\n{screen}"
+        );
+        assert!(
+            rule_at - panel_top <= 10,
+            "the panel is one budget: {} rows is more than its share:\n{screen}",
+            rule_at - panel_top
+        );
+        assert_eq!(
+            rule_at + 3,
+            rows.len(),
+            "the rule, the composer and the readout take the last three rows"
+        );
+    }
+
+    /// `#723`: a section with news opens itself and names the row — a `died` task and a `failed`
+    /// child — with no keystroke at all.
+    #[test]
+    fn a_died_task_and_a_failed_child_open_their_section_and_name_the_row() {
+        let mut app = panel_app();
+        app.panel_open = [false; 4];
+        let screen = frame_of(&app, 110, 30).join("\n");
+        let died = screen
+            .lines()
+            .find(|l| l.contains("222-2-0"))
+            .unwrap_or_else(|| panic!("the died task is not named:\n{screen}"));
+        assert!(died.contains("died"), "{died}");
+        let failed = screen
+            .lines()
+            .find(|l| l.contains("444-4-0"))
+            .unwrap_or_else(|| panic!("the failed child is not named:\n{screen}"));
+        assert!(failed.contains("failed"), "{failed}");
+        // Both sections opened themselves: a fold mark with rows behind it.
+        assert!(
+            screen.lines().any(|l| l.contains("▾ background")),
+            "the background section stayed shut:\n{screen}"
+        );
+        assert!(
+            screen.lines().any(|l| l.contains("▾ delegates")),
+            "the delegates section stayed shut:\n{screen}"
+        );
+    }
+
+    /// `#723`: the queued section lists the words of each waiting message, and a message leaves the
+    /// list at the moment the run reads it.
+    #[test]
+    fn the_queued_section_lists_the_words_and_a_read_message_leaves_it() {
+        let mut app = panel_app();
+        app.children.clear();
+        app.set_task_rows(Vec::new());
+        let screen = frame_of(&app, 110, 30).join("\n");
+        assert!(screen.contains("check the tests first"), "{screen}");
+        assert!(screen.contains("and then the changelog"), "{screen}");
+
+        // The run reads the first one: its `Steered` event carries the words, and the list is what
+        // it says is left.
+        app.on_event(crate::tui::AgentEvent::Steered {
+            text: "check the tests first".into(),
+            pending: 1,
+        });
+        let screen = frame_of(&app, 110, 30).join("\n");
+        assert!(
+            !screen.contains("check the tests first"),
+            "the message the run read is still listed:\n{screen}"
+        );
+        assert!(screen.contains("and then the changelog"), "{screen}");
+        assert!(screen.contains("queued · 1"), "{screen}");
+    }
+
+    /// `#723`: a section folds to one line, opens, and folds again — the same section, the same
+    /// header, and its rows come back.
+    #[test]
+    fn a_section_folds_to_one_line_opens_and_folds_again() {
+        let mut app = panel_app();
+        app.set_plan(None);
+        app.queued.clear();
+        app.children.clear();
+        app.set_task_rows(vec![
+            panel_task("111-1-0", "running", true),
+            panel_task("222-2-0", "running", true),
+        ]);
+        app.set_section_open(eclipse_core::panel::Kind::Background, true);
+        let open = frame_of(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(
+            open.contains("111-1-0") && open.contains("222-2-0"),
+            "{open}"
+        );
+
+        app.set_section_open(eclipse_core::panel::Kind::Background, false);
+        let folded = frame_of(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(folded.contains("background · 2 · 2 running"), "{folded}");
+        assert!(
+            !folded.contains("111-1-0"),
+            "a folded section still draws its rows:\n{folded}"
+        );
+
+        app.set_section_open(eclipse_core::panel::Kind::Background, true);
+        let again = frame_of(&app, 110, crate::tui::LIVE_HEIGHT).join("\n");
+        assert!(again.contains("111-1-0"), "{again}");
+    }
+
+    /// `#723`: the region never takes a key. With an approval up, `enter` answers the approval and
+    /// the panel does not move; on a collapsed header with nothing up, `enter` does nothing at all.
+    #[test]
+    fn the_panel_takes_no_key_with_an_approval_up_or_on_a_collapsed_header() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = panel_app();
+        app.panel_open = [false; 4];
+
+        // A collapsed header, no approval: `enter` has nothing to act on. The line is empty, so it
+        // is not a turn either, and the panel's state is exactly where it was.
+        let before = app.panel_open;
+        let action = crate::tui::act(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert!(
+            matches!(action, crate::tui::Action::None),
+            "enter reached past the composer"
+        );
+        assert_eq!(app.panel_open, before, "the panel took a key");
+
+        // An approval is up: `enter` confirms it — the approval owns the keyboard, and the panel
+        // stays a read-out in the same frame.
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        app.approval = Some(crate::tui::app::Approval::new(
+            "shell".into(),
+            "rm -rf build".into(),
+            tx,
+        ));
+        let before = app.panel_open;
+        let action = crate::tui::act(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(action, crate::tui::Action::None));
+        assert!(app.approval.is_none(), "the approval took the key");
+        assert!(rx.try_recv().is_ok(), "and was answered by it");
+        assert_eq!(app.panel_open, before, "the panel moved under an approval");
     }
 }

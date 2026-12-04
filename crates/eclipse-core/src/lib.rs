@@ -34,6 +34,7 @@ pub mod migrate;
 pub mod naming;
 pub mod netguard;
 pub mod palette;
+pub mod panel;
 pub mod paste;
 pub mod plans;
 pub mod plugins;

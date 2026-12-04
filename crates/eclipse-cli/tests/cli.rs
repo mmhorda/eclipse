@@ -7233,6 +7233,28 @@ fn registry_of(home: &std::path::Path) -> eclipse_core::tasks::Registry {
 
 /// Poll the registry until `done` holds for the only task in it, or the deadline passes.
 #[cfg(unix)]
+/// Wait until the child has written its first record. A background entry is visible before the
+/// child has appended anything, so a test that signals the pid the moment the row says `running`
+/// is racing the child's first write.
+#[cfg(unix)]
+fn wait_for_records(
+    store: &eclipse_core::session::SessionStore,
+    session: &str,
+) -> Vec<eclipse_core::session::Record> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(records) = store.load_records(session) {
+            if !records.is_empty() {
+                return records;
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("timed out waiting for {session} to have a transcript");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn wait_for_task(
     registry: &eclipse_core::tasks::Registry,
     what: &str,
@@ -7400,6 +7422,13 @@ fn stopping_a_background_task_records_that_it_was_stopped() {
     let live = wait_for_task(&registry, "the child to start working", |t| {
         t.state == eclipse_core::tasks::State::Running
     });
+    // The row says `running` the moment the child starts; the child appends its question a moment
+    // later. Signalling in between kills a run that has a row and no transcript, which is a
+    // different case from the one this test is about — and a race the machine gets to decide.
+    let store =
+        eclipse_core::session::SessionStore::new(home.path().join(".eclipse/state/sessions"));
+    let question = wait_for_records(&store, &live.session);
+
     let pid = live.pid;
     signal(pid, libc::SIGTERM);
 
@@ -7412,11 +7441,14 @@ fn stopping_a_background_task_records_that_it_was_stopped() {
     assert!(stopped.detail.contains("signal"), "{stopped:?}");
 
     // The process is gone, and the question is still in the session with no answer beside it.
-    let store =
-        eclipse_core::session::SessionStore::new(home.path().join(".eclipse/state/sessions"));
     let records = store
         .load_records(&stopped.session)
         .expect("the transcript");
+    assert_eq!(
+        question.len(),
+        1,
+        "the child had written its question: {question:?}"
+    );
     assert_eq!(
         records.len(),
         1,
