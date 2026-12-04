@@ -3251,7 +3251,11 @@
   let cronOpen = false;
   let cronJobs = [];
   let cronNow = 0;
-  let cronBusy = new Set();   // job names whose run has not started yet
+  // `#578`: name -> the server's `now_ms` when *run* was clicked. The clock is the server's
+  // because `last_finished_ms` is, and the entry is cleared by a finish at or after it — a run
+  // that began and ended inside one 2.5 s poll used to leave the button saying *running…*
+  // until reload, because the old test asked for a finish that came *after* a start it never saw.
+  let cronBusy = new Map();
   let cronEditingName = null; // null = the form is creating
 
   // A write with a verb: the same CSRF header as `post`, and a body only when there is one.
@@ -3336,7 +3340,7 @@
       const acts = document.createElement('td');
       acts.className = 'acts';
       const running = cronBusy.has(job.name) ||
-        (job.last_started_ms && job.last_finished_ms && job.last_started_ms > job.last_finished_ms);
+        (job.last_started_ms && (!job.last_finished_ms || job.last_started_ms > job.last_finished_ms));
       const run = rowButton(running ? 'running…' : 'run', 'run it now, whether or not it is due',
         () => runNow(job.name), 'go');
       run.disabled = Boolean(running);
@@ -3363,12 +3367,14 @@
     cronJobs = data.jobs || [];
     cronNow = data.now_ms || Date.now();
     cronFile.textContent = data.jobs_file || '';
-    // A run that has started is no longer pending: the state moved between two polls.
+    // `#578`: the click is answered by a *finish* — the run may have started and ended between two
+    // polls, and then there is no `started > finished` to see. Anything the tick reports as
+    // finished since the click clears the entry; a job that is still mid-run keeps it.
     if (cronBusy.size) {
       for (const job of cronJobs) {
-        if (cronBusy.has(job.name) && job.last_started_ms && job.last_started_ms > job.last_finished_ms) {
-          cronBusy.delete(job.name);
-        }
+        const clicked = cronBusy.get(job.name);
+        if (clicked === undefined) continue;
+        if (job.last_finished_ms && job.last_finished_ms >= clicked) cronBusy.delete(job.name);
       }
     }
     renderCron();
@@ -3376,7 +3382,7 @@
   }
 
   async function runNow(name) {
-    cronBusy.add(name);
+    cronBusy.set(name, cronNow || Date.now());
     renderCron();
     let r;
     try { r = await write('POST', '/api/cron/' + encodeURIComponent(name) + '/run'); }
