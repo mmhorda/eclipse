@@ -2306,8 +2306,9 @@ argument.
   Esc`, a character (append, then re-filter) and Backspace; any other key closes it and falls
   through to the line's usual handling, so it cannot trap a key. Enter accepts then falls
   through into the ordinary Enter path, which is why running from the menu is *exactly* typing
-  the command. `view::menu` draws up to eight rows above the composer (`… N more` for the rest),
-  shrinking to the room the frame has; every line is truncated to the width.
+  the command. `view::menu` draws up to `LIST_ROWS = 7` rows above the **rule** (`… N more` for
+  the rest, on the line under the rows beside the keys), in a box that is `LIST_CHROME + rows` tall
+  and never reaches the composer; every line is truncated to the width (`#726`).
 - **Not done: argument completion** (`/model <name>`, a session id). It is where completion stops
   being cheap — the candidates need the endpoint or the store, which the key handler may not
   call — and `complete` returning `None` after the command word is the deliberate edge.
@@ -2635,7 +2636,18 @@ The interface is an **inline viewport**, not a full-screen one: `init_with_optio
 `Viewport::Inline(LIVE_HEIGHT)` puts the terminal in raw mode and leaves the screen where it is. The
 transcript is *printed* above that region as it finishes, into the terminal's ordinary scrollback —
 the same place a command's output goes — and the live region holds only the turn still being written
-plus the composer and the readout. That is what makes the wheel real: a notch scrolls the terminal's
+plus the composer and the readout.
+
+**The region is thirteen rows, and four numbers follow from it** (`#726`): region `13`, a list
+box's chrome `LIST_CHROME = 3` (top border carrying the title and the count, the line under the rows
+carrying the filter or the count of what did not fit plus the keys, and the bottom border), the
+floor `LIST_ROWS = 7`, and the page's own bounds — `max-height: 45vh` for the model list, `280px`
+for the command menu, which is where its ten-ish rows come from and is not part of this arithmetic.
+The menu is not modal, so it gets `13 − 3 − 3 = 7` rows above the rule, the composer and the
+readout; the picker owns the keyboard and may cover that band, so it gets `13 − 3 = 10` rows and
+never shows fewer than seven. A list's rows are names first — every name a frame can hold — and
+every row left over buys one detail line, top-down, which is why a five-model list is five rows and
+a seven-route list in the same frame is seven names and three endpoints. That is what makes the wheel real: a notch scrolls the terminal's
 history, because the history is the terminal's.
 
 One terminal mode is enabled and one is deliberately not:

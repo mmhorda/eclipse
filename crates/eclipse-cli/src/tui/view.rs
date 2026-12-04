@@ -977,23 +977,59 @@ fn transcript(f: &mut Frame, app: &App, area: Rect, printed: usize, room: usize)
     f.render_widget(Paragraph::new(Text::from(visible)), area);
 }
 
+/// The lines a bordered list spends on something other than a row: the top border, which carries
+/// the title and the count; the line under the rows, which carries the filter, the count of what
+/// did not fit and the keys; and the bottom border. Both lists are exactly `LIST_CHROME + rows`
+/// tall — one rule, so their height arithmetic cannot drift apart again (`#726`).
+const LIST_CHROME: u16 = 3;
+
+/// The rows a list shows when the frame can give them: the menu's ceiling and the picker's floor.
+///
+/// The menu is not modal — a person is typing into the line under it — so on a `LIVE_HEIGHT`
+/// region it gets `13 - 3 - 3 = 7` rows above the rule. The picker owns the keyboard and may cover
+/// that band, so it gets `13 - 3 = 10` and never shows fewer than seven. One number, because two
+/// constants for one settlement is exactly how `MENU_ROWS = 8` and a three-row picker happened.
+const LIST_ROWS: usize = 7;
+
+/// Whether a row has a second fact worth a line of its own: a route says where it goes, a task
+/// says which run it is and what it last did, a session says when and how much. The list draws
+/// names first and spends what is left on these, top-down (`#726`).
+fn has_detail(kind: app::PickerKind, item: &app::Picked) -> bool {
+    match kind {
+        // A model is a name and nothing else; `current` already rides beside it.
+        app::PickerKind::Model => false,
+        app::PickerKind::Provider => !item.preview.trim().is_empty(),
+        app::PickerKind::Tasks | app::PickerKind::Sessions => true,
+    }
+}
+
 /// The `/resume` list: a modal over the transcript, built the same way as the approval modal —
 /// one way of asking the reader to choose something, not two.
+///
+/// The box asks for what it draws: [`LIST_CHROME`] lines, one row per name, then a detail line for
+/// the rows that have one, from whatever the frame has left after the names. It used to charge
+/// every row two lines before drawing anything, so five models wanted seventeen rows and came out
+/// as three (`#726`).
 fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     let w = (area.width as f32 * 0.7) as u16;
-    // Title, blank, the rows, blank, keys. Ask for a detail line per row and fall back to one
-    // line per row when the frame cannot give it — better a short list than a list whose rows
-    // are indistinguishable.
-    let count = picker.items.len() as u16;
-    // A row is one line, plus at most one detail line when it has a genuine second fact: a
-    // route's endpoint, a task's id and last line, a session's age and message count. `current`
-    // rides beside the name instead of spending a line of its own, so every kind is two lines at
-    // its tallest and the height maths and the drawing agree. Seven lines are the frame itself —
-    // two borders, the title, the filter line, a blank, a blank and the keys — so the box asks for
-    // exactly what it will draw. Under-counting it clipped the key line off a two-route list.
-    let per_row: u16 = 2;
-    let want = count.saturating_mul(per_row).saturating_add(7);
-    let h = want.min(area.height);
+    // A frame shorter than the chrome still gets a box it fits in: the rows give way, the border
+    // does not spill past the region.
+    let chrome = LIST_CHROME.min(area.height);
+    let capacity = area.height.saturating_sub(chrome) as usize;
+    let names = picker.items.len().min(capacity);
+    // A window that follows the cursor rather than moving the list.
+    let first = picker.cursor.saturating_sub(names.saturating_sub(1));
+    let detail_rows = picker
+        .items
+        .iter()
+        .skip(first)
+        .take(names)
+        .filter(|i| has_detail(picker.kind, i))
+        .count()
+        .min(capacity.saturating_sub(names));
+    let h = chrome
+        .saturating_add(names as u16)
+        .saturating_add(detail_rows as u16);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let rect = Rect {
@@ -1004,62 +1040,9 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     };
     f.render_widget(Clear, rect);
 
-    // One title for both lists, with the word that changes: what is being chosen, and how many
-    // there are. A model list has no "stored"; it has what the endpoint just said it serves.
-    let count = format!("  {}", picker.count_label());
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                match picker.kind {
-                    crate::tui::app::PickerKind::Model => "Switch ",
-                    crate::tui::app::PickerKind::Provider => "Ask ",
-                    crate::tui::app::PickerKind::Sessions => "Resume ",
-                    // Opening a task opens the session it runs in: the same verb, and the one the
-                    // reader is about to do.
-                    crate::tui::app::PickerKind::Tasks => "Open ",
-                },
-                Style::default().fg(DIM),
-            ),
-            Span::styled(picker.title, Style::default().fg(ACCENT)),
-            Span::styled(count, Style::default().fg(FAINT)),
-        ]),
-        // The filter line is always drawn, empty or not: a list you can type into must say so,
-        // or nobody types into it.
-        Line::from(vec![
-            Span::styled(
-                format!(
-                    " {} ",
-                    if picker.query.is_empty() {
-                        "filter"
-                    } else {
-                        " "
-                    }
-                ),
-                Style::default().fg(FAINT),
-            ),
-            Span::styled(picker.query.clone(), Style::default().fg(DIM)),
-            if picker.query.is_empty() {
-                Span::styled("type to narrow", Style::default().fg(FAINT))
-            } else {
-                Span::raw("")
-            },
-        ]),
-        Line::from(""),
-    ];
-    // The room left after the frame's own seven lines — two borders, the title, the filter, a
-    // blank, a blank and the keys — and whether every row can afford its detail in it. It said
-    // six (#609), which let a full list claim one row more than the frame had and clipped the
-    // key line off the bottom.
-    let room = rect.height.saturating_sub(7) as usize;
-    let detail = room >= picker.items.len() * per_row as usize;
-    let rows = if detail {
-        room / per_row as usize
-    } else {
-        room
-    };
-    // A window that follows the cursor rather than moving the list.
-    let first = picker.cursor.saturating_sub(rows.saturating_sub(1));
-    for (i, item) in picker.items.iter().enumerate().skip(first).take(rows) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut details_left = detail_rows;
+    for (i, item) in picker.items.iter().enumerate().skip(first).take(names) {
         let current = i == picker.cursor;
         let mut spans = Vec::new();
         if current {
@@ -1083,62 +1066,48 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
             ));
         }
         lines.push(Line::from(spans));
-        // The line below is a genuine second fact, and it is drawn only when the frame can afford
-        // one per row. A route says where it goes (two routes called `cheap` and `fast` on the
-        // same box are told apart by nothing else), a task says which run it is and what it last
-        // did, a session says when and how much.
-        if detail {
-            match picker.kind {
-                crate::tui::app::PickerKind::Provider => {
-                    lines.push(Line::from(Span::styled(
-                        format!("     {}", item.preview),
-                        Style::default().fg(FAINT),
-                    )));
-                }
-                crate::tui::app::PickerKind::Tasks => {
-                    lines.push(Line::from(Span::styled(
-                        format!("     {} · {}", item.id, item.preview),
-                        Style::default().fg(FAINT),
-                    )));
-                }
-                crate::tui::app::PickerKind::Sessions => {
-                    lines.push(Line::from(Span::styled(
-                        format!(
-                            "     {} · {} {} · {}",
-                            item.ago,
-                            item.messages,
-                            if item.messages == 1 {
-                                "message"
-                            } else {
-                                "messages"
-                            },
-                            item.id
-                        ),
-                        Style::default().fg(FAINT),
-                    )));
-                }
-                crate::tui::app::PickerKind::Model => {}
-            }
+        if details_left > 0 && has_detail(picker.kind, item) {
+            details_left -= 1;
+            lines.push(Line::from(Span::styled(
+                format!("     {}", detail_of(picker.kind, item)),
+                Style::default().fg(FAINT),
+            )));
         }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "↑↓ choose · type to filter · enter open · esc clear/close",
+    // The line under the rows: the filter, which is always drawn because a list you can type
+    // into must say so, and the keys. It was a line above the title, a blank and a keys line —
+    // four rows of chrome for the same two facts.
+    let mut footer = vec![Span::styled(" filter ", Style::default().fg(FAINT))];
+    if picker.query.is_empty() {
+        footer.push(Span::styled("type to narrow", Style::default().fg(FAINT)));
+    } else {
+        footer.push(Span::styled(picker.query.clone(), Style::default().fg(DIM)));
+    }
+    footer.push(Span::styled(
+        " · ↑↓ choose · enter open · esc clear/close",
         Style::default().fg(FAINT),
-    )));
+    ));
+    lines.push(Line::from(footer));
 
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
-        // The frame is named for the question it is asking. It said "resume" for every list —
-        // the model list and the provider list included — which reads as the wrong menu.
+        // The frame is named for the question it is asking, and the count rides on the border with
+        // it: the first content line used to carry both, and a content line costs a row.
         .title(Span::styled(
-            match picker.kind {
-                crate::tui::app::PickerKind::Sessions => " resume ",
-                crate::tui::app::PickerKind::Provider => " provider ",
-                crate::tui::app::PickerKind::Model => " model ",
-                crate::tui::app::PickerKind::Tasks => " tasks ",
-            },
+            format!(
+                " {} {} · {} ",
+                match picker.kind {
+                    app::PickerKind::Sessions => "Resume",
+                    app::PickerKind::Provider => "Ask",
+                    app::PickerKind::Model => "Switch",
+                    // Opening a task opens the session it runs in: the same verb, and the one the
+                    // reader is about to do.
+                    app::PickerKind::Tasks => "Open",
+                },
+                picker.title,
+                picker.count_label()
+            ),
             Style::default().fg(ACCENT),
         ));
     f.render_widget(
@@ -1150,11 +1119,28 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     );
 }
 
-/// The most command rows the menu shows; the rest are counted on a `… N more` line.
-const MENU_ROWS: usize = 8;
+/// The second line of a row, when it has one.
+fn detail_of(kind: app::PickerKind, item: &app::Picked) -> String {
+    match kind {
+        app::PickerKind::Provider => item.preview.clone(),
+        app::PickerKind::Tasks => format!("{} · {}", item.id, item.preview),
+        app::PickerKind::Sessions => format!(
+            "{} · {} {} · {}",
+            item.ago,
+            item.messages,
+            if item.messages == 1 {
+                "message"
+            } else {
+                "messages"
+            },
+            item.id
+        ),
+        app::PickerKind::Model => String::new(),
+    }
+}
 
-/// The menu's lines, each at most `width` columns: `› /name args  help`, the cursor's row
-/// marked and bold, and a `… N more` line when the list is longer than the window.
+/// The menu's rows, each at most `width` columns: `› /name args  help`, the cursor's row marked
+/// and bold. The window follows the cursor, so the row the reader is on is always drawn.
 fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
     // A line that is a command word with nothing matching it keeps the menu, and the menu says what
     // is wrong rather than disappearing: a list that vanishes reads as "the menu broke", and it left
@@ -1165,17 +1151,15 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
             Style::default().fg(FAINT),
         ))];
     }
-    let rows = rows.min(MENU_ROWS).min(menu.items.len());
+    let rows = rows.min(LIST_ROWS).min(menu.items.len());
     let label_width = menu
         .items
         .iter()
         .map(|c| c.label().chars().count())
         .max()
         .unwrap_or(0);
-    // A window that follows the cursor rather than moving the list.
     let first = menu.cursor.saturating_sub(rows.saturating_sub(1));
-    let mut lines: Vec<Line<'static>> = menu
-        .items
+    menu.items
         .iter()
         .enumerate()
         .skip(first)
@@ -1196,37 +1180,48 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
                 Line::from(Span::styled(text, Style::default().fg(DIM)))
             }
         })
-        .collect();
-    let hidden = menu.items.len() - lines.len();
-    if hidden > 0 {
-        lines.push(Line::from(Span::styled(
-            truncate(&format!("  … {hidden} more"), width),
-            Style::default().fg(FAINT),
-        )));
-    }
-    lines
+        .collect()
 }
 
-/// The command list, just above the line it completes. Takes the room it needs from the
-/// transcript, and fewer rows when the frame is short rather than spilling past it.
-fn menu(f: &mut Frame, area: Rect, composer: Rect, menu: &Menu) {
-    // Borders cost two rows; the header keeps its own.
-    let room = composer.y.saturating_sub(area.y + 1) as usize;
-    if room < 3 || area.width < 6 {
+/// The line under the menu's rows: how many did not fit, and the keys. It is the same line the
+/// picker gives its filter and keys, which is what makes both boxes `LIST_CHROME + rows` tall.
+fn menu_footer(hidden: usize, width: usize) -> Line<'static> {
+    let mut text = String::new();
+    if hidden > 0 {
+        text.push_str(&format!("  … {hidden} more · "));
+    }
+    text.push_str("↑↓ choose · enter open · esc close");
+    Line::from(Span::styled(
+        truncate(&text, width),
+        Style::default().fg(FAINT),
+    ))
+}
+
+/// The command list, just above the line it completes.
+///
+/// The menu is not modal — a person is typing into the composer under it — so it may take rows
+/// from the transcript but not the rule, the composer or the readout: `room` is measured to the
+/// rule, and the box is placed against it. It used to be placed against the composer and to
+/// juggle `room - 2`, which cost it a row per list and let the frame decide how many it showed.
+fn menu(f: &mut Frame, area: Rect, rule: Rect, menu: &Menu) {
+    let room = rule.y.saturating_sub(area.y) as usize;
+    if area.width < 6 || room <= LIST_CHROME as usize {
         return;
     }
-    let wanted = menu.items.len().max(1);
-    let mut rows = MENU_ROWS.min(wanted).min(room - 2);
-    // A "more" line takes a row of its own, so give a row up for it when the list is cut.
-    if wanted > rows && rows + 3 > room {
-        rows = rows.saturating_sub(1).max(1);
-    }
-    let mut lines = menu_lines(menu, rows, area.width as usize - 2);
-    lines.truncate(room - 2);
-    let h = (lines.len() + 2) as u16;
+    let width = area.width as usize - 2;
+    let rows = menu
+        .items
+        .len()
+        .min(LIST_ROWS)
+        .min(room - LIST_CHROME as usize)
+        .max(1);
+    let mut lines = menu_lines(menu, rows, width);
+    let hidden = menu.items.len().saturating_sub(lines.len());
+    lines.push(menu_footer(hidden, width));
+    let h = LIST_CHROME + (lines.len() - 1) as u16;
     let rect = Rect {
         x: area.x,
-        y: composer.y - h,
+        y: rule.y - h,
         width: area.width,
         height: h,
     };
@@ -1234,7 +1229,10 @@ fn menu(f: &mut Frame, area: Rect, composer: Rect, menu: &Menu) {
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(" commands ", Style::default().fg(ACCENT)));
+        .title(Span::styled(
+            format!(" commands · {} ", menu.items.len()),
+            Style::default().fg(ACCENT),
+        ));
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
 }
 
@@ -2190,7 +2188,11 @@ mod tests {
     fn the_menu_shows_the_command_its_arguments_and_its_help_with_the_cursor_marked() {
         let lines = menu_lines(&menu_of(8, 2), 8, 100);
         let text = text_of(&lines);
-        assert_eq!(lines.len(), 8);
+        assert_eq!(
+            lines.len(),
+            LIST_ROWS,
+            "the menu's ceiling, and the cursor is row 2"
+        );
         assert!(
             text.contains("/resume") && text.contains("open a stored session"),
             "{text}"
@@ -2217,14 +2219,22 @@ mod tests {
         );
     }
 
+    /// `#726`: the ceiling is seven rows, and what did not fit is counted on the line under them
+    /// — the same line the picker gives its filter and keys, which is why both boxes are
+    /// `LIST_CHROME + rows` tall.
     #[test]
-    fn a_long_list_shows_eight_rows_and_counts_the_rest() {
+    fn a_long_list_shows_seven_rows_and_counts_the_rest_on_the_line_under_them() {
         let mut long = menu_of(8, 0);
         let extra = eclipse_core::commands::COMMANDS.iter().cycle().take(11);
         long.items.extend(extra);
         let lines = menu_lines(&long, 99, 100);
-        assert_eq!(lines.len(), 9, "eight rows and the count");
-        assert!(text_of(&lines).contains("… 11 more"), "{}", text_of(&lines));
+        assert_eq!(lines.len(), 7, "seven rows, never eight");
+        let footer = text_of(&[menu_footer(long.items.len() - lines.len(), 100)]);
+        assert!(footer.contains("… 12 more"), "{footer}");
+        assert!(
+            footer.contains("↑↓ choose"),
+            "the keys ride the same line: {footer}"
+        );
         // The window follows the cursor instead of hiding it.
         long.cursor = 15;
         let text = text_of(&menu_lines(&long, 99, 100));
@@ -2730,6 +2740,256 @@ mod tests {
         );
     }
 
+    /// `#726`, the settlement: twenty-five commands in a thirteen-row region. The box is three
+    /// lines of chrome plus seven rows, so it ends exactly where the rule begins and the composer
+    /// band keeps its three rows. Before the fix it drew three command rows and seven of chrome.
+    #[test]
+    fn twenty_five_commands_on_a_thirteen_row_region_draw_seven_rows_and_count_the_rest() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.input = "/".into();
+        app.cursor = 1;
+        app.refilter_menu();
+        let total = app.menu.as_ref().expect("the menu is up").items.len();
+        assert_eq!(total, 25, "the command list this issue was written against");
+
+        let mut term =
+            ratatui::Terminal::new(TestBackend::new(100, crate::tui::LIVE_HEIGHT)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let rows = rows_of(&term);
+        let screen = rows.join("\n");
+        let command_rows = rows
+            .iter()
+            .filter(|l| l.trim_start_matches([' ', '│', '›']).starts_with('/'))
+            .count();
+        assert_eq!(
+            command_rows, 7,
+            "seven command rows, not three and seven of chrome:\n{screen}"
+        );
+        assert!(
+            screen.contains("… 18 more"),
+            "the eighteen that did not fit are counted:\n{screen}"
+        );
+        // The band under the box is untouched: the rule, the composer and the readout.
+        assert!(
+            screen.contains("❯"),
+            "the composer is still on screen:\n{screen}"
+        );
+        let top = rows
+            .iter()
+            .position(|l| l.contains("commands ·"))
+            .expect("the box's top border");
+        let bottom = rows
+            .iter()
+            .rposition(|l| l.contains('╰') || l.contains('╯'))
+            .expect("the box's bottom border");
+        assert_eq!(
+            bottom - top + 1,
+            LIST_CHROME as usize + 7,
+            "the box is chrome + rows, and never taller:\n{screen}"
+        );
+        assert_eq!(
+            bottom,
+            crate::tui::LIVE_HEIGHT as usize - 4,
+            "it ends where the rule begins, so the composer band keeps its three rows"
+        );
+    }
+
+    /// `#726`: five served models in the same region. Before the fix the arithmetic asked for
+    /// seventeen rows, got ten, and drew three models; now every name is drawn and no row is
+    /// hidden behind a scroll nobody can see.
+    #[test]
+    fn five_served_models_on_a_thirteen_row_region_draw_all_five() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.open_models_from(None, (0..5).map(|i| format!("model-{i}")).collect());
+        let mut term =
+            ratatui::Terminal::new(TestBackend::new(100, crate::tui::LIVE_HEIGHT)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let screen = rows_of(&term).join("\n");
+        for i in 0..5 {
+            assert!(
+                screen.contains(&format!("model-{i}")),
+                "model-{i} is missing from:\n{screen}"
+            );
+        }
+        assert!(
+            !screen.contains('…'),
+            "nothing is hidden, so nothing is counted:\n{screen}"
+        );
+        // And the box is `chrome + five rows`, not the whole frame: it asks for what it draws, so
+        // a five-model list leaves the region's other rows to the interface behind it.
+        let rows = rows_of(&term);
+        let top = rows
+            .iter()
+            .position(|l| l.contains("Switch model"))
+            .expect("the box's top border");
+        let bottom = rows
+            .iter()
+            .rposition(|l| l.contains('╰') || l.contains('╯'))
+            .expect("the box's bottom border");
+        assert_eq!(
+            bottom - top + 1,
+            3 + 5,
+            "chrome and five names, not the frame:\n{screen}"
+        );
+    }
+
+    /// `#726`: the rows are names first, and every row left over buys one detail line, top-down.
+    /// A thirteen-row region leaves three for a seven-route list, a fourteen-row region four —
+    /// the same seven names in both.
+    #[test]
+    fn the_names_come_first_and_each_spare_row_buys_one_detail_line() {
+        use ratatui::backend::TestBackend;
+        let routes: Vec<eclipse_core::router::RouteInfo> = (0..7)
+            .map(|i| eclipse_core::router::RouteInfo {
+                name: format!("route-{i}"),
+                model: "m".into(),
+                endpoint: format!("http://box{i}/v1"),
+            })
+            .collect();
+        let providers = eclipse_core::router::providers(&routes);
+        let details = |height: u16| {
+            let mut app = App::new(
+                status::Status::new("m", "h:1", 1000, "/w".into()),
+                "m",
+                "/w",
+                None,
+            );
+            app.open_providers(&providers, Some("route-0"));
+            let mut term = ratatui::Terminal::new(TestBackend::new(100, height)).expect("term");
+            term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+            let screen = rows_of(&term).join("\n");
+            for i in 0..7 {
+                assert!(
+                    screen.contains(&format!("route-{i}")),
+                    "every name is drawn at {height} rows:\n{screen}"
+                );
+            }
+            let shown: Vec<usize> = (0..7)
+                .filter(|i| screen.contains(&format!("http://box{i}/v1")))
+                .collect();
+            (shown, screen)
+        };
+        let (at_thirteen, screen) = details(crate::tui::LIVE_HEIGHT);
+        assert_eq!(
+            at_thirteen,
+            vec![0, 1, 2],
+            "three spare rows buy the first three endpoints:\n{screen}"
+        );
+        let (at_fourteen, screen) = details(crate::tui::LIVE_HEIGHT + 1);
+        assert_eq!(
+            at_fourteen,
+            vec![0, 1, 2, 3],
+            "the fourth row buys the fourth, and the names do not move:\n{screen}"
+        );
+    }
+
+    /// `#726`: below thirteen rows both lists give up rows rather than clipping, keep the keys
+    /// line, and keep the count honest.
+    #[test]
+    fn a_twelve_row_region_draws_fewer_rows_in_both_lists_and_keeps_the_keys() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.input = "/".into();
+        app.cursor = 1;
+        app.refilter_menu();
+        let mut term = ratatui::Terminal::new(TestBackend::new(100, 12)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let rows = rows_of(&term);
+        let screen = rows.join("\n");
+        let command_rows = rows
+            .iter()
+            .filter(|l| l.trim_start_matches([' ', '│', '›']).starts_with('/'))
+            .count();
+        assert_eq!(command_rows, 6, "one row fewer than at thirteen:\n{screen}");
+        assert!(
+            screen.contains("… 19 more"),
+            "the count stays true:\n{screen}"
+        );
+        assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");
+        assert!(screen.contains("❯"), "and so does the composer:\n{screen}");
+
+        // The picker owns the keyboard and may cover the band, so it gets the frame less the
+        // chrome: nine rows at twelve.
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.open_models_from(None, (0..12).map(|i| format!("model-{i}")).collect());
+        let mut term = ratatui::Terminal::new(TestBackend::new(100, 12)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let rows = rows_of(&term);
+        let screen = rows.join("\n");
+        let names = rows.iter().filter(|l| l.contains("model-")).count();
+        assert_eq!(names, 9, "twelve minus the three chrome lines:\n{screen}");
+        assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");
+    }
+
+    /// `#726`: a list is drawn inside the live region and printed nowhere. Opening it, closing it
+    /// or scrolling it must leave every row above it — the transcript the region sits under —
+    /// exactly as it was: a menu that wrote itself into the scrollback would append a copy of
+    /// itself on every keystroke, and the scrollback cannot take it back.
+    #[test]
+    fn opening_and_scrolling_a_list_writes_nothing_above_it() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks
+            .push(Block::User("a line the reader is still reading".into()));
+        let mut term = ratatui::Terminal::new(TestBackend::new(100, 24)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let closed = rows_of(&term);
+
+        app.input = "/".into();
+        app.cursor = 1;
+        app.refilter_menu();
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let opened = rows_of(&term);
+        let top = opened
+            .iter()
+            .position(|l| l.contains("commands ·"))
+            .expect("the box is drawn");
+        assert!(top > 0, "there is a transcript above it to protect");
+        assert_eq!(
+            &closed[..top],
+            &opened[..top],
+            "opening the menu wrote into the rows above it"
+        );
+
+        // Scrolling it moves the window, not the scrollback.
+        app.menu.as_mut().expect("up").cursor = 20;
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let scrolled = rows_of(&term);
+        assert_eq!(
+            &closed[..top],
+            &scrolled[..top],
+            "scrolling the menu wrote into the rows above it"
+        );
+        assert_eq!(closed.len(), scrolled.len(), "the region's height is fixed");
+    }
+
     /// `#689`: in a frame too short to afford a detail line per route, a route is one line — the
     /// count of rows and the count of lines are the same number again, so the key line survives.
     #[test]
@@ -2754,9 +3014,10 @@ mod tests {
             },
         ];
         app.open_providers(&eclipse_core::router::providers(&routes), Some("local"));
-        // Nine rows of frame: seven are the box itself, so the list gets two lines — one per
-        // route, not the two each would take with its endpoint below.
-        let mut term = ratatui::Terminal::new(TestBackend::new(80, 9)).expect("test terminal");
+        // Five rows of frame: three are the box's own chrome, so the list gets two lines — one per
+        // route, and no line left for an endpoint. `#726` spends details after the names, so a
+        // frame that cannot afford both shows the names.
+        let mut term = ratatui::Terminal::new(TestBackend::new(80, 5)).expect("test terminal");
         term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let rows = rows_of(&term);
         let screen = rows.join("\n");
