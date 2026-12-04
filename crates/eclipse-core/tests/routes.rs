@@ -189,6 +189,53 @@ async fn ask(agent: &Agent) -> eclipse_core::Result<eclipse_core::RunResult> {
     agent.run(None, "hi", &AllowAll, &|_| {}).await
 }
 
+/// `#718`, the config the issue was written on: one `[provider]`, one `base_url`, and a
+/// `fallback` naming a second route on that same address. That is one provider with two lanes —
+/// the picker used to call it `2 configured` and offer the same model list twice.
+#[tokio::test]
+async fn a_fallback_lane_on_the_same_endpoint_is_one_provider() {
+    let base = dead();
+    let toml = format!(
+        "[provider]\nbase_url = \"{base}\"\nmodel = \"main\"\nfallback = [\"default\", \"pc1\"]\n{}",
+        route("pc1", &base)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    assert_eq!(agent.route_infos().len(), 2, "the chain has two hops");
+    let listed = agent.providers();
+    assert_eq!(
+        listed.len(),
+        1,
+        "one endpoint, however many lanes it carries"
+    );
+    assert_eq!(
+        listed[0].name, "default",
+        "the box is the route `default` names"
+    );
+    assert_eq!(listed[0].lanes, ["default", "pc1"]);
+    assert_eq!(listed[0].lanes_line(), "default \u{b7} pc1");
+}
+
+/// A third route on an endpoint that is already listed adds a lane and no row, and a second
+/// address adds exactly one row: the count is endpoints.
+#[tokio::test]
+async fn a_third_lane_adds_no_row_and_a_second_address_adds_one() {
+    let (first, _) = serve("200 OK", OK_BODY).await;
+    let (second, _) = serve("200 OK", OK_BODY).await;
+    let toml = format!(
+        "[provider]\nbase_url = \"{first}\"\nmodel = \"main\"\nfallback = [\"default\", \"aux\", \"pc1\", \"cloud\"]\n{}{}{}",
+        route("aux", &first),
+        route("pc1", &first),
+        route("cloud", &second)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let listed = fx.agent().providers();
+    assert_eq!(listed.len(), 2, "two addresses");
+    assert_eq!(listed[0].lanes, ["default", "aux", "pc1"]);
+    assert_eq!(listed[1].name, "cloud");
+    assert_eq!(listed[1].lanes.len(), 1);
+}
+
 #[tokio::test]
 async fn the_run_falls_back_to_the_next_route_when_the_first_server_is_down() {
     let (live, hits) = serve("200 OK", OK_BODY).await;

@@ -2255,29 +2255,36 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
     .into_response()
 }
 
-/// `GET /api/providers` — the provider step of the dashboard's model menu (#641).
+/// `GET /api/providers` — the provider step of the dashboard's model menu (`#641`, `#718`).
 ///
-/// One row per route a turn could use: the default route and every `[[provider.route]]`, in the
-/// order `Agent::route_infos()` lists them — the same call the interface's own provider step makes,
-/// so the two surfaces cannot disagree about names or order. `reachable` is a TCP connect with a
-/// short bound: the question is whether anything answers on that address, not whether the key is
-/// right, and a dead endpoint is a fact the picker should show before a turn finds it.
+/// One row per *endpoint*: [`eclipse_core::router::providers`] groups the chain by `base_url`, the
+/// same call the interface's own provider step makes, so the two surfaces cannot disagree about
+/// names, count or order. A `fallback` hop on an endpoint that is already listed adds a lane, not
+/// a row — two rows for one box is a step that asks which of two identical answers to use.
+/// `reachable` is a TCP connect with a short bound: the question is whether anything answers on
+/// that address, not whether the key is right, and a dead endpoint is a fact the picker should
+/// show before a turn finds it.
 async fn list_providers(State(st): State<Shared>) -> Response {
     let Some(agent) = st.agent.clone() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
-    let infos = agent.route_infos();
-    let mut rows = Vec::with_capacity(infos.len());
-    for info in &infos {
+    let listed = agent.providers();
+    let mut rows = Vec::with_capacity(listed.len());
+    for p in &listed {
         rows.push(json!({
-            "name": info.name,
-            "base_url": info.endpoint,
-            "model": info.model,
-            "reachable": reachable(&info.endpoint).await,
+            "name": p.name,
+            "base_url": p.endpoint,
+            "lanes": p.lanes,
+            "reachable": reachable(&p.endpoint).await,
         }));
     }
     Json(json!({
-        "current": infos.first().map(|r| r.name.clone()),
+        // The lane the next turn starts on — the pin, or the first route while nothing is pinned.
+        // Never a model name: two lanes on one endpoint can serve the same model, and the row that
+        // happens to come first must not wear the word (`#718`).
+        "current": agent
+            .pinned_route()
+            .or_else(|| agent.route_infos().first().map(|r| r.name.clone())),
         "providers": rows,
     }))
     .into_response()
@@ -9384,6 +9391,58 @@ mod tests {
         assert!(hits.as_array().unwrap().len() <= 100, "{body}");
     }
 
+    /// `#718`: the same resolver the terminal uses, on the config the issue was written on — one
+    /// `base_url` and a `fallback` naming a second route on it is **one** provider with two lanes.
+    /// The page used to offer the same model list twice and count it `2`.
+    #[tokio::test]
+    async fn a_lane_on_one_endpoint_is_one_provider_in_the_page_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", None), ("big", None)]).await;
+        let (_, _) = provider_state(dir.path(), &base, "small");
+        let route = |name: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.clone(),
+                model: format!("{name}-model"),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default"), route("pc1"), route("aux")],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let app = router(Arc::new(authed(Some(agent), store, "small", None)));
+        let r = app
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = v["providers"].as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "one address, three lanes: {v}");
+        assert_eq!(rows[0]["name"], json!("default"), "{v}");
+        assert_eq!(rows[0]["lanes"], json!(["default", "pc1", "aux"]), "{v}");
+        assert_eq!(
+            v["current"],
+            json!("default"),
+            "unpinned: the row the next turn goes to"
+        );
+    }
+
     #[tokio::test]
     async fn the_picker_lists_what_the_endpoint_serves_and_names_the_one_in_use() {
         let dir = tempfile::tempdir().unwrap();
@@ -9486,7 +9545,11 @@ mod tests {
             "the cursor starts where you are"
         );
         assert_eq!(rows[1]["base_url"], json!(aux), "{v}");
-        assert_eq!(rows[1]["model"], json!("aux-model"), "{v}");
+        assert_eq!(
+            rows[1]["lanes"],
+            json!(["aux"]),
+            "one route on that address is one lane: {v}"
+        );
         assert_eq!(rows[1]["reachable"], json!(true), "the stub answers: {v}");
         assert_eq!(rows[0]["reachable"], json!(true), "{v}");
 
