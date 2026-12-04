@@ -2305,12 +2305,18 @@ note: this session only — `--global high` writes config.toml and starts the ne
   declares a vocabulary and a clamp, and the report says `xhigh → sends high` rather than echoing
   the request. A backend that only switches thinking on and off says `no levels`; one that was
   never described says `sent as-is`.
-- **Display is this process's screen.** `show` (also `full`) draws reasoning whole, `hide` draws
-  none of it, `clamp 200` folds to 200 characters and one ellipsis, and the default folds to five
-  lines with a count. None of it is written to `config.toml`; the dashboard keeps its own default,
-  because it is read on a different screen. A block already in the terminal's scrollback keeps the
-  shape it was printed at — `/reasoning` governs what comes next, for the same reason `^T` prints
-  an old block again instead of reaching back into it.
+- **Display is this process's screen, but it has a file default.** `show` (also `full`) draws
+  reasoning whole, `hide` draws none of it, `clamp 200` folds to 200 characters and one ellipsis,
+  and the default folds to five lines with a count. The file names the default for each surface:
+  `[cli] reasoning_display = "hidden"` for the terminal and `[web] reasoning_display = "hidden"`
+  for the page, with `folded` (the default), `full` and `hidden` as the three words. Those are
+  display keys, not effort keys — `reasoning_effort` decides what the model *does*, more or less
+  thinking, and `reasoning_display` only what a surface *draws*, which is the difference between
+  "stop the model thinking" and "stop showing you the thinking". A keypress overrides the file for
+  the process (it is never written back); `/reasoning` names the source of what is drawn, and a
+  block already in the terminal's scrollback keeps the shape it was printed at — `/reasoning`
+  governs what comes next, for the same reason `^T` prints an old block again instead of reaching
+  back into it. The dashboard reads the same key, so the page and the file agree.
 - `/status` says `effort: high (this session; config.toml says low)` only while the two differ.
 
 ### Where the per-backend knowledge lives

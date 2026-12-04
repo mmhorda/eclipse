@@ -1015,6 +1015,28 @@
   // Reasoning is folded wherever it arrives — while it streams and again when a stored session is
   // replayed — because a reload that unfolded it would make the fold a thing you lose. The
   // summary carries the count so a collapsed block still says how much is inside it.
+  //
+  // `[web] reasoning_display` picks what this page draws: `folded` is what every build did before
+  // the key existed, `full` draws every block open, and `hidden` draws no block at all. The text
+  // is still stored in the session either way — hiding a display is not discarding what the model
+  // said. The page reads the key through the same catalogue `/settings` writes, so the two cannot
+  // disagree about the words.
+  let displayMode = 'folded';
+
+  async function loadDisplay() {
+    try {
+      const r = await fetch('/api/settings');
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      const row = (data.settings || []).find(s => s.key === 'web.reasoning_display');
+      if (row && typeof row.value === 'string') {
+        const word = row.value.replace(/^"|"$/g, '');
+        if (word === 'folded' || word === 'full' || word === 'hidden') displayMode = word;
+      }
+    } catch (e) { /* the default stands */ }
+  }
+  const displayReady = loadDisplay();
+
   const thinkBar = document.getElementById('thinkbar');
   const thinkAll = document.getElementById('thinkall');
 
@@ -1044,8 +1066,12 @@
   }
 
   function addThinking(text) {
+    // `hidden` draws no block at all: nothing to fold, nothing to expand. The thinking itself is
+    // still stored in the session — a reload replays the same choice, never a surprise block.
+    if (displayMode === 'hidden') return null;
     const el = document.createElement('details');
     el.className = 'msg reasoning';
+    if (displayMode === 'full') el.open = true;
     const summary = document.createElement('summary');
     const body = document.createElement('div');
     body.className = 'think';
@@ -1574,6 +1600,7 @@
 
   async function loadSession(id) {
     if (busy) return;
+    await displayReady;
     let r;
     try { r = await fetch('/api/sessions/' + encodeURIComponent(id)); }
     catch (e) { return add('error', String(e)); }
