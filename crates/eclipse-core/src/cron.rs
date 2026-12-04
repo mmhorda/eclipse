@@ -806,19 +806,26 @@ pub fn next_due_for(job: &Job, state: &State, now_ms: i64) -> Option<i64> {
 ///
 /// A run that hangs cannot be waited on forever by a timer that fires every minute; after this
 /// the next tick takes the lock and says so in its output. Long enough that a slow model call
-/// is not cut off, short enough that a wedged tick does not stop the schedule for a day.
+/// is not cut off, short enough that a wedged one does not go unnoticed for a day.
+///
+/// `#566`: the lock is an OS `flock` now, so this is no longer what decides between two live
+/// ticks — the kernel does, and a holder that dies releases it by dying. It still names the age at
+/// which a takeover is *reported*, because a lock file that old is nearly always a leftover.
 pub const STALE_LOCK_MS: u64 = 30 * 60 * 1000;
 
 /// Held for the duration of one tick, so two timers (a systemd one and a hand-run one) cannot
 /// run the same job twice.
 pub struct Lock {
     path: PathBuf,
-    /// True when this tick took over an abandoned lock, so it can say so.
+    /// True when this tick took over a lock file old enough to be a leftover, so it can say so.
     pub took_over_stale: bool,
     /// What this holder last wrote. The file's mtime is the staleness signal and its content is
     /// "this holder is still here", so a `Drop` that removes the file has to know whether the file
     /// is still the one it wrote (`#407`).
     stamp: String,
+    /// The open file the kernel lock lives on (`#566`). Held only so the `flock` outlives the tick
+    /// — dropping it is what releases the lock.
+    _file: std::fs::File,
 }
 
 impl Lock {
@@ -861,45 +868,68 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     }
-    match std::fs::OpenOptions::new()
+    // `#566`: the file is opened once, kept, and an OS `flock` decides who holds it. Age and a
+    // plain `write` were a check-then-act — two ticks in the same millisecond both saw an old
+    // file, both wrote it, and both ran every due job, while each one's `Drop` could delete the
+    // other's lock because their stamps were identical. The kernel's lock is exclusive per open
+    // file description and is released by the holder dying, which a stamp file cannot do.
+    #[cfg(not(unix))]
+    let refused = path.exists() && age_ms(&path, now_ms) < STALE_LOCK_MS;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .create_new(true)
+        .create(true)
+        // Not truncated on open: the content is only cleared once the lock is ours, so a tick that
+        // loses the race leaves the holder's stamp untouched.
+        .truncate(false)
         .open(&path)
-    {
-        Ok(mut f) => {
-            use std::io::Write;
-            let stamp = format!("{now_ms}\n");
-            let _ = write!(f, "{stamp}");
-            Ok(Some(Lock {
-                path,
-                took_over_stale: false,
-                stamp,
-            }))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // `saturating_sub` clamps at the type's bounds, not at zero: a lock written a few
-            // milliseconds ahead of our clock came out as a negative age, cast to u64 it read as
-            // 584 years old, and every tick took it over. Clamp here, and where the clock cannot
-            // be read at all, refuse — a lock of unknown age is a lock.
-            let age = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| now_ms.saturating_sub(d.as_millis() as i64).max(0) as u64)
-                .unwrap_or(0);
-            if age < STALE_LOCK_MS {
-                return Ok(None);
-            }
-            let stamp = format!("{now_ms}\n");
-            std::fs::write(&path, &stamp).map_err(|e| Error::io(&path, e))?;
-            Ok(Some(Lock {
-                path,
-                took_over_stale: true,
-                stamp,
-            }))
-        }
-        Err(e) => Err(Error::io(&path, e)),
+        .map_err(|e| Error::io(&path, e))?;
+    #[cfg(not(unix))]
+    if refused {
+        return Ok(None);
     }
+    if !try_lock_exclusive(&file) {
+        return Ok(None);
+    }
+    let age = age_ms(&path, now_ms);
+    let stamp = format!("{now_ms}\n");
+    {
+        use std::io::Write;
+        file.set_len(0).map_err(|e| Error::io(&path, e))?;
+        write!(file, "{stamp}").map_err(|e| Error::io(&path, e))?;
+    }
+    Ok(Some(Lock {
+        path,
+        _file: file,
+        took_over_stale: age >= STALE_LOCK_MS,
+        stamp,
+    }))
+}
+
+/// How long ago the lock file was written, in milliseconds, clamped at zero (`#407`: a file a few
+/// milliseconds ahead of our clock used to read as 584 years old).
+fn age_ms(path: &Path, now_ms: i64) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| now_ms.saturating_sub(d.as_millis() as i64).max(0) as u64)
+        .unwrap_or(0)
+}
+
+/// Ask the kernel whether anyone else holds this file; a refusal is the answer, not an error.
+#[cfg(unix)]
+fn try_lock_exclusive(file: &std::fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: the fd belongs to this live `File`, the call takes no pointers, and `LOCK_NB` makes
+    // it a question rather than a wait. The lock lives as long as the file description does.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// Without `flock` the stamp protocol is all there is; `refused` above decides.
+#[cfg(not(unix))]
+fn try_lock_exclusive(_file: &std::fs::File) -> bool {
+    true
 }
 
 /// The run log for one execution: `<root>/cron/runs/<job>/<ms>.md`.
@@ -1645,6 +1675,35 @@ mod tests {
         assert!(
             path.exists(),
             "the new holder's lock survives the old tick's Drop"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#566`: taking a stale lock over was a check-then-act — read the age, decide, then write
+    /// the file. Two ticks at the same instant both saw an old file and both held it, and because
+    /// their stamps were the same string, neither `Drop` could tell it was deleting the other's
+    /// lock. The kernel holds it now, so a holder is displaced only by ending.
+    #[test]
+    fn a_lock_that_looks_old_is_still_held_by_the_tick_that_wrote_it() {
+        let root = temp_root();
+        let now = crate::session::now_ms() as i64;
+        let held = lock(&root, now).unwrap().expect("first tick takes it");
+        let path = root.join("state").join("cron.lock");
+
+        // A live holder that has not reached a job boundary: its file ages past the stale mark
+        // without a `touch`.
+        let old =
+            std::time::SystemTime::now() - std::time::Duration::from_millis(STALE_LOCK_MS + 5_000);
+        filetime_set(&path, old);
+
+        assert!(
+            lock(&root, now).unwrap().is_none(),
+            "a second tick took the lock from a holder that is still running"
+        );
+        drop(held);
+        assert!(
+            lock(&root, now).unwrap().is_some(),
+            "and it is free the moment that holder ends"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
