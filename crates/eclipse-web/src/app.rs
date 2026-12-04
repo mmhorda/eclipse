@@ -2765,10 +2765,20 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                                 .get(c.id.as_str())
                                 .map(|(text, mark)| calls::outcome(text, *mark))
                                 .unwrap_or(calls::Outcome::Running);
-                            serde_json::json!({
+                            let mut row = serde_json::json!({
                                 "summary": calls::statement(&c.function.name, &c.function.arguments),
                                 "state": state.as_str(),
-                            })
+                            });
+                            // `#656`: the parsed rows travel beside the stored output, so a
+                            // reloaded edit draws the same rows as the live run and neither
+                            // surface re-reads the text.
+                            if let Some((text, _)) = results.get(c.id.as_str()) {
+                                if let Some(change) = calls::change(&c.function.name, text) {
+                                    row["change"] = serde_json::to_value(change)
+                                        .unwrap_or(serde_json::Value::Null);
+                                }
+                            }
+                            row
                         })
                         .collect();
                     if !calls.is_empty() {
@@ -4224,6 +4234,9 @@ async fn chat(
                     // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
                     // call that worked. The output travels for the row's toggle, not for the page.
                     "state": calls::outcome(&output, Some(is_error)).as_str(),
+                    // `#656`: the parse, so the live row and the reloaded row draw the same
+                    // rows. `null` for a result that is not an edit.
+                    "change": calls::change(&name, &output),
                     "output": output,
                     "is_error": is_error,
                 }),
@@ -4745,6 +4758,66 @@ mod tests {
             "and the arguments are exactly what the store holds, for the toggle"
         );
         assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
+    }
+
+    /// `#656`: an edit's rows travel beside the stored output, parsed once in core. The page does
+    /// not re-read the diff, and a reload draws the same rows as the live run — with the count on
+    /// the row above, so the reloaded transcript says how much changed without opening anything.
+    #[tokio::test]
+    async fn a_stored_edit_carries_its_rows_and_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        let diff = "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n";
+        store.append(&id, &Message::user("fix it")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "patch".into(),
+                            arguments: r#"{"path":"src/x.rs","old_string":"two","new_string":"2"}"#
+                                .into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        store
+            .append(&id, &Message::tool_result("c1", diff))
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(body[1]["calls"][0]["summary"], "patch src/x.rs");
+        let change = &body[1]["calls"][0]["change"];
+        assert_eq!(change["label"], "+1 \u{2212}1", "the count the row carries");
+        assert_eq!(
+            (change["added"].as_u64(), change["removed"].as_u64()),
+            (Some(1), Some(1))
+        );
+        let rows = change["rows"].as_array().expect("rows, not a string");
+        assert_eq!(
+            rows.len(),
+            5,
+            "the header, two context rows, a removal and an addition"
+        );
+        assert_eq!(rows[0]["kind"], "sep");
+        assert_eq!(rows[2]["kind"], "remove");
+        assert_eq!(rows[2]["text"], "two");
+        assert_eq!(rows[3]["kind"], "add");
+        assert_eq!(rows[3]["text"], "2");
+        // The output is still there: the toggle shows what the tool said, rows are the drawing.
+        assert_eq!(body[2]["content"], diff);
     }
 
     /// The verdict is read off a stored result because the message carries no `is_error`: a shell

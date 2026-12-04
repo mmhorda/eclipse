@@ -2517,6 +2517,21 @@ The model can call:
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
 only if the front-end approver says yes; `allow` runs it without asking.
 
+### An edit is drawn as a diff
+
+`patch` is the one tool whose result is a document rather than a line, and all three fronts draw
+it. The full-screen interface puts a few tinted rows under the call — green for an added line,
+red for a removed one, dim for context, and `⋯ N more line(s)` when the hunk is longer than the
+live frame will give — inside the same one-line-per-call transcript everything else uses. The
+plain REPL prints the hunk whole to stderr, row by row, with a `+`/`-` in the margin when colour
+is off (`--plain`, a pipe, `NO_COLOR`, `[cli] color = false`); with colour the tint carries the
+change and the margin is left out. The dashboard's call row gains `· +A −B` when the result
+arrives, and opening it shows the same rows, tinted, with no `+`/`-` to scan for.
+
+The count is the change itself — added lines and removed lines — not the size of the replacement,
+so ten lines rewritten as ten different lines reads `+10 −10` rather than `· 120 B`. A result that
+is not an edit is still one clipped line in the REPL and one collapsed `<pre>` on the page.
+
 ### Finding things
 
 `search_files` answers the question `read_file` cannot — "where does this appear?" — and it is

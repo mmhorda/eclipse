@@ -124,9 +124,6 @@ pub fn statement(name: &str, arguments: &str) -> String {
             if let Some(path) = text(&args, "path") {
                 parts.push(path.to_string());
             }
-            if let Some(size) = byte_size(&args, "new_string") {
-                parts.push(format!("· {size}"));
-            }
         }
         "execute_code" => {
             if let Some(code) = text(&args, "code") {
@@ -153,6 +150,35 @@ pub fn statement(name: &str, arguments: &str) -> String {
         return cut(&format!("{name} {}", arguments.trim()));
     }
     cut(&format!("{name} {}", parts.join(" ")))
+}
+
+/// The change a result describes, when it describes one (`#656`).
+///
+/// The rows are parsed once in core and travel beside the output, so the page draws what Rust
+/// decided instead of re-reading the text — live and replay then cannot disagree about a diff.
+/// `label` is the count the row carries, built here rather than formatted in JavaScript.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Change {
+    pub added: usize,
+    pub removed: usize,
+    /// `+5 −3`, the same words the terminal would put beside the row.
+    pub label: String,
+    pub rows: Vec<eclipse_core::diff::Row>,
+}
+
+/// The change a tool result carries, or `None` for a result that is not an edit.
+pub fn change(name: &str, result: &str) -> Option<Change> {
+    let rows = eclipse_core::diff::of_tool(name, result);
+    if rows.is_empty() {
+        return None;
+    }
+    let (added, removed) = eclipse_core::diff::change(&rows);
+    Some(Change {
+        added,
+        removed,
+        label: eclipse_core::diff::label(&rows),
+        rows,
+    })
 }
 
 fn text<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
@@ -244,14 +270,36 @@ mod tests {
         assert_eq!(small, "write_file notes.txt · 5 B");
     }
 
-    /// A patch replaced something: the path and the size of the replacement are the act.
+    /// A patch row names the file; how much changed is a fact about the result, and the row gains
+    /// it when the result arrives (`#656`). It used to show the size of `new_string`, which is not
+    /// the change — a rewrite of ten lines to ten different lines read `· 120 B` and said nothing.
     #[test]
-    fn a_patch_shows_its_path_and_the_size_of_the_replacement() {
+    fn a_patch_row_names_the_file_and_leaves_the_count_to_the_result() {
         let line = at(
             "patch",
             &serde_json::json!({"path": "docs/USER.md", "old_string": "a", "new_string": "b".repeat(2048)}).to_string(),
         );
-        assert_eq!(line, "patch docs/USER.md · 2.0 KB");
+        assert_eq!(line, "patch docs/USER.md");
+
+        let change =
+            change("patch", "@@ -1,2 +1,2 @@\n same\n-gone\n+kept\n").expect("a diff is a change");
+        assert_eq!(change.label, "+1 \u{2212}1");
+        assert_eq!((change.added, change.removed), (1, 1));
+        assert!(change
+            .rows
+            .iter()
+            .any(|r| r.kind == eclipse_core::diff::Kind::Add && r.text == "kept"));
+    }
+
+    /// Only an edit is a change. Another tool's result and a patch that changed nothing are not
+    /// drawn as rows, and the page is told nothing rather than told zero.
+    #[test]
+    fn only_a_patch_that_changed_something_is_a_change() {
+        assert!(change("shell", "@@ -1 +1 @@\n-a\n+b\n").is_none());
+        assert!(change("patch", "replaced 3 occurrence(s) of `x`").is_none());
+        assert!(change("patch", "").is_none());
+        let change = change("patch", "@@ -1,3 +1,4 @@\n a\n b\n+c\n d\n").unwrap();
+        assert_eq!(change.label, "+1 \u{2212}0");
     }
 
     /// The tools whose argument *is* a target read as the target: a skill is named, a file is a
