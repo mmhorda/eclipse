@@ -6,6 +6,66 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-04
+
+Seven merge requests, and the shape they share: four things this build did one at a time now happen
+as sets. Background runs get one list every surface draws, a bot gets a lane of its own, a shell call
+gets a cgroup of its own, a flare gets a worktree of its own, and a run that used to guess gets to
+ask.
+
+### Added
+
+- **One list of background runs, on every surface** (`#713`). `/bg` and the tool that answered it
+  wrote a run nobody could see afterwards: `bg list` was the only view, the registry lived in one
+  process's memory, and the dashboard had no idea a run existed. A run is now a row in a small table
+  — id, task, state, exit code, when it started and finished — and three surfaces draw it: the
+  REPL's `/tasks`, the interface's panel, and a `GET /api/tasks` the dashboard's pane reads, with a
+  kill that reaches a run whichever surface asked. A gateway restart no longer loses the list.
+- **A Telegram lane** (`#509`). A bot is a declared identity — `[bots.<name>]` with a token and
+  instructions — and its conversation is a session with `origin = "bot:<name>"`, so the store,
+  compaction and the cost ledger are reused rather than re-implemented. The adapter polls the Bot
+  API from inside the gateway and answers each update as a turn; single-lead routing keeps the one
+  bot named for a chat from being answered twice, and a lane that cannot reach Telegram says so and
+  leaves the dashboard up.
+- **`[audio]`: a lane for transcription and speech** (`#648`). `transcribe` and `speak` name a route
+  each, `max_seconds` bounds a clip, and `allow_cloud = false` refuses a cloud route at load rather
+  than the first time someone speaks. `eclipse audio transcribe|speak` reach the same code, the
+  voice room's models are the routes it names, and the dashboard's microphone uses it.
+- **`question`: a gate whose answer is words** (`#714`). Until now the only thing a run could ask was
+  an approval in three fixed words about one tool call, so a model facing an ambiguous instruction
+  guessed and wrote the guess to disk. `question` takes two to nine options and hands the model the
+  labels verbatim — never an index — plus any line a person types, or a decline that says what to do
+  instead. All three fronts answer it: a modal in the interface, a numbered prompt in the REPL, a
+  card with a button per option in the dashboard. An unattended run is told it is alone and carries
+  on; `--yes` approves tool calls and does not pick an answer.
+- **`/route`, and providers that are addresses** (`#718`). `/model` asked *which provider first*
+  whenever a config had two routes, including this project's own starter file, where a `fallback`
+  hop and a `delegate` lane sit beside one `base_url` — two routes, one box, and answering the
+  question pinned a lane as a side effect. Providers are now grouped by address (`router::providers()`)
+  in `/model`, in `GET /api/providers` and in the dashboard's step: one row per address with its
+  lanes under it, `current` naming the lane the next turn starts on. Choosing a model never pins a
+  lane; `/route` does, and `--route`/`ECLIPSE_ROUTE` do it for a run with no interface.
+- **Write-capable flares, behind per-flare worktrees** (`#171`). A flare run that asks for writes gets
+  one git worktree and one branch per child off the run's base commit, and a single merge back.
+  `shell`, `script`, `execute_code` and `memory` stay out of a flare's registry whether or not it
+  writes; the read-only registry is still the default; a merge that would collide refuses and names
+  the file instead of letting the last writer win; and a run whose worktrees cannot be created
+  refuses before it starts.
+
+### Changed
+
+- **A `shell` call is bounded by the kernel, not measured after the fact** (`#242`). Each call runs
+  in its own cgroup v2 with every process it starts inside it, so the memory and pid ceilings are
+  enforced rather than observed, and a call that overruns dies with its children. Startup reports
+  whether cgroup v2 is present — a box without it says so instead of pretending the bound holds —
+  and `[tools] shell_memory_max_mb`/`shell_pids_max` are checked at load.
+
+### Fixed
+
+- **A second endpoint is a provider; a lane is not** (`#712`, `#718`). The cloud preset, the custom
+  profile and the pickable second address all landed, and the follow-up above keeps a config with
+  one address from asking a question about two.
+
 ## [0.18.0] — 2026-12-04
 
 ### Added
