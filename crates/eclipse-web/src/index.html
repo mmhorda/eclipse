@@ -897,6 +897,20 @@
   let effortLabel = EFFORT0;
   let sessionId = null;
   let runId = null;   // id of the chat run in flight; the one control cancels it
+  // `#643`: the URL names the session that is on screen, so a reload, a bookmark and a second
+  // tab all land on the same transcript. `history.replaceState`, not a navigation — a session is
+  // a place, not a page load. An empty value is the blank one `+ New session` leaves behind,
+  // which is what keeps "new" and "a reload after starting a new session" the same page.
+  function urlSessionId() {
+    const params = new URLSearchParams(location.search);
+    if (!params.has('session')) return undefined;
+    return params.get('session') || '';
+  }
+  function writeUrl(id) {
+    try {
+      history.replaceState(null, '', '?session=' + encodeURIComponent(id || ''));
+    } catch (e) { /* no history to keep — the pane still opens */ }
+  }
   // Every session row the page holds, in the store's order — including the ones a closed section
   // has taken out of the DOM (#345). Three readers need a row the list may not be showing
   // (`markActive`, `showOpen`, `costOf`), and a row that is off screen is still a place: finding
@@ -1363,8 +1377,13 @@
   function showOpen(parked) {
     const row = parked || master.find(li => li.dataset.id === sessionId);
     const name = row && row.querySelector('.name');
-    openbar.hidden = !sessionId;
-    openname.textContent = name ? name.textContent.replace(MARKS, '') : '';
+    openbar.hidden = false;
+    // `#643`: a reader who just started a new session is told what they are looking at — the
+    // header names the session being read, and on a blank pane it says the pane is new rather
+    // than hiding a bar that would otherwise be empty.
+    openname.textContent = sessionId
+      ? (name ? name.textContent.replace(MARKS, '') : '')
+      : 'New session';
     openid.textContent = sessionId || '';
   }
 
@@ -1681,6 +1700,10 @@
         else add(m.role, m.content);
       }
     }
+    // `#643`: the session that is on screen is the URL's — the same session the next reload,
+    // bookmark or second tab lands on. After the replay, so a URL that named a session that was
+    // not replayed yet is never written.
+    writeUrl(id);
     // A stored session opens at its end. The replay appends through the same `add`/`addCall`, so it
     // followed along by itself while the pane fit; this is the one place that promises it either
     // way, because opening a session and landing halfway up it would look like a lost place.
@@ -1742,7 +1765,7 @@
     if (act === 'delete') {
       if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
       if (await sessionWrite(id, 'delete')) {
-        if (sessionId === id) { sessionId = null; clearLog(); clearStats(); }
+        if (sessionId === id) { sessionId = null; clearLog(); clearStats(); writeUrl(null); }
         status.textContent = 'deleted ' + id;
         await afterWrite();
       }
@@ -1751,7 +1774,7 @@
   document.getElementById('new').addEventListener('click', () => {
     if (busy) return;
     setView('session');
-    sessionId = null; clearLog(); markActive(); clearStats(); input.focus();
+    sessionId = null; clearLog(); markActive(); clearStats(); writeUrl(null); input.focus();
   });
 
   // The find box: `store.search` over every transcript, one row per matching message. While a
@@ -2759,8 +2782,8 @@
           if (data.kind === 'refusal') row.classList.add('refusal');
         }
         // `/new` is a promise, not a switch: the page stops holding a session and the next
-        // message opens one.
-        if (data.clear_session) { sessionId = null; runId = null; markActive(); }
+        // message opens one. The URL goes with it, so a reload lands on the same blank pane.
+        if (data.clear_session) { sessionId = null; runId = null; markActive(); writeUrl(null); }
         // `#285`: approvals off is a mode with a word on the stats row. It is painted from the
         // server's answer, never from the line that was typed — a refusal must leave it alone.
         if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
@@ -3205,9 +3228,9 @@
     } catch (e) {
       add('error', String(e));
     } finally {
-      // `#391`: a loop that leaves early leaves the connection open otherwise, and the server's
-      // disconnect guard is what cancels the turn — closing the reader is how the page stops a run it
-      // can no longer show or offer a Stop for.
+      // `#391`: a loop that leaves early leaves the connection open otherwise. Closing the reader
+      // stops this tab from reading the rest of a stream it no longer wants — it does NOT cancel
+      // the run: a closed connection leaves the turn to the server, which carries it to the end.
       if (reader) { try { await reader.cancel(); } catch (e) { /* the stream is already gone */ } }
       // `#390`: a `/command` line whose request never landed left this set, and the next successful
       // turn consumed it — an old command printed above a new answer. Every event that could use it
@@ -4537,8 +4560,40 @@
 
   mcpBtn.addEventListener('click', () => showMcp(!mcpOpen));
 
+  // `#643`: the boot order — the session the URL names, else the newest non-archived one, else
+  // the blank one. The server answers the decision; the page only replays it. Asked before the
+  // list is read back, so a reload opens the pane and then paints the row that is open.
+  async function bootSession() {
+    const asked = urlSessionId();
+    let data;
+    try {
+      const qs = asked === undefined ? '' : '?session=' + encodeURIComponent(asked);
+      const r = await fetch('/api/boot' + qs);
+      if (r.status === 401) return location.reload();
+      if (!r.ok) return;
+      data = await r.json().catch(() => ({}));
+    } catch (e) { return; }
+    const id = typeof data.session_id === 'string' && data.session_id ? data.session_id : null;
+    if (!id) {
+      // The blank one: a fresh store, or a URL that explicitly declined a session. The pane
+      // says what it is — the header carries "New session" (`showOpen`), and the URL is kept
+      // empty so a reload lands here again instead of jumping to a session.
+      writeUrl(null);
+      setView('session');
+      sessionId = null; clearLog(); clearStats(); markActive();
+      return;
+    }
+    // A reload mid-run shows the stored rows and leaves the run alone: the run belongs to the
+    // gateway, the page has no `runId` after a reload, and nothing here can cancel it — the
+    // Send button stays Send, and the transcript draws what the store says it holds.
+    const stale = data.stale === true;
+    await loadSession(id);
+    if (stale) add('notice', 'That session is gone — here is the newest.');
+  }
+
   // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
   // read back once on load and from then on it is the API's.
+  bootSession();
   refreshSessions();
   // `#505`: the count on the sidebar button, so a broken skill is visible without opening the
   // pane. Quiet: it must not put an error line on a dashboard that opened fine.
