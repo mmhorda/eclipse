@@ -8,6 +8,7 @@
 mod api;
 mod schedule;
 
+use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::post;
 use axum::Router;
@@ -43,6 +44,18 @@ struct Args {
 fn gateway_router(state: Shared) -> Router {
     let api = Router::new()
         .route("/v1/chat/completions", post(api::chat_completions))
+        // The token is checked before the body is buffered (#574): the handler's own check is
+        // correct, but its `Bytes` extractor has already read the request by the time it runs,
+        // so an unauthenticated caller over the limit was answered by the limit.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            api::require_bearer,
+        ))
+        // And the body limit the dashboard gives its own chat route (#220) had never been
+        // applied here: a merged router does not inherit a layer applied before the merge, so
+        // `/v1` was still on axum's 2 MiB default and refused a legitimate base64 picture
+        // (2 MiB raw is about 2.67 MiB encoded) with a bare 413.
+        .layer(DefaultBodyLimit::max(app::CHAT_BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             app::guard_local_origin,
@@ -477,6 +490,41 @@ mod tests {
                     .body(Body::empty())
                     .unwrap(),
             )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// `#574`: the token, then the body. An extractor buffers before the handler runs, so the
+    /// handler's own check could not answer an unauthenticated caller whose body was too large —
+    /// the limit did, with a bare 413 for a request nobody had authenticated to.
+    #[tokio::test]
+    async fn an_unauthenticated_body_over_the_limit_is_refused_for_its_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(eclipse_web::app::CHAT_BODY_LIMIT + 4096);
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw(&big, None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let said = body_text(resp).await;
+        assert!(
+            said.contains("auth_error"),
+            "an OpenAI-shaped refusal, not a plain-text 413: {said}"
+        );
+    }
+
+    /// The other half of `#574`: `/v1` was still on axum's 2 MiB default, which is smaller than
+    /// one 2 MiB picture once base64 has had it (about 2.67 MiB). The dashboard's own chat route
+    /// takes `CHAT_BODY_LIMIT`; the API route now takes the same number.
+    #[tokio::test]
+    async fn a_legitimate_large_body_with_the_token_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let filler = "y".repeat(2 * 1024 * 1024 + 1024);
+        let body = serde_json::json!({"messages": [{"role": "user", "content": filler}]});
+        assert!(body.to_string().len() > 2 * 1024 * 1024);
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(body, Some(TOKEN)))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);

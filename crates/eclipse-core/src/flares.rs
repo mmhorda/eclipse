@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// The tools a flare **does** have (`#548`): the readers, named one at a time.
 ///
@@ -610,6 +611,10 @@ impl FlareTool {
         let spent = Arc::new(Mutex::new(0u64));
         let token_cap = self.cfg.total_tokens;
         let lines: Arc<Mutex<Vec<FlareLine>>> = Arc::new(Mutex::new(Vec::new()));
+        // `#555`: the cap is a cap. `slots.total` was computed and then never spent — the lanes
+        // were built from `per_group` alone, so two groups of four ran eight children with
+        // `max_concurrent = 2`, and the setting that exists to protect a shared GPU did nothing.
+        let gate = Arc::new(tokio::sync::Semaphore::new(slots.total));
 
         let lanes = futures_util::future::join_all(lanes.into_iter().map(|(_, queue)| {
             let runner = Arc::clone(&self.runner);
@@ -618,6 +623,7 @@ impl FlareTool {
             let budget = Arc::clone(&budget);
             let spent = Arc::clone(&spent);
             let lines = Arc::clone(&lines);
+            let gate = Arc::clone(&gate);
             async move {
                 for (n, job) in queue {
                     let route = job.route.clone().unwrap_or_default();
@@ -676,8 +682,19 @@ impl FlareTool {
                     }
                     let session_id = runner.new_session_id();
                     let _ = store.flare_job_running(run, n, &route, &session_id);
-                    let outcome = runner
-                        .run_child(
+                    // `#554`: a cancel from another process is a row, and the child used to get
+                    // only the parent's in-process token — with every lane busy, the flag was not
+                    // read again until the run was over. One per-job token, armed by either source.
+                    let job_cancel = Cancel::new();
+                    let watch = watch_cancel(
+                        cancel.clone(),
+                        job_cancel.clone(),
+                        store.clone(),
+                        run.to_string(),
+                    );
+                    let outcome = gated(
+                        &gate,
+                        runner.run_child(
                             Arc::clone(&tools),
                             ChildJob {
                                 session_id: &session_id,
@@ -688,9 +705,11 @@ impl FlareTool {
                                 origin: ChildOrigin::Flare { run, n },
                             },
                             approver,
-                            cancel,
-                        )
-                        .await;
+                            &job_cancel,
+                        ),
+                    )
+                    .await;
+                    watch.abort();
                     let (state, text, why) = match outcome.answer {
                         Ok(text) => (State::Done, text, None),
                         Err(reason) => (State::Failed, String::new(), Some(reason)),
@@ -732,6 +751,46 @@ impl FlareTool {
             lines,
         }
     }
+}
+
+/// Run one child under the run's total slot count (`#555`). The permit is held for the whole
+/// child, not for its start: what the cap is about is how many are reading at once.
+async fn gated<T>(
+    gate: &Arc<tokio::sync::Semaphore>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let permit = gate
+        .acquire()
+        .await
+        .expect("the flare gate is never closed");
+    let out = work.await;
+    drop(permit);
+    out
+}
+
+/// How often a running flare looks at the store's cancel flag (`#554`). Fast enough that a
+/// dashboard cancel is felt on the next tool call, slow enough that a minute of reading costs a
+/// handful of small reads.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
+
+/// Stop a child when either source says so: the parent's token (Esc, `#171`) or the store's flag
+/// (`flares cancel` in another process, `#554`). The flag is polled because it is a row, and a row
+/// cannot notify a process that is not looking at it.
+fn watch_cancel(
+    parent: Cancel,
+    child: Cancel,
+    store: SessionStore,
+    run: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if parent.is_cancelled() || matches!(store.flare_cancel_requested(&run), Ok(true)) {
+                child.cancel();
+                return;
+            }
+            tokio::time::sleep(CANCEL_POLL).await;
+        }
+    })
 }
 
 /// Record one child's row and keep it for the merge.
@@ -1182,5 +1241,67 @@ mod tests {
         async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
             crate::approvals::Decision::Deny("no".into())
         }
+    }
+
+    /// `#555`: `[flares] max_concurrent` is a cap on children at once, not a number that is
+    /// computed and dropped. Six children, two permits: never three live.
+    #[tokio::test]
+    async fn the_flare_gate_holds_the_run_to_its_total() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = Arc::new(tokio::sync::Semaphore::new(2));
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let (gate, live, peak) = (Arc::clone(&gate), Arc::clone(&live), Arc::clone(&peak));
+            handles.push(tokio::spawn(async move {
+                gated(&gate, async move {
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    live.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await;
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("no panic in the child");
+        }
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "two at a time, not six: the setting did nothing before this"
+        );
+    }
+
+    /// `#554`: a cancel from another process is a row. With every lane busy the flag was never
+    /// read again, so the run kept spending after `flares cancel`. The watcher is the bridge from
+    /// that row to the token a child actually watches.
+    #[tokio::test]
+    async fn a_cancel_from_another_process_stops_a_started_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store
+            .begin_flare_run("r1", "a task", &["local".into()], 1, "parent")
+            .unwrap();
+        let parent = Cancel::new();
+        let child = Cancel::new();
+        let watch = watch_cancel(parent.clone(), child.clone(), store.clone(), "r1".into());
+        assert!(!child.is_cancelled(), "nothing has asked it to stop");
+        store.cancel_flare_run("r1").unwrap();
+        tokio::time::sleep(CANCEL_POLL * 3).await;
+        assert!(
+            child.is_cancelled(),
+            "the store's flag reached the child that was already running"
+        );
+        watch.abort();
+
+        // And the parent's own token still works, which is the path Esc takes in-process.
+        let (parent, child) = (Cancel::new(), Cancel::new());
+        let watch = watch_cancel(parent.clone(), child.clone(), store.clone(), "r2".into());
+        parent.cancel();
+        tokio::time::sleep(CANCEL_POLL * 3).await;
+        assert!(child.is_cancelled(), "the parent's token");
+        watch.abort();
     }
 }

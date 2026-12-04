@@ -174,10 +174,13 @@ Everything goes in `~/.eclipse`: `bin/`, `config.toml`, `.env`, `memory/`, `skil
 `plugins/`, `profiles/`, `workspace/`, `state/`. The binaries are symlinked into
 `~/.local/bin`, and that is the only thing outside the directory.
 
-`./install.sh --prefix /usr/local`, `--debug`, `--no-build`, `--dry-run`,
+`./install.sh --prefix /srv/eclipse`, `--debug`, `--no-build`, `--dry-run`,
 `./install.sh --uninstall` (keeps config and sessions) and `--uninstall --purge` (removes
 them). Nothing needs root unless the prefix does. `--upgrade` is what `eclipse upgrade` calls:
-build, then install, and never touch `config.toml` or the sessions.
+build, then install, and never touch `config.toml` or the sessions. Pick a prefix that belongs
+to the install rather than to the system: `--purge` refuses `/usr`, `/usr/local`, `/opt`, `/etc`,
+`/var`, `/home` and `/root`, because deleting one of those on request is not something a script
+should be able to do (`install.sh:280`).
 
 Or skip the toolchain: download a release's `eclipse-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`,
 unpack it, and run `./install.sh` from inside — it installs the binaries the tarball ships and
@@ -400,7 +403,8 @@ Done (see the documentation above):
       plugin's `skills/`; listed in the startup panel and offered to the model by name and
       description — a procedure the agent reads, not code it runs.
 - [x] `scripts/`: a workflow the agent writes becomes a file it can run again — the `script`
-      tool, `eclipse scripts` to list and run them, and scripts first on `shell`'s `PATH`.
+      tool, `eclipse scripts` to list and run them, and scripts *last* on `shell`'s `PATH` — a real
+      command wins over a script of the same name (`#427`).
 - [x] MCP: a `kind = "mcp"` plugin starts a stdio JSON-RPC server, follows `tools/list` (cursor
       included) and exposes every tool it lists as `plugin:mcp:<name>`, one process per server,
       with the same `policy`/`override`/`disabled` keys as any other tool. A server that dies is

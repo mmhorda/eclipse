@@ -200,6 +200,13 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // `#583`: its own process group, so the ceiling can stop the command *and the children it
+    // started*. `sh -c "sleep 30"` may fork rather than exec; killing `sh` alone left `sleep`
+    // holding the write end of the pipe, and the readers then waited the full thirty seconds.
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(why) => {
@@ -257,6 +264,15 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
     }
 
     let ended = tokio::time::timeout(ceiling, child.wait()).await;
+    // `#583`: stop it, *then* drain. The readers finish only when the child closes its write ends,
+    // so awaiting them first waited for a process nobody had told to stop — `!tail -f` wedged the
+    // composer for as long as the command ran, which is the one thing the ceiling exists to stop.
+    let timed_out = if ended.is_err() {
+        stop(&mut child).await;
+        true
+    } else {
+        false
+    };
     for reader in readers {
         let _ = reader.await;
     }
@@ -277,9 +293,8 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
             ..Ran::default()
         },
         Err(_) => {
-            // The ceiling is the whole reason `!` is safe to type: kill, do not wait.
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            // Already killed and reaped above, before the pipes were drained.
+            debug_assert!(timed_out);
             Ran {
                 output: trim_trailing(&output),
                 timed_out: true,
@@ -288,6 +303,20 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
             }
         }
     }
+}
+
+/// Stop the command and everything it started, then reap it (`#583`).
+async fn stop(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: a negative pid names a process *group*, and this group is the one the child
+        // leads (see `process_group(0)` at the spawn). Nothing else of ours is in it.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 /// The environment a bang command gets: what a shell needs to work, and nothing the agent holds.
@@ -429,6 +458,26 @@ mod tests {
         assert!(ran.timed_out, "killed rather than waited for");
         assert_eq!(ran.code, None);
         assert!(ran.summary().contains("killed"), "{}", ran.summary());
+    }
+
+    /// `#583`: the kill happens *before* the pipes are drained. The test above proved only that a
+    /// command which ends by itself is reported as killed; this one outlives its ceiling by thirty
+    /// seconds and measures how long the call actually took.
+    #[test]
+    fn a_command_that_outlives_its_ceiling_is_stopped_there() {
+        let started = std::time::Instant::now();
+        let ran = tokio::runtime::Runtime::new().unwrap().block_on(run_within(
+            "sleep 30",
+            Path::new("/tmp"),
+            &Sandbox::off(),
+            Duration::from_millis(200),
+        ));
+        assert!(ran.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a 200 ms ceiling took {:?}: the readers were awaited before the child was stopped",
+            started.elapsed()
+        );
     }
 
     #[test]

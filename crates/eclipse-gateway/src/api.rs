@@ -177,6 +177,28 @@ pub fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
     eclipse_core::token::constant_time_eq(stripped.trim(), token)
 }
 
+/// The token, checked as a layer rather than only inside the handler.
+///
+/// `#574`: the handler's check ran after its `Bytes` extractor, and an extractor buffers the
+/// body before the handler is entered. A caller with no token and a body past the limit was
+/// therefore answered `413` — by a limit on a request it had never authenticated to — instead
+/// of the `401` every other refusal here is. A middleware runs before extraction, so this is
+/// the first thing the request meets.
+pub async fn require_bearer(
+    State(st): State<Shared>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !bearer_ok(request.headers(), st.token()) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(json!({"error": {"message": "missing or invalid bearer token", "type": "auth_error"}})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 /// Whether the caller may be answered as `answering`.
 ///
 /// An absent, empty or matching `model` is fine; a different one is a 400, because answering with

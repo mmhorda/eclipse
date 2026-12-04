@@ -487,9 +487,15 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.on_done(outcome);
                 // `#172`: a turn that just finished may owe the goal another one. The judge has
                 // already run inside the runtime, so this only reads the row.
-                if !app.running {
-                    continue_goal(&l, &mut app, &mut running_cancel, &yolo);
-                }
+                //
+                // The finished run's handle goes first, then the continuation may arm one
+                // (#607). Clearing it afterwards wiped the handle `continue_goal` had just
+                // stored, so Esc did nothing for any continuation turn of a goal.
+                end_run(&mut running_cancel, |slot| {
+                    if !app.running {
+                        continue_goal(&l, &mut app, slot, &yolo);
+                    }
+                });
                 let said: Vec<String> = hook_notes
                     .lock()
                     .map(|mut n| std::mem::take(&mut *n))
@@ -498,7 +504,6 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     let line = line.strip_prefix("note: ").unwrap_or(&line);
                     app.note(NoteKind::Info, line.to_string());
                 }
-                running_cancel = None;
                 redraw = true;
             }
             Ok(UiEvent::Approval {
@@ -1171,15 +1176,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 
     // The command list takes only the keys that mean something to it. Everything else closes
     // it and goes on to the line, so it can never trap a key the editor would have handled.
+    //
+    // Not `j`/`k` (#610): they are letters before they are motions, and a menu open on `/tas`
+    // ate the `k` and became `/tass`. The arrows and `Tab`/`Shift-Tab` are the motions here; the
+    // picker gives up its letters for the same reason.
     if app.menu.is_some() {
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+            KeyCode::Up | KeyCode::BackTab => {
                 if let Some(m) = app.menu.as_mut() {
                     m.move_by(-1);
                 }
                 return Action::None;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down => {
                 if let Some(m) = app.menu.as_mut() {
                     m.move_by(1);
                 }
@@ -1500,6 +1509,17 @@ fn submit_as(
         };
         let _ = tx.send(UiEvent::Done(outcome));
     });
+}
+
+/// Hands a finished run's cancel handle over to whatever starts the next one.
+///
+/// `#607`: the clear used to sit *after* the goal continuation at the call site, so it
+/// discarded the handle `continue_goal` had just stored and Esc could not stop a continuation
+/// turn at all. Keeping the two steps in one function is what makes the order a fact instead
+/// of a convention two lines apart.
+fn end_run(running_cancel: &mut Option<Cancel>, start_next: impl FnOnce(&mut Option<Cancel>)) {
+    *running_cancel = None;
+    start_next(running_cancel);
 }
 
 /// `#172`: give the session's goal its next turn, when it owes one.
@@ -2387,13 +2407,21 @@ mod tests {
         assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
         assert_eq!(a.menu.as_ref().map(|m| m.cursor), Some(0));
         assert_eq!(act(&mut a, key(KeyCode::Down)), Action::None);
-        assert_eq!(act(&mut a, key(KeyCode::Char('j'))), Action::None);
         assert_eq!(
             a.menu.as_ref().and_then(|m| m.current()).map(|c| c.name),
-            Some("/retry"),
-            "down, then j: /new, /resume, /retry"
+            Some("/resume"),
+            "one down: /new, /resume"
         );
-        assert_eq!(act(&mut a, key(KeyCode::Char('k'))), Action::None);
+        // `j`/`k` are letters, not motions (#610): the menu puts them on the line, and only the
+        // arrows and `Tab` move the highlight. `/tasks` could not be typed otherwise.
+        assert_eq!(act(&mut a, key(KeyCode::Char('j'))), Action::None);
+        assert_eq!(a.input, "/j", "the letter went to the line");
+        assert_eq!(
+            a.menu.as_ref().and_then(|m| m.current()).map(|c| c.name),
+            None,
+            "and the list narrowed to nothing: there is no command starting /j"
+        );
+        act(&mut a, key(KeyCode::Backspace));
         assert_eq!(act(&mut a, key(KeyCode::BackTab)), Action::None);
         assert_eq!(a.menu.as_ref().map(|m| m.cursor), Some(0));
         // One more press than there are commands: the cursor stops at the last one rather than
@@ -3189,5 +3217,52 @@ mod wheel_and_paste_tests {
         app.backspace();
         assert_eq!(app.input, "ab");
         assert!(app.pastes.is_empty());
+    }
+
+    /// `#610`: the menu is a list, not a mode with motions. `j`/`k` are letters first, and eating
+    /// them turned `/tasks` into `/tass` — a command that does not exist, typed letter by letter.
+    #[test]
+    fn letters_reach_the_line_while_the_command_menu_is_open() {
+        fn type_into(a: &mut App, text: &str) {
+            for ch in text.chars() {
+                assert_eq!(act(a, key(KeyCode::Char(ch))), Action::None);
+            }
+        }
+        let mut a = app();
+        type_into(&mut a, "/tasks");
+        assert_eq!(a.input, "/tasks", "every letter landed on the line");
+        assert!(a.menu.is_some(), "and the menu is still narrowing: /tasks");
+        assert_eq!(
+            act(&mut a, key(KeyCode::Enter)),
+            Action::Command("/tasks".into())
+        );
+
+        // The arrows still move the highlight, so the menu kept a way to be driven.
+        let mut a = app();
+        type_into(&mut a, "/");
+        act(&mut a, key(KeyCode::Down));
+        assert_eq!(
+            a.menu.as_ref().and_then(|m| m.current()).map(|c| c.name),
+            Some("/resume")
+        );
+    }
+
+    /// `#607`: a goal continuation starts a turn of its own and arms a cancel handle for it.
+    /// Clearing the finished turn's handle after that wiped the new one, so Esc did nothing for
+    /// every continuation turn — the goal ran on to its budget whatever the reader pressed.
+    #[test]
+    fn a_goal_continuation_keeps_the_cancel_its_own_turn_armed() {
+        let mut handle: Option<Cancel> = Some(Cancel::new());
+        let next = Cancel::new();
+        let keep = next.clone();
+        end_run(&mut handle, move |slot| *slot = Some(next));
+        let armed = handle.expect("the continuation's handle survives the turn that ended");
+        assert!(
+            !armed.is_cancelled(),
+            "and it is the new turn's handle, still live"
+        );
+        // Esc presses this one: proving the handle is the continuation's, not a stale copy.
+        keep.cancel();
+        assert!(armed.is_cancelled());
     }
 }
