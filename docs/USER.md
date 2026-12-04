@@ -455,20 +455,23 @@ have to be set in the shell because they are read before `.env` is opened
 The file starts with a line that is not a setting:
 
 ```toml
-config_version = 1
+config_version = 2
 ```
 
 It is the *shape* of the file — not the release you are running — and it exists so a newer build can
 tell what an older one wrote. A file without the line is version 0, which is every config written
-before this key existed.
+before this key existed. The number moves whenever the shipped file gains, loses or renames a key
+(0.16.0's `[search]` section is what made it 2), and the suite freezes the shipped key list per
+version so a shape change cannot ship without the bump.
 
 `eclipse config migrate` brings the file forward:
 
 ```console
 $ eclipse config migrate --dry-run
-/home/you/.eclipse/config.toml: config_version 0 -> 1
-  added    tools.read_file = "allow"
-  added    # provider.temperature =   (not set)
+/home/you/.eclipse/config.toml: config_version 1 -> 2
+  added    search.url = ""
+  added    search.results = 5
+  added    tools.search = "ask"
   91 other key(s) left as they are (a value you set stays yours)
 dry run: nothing was written
 
@@ -501,7 +504,7 @@ installed, printing only what changed. An install upgraded with `install.sh --up
 that needs the command by hand — and `eclipse doctor` says so:
 
 ```
-warn    config      the config file was written for shape v0 and this build writes v1: a setting
+warn    config      the config file was written for shape v1 and this build writes v2: a setting
                     added since then is filled by its default and never appears in the file
         fix: eclipse config migrate --dry-run  # shows what it would add; then run it without
 ```

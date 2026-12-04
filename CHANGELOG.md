@@ -15,6 +15,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `/settings` writes — the page and the file cannot disagree about the words. Hiding a display stays
   a display choice, not a behaviour change: the text stays in the session either way.
 
+### Fixed
+
+- **`config_version` did not move when 0.16.0 changed the shape** (`#702`). `[search]` and
+  `[tools] search` were added to the shipped file and `CONFIG_VERSION` stayed at `1`, so an
+  upgraded config was stamped with a shape it no longer had: `config migrate` reported
+  `1 -> 1`, `config check` said `ok`, and `doctor`'s "written for shape vN" warning could not
+  fire — the one finding that tells an install its file predates a setting. The stamp is `2`
+  now, and `tests/config_shape.rs` freezes the shipped key list per version, so the next key
+  added without a bump fails the suite instead of shipping silently.
+
 ## [0.16.0] — 2026-12-04
 
 Two things the loop was missing: an edit is shown as the diff it always was, and the agent

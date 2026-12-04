@@ -23,8 +23,10 @@ pub const APP_DIR: &str = "eclipse";
 /// A file with no stamp was written before the stamp existed (`0`), which is what makes the
 /// migration in [`config::migrate`] able to run against every install that ever shipped rather
 /// than only the ones made after this line was added. Bump it when the *shape* changes — a key
-/// added, renamed or given a different shipped default — not for every release.
-pub const CONFIG_VERSION: u32 = 1;
+/// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
+/// freezes the shipped key set per version, so a shape change that leaves this number alone fails
+/// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
+pub const CONFIG_VERSION: u32 = 2;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;

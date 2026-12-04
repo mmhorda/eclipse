@@ -41,6 +41,11 @@ milestone below carries the design decisions already made so they are not re-lit
   afterwards. The release workflow refuses a tag that is not an ancestor of `origin/main`, and
   refuses one whose version disagrees with `Cargo.toml`. 2026-12-03 carried **0.12.7 → 0.13.4**
   that way, one release per remediation batch: the audit set that cadence, it is not an accident.
+- **A release that adds, removes or renames a config key bumps `CONFIG_VERSION`** and writes
+  `crates/eclipse-core/tests/fixtures/starter-v<N>.keys`; `tests/config_shape.rs` fails until it
+  does. Without the bump the file's stamp says the new shape is the old one, so `config migrate`
+  prints `N -> N` and `doctor`'s "written for shape vN" warning cannot fire — 0.16.0 shipped
+  `[search]` that way (`#702`).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
