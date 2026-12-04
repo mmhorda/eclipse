@@ -3,6 +3,7 @@
 pub mod approvals;
 pub mod atomic;
 pub mod attachments;
+pub mod audio;
 pub mod auth;
 pub mod cancel;
 pub mod cassette;
@@ -55,6 +56,7 @@ pub mod stream;
 pub mod tasks;
 pub mod token;
 pub mod tools;
+pub mod tools_audio;
 pub mod tools_bridge;
 pub mod tools_cron;
 pub mod tools_defer;

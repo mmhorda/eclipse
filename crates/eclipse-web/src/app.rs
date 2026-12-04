@@ -2337,29 +2337,36 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
     .into_response()
 }
 
-/// `GET /api/providers` — the provider step of the dashboard's model menu (#641).
+/// `GET /api/providers` — the provider step of the dashboard's model menu (`#641`, `#718`).
 ///
-/// One row per route a turn could use: the default route and every `[[provider.route]]`, in the
-/// order `Agent::route_infos()` lists them — the same call the interface's own provider step makes,
-/// so the two surfaces cannot disagree about names or order. `reachable` is a TCP connect with a
-/// short bound: the question is whether anything answers on that address, not whether the key is
-/// right, and a dead endpoint is a fact the picker should show before a turn finds it.
+/// One row per *endpoint*: [`eclipse_core::router::providers`] groups the chain by `base_url`, the
+/// same call the interface's own provider step makes, so the two surfaces cannot disagree about
+/// names, count or order. A `fallback` hop on an endpoint that is already listed adds a lane, not
+/// a row — two rows for one box is a step that asks which of two identical answers to use.
+/// `reachable` is a TCP connect with a short bound: the question is whether anything answers on
+/// that address, not whether the key is right, and a dead endpoint is a fact the picker should
+/// show before a turn finds it.
 async fn list_providers(State(st): State<Shared>) -> Response {
     let Some(agent) = st.agent.clone() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
-    let infos = agent.route_infos();
-    let mut rows = Vec::with_capacity(infos.len());
-    for info in &infos {
+    let listed = agent.providers();
+    let mut rows = Vec::with_capacity(listed.len());
+    for p in &listed {
         rows.push(json!({
-            "name": info.name,
-            "base_url": info.endpoint,
-            "model": info.model,
-            "reachable": reachable(&info.endpoint).await,
+            "name": p.name,
+            "base_url": p.endpoint,
+            "lanes": p.lanes,
+            "reachable": reachable(&p.endpoint).await,
         }));
     }
     Json(json!({
-        "current": infos.first().map(|r| r.name.clone()),
+        // The lane the next turn starts on — the pin, or the first route while nothing is pinned.
+        // Never a model name: two lanes on one endpoint can serve the same model, and the row that
+        // happens to come first must not wear the word (`#718`).
+        "current": agent
+            .pinned_route()
+            .or_else(|| agent.route_infos().first().map(|r| r.name.clone())),
         "providers": rows,
     }))
     .into_response()
@@ -4171,12 +4178,12 @@ struct SteerRequest {
 ///
 /// `image` travels as the message's own part (`#346`); `audio` and anything else are refused rather
 /// than accepted and quietly dropped, because the wire has no part for them yet (`docs/TODO.md`,
-/// "the auxiliaries") — a sound file would arrive as a filename and the model would answer as if it
-/// had heard something.
+/// `image` travels as the message's own part (`#346`); `audio` is transcribed via
+/// `[audio] transcribe` (`#648`) into a labelled block so the model reads a transcript rather than
+/// pretending it listened, and any unconfigured or unknown kind is refused honestly by name.
 #[derive(Debug, Deserialize)]
 struct Attachment {
-    /// `text`, `path`, `url` or `image`. A row the page disables sends nothing, so a kind outside
-    /// that list is a bug on the page's side and is refused by name.
+    /// `text`, `path`, `url`, `image` or `audio`. Any kind outside that list is refused by name.
     kind: String,
     /// What the chip is labelled with, and what the composed line quotes. Optional for `path` and
     /// `url`, where the value is its own name.
@@ -4274,10 +4281,17 @@ fn compose_attachments(
                 pictures.push(part.clone());
                 format!("--- attached picture: {label} ({}) ---", part.mime)
             }
+            "audio" => {
+                return Err(
+                    "cannot attach audio: `[audio] transcribe` is not set — configure a \
+                     transcription route first"
+                        .to_string(),
+                );
+            }
             other => {
                 return Err(format!(
                     "this page cannot attach {other} yet: the request has no part for one, so it would \
-                     be dropped rather than read. Attach a file, a picture, a path or a link."
+                     be dropped rather than read. Attach a file, a picture, audio, a path or a link."
                 ))
             }
         };
@@ -4291,6 +4305,81 @@ fn compose_attachments(
     }
     // A turn may be attachments alone ("this is the file"), and then there is no sentence to
     // separate them from.
+    let blocks = blocks.join("\n\n");
+    let head = message.trim_end();
+    let text = if head.is_empty() {
+        blocks
+    } else {
+        format!("{head}\n\n{blocks}")
+    };
+    Ok((text, pictures))
+}
+
+/// Async companion to [`compose_attachments`] that transcribes `audio` attachments via
+/// `[audio] transcribe` (`#648`) and folds each labelled transcript block into the turn's text.
+async fn compose_attachments_with_audio(
+    st: &AppState,
+    message: &str,
+    items: &[Attachment],
+) -> Result<(String, Vec<eclipse_core::message::ImagePart>), String> {
+    if !items.iter().any(|item| item.kind == "audio") {
+        return compose_attachments(message, items);
+    }
+    if items.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "at most {MAX_ATTACHMENTS} attachments per turn; this one has {}",
+            items.len()
+        ));
+    }
+    let cfg = st.reload_config().ok();
+    let audio_route = cfg
+        .as_ref()
+        .and_then(eclipse_core::audio::AudioRoute::transcribe_from);
+    let Some(route) = audio_route else {
+        return Err(
+            "cannot attach audio: `[audio] transcribe` is not set — configure a transcription \
+             route first"
+                .to_string(),
+        );
+    };
+    let max_seconds = cfg
+        .as_ref()
+        .map(|c| c.audio.max_seconds)
+        .unwrap_or(eclipse_core::config::DEFAULT_AUDIO_MAX_SECONDS);
+    let max_output_bytes = cfg
+        .as_ref()
+        .map(|c| c.tools.max_output_bytes)
+        .unwrap_or(32 * 1024);
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut pictures: Vec<eclipse_core::message::ImagePart> = Vec::new();
+    for item in items {
+        if item.kind == "audio" {
+            let (clean_name, _mime, bytes) =
+                eclipse_core::audio::decode_audio_data_url(&item.name, &item.value)?;
+            let transcript = eclipse_core::audio::transcribe_bytes(
+                &route,
+                &clean_name,
+                &bytes,
+                None,
+                eclipse_core::audio::MAX_AUDIO_BYTES,
+                max_seconds,
+                max_output_bytes,
+            )
+            .await?;
+            blocks.push(eclipse_core::audio::transcript_block(
+                &transcript.filename,
+                &transcript.model,
+                &transcript.text,
+            ));
+        } else {
+            let (one_block, mut one_pics) = compose_attachments("", std::slice::from_ref(item))?;
+            if !one_block.is_empty() {
+                blocks.push(one_block);
+            }
+            pictures.append(&mut one_pics);
+        }
+    }
     let blocks = blocks.join("\n\n");
     let head = message.trim_end();
     let text = if head.is_empty() {
@@ -4647,7 +4736,8 @@ async fn chat(
     // the chips were in (#239). A refusal here is a sentence — a path that is not one, a file over
     // the cap, a kind the wire has no part for — because every one of them is something the page
     // could have caught and the person should be told about rather than see a 500.
-    let (message, pictures) = compose_attachments(&req.message, &req.attachments)
+    let (message, pictures) = compose_attachments_with_audio(&st, &req.message, &req.attachments)
+        .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
     let Some(_) = st.agent.clone() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
@@ -9593,6 +9683,58 @@ mod tests {
         assert!(hits.as_array().unwrap().len() <= 100, "{body}");
     }
 
+    /// `#718`: the same resolver the terminal uses, on the config the issue was written on — one
+    /// `base_url` and a `fallback` naming a second route on it is **one** provider with two lanes.
+    /// The page used to offer the same model list twice and count it `2`.
+    #[tokio::test]
+    async fn a_lane_on_one_endpoint_is_one_provider_in_the_page_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", None), ("big", None)]).await;
+        let (_, _) = provider_state(dir.path(), &base, "small");
+        let route = |name: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.clone(),
+                model: format!("{name}-model"),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default"), route("pc1"), route("aux")],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let app = router(Arc::new(authed(Some(agent), store, "small", None)));
+        let r = app
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = v["providers"].as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "one address, three lanes: {v}");
+        assert_eq!(rows[0]["name"], json!("default"), "{v}");
+        assert_eq!(rows[0]["lanes"], json!(["default", "pc1", "aux"]), "{v}");
+        assert_eq!(
+            v["current"],
+            json!("default"),
+            "unpinned: the row the next turn goes to"
+        );
+    }
+
     #[tokio::test]
     async fn the_picker_lists_what_the_endpoint_serves_and_names_the_one_in_use() {
         let dir = tempfile::tempdir().unwrap();
@@ -9695,7 +9837,11 @@ mod tests {
             "the cursor starts where you are"
         );
         assert_eq!(rows[1]["base_url"], json!(aux), "{v}");
-        assert_eq!(rows[1]["model"], json!("aux-model"), "{v}");
+        assert_eq!(
+            rows[1]["lanes"],
+            json!(["aux"]),
+            "one route on that address is one lane: {v}"
+        );
         assert_eq!(rows[1]["reachable"], json!(true), "the stub answers: {v}");
         assert_eq!(rows[0]["reachable"], json!(true), "{v}");
 
@@ -11462,12 +11608,16 @@ mod tests {
                 "the {kind} row exists"
             );
         }
-        // `#346`: the picture row works now — it reads the file here and sends it with the turn —
-        // and audio still says what has to land first. A row that disappears teaches nothing, and
-        // one that works would be a lie.
+        // `#346` and `#648`: both the picture row and the audio row are now wired; the audio row
+        // picks an audio clip, reads it as a data URL, and the server transcribes it via
+        // `[audio] transcribe` (or refuses honestly naming the key if unset).
         assert!(
             INDEX_HTML.contains("accept=\"image/png,image/jpeg,image/webp,image/gif\""),
             "the picture picker exists and is limited to what the wire carries"
+        );
+        assert!(
+            INDEX_HTML.contains("id=\"attachaudio\""),
+            "the audio picker exists"
         );
         assert!(
             INDEX_HTML.contains("readAsDataURL"),
@@ -11477,7 +11627,10 @@ mod tests {
             !INDEX_HTML.contains("data-attach=\"image\" disabled"),
             "the picture row is no longer a disabled row"
         );
-        assert!(INDEX_HTML.contains("needs a transcription endpoint"));
+        assert!(
+            !INDEX_HTML.contains("data-attach=\"audio\" disabled"),
+            "the audio row is no longer a disabled row"
+        );
         // A chip is removable, and the request is built from the chips rather than from anything
         // the page kept aside.
         assert!(INDEX_HTML.contains("function renderAttached()"));
@@ -14023,6 +14176,140 @@ adapter = "telegram"
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let said = text(resp).await;
         assert!(said.contains("invalid session id"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn audio_settings_appear_in_the_settings_api_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, eclipse_core::config::starter_config().unwrap()).unwrap();
+        let mut st = Arc::try_unwrap(state(dir.path(), true)).ok().unwrap();
+        st.config_path = Some(cfg_path);
+        let resp = router(Arc::new(st))
+            .oneshot(
+                HttpRequest::get("/api/settings")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = text(resp).await;
+        for key in [
+            "audio.transcribe",
+            "audio.speak",
+            "audio.allow_cloud",
+            "audio.max_seconds",
+        ] {
+            assert!(body.contains(key), "missing {key} in /api/settings: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attached_audio_clip_is_transcribed_and_persisted_in_the_session_store() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = eclipse_core::audio::silent_wav_one_second();
+        let wav_url = eclipse_core::message::data_url("audio/wav", &wav);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stt_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(idx + 4);
+                        let headers = String::from_utf8_lossy(&raw[..idx]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                    if raw.len() >= hend + clen {
+                        break;
+                    }
+                }
+            }
+            let reply = r#"{"text":"ship release notes before noon"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = tx.send(raw);
+        });
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n\n\
+                 [[provider.route]]\nname = \"aux-audio\"\nbase_url = \"{stt_base}\"\n\
+                 model = \"whisper-large-v3\"\n\n[audio]\ntranscribe = \"aux-audio\"\n"
+            ),
+        )
+        .unwrap();
+
+        let mut st = Arc::try_unwrap(state(dir.path(), true)).ok().unwrap();
+        st.config_path = Some(cfg_path);
+        let store = st.store.clone();
+        let resp = router(Arc::new(st))
+            .oneshot(chat_req(json!({
+                "message": "summarise this memo",
+                "session_id": "web-audio-test",
+                "attachments": [{
+                    "kind": "audio",
+                    "name": "memo.wav",
+                    "value": wav_url
+                }]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _sse = text(resp).await;
+
+        let raw_multipart = rx.await.unwrap();
+        assert!(String::from_utf8_lossy(&raw_multipart).contains("filename=\"memo.wav\""));
+        assert!(raw_multipart
+            .windows(wav.len())
+            .any(|w| w == wav.as_slice()));
+
+        let reloaded = store
+            .load("web-audio-test")
+            .expect("reload session from store");
+        let user_msg = reloaded
+            .iter()
+            .find(|m| m.role == eclipse_core::message::Role::User)
+            .and_then(|m| m.content.as_deref())
+            .expect("persisted user message");
+        assert!(
+            user_msg.contains("transcript of memo.wav, written by whisper-large-v3"),
+            "{user_msg}"
+        );
+        assert!(
+            user_msg.contains("ship release notes before noon"),
+            "{user_msg}"
+        );
+        assert!(!user_msg.to_ascii_lowercase().contains("i heard"));
     }
 
     /// `#713`: the dashboard lists the runs the registry holds, and the stop control signals the

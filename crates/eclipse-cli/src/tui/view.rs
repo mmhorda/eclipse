@@ -2694,7 +2694,7 @@ mod tests {
                 endpoint: "https://ollama.example/v1".into(),
             },
         ];
-        app.open_providers(&routes, Some("local"));
+        app.open_providers(&eclipse_core::router::providers(&routes), Some("local"));
         let mut term = ratatui::Terminal::new(TestBackend::new(80, 22)).expect("test terminal");
         term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen: String = term
@@ -2753,7 +2753,7 @@ mod tests {
                 endpoint: "https://ollama.example/v1".into(),
             },
         ];
-        app.open_providers(&routes, Some("local"));
+        app.open_providers(&eclipse_core::router::providers(&routes), Some("local"));
         // Nine rows of frame: seven are the box itself, so the list gets two lines — one per
         // route, not the two each would take with its endpoint below.
         let mut term = ratatui::Terminal::new(TestBackend::new(80, 9)).expect("test terminal");

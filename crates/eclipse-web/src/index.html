@@ -907,11 +907,12 @@
         <button type="button" role="menuitem" data-attach="url"><b>link…</b><span>a page: the agent fetches it</span></button>
         <button type="button" role="menuitem" data-attach="image"
                 title="a picture, read here and sent with the turn"><b>image…</b><span>a picture: read here, sent with the turn</span></button>
-        <button type="button" role="menuitem" data-attach="audio" disabled
-                title="there is no transcription endpoint yet"><b>audio</b><span>needs a transcription endpoint</span></button>
+        <button type="button" role="menuitem" data-attach="audio"
+                title="an audio clip, transcribed via [audio] transcribe"><b>audio…</b><span>audio: transcribed before the turn</span></button>
       </div>
       <input id="attachfile" type="file" hidden>
       <input id="attachpicture" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+      <input id="attachaudio" type="file" accept="audio/*,.wav,.m4a,.mp3,.ogg,.opus,.flac,.webm" hidden>
       <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
       <!-- `#646`: Stop is its own control. Send stays Send while a run works, and what it sends
            joins that run at its next step. -->
@@ -2252,11 +2253,16 @@
       modelRow('provider', 'head');
       for (const p of providers) {
         const dead = p.reachable === false;
-        modelRow(p.name + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
+        // One row per endpoint. The lanes that share it are the detail, so `default · aux, pc1`
+        // never becomes two rows with the same model list (#718).
+        const lanes = (p.lanes || []).filter((n) => n !== p.name);
+        const detail = lanes.length ? ' · ' + lanes.join(', ') : '';
+        modelRow(p.name + detail + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
           (p.name === current ? 'current' : '') + (dead ? ' dim' : ''),
           dead ? null : () => loadModels(p.name, current));
       }
-      modelNote.textContent = providers.length + ' providers · pick where to look, then the model';
+      modelNote.textContent = providers.length + (providers.length === 1 ? ' provider' : ' providers')
+        + ' · pick where to look, then the model';
       const first = modelRows()[0];
       if (first) first.focus();
       return;
@@ -2378,7 +2384,8 @@
     plugins: 'what is loaded beyond the build\'s own code',
     gateway: 'the long-lived process the messaging platforms talk to',
     skills: 'where skills are read from',
-    hooks: 'shell commands run around a turn'
+    hooks: 'shell commands run around a turn',
+    audio: 'speech-to-text and text-to-speech routes, privacy gate, and duration cap'
   };
 
   function closeSettings() {
@@ -3200,9 +3207,13 @@
   // and every later request's history have to carry.
   const PICTURE_MAX_BYTES = 2 * 1024 * 1024;
   const PICTURE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+  // Base64 inflates by 4/3, so 15 MiB stays under CHAT_BODY_LIMIT while longer files on disk use
+  // the `transcribe` tool directly.
+  const AUDIO_MAX_BYTES = 15 * 1024 * 1024;
   const attached = [];
   const attachFile = document.getElementById('attachfile');
   const pictureInput = document.getElementById('attachpicture');
+  const audioInput = document.getElementById('attachaudio');
   const attachMenu = document.getElementById('attachmenu');
   const plus = document.getElementById('plus');
 
@@ -3217,6 +3228,7 @@
       label.textContent = a.kind === 'text'
         ? a.name + ' · ' + a.value.length + ' chars'
         : a.kind === 'image' ? 'picture: ' + a.name
+        : a.kind === 'audio' ? 'audio: ' + a.name
         : a.kind === 'path' ? 'path: ' + a.value : 'link: ' + a.value;
       const x = document.createElement('button');
       x.type = 'button';
@@ -3264,6 +3276,11 @@
     if (kind === 'image') {
       closeAttach();
       pictureInput.click();
+      return;
+    }
+    if (kind === 'audio') {
+      closeAttach();
+      audioInput.click();
       return;
     }
     if (kind === 'url') {
@@ -3339,6 +3356,33 @@
     attached.push({ kind: 'image', name: f.name, value: url });
     renderAttached();
     status.textContent = 'attached picture: ' + f.name + ' · ' + Math.round(f.size / 1024) + ' KB';
+    input.focus();
+  });
+
+  audioInput.addEventListener('change', async e => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    if (f.size > AUDIO_MAX_BYTES) {
+      status.textContent = f.name + ' is ' + Math.round(f.size / (1024 * 1024)) + ' MB and a browser audio attach may be ' +
+        Math.round(AUDIO_MAX_BYTES / (1024 * 1024)) + ' MB — use the transcribe tool on a workspace path instead';
+      return;
+    }
+    let url;
+    try {
+      url = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error || 'could not read it');
+        reader.readAsDataURL(f);
+      });
+    } catch (err) {
+      status.textContent = f.name + ' could not be read: ' + err;
+      return;
+    }
+    attached.push({ kind: 'audio', name: f.name, value: url });
+    renderAttached();
+    status.textContent = 'attached audio: ' + f.name + ' · ' + Math.round(f.size / 1024) + ' KB';
     input.focus();
   });
 

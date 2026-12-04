@@ -594,6 +594,9 @@ fn base_registry(
     // is a build with no search, not a tool whose every call fails. A URL that does not parse is a
     // problem for `doctor` and the problems pane, and costs this run only the tool.
     crate::tools_web_search::register(&mut registry, cfg, problems);
+    // `transcribe` and `speak` exist only where `[audio] transcribe` / `[audio] speak` name a
+    // route (`#648`).
+    crate::tools_audio::register(&mut registry, cfg, workspace, problems);
     // Before the plugin tools are matched against the built-in names, so a plugin that
     // claims `delegate` is refused like one that claims `shell`.
     if let Some(delegate) = parts.delegate.clone() {
@@ -1179,6 +1182,23 @@ impl Agent {
                 info(&r.name, &r.config, i == chosen)
             })
             .collect()
+    }
+
+    /// The endpoints this chain can reach, each with the lanes that answer on it (`#718`).
+    ///
+    /// This is what `/model`'s first step and the dashboard's provider menu list: a server per
+    /// row. `route_infos` is the chain — the same box twice, when `fallback` names a second lane
+    /// on the endpoint that already serves the first — and a step built on it asks which of two
+    /// identical answers to use.
+    pub fn providers(&self) -> Vec<crate::router::ProviderInfo> {
+        crate::router::providers(&self.route_infos())
+    }
+
+    /// The lane `/route` pinned this run to, or `None` while the next turn starts where the
+    /// configuration says. The provider step marks its `current` row from this, not from a model
+    /// name two lanes can serve.
+    pub fn pinned_route(&self) -> Option<String> {
+        self.route_override.lock().ok().and_then(|r| r.clone())
     }
 
     /// Send the agent's own auxiliary requests (the trimmed-turn summary) to a different

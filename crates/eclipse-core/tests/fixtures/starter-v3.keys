@@ -1,6 +1,5 @@
 # Shape v3 — every key `starter_config()` writes, live or commented.
-# #242 added tools.shell_memory_max_mb and tools.shell_pids_max over v2, and #509's
-# gateway.telegram_poll_timeout_secs.
+# Added over v2 (#648): audio.allow_cloud, audio.max_seconds, audio.speak, audio.transcribe.
 # A change to this list is a change to the file's shape: bump CONFIG_VERSION and add the
 # next file beside this one; do not edit a shape that has already shipped.
 agent.context_file_max_chars
@@ -13,6 +12,10 @@ agent.system_prompt
 agent.trace_content
 attachments.dir
 attachments.max_total_bytes
+audio.allow_cloud
+audio.max_seconds
+audio.speak
+audio.transcribe
 cli.approval
 cli.clear_on_exit
 cli.color
