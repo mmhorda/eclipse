@@ -346,6 +346,10 @@
   .msg.approval .actions { margin-top:8px; display:flex; gap:8px; }
   .msg.approval button { border:1px solid var(--line); border-radius:6px; padding:4px 14px; cursor:pointer; color:var(--fg); background:transparent; }
   .msg.approval button.yes { background:var(--accent); color:var(--ink); border:0; font-weight:600; }
+  /* `#714`: the question card's typed line, in the same row as the buttons it belongs with. */
+  .msg.approval input { flex:1; min-width:160px; border:1px solid var(--line); border-radius:6px;
+    padding:4px 10px; background:transparent; color:var(--fg); font:inherit; }
+  .msg.approval input:focus { outline:none; border-color:var(--accent); }
   .msg.error { color:var(--bad); border:1px solid var(--bad); border-radius:8px; padding:10px 14px; }
   /* A command's answer (#254): the app talking, in columns that have to keep their alignment. */
   .msg.notice { font:12px/1.55 ui-monospace, monospace; color:var(--fg); background:transparent;
@@ -2249,11 +2253,16 @@
       modelRow('provider', 'head');
       for (const p of providers) {
         const dead = p.reachable === false;
-        modelRow(p.name + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
+        // One row per endpoint. The lanes that share it are the detail, so `default · aux, pc1`
+        // never becomes two rows with the same model list (#718).
+        const lanes = (p.lanes || []).filter((n) => n !== p.name);
+        const detail = lanes.length ? ' · ' + lanes.join(', ') : '';
+        modelRow(p.name + detail + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
           (p.name === current ? 'current' : '') + (dead ? ' dim' : ''),
           dead ? null : () => loadModels(p.name, current));
       }
-      modelNote.textContent = providers.length + ' providers · pick where to look, then the model';
+      modelNote.textContent = providers.length + (providers.length === 1 ? ' provider' : ' providers')
+        + ' · pick where to look, then the model';
       const first = modelRows()[0];
       if (first) first.focus();
       return;
@@ -2862,6 +2871,84 @@
     status.textContent = 'thinking…';
   }
 
+  // `#714`: the model's question. The card sits at the bottom of the transcript — immediately above
+  // the composer, which is where a stopped run is read — with a row per option, an input for words
+  // the model did not offer, and a decline. The POST carries the label, never a boolean: an answer
+  // is not a yes.
+  const pendingQuestions = new Map();
+
+  function showQuestion(d) {
+    const el = document.createElement('div');
+    el.className = 'msg approval';
+    const text = document.createElement('div');
+    text.textContent = d.question;
+    const note = document.createElement('div');
+    note.className = 'meta';
+    note.textContent = d.multi
+      ? 'Pick any that apply and send, or type an answer.'
+      : 'Pick one, or type an answer of your own.';
+    const rows = document.createElement('div');
+    rows.className = 'actions';
+    const picked = new Set();
+    let line = null;
+    const settle = async payload => {
+      for (const b of el.querySelectorAll('button')) b.disabled = true;
+      if (line) line.disabled = true;
+      try {
+        const r = await post('/api/questions/' + encodeURIComponent(d.id), payload);
+        if (r.status === 401) location.reload();
+        else if (!r.ok) note.textContent = 'The answer could not be delivered (already answered or the run ended).';
+      } catch (e) { note.textContent = String(e); }
+    };
+    for (const [n, option] of d.options.entries()) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = (n + 1) + '. ' + option.label;
+      if (option.description) b.title = option.description;
+      b.addEventListener('click', () => {
+        if (!d.multi) return settle({ answer: option.label });
+        // A multi question collects ticks; the send row is what delivers them.
+        if (picked.has(option.label)) { picked.delete(option.label); b.classList.remove('yes'); }
+        else { picked.add(option.label); b.classList.add('yes'); }
+      });
+      rows.appendChild(b);
+    }
+    const typing = document.createElement('div');
+    typing.className = 'actions';
+    line = document.createElement('input');
+    line.type = 'text';
+    line.placeholder = 'or type an answer';
+    line.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' && line.value.trim()) { ev.preventDefault(); settle({ answer: line.value }); }
+    });
+    typing.appendChild(line);
+    if (d.multi) {
+      const send = document.createElement('button');
+      send.type = 'button'; send.className = 'yes'; send.textContent = 'Send';
+      send.addEventListener('click', () => settle({ answer: [...picked] }));
+      typing.appendChild(send);
+    }
+    const decline = document.createElement('button');
+    decline.type = 'button'; decline.className = 'no'; decline.textContent = 'Decline';
+    decline.addEventListener('click', () => settle({ decline: 'declined in the dashboard' }));
+    typing.appendChild(decline);
+    el.append(text, note, rows, typing);
+    pendingQuestions.set(d.id, { note });
+    log.appendChild(el);
+    status.textContent = 'waiting for your answer…';
+    follow();
+  }
+
+  function resolveQuestion(d) {
+    const p = pendingQuestions.get(d.id);
+    if (!p) return;
+    pendingQuestions.delete(d.id);
+    const card = p.note.parentElement;
+    for (const b of card ? card.querySelectorAll('button') : []) b.disabled = true;
+    p.note.textContent = 'Answered.';
+    status.textContent = 'thinking…';
+  }
+
   function handle(event, data) {
     switch (event) {
       case 'session':
@@ -2997,6 +3084,8 @@
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;
+      case 'question_request': showQuestion(data); break;
+      case 'question_resolved': resolveQuestion(data); break;
       case 'stats':
         // A turn in flight is the one row that is current, so it carries no `… ago` (#344).
         paintLive(data);

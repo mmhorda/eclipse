@@ -131,6 +131,111 @@ impl Approver for TtyApprover {
             _ => Decision::Allow,
         }
     }
+
+    /// `#714`: the question, asked the way this front asks everything — on the terminal, in the
+    /// order the rows are printed.
+    async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
+        let style = self.style;
+        let asked = asked.clone();
+        tokio::task::spawn_blocking(move || question_line(&style, &asked))
+            .await
+            .unwrap_or_else(|_| {
+                eclipse_core::question::Answer::Declined(
+                    "the prompt could not be read in this run".to_string(),
+                )
+            })
+    }
+}
+
+/// `#714`: the question, as the REPL's numbered prompt.
+///
+/// A number, a label word, or a line of your own — in that order, because the numbers are printed
+/// and the labels are not. Enter alone declines, which is the same key that declines an approval:
+/// a person who says nothing has not chosen option 1.
+fn question_line(
+    style: &Style,
+    asked: &eclipse_core::question::Asked,
+) -> eclipse_core::question::Answer {
+    let mut err = std::io::stderr();
+    let _ = writeln!(
+        err,
+        "{} {}",
+        style.yellow("?"),
+        ui::sanitize(&asked.question, false)
+    );
+    for (n, option) in asked.options.iter().enumerate() {
+        let _ = match &option.description {
+            Some(description) => writeln!(
+                err,
+                "   {} {}  {}",
+                style.dim(&format!("{}.", n + 1)),
+                ui::sanitize(&option.label, false),
+                style.dim(&ui::sanitize(description, false))
+            ),
+            None => writeln!(
+                err,
+                "   {} {}",
+                style.dim(&format!("{}.", n + 1)),
+                ui::sanitize(&option.label, false)
+            ),
+        };
+    }
+    let _ = write!(
+        err,
+        "   {} ",
+        style.dim(&format!(
+            "[1-{}, a label, or a line · enter alone declines]",
+            asked.options.len()
+        ))
+    );
+    let _ = err.flush();
+    match answer_line() {
+        Ok(line) => read_answer(asked, &line),
+        // No terminal, or one that closed: nobody answered, and saying so is not a lie.
+        Err(_) => eclipse_core::question::Answer::Declined(
+            "nobody was at the terminal to answer".to_string(),
+        ),
+    }
+}
+
+/// What a typed line means, in one place so the rule can be tested without a terminal.
+///
+/// The order matters: a number that names a row is that row; a line that is exactly a label is that
+/// label (so `Deny`-style answers can be typed by word); anything else is the person's own words,
+/// which is a better answer than any label the model offered.
+fn read_answer(
+    asked: &eclipse_core::question::Asked,
+    line: &str,
+) -> eclipse_core::question::Answer {
+    let line = line.trim();
+    if line.is_empty() {
+        return eclipse_core::question::Answer::Declined("declined at the prompt".to_string());
+    }
+    let picked: Option<Vec<String>> = line
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.trim_end_matches('.').parse::<usize>().ok())
+        .collect::<Option<Vec<usize>>>()
+        .filter(|ns| ns.iter().all(|n| (1..=asked.options.len()).contains(n)))
+        .filter(|ns| asked.multi || ns.len() == 1)
+        .map(|ns| {
+            ns.into_iter()
+                .map(|n| asked.options[n - 1].label.clone())
+                .collect()
+        });
+    if let Some(labels) = picked {
+        return eclipse_core::question::Answer::Answered(labels);
+    }
+    if let Some(option) = asked
+        .options
+        .iter()
+        .find(|o| o.label.eq_ignore_ascii_case(line))
+    {
+        return eclipse_core::question::Answer::Answered(vec![option.label.clone()]);
+    }
+    // Their own words. Not validated against the option list: an answer the model did not offer is
+    // exactly what the free-text row exists for.
+    eclipse_core::question::Answer::answered([line.to_string()])
 }
 
 /// One line from the person, from the terminal they are actually at.
@@ -413,5 +518,76 @@ mod tests {
         assert!(cut.ends_with('…'), "{cut}");
         assert_eq!(cut.chars().count(), 12);
         assert_eq!(one_line("short", 40), "short");
+    }
+
+    /// `#714`: what a typed line means at the REPL's prompt. A number is the row it names, a label
+    /// typed in full is that label, and anything else is the person's own words — never option 1.
+    #[test]
+    fn a_typed_line_names_a_row_a_label_or_the_persons_own_answer() {
+        use eclipse_core::question::{Answer, Asked};
+        let asked = Asked::parse(&serde_json::json!({
+            "question": "Which crate owns the retry?",
+            "options": [
+                { "label": "eclipse-core" },
+                { "label": "eclipse-gateway" },
+            ],
+        }))
+        .unwrap();
+
+        assert_eq!(
+            read_answer(&asked, "2\n"),
+            Answer::Answered(vec!["eclipse-gateway".into()])
+        );
+        assert_eq!(
+            read_answer(&asked, "1.\n"),
+            Answer::Answered(vec!["eclipse-core".into()])
+        );
+        assert_eq!(
+            read_answer(&asked, "ECLIPSE-GATEWAY\n"),
+            Answer::Answered(vec!["eclipse-gateway".into()]),
+            "a label typed as a word is that row"
+        );
+        assert_eq!(
+            read_answer(&asked, "neither, it is in the proxy\n"),
+            Answer::Answered(vec!["neither, it is in the proxy".into()]),
+            "words the model never offered are an answer, not a refusal"
+        );
+        assert_eq!(
+            read_answer(&asked, "\n"),
+            Answer::Declined("declined at the prompt".into()),
+            "enter alone declines, and never picks the first row"
+        );
+        // A number outside the list is not a row: it is the person's words, which is still better
+        // than answering with something they did not choose.
+        assert_eq!(
+            read_answer(&asked, "7\n"),
+            Answer::Answered(vec!["7".into()])
+        );
+    }
+
+    /// A `multi` question takes several numbers and says so; a single one takes exactly one.
+    #[test]
+    fn only_a_multi_question_takes_more_than_one_number() {
+        use eclipse_core::question::{Answer, Asked};
+        let single = Asked::parse(&serde_json::json!({
+            "question": "Which one?",
+            "options": [{ "label": "a" }, { "label": "b" }],
+        }))
+        .unwrap();
+        assert_eq!(
+            read_answer(&single, "1 2\n"),
+            Answer::Answered(vec!["1 2".into()])
+        );
+
+        let multi = Asked::parse(&serde_json::json!({
+            "question": "Which ones?",
+            "options": [{ "label": "a" }, { "label": "b" }],
+            "multi": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            read_answer(&multi, "1, 2\n"),
+            Answer::Answered(vec!["a".into(), "b".into()])
+        );
     }
 }

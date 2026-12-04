@@ -770,6 +770,9 @@ a browser that may be open in a tab somebody forgot about. If you are not watchi
 
 ### When nobody can answer: pending approvals
 
+(The *other* gate — the one whose answer is words rather than a yes or a no — is [the question
+tool](#asking-a-question-the-model-can-stop-and-ask).)
+
 A refusal is not always what you want. A cron job, a script, a dashboard tab you closed — in
 each case the model asked for something, and neither "yes" nor "no" was ever said. `run
 --approvals-out <file>` says so explicitly: instead of deciding for you, the run records the
@@ -833,6 +836,57 @@ on record and `approve` is how it gets settled.
 
 `default_profile` applies to the dashboard only. `--profile` and `ECLIPSE_PROFILE` still win,
 and the CLI keeps using the `default` profile unless you name one.
+
+### Asking a question: the model can stop and ask
+
+An approval is a yes or a no about one tool call. There is a second gate, and it takes **words**.
+When an instruction is ambiguous and a guess written to disk would be worse than a question, the
+model calls `question`:
+
+```json
+{
+  "question": "Which crate owns the retry?",
+  "options": [
+    { "label": "eclipse-core", "description": "the loop's own retries" },
+    { "label": "eclipse-gateway" }
+  ]
+}
+```
+
+Two to nine options, each a label and an optional line of explanation. Every front also offers a
+typed answer and a way to decline, so a list that guesses wrong still gets a usable answer. The
+result the model reads is the **words** a person chose — never `2`, never `B`, because a model
+reading a position cannot tell a reordered list from the same list.
+
+The three answers are the gate's own:
+
+- **answered** — the labels chosen, and any text typed. One choice arrives as the label itself;
+  several arrive as a list.
+- **declined** — the reason, and the instruction to proceed on a stated assumption instead. A
+  dismissal is never option 1.
+- **deferred** — nobody answered. The run stops `waiting`, exactly like an unanswered approval.
+
+**In the interface.** A modal in the approval's shape: numbered rows, `↑↓` to move, `1`-`9` to jump,
+`enter` to answer, `e` to type your own line, `esc` to decline. The cursor rests on **decline**, so
+an accidental enter answers nothing. A `multi` question ticks its rows and sends from its `done`
+row.
+
+**In the REPL.** A numbered prompt. A number is the row it names, a label typed in full is that
+label, anything else is your own words, and enter alone declines.
+
+**In the dashboard.** A card at the bottom of the transcript, immediately above the composer, with
+a button per option, an input for words the model did not offer, and a decline. It posts the label,
+not a boolean.
+
+**When nobody can answer.** `eclipse run`, `eclipse cron` and the gateway have no front to draw a
+card on, so the tool answers in one sentence that says so — `--yes` approves tool calls; it does not
+pick an answer — and the run carries on from that sentence. Being told you are alone is a different
+thing from being told the answer is A.
+
+A question whose process is killed is recorded as a waiting call, the way a pending approval is, and
+`eclipse approve <session>` lists it. This build cannot hand it words from there: a question has to
+be asked again by a front that can draw it. The rest of the feature — the three fronts, the refusal
+and the durable refusal — is what this section describes.
 
 ### Secrets live in `.env`
 
@@ -1056,25 +1110,50 @@ and, after a run, what hopped; a pinned run shows `routes: local (pinned, no fal
 REPL and the full-screen interface print the same `route:` line when a turn hopped.
 `eclipse config show` prints the route table, with keys masked exactly as `[provider]`'s are.
 
-`/model` with more than one route configured asks **which provider first**: `/model` puts up the
-routes, each with the endpoint it points at, and the one you pick is the one the rest of the
-session starts from. The model list that follows belongs to that endpoint, and choosing a model
-sets both — the route and the model — so a model name that only one of your servers serves cannot
-land on the other. Clearing the choice (`/model` → the first route) is not needed: the first route
-is where a session starts.
+`/model` asks **which provider first** only when the configuration has more than one *endpoint*.
+A provider is a `base_url`, not a route: this file declares one server with a lane beside it, and
+`/model` goes straight to the model list, because there is one place the list could come from.
+
+```toml
+[provider]
+base_url = "https://llama.mhnets.com/v1"
+model = "mmnuc/inkling-2-mini"
+delegate = "pc1"
+fallback = ["default", "pc1"]
+
+[[provider.route]]
+name = "pc1"
+base_url = "https://llama.mhnets.com/v1"
+model = "pc1/qwen-3.8-125b"
+```
+
+Two routes, one box: `fallback` has a second hop to walk when a turn fails transiently, and
+`delegate` sends child runs to a bigger model on the same gateway. Neither is a second machine, so
+neither is offered as one. With two addresses, the step shows a row per address, and a row for a
+box that carries more than one route says so underneath — `default · aux, pc1` — with the count
+of addresses, not of routes, in its title.
+
+Choosing a model from another address takes that address with it, because the model can only be
+served there. Choosing one from the address already in force moves the model and leaves the route
+alone: `/model` never pins a lane as a side effect. `current` in the step marks the lane the next
+turn starts on, so it follows a pin rather than a model name two lanes could both serve.
+
+**Pinning a lane: `/route`.** `/route` with no argument answers with the lane in force, its
+endpoint and model, and what depends on it (`used by: delegate`, or `pinned: every role and the
+next turn go through it`). `/route pc1` pins the session to that lane; the model chosen for the
+previous endpoint is dropped with it, because a model name is a fact about one address. It lasts
+for the session and the file is not touched. `--route pc1` (`ECLIPSE_ROUTE` does the same from the
+environment) is the same pin for a run that never opens an interface.
 
 `--model` changes the model of the route the run starts from — the pinned route, or the first one
-— and nothing else. `/model` in the full-screen interface goes further: it can move the session
-onto another route, then pick a model from that route's list. The choice lasts for the session;
-the configuration file is not touched. The context budget and the judgement setting come from the first route; a hop to a
-route with a smaller context window will be refused by that server with a 400, which fails
+— and nothing else. The context budget and the judgement setting come from the first route; a hop
+to a route with a smaller context window will be refused by that server with a 400, which fails
 the run and names the route.
 
-The dashboard's model menu puts up the same provider step before the model list — the same
-names, in the same order, from the same `GET /api/providers` read the terminal uses — and the
-stats row under a turn names the route in force, so a session moved onto `local` says `local`
-and not the endpoint in the file. The dashboard still does not print hops; that is deliberately
-left for later.
+The dashboard's model menu lists the same endpoints from the same `GET /api/providers` the
+terminal reads — one row per `base_url`, with `lanes` under it — and the stats row under a turn
+names the route in force, so a session moved onto `local` says `local` and not the endpoint in the
+file. The dashboard still does not print hops; that is deliberately left for later.
 
 **Adding a second machine without editing the file.** `eclipse setup` ends with one optional
 question: *add another machine as a named provider?* Answer `y` and it asks for a name, a URL and

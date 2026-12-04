@@ -107,6 +107,123 @@ impl Approval {
     }
 }
 
+/// A question from the model, waiting for a person's words (`#714`).
+///
+/// The approval's shape with the approval's answers, plus the two a question needs: a line to type
+/// into, and a reply that is *words*. The cursor rests on the decline row, because an accidental
+/// Enter must not answer with option 1 — that is the bug the whole feature is about.
+pub struct Asking {
+    pub asked: eclipse_core::question::Asked,
+    /// Where the cursor is: an option, the `done` row of a multi question, or the decline row.
+    pub at: usize,
+    /// The labels chosen so far, one flag per option. Only a `multi` question ever sets one.
+    pub chosen: Vec<bool>,
+    /// The line being typed, when the free-text row is open.
+    pub text: Option<String>,
+    pub reply: tokio::sync::oneshot::Sender<eclipse_core::question::Answer>,
+}
+
+impl Asking {
+    pub fn new(
+        asked: eclipse_core::question::Asked,
+        reply: tokio::sync::oneshot::Sender<eclipse_core::question::Answer>,
+    ) -> Self {
+        let chosen = vec![false; asked.options.len()];
+        let mut asking = Self {
+            asked,
+            at: 0,
+            chosen,
+            text: None,
+            reply,
+        };
+        asking.at = asking.decline_row();
+        asking
+    }
+
+    /// The rows the panel draws: the options, then `done` for a multi question, then `decline`.
+    pub fn rows(&self) -> usize {
+        self.asked.options.len() + usize::from(self.asked.multi) + 1
+    }
+
+    /// The last row: declining.
+    pub fn decline_row(&self) -> usize {
+        self.rows() - 1
+    }
+
+    /// The `done` row of a multi question, if this one has it.
+    pub fn done_row(&self) -> Option<usize> {
+        self.asked.multi.then(|| self.rows() - 2)
+    }
+
+    /// Move the cursor, wrapping at both ends. The typed line keeps the cursor where it is.
+    pub fn move_by(&mut self, step: isize) {
+        let n = self.rows() as isize;
+        self.at = (self.at as isize + step).rem_euclid(n) as usize;
+        self.text = None;
+    }
+
+    /// Jump to a row by number, counting from 1 as the panel prints them.
+    pub fn jump(&mut self, n: usize) -> bool {
+        if n >= 1 && n <= self.rows() {
+            self.at = n - 1;
+            self.text = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggle the option under the cursor. `false` when the cursor is not on an option.
+    pub fn toggle(&mut self) -> bool {
+        match self.chosen.get_mut(self.at) {
+            Some(flag) => {
+                *flag = !*flag;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The answer the cursor is on, or `None` while it is on a row that needs a key first (an
+    /// option of a multi question, or a typed line that is still empty).
+    pub fn answer(&self) -> Option<eclipse_core::question::Answer> {
+        if self.at == self.decline_row() {
+            return Some(eclipse_core::question::Answer::Declined(
+                "declined in the panel".to_string(),
+            ));
+        }
+        if Some(self.at) == self.done_row() {
+            let picked: Vec<String> = self
+                .asked
+                .options
+                .iter()
+                .zip(&self.chosen)
+                .filter(|(_, on)| **on)
+                .map(|(o, _)| o.label.clone())
+                .collect();
+            return Some(if picked.is_empty() {
+                eclipse_core::question::Answer::Declined(
+                    "nothing was chosen in the panel".to_string(),
+                )
+            } else {
+                eclipse_core::question::Answer::Answered(picked)
+            });
+        }
+        if let Some(text) = &self.text {
+            return Some(eclipse_core::question::Answer::answered([text.clone()]));
+        }
+        if self.asked.multi {
+            // An option of a multi question is a toggle, not an answer.
+            return None;
+        }
+        Some(eclipse_core::question::Answer::Answered(vec![self
+            .asked
+            .options[self.at]
+            .label
+            .clone()]))
+    }
+}
+
 /// What a key press asks the event loop to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
@@ -224,6 +341,9 @@ pub struct App {
     pub status: Status,
     pub activity: Activity,
     pub approval: Option<Approval>,
+    /// `#714`: the model's question, while one is up. It owns the keyboard the way the approval
+    /// does, and only one of the two can be up at a time — the loop asks nothing else mid-turn.
+    pub asking: Option<Asking>,
     pub running: bool,
     /// `#646`: messages typed into the composer while this run is working and not yet read by it.
     /// Painted in the readout, so words the model has not seen yet never wait invisibly.
@@ -709,6 +829,7 @@ impl App {
             status,
             activity: Activity::Idle,
             approval: None,
+            asking: None,
             running: false,
             queued: 0,
             profile,
@@ -873,29 +994,52 @@ impl App {
         self.picker = Some(Picker::of(PickerKind::Model, "model", items, cursor, route));
     }
 
-    /// `/model`'s first step: which route to ask. Only shown when there is more than one, because
-    /// a menu with a single row is a question with one answer.
+    /// Whether `/model` opens with the provider step, and opens it when it does.
     ///
-    /// The row's detail line is the endpoint, which is the thing that actually differs between
-    /// two routes called `cheap` and `fast` when both point at the same box.
+    /// `false` means the caller asks the endpoint already in force and the model list is the whole
+    /// of `/model` — which is every install with one `base_url`, however many lanes it carries
+    /// (`#718`). Returns `true` when a step was shown.
+    pub fn open_provider_step(
+        &mut self,
+        providers: &[eclipse_core::router::ProviderInfo],
+        current: Option<&str>,
+    ) -> bool {
+        if providers.len() < 2 {
+            return false;
+        }
+        self.open_providers(providers, current);
+        true
+    }
+
+    /// `/model`'s first step: which endpoint to ask. Only shown when there is more than one,
+    /// because a menu with a single row is a question with one answer.
+    ///
+    /// One row per *endpoint* (`#718`): two routes on the same `base_url` are one provider, and a
+    /// chain member offered as a provider asks which of two identical answers to use. The detail
+    /// line says which lanes share the box when there is more than one, so the row is still the
+    /// place the difference shows.
     pub fn open_providers(
         &mut self,
-        routes: &[eclipse_core::router::RouteInfo],
+        providers: &[eclipse_core::router::ProviderInfo],
         current: Option<&str>,
     ) {
-        let items: Vec<Picked> = routes
+        let items: Vec<Picked> = providers
             .iter()
-            .map(|r| Picked {
-                id: r.name.clone(),
-                note: if Some(r.name.as_str()) == current {
+            .map(|p| Picked {
+                id: p.name.clone(),
+                note: if Some(p.name.as_str()) == current {
                     "current".to_string()
                 } else {
                     String::new()
                 },
-                title: Some(r.name.clone()),
+                title: Some(p.name.clone()),
                 ago: String::new(),
                 messages: 0,
-                preview: r.endpoint.clone(),
+                preview: if p.lanes.len() > 1 {
+                    p.lanes_line()
+                } else {
+                    p.endpoint.clone()
+                },
             })
             .collect();
         let cursor = current
@@ -1306,6 +1450,14 @@ impl App {
         if let Some(a) = self.approval.take() {
             // A closed receiver means the run was cancelled meanwhile: nothing to tell.
             let _ = a.reply.send(choice);
+        }
+    }
+
+    /// `#714`: answer the model's question and close the panel. A closed receiver means the run
+    /// was cancelled meanwhile, which is the same as nobody answering it.
+    pub fn answer_asking(&mut self, answer: eclipse_core::question::Answer) {
+        if let Some(a) = self.asking.take() {
+            let _ = a.reply.send(answer);
         }
     }
 
@@ -2301,5 +2453,79 @@ mod tests {
             .blocks
             .iter()
             .any(|b| matches!(b, Block::Note { text, .. } if text.contains("no sessions yet"))));
+    }
+
+    /// `#714`: the question's cursor starts on decline, because an accidental enter must not answer
+    /// with option 1 — the exact bug the feature exists to remove.
+    #[test]
+    fn a_question_rests_on_decline_and_answers_in_words() {
+        use eclipse_core::question::{Answer, Asked};
+        let asked = Asked::parse(&serde_json::json!({
+            "question": "Which crate owns the retry?",
+            "options": [{ "label": "eclipse-core" }, { "label": "eclipse-gateway" }],
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut a = Asking::new(asked, tx);
+        assert_eq!(a.at, a.decline_row(), "the cursor rests on decline");
+        assert_eq!(
+            a.answer(),
+            Some(Answer::Declined("declined in the panel".to_string()))
+        );
+
+        a.jump(2);
+        assert_eq!(
+            a.answer(),
+            Some(Answer::Answered(vec!["eclipse-gateway".to_string()])),
+            "a digit jumps to the row, and the row is the answer"
+        );
+
+        // The typed line wins over the row: a person who opened it means to say something.
+        a.text = Some("neither — the proxy retries".to_string());
+        assert_eq!(
+            a.answer(),
+            Some(Answer::Answered(vec![
+                "neither — the proxy retries".to_string()
+            ]))
+        );
+
+        // Escape leaves the line, and the row underneath is still what the cursor is on.
+        a.text = None;
+        assert_eq!(
+            a.answer(),
+            Some(Answer::Answered(vec!["eclipse-gateway".to_string()]))
+        );
+    }
+
+    /// A `multi` question toggles its rows and sends on its `done` row; a single one answers the row
+    /// under the cursor, because a tick that can only hold one thing is a radio button pretending.
+    #[test]
+    fn a_multi_question_ticks_its_rows_and_sends_from_done() {
+        use eclipse_core::question::{Answer, Asked};
+        let asked = Asked::parse(&serde_json::json!({
+            "question": "Which crates?",
+            "options": [{ "label": "a" }, { "label": "b" }],
+            "multi": true,
+        }))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut a = Asking::new(asked, tx);
+        assert_eq!(a.done_row(), Some(2), "the done row sits above decline");
+        assert_eq!(a.decline_row(), 3);
+
+        a.jump(1);
+        assert!(a.toggle());
+        a.jump(2);
+        assert!(a.toggle());
+        assert_eq!(
+            a.answer(),
+            None,
+            "an option of a multi question is a tick, not an answer"
+        );
+        a.jump(3);
+        assert_eq!(
+            a.answer(),
+            Some(Answer::Answered(vec!["a".to_string(), "b".to_string()]))
+        );
     }
 }
