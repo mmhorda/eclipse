@@ -550,7 +550,9 @@ mod tests {
     #[test]
     fn the_version_is_stamped_and_a_file_from_before_the_stamp_reports_zero() {
         let base = shipped();
-        let old = with(&base, "config_version = 1\n", "");
+        let current = super::super::CONFIG_VERSION;
+        let stamp = format!("config_version = {current}\n");
+        let old = with(&base, &stamp, "");
         assert_eq!(
             super::super::Config::from_toml_str(&old)
                 .unwrap()
@@ -560,22 +562,22 @@ mod tests {
         );
         let plan = plan(&old, None, &base).unwrap();
         assert_eq!(plan.from, 0);
-        assert_eq!(plan.to, super::super::CONFIG_VERSION);
+        assert_eq!(plan.to, current);
         assert!(plan.text.starts_with("# Every setting this build reads"));
-        let stamp_at = plan.text.find("config_version = 1").expect("stamped");
+        let stamped = format!("config_version = {current}");
+        let stamp_at = plan.text.find(&stamped).expect("stamped");
         let first_table = plan.text.find("\n[").expect("a table");
         assert!(stamp_at < first_table, "top level, above the first table");
         // And spaced like the file `config init` writes, so a migrated config and a fresh one are
         // the same document.
-        let head: Vec<&str> = plan.text.lines().take(5).collect();
+        let head: Vec<&str> = plan.text.lines().take(4).collect();
         assert_eq!(
             head,
             vec![
                 "# Every setting this build reads, and nothing else.",
                 "# What one does, and what it accepts: `eclipse config docs`.",
                 "# A commented key is not in use; an empty value means the same.",
-                "config_version = 1",
-                "",
+                &stamped,
             ],
             "{:?}",
             plan.text.lines().take(6).collect::<Vec<_>>()

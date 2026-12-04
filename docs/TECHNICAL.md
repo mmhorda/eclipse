@@ -549,9 +549,11 @@ same for the variables, and a source scan
 literal appears in no list.
 
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
-`CONFIG_VERSION` is stamped as `config_version = 1` at the top of the file — the shape of the file,
-not the release, and metadata rather than a setting (`config set` refuses it). `plan(ours, base,
-theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
+`CONFIG_VERSION` is stamped as `config_version = 2` at the top of the file — the shape of the file,
+not the release, and metadata rather than a setting (`config set` refuses it). It moved to 2 when
+0.16.0 added `[search]`; `tests/config_shape.rs` freezes the shipped key list per version, so a key
+added without the bump fails the suite instead of shipping as a `1 -> 1` no-op (`#702`).
+`plan(ours, base, theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
 
 - a key *theirs* sets that *ours* does not → added at the shipped value;
 - a key with no shipped value → added as a comment, which is how the file says "present, not in use"
