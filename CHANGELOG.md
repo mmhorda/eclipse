@@ -6,6 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.15.2] — 2026-12-04
+
+Four findings from the audit's last pass, three of them places where two things that should have
+been separate were one: a run's window, an agent's identity, a request's cost.
+
+### Fixed
+
+- **a bot's goal turn, tick and `/compress` ran on the human's agent** (`#573`). The sweeper took the
+  app's *first* agent, so a scheduled bot executed its instructions with another agent's model,
+  tools and skills, and `/compress` in a `bot:` conversation compacted the wrong conversation. All
+  three paths resolve the agent through `AppState::agent_for` now, and `Agent::compaction_armed()`
+  lets the test prove *which* agent was armed.
+- **every run on an agent shared one taint window, and each `drive` cleared it** (`#549`). Two
+  dashboard chats with `[tools] concurrency` above 1 — or two children of one delegate call —
+  emptied each other's record of untrusted tool output, and the memory gate *is* a lookup in that
+  record, so a write of fetched text was approved with no prompt. The window lives on the run scope
+  now, created fresh per run, so one run cannot reach another's; the agent-wide plumbing that
+  carried it is gone.
+- **a turn could report another request's tokens** (`#558`). `take_usage()` is a single slot on the
+  provider, and the title upgrade shares that provider when no `[provider] aux` is declared, so the
+  numbers written into the session's cost and drawn on the context bar were sometimes its call's.
+  `chat_stream_patched` returns the reply and its usage together now.
+- **the provider list dropped `current` onto its own line** (`#689`). Only the model list drew the
+  note beside the name, so every other list spent a line on it while the height budget charged one,
+  and a short frame lost a route. The note rides beside the name in every list.
+
 ## [0.15.1] — 2026-12-04
 
 0.15.0's changelog named three fixes that were not in it: `#683` was opened, reviewed and green, but
