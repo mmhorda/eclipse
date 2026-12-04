@@ -225,6 +225,10 @@ impl Live {
                     "provider.reasoning_effort",
                     &level,
                 )?;
+                // `#604`: the file now says this level, so the dial has to as well. It kept the
+                // value it was loaded with, and every later report — `/reasoning` with no
+                // argument, `/reasoning default` — described a file that no longer said that.
+                self.dial.set_configured(Some(&level));
                 self.dial.set_session(Some(level.clone()));
                 Ok(format!(
                     "effort: {level} — written to {}, and in force here\n  {}",
@@ -273,6 +277,45 @@ impl Live {
 mod tests {
     use super::*;
     use eclipse_core::reasoning::Dial;
+
+    /// `#604`: `--global` writes config.toml, and the dial must learn what it wrote. It kept the
+    /// value it was loaded with, so `/reasoning` went on saying "config.toml says low" about a file
+    /// that said high, and `default` dropped the session back to the level that was no longer
+    /// configured.
+    #[test]
+    fn a_global_write_is_the_level_the_dial_reports_afterwards() {
+        let dir = std::env::temp_dir().join(format!("eclipse-reasoning-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, eclipse_core::config::starter_config().unwrap()).unwrap();
+
+        let dial = std::sync::Arc::new(Dial::new(Some("low".into())));
+        let mut live = Live::new(dial.clone(), Some(path.clone()), None);
+        live.apply("--global high", &|l| l.unwrap_or("-").to_string(), &|| {
+            unreachable!("a global change reads no report")
+        })
+        .expect("the file is written");
+
+        assert_eq!(
+            dial.configured().as_deref(),
+            Some("high"),
+            "the dial learned what the file now says"
+        );
+        dial.set_session(Some("omit".into()));
+        dial.clear_session();
+        assert_eq!(
+            dial.effort().as_deref(),
+            Some("high"),
+            "and `default` returns to the configured level, not the one this process started with"
+        );
+
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("reasoning_effort = \"high\""),
+            "the file agrees: {written}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn one_word_is_a_level_and_the_display_words_are_their_own() {

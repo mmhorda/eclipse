@@ -550,8 +550,10 @@ fn clamp(asked: &str, policy: &Policy) -> Option<String> {
 /// session opened.
 #[derive(Debug, Default)]
 pub struct Dial {
-    /// `[provider] reasoning_effort`, as loaded.
-    configured: Option<String>,
+    /// `[provider] reasoning_effort`, as loaded — and `#604`: updated when `/reasoning --global`
+    /// writes the file. It used to be left as loaded, so the dial kept saying "config.toml says
+    /// low" about a file that now said something else, and `default` reverted to the old level.
+    configured: std::sync::Mutex<Option<String>>,
     /// `/reasoning <level>` for this process. `None` = follow the configuration; `Some(None)` =
     /// follow it *and* ignore it, which is what `/reasoning default` means after a session override.
     session: std::sync::Mutex<Option<Option<String>>>,
@@ -560,9 +562,16 @@ pub struct Dial {
 impl Dial {
     pub fn new(configured: Option<String>) -> Self {
         Self {
-            configured: clean(configured.as_deref()),
+            configured: std::sync::Mutex::new(clean(configured.as_deref())),
             session: std::sync::Mutex::new(None),
         }
+    }
+
+    /// `#604`: what `/reasoning --global <level>` just wrote to the file, so the next report says
+    /// the file's level instead of the one this process started with.
+    pub fn set_configured(&self, level: Option<&str>) {
+        let mut configured = self.configured.lock().unwrap_or_else(|e| e.into_inner());
+        *configured = clean(level);
     }
 
     /// What the next request should ask for: the session's override, else the configuration.
@@ -570,7 +579,7 @@ impl Dial {
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         match session.as_ref() {
             Some(level) => level.clone(),
-            None => self.configured.clone(),
+            None => self.configured(),
         }
     }
 
@@ -587,8 +596,11 @@ impl Dial {
     }
 
     /// What was configured, for a report that has to say "the same as the file".
-    pub fn configured(&self) -> Option<&str> {
-        self.configured.as_deref()
+    pub fn configured(&self) -> Option<String> {
+        self.configured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Whether a session override is in force.
@@ -629,7 +641,7 @@ impl Dial {
                 let label = (!is_omit(&level)).then(|| level.clone());
                 let word = shown(label.as_deref());
                 let said = match self.configured() {
-                    Some(configured) if is_omit(configured) => {
+                    Some(configured) if is_omit(&configured) => {
                         format!("{word} (this session; config.toml asks for no field)")
                     }
                     Some(configured) => {
@@ -643,7 +655,7 @@ impl Dial {
             // the session decided, and what it decided is "no field".
             Some(None) => {
                 let said = match self.configured() {
-                    Some(configured) if is_omit(configured) => {
+                    Some(configured) if is_omit(&configured) => {
                         format!("{NOT_SENT} (this session; config.toml asks for no field)")
                     }
                     Some(configured) => {
@@ -654,7 +666,7 @@ impl Dial {
                 (None, said)
             }
             None => match self.configured() {
-                Some(configured) if is_omit(configured) => {
+                Some(configured) if is_omit(&configured) => {
                     (None, format!("{NOT_SENT} (config.toml asks for no field)"))
                 }
                 Some(configured) => (Some(configured.to_string()), configured.to_string()),

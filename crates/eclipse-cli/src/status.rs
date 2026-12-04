@@ -375,9 +375,12 @@ impl Status {
         }
         parts.push(style.dim(&short_duration(self.started.elapsed().as_millis() as u64)));
         // Only while it is on: the readout's job is to say what is unusual about this session,
-        // and `ask` is the ordinary answer the config already gave.
+        // and `ask` is the ordinary answer the config already gave. `smart` is the same kind of
+        // unusual — nothing asks — so it is named too (`#593`).
         if self.approvals {
             parts.push(style.amber("approvals: auto"));
+        } else if self.judged {
+            parts.push(style.amber("approvals: smart"));
         }
         parts.push(style.dim(&self.workspace_short()));
         parts.join(&style.dim(" · "))
@@ -549,6 +552,10 @@ pub struct Panel {
     /// or `/yolo on`). On the panel because a session that has been answering everything for an
     /// hour must not look like one that has not.
     pub approvals: bool,
+    /// `#593`: `[cli] approval = "smart"` — the aux route decides instead of a person. The row
+    /// printed `ask` for it, so the one mode that settles calls *without* asking was the one mode
+    /// the panel said was asking.
+    pub judged: bool,
     /// The route chain, as [`Status::routes`].
     pub routes: Vec<RouteInfo>,
     pub pinned: bool,
@@ -630,6 +637,8 @@ impl Panel {
         // dangerous call is the one that has to catch the eye.
         let approvals = if self.approvals {
             style.amber("auto")
+        } else if self.judged {
+            style.amber("smart")
         } else {
             "ask".to_string()
         };
@@ -808,6 +817,7 @@ mod tests {
             concurrency: 0,
             stream: true,
             approvals: true,
+            judged: false,
             routes: vec![],
             pinned: false,
             roles: vec![],
@@ -832,6 +842,19 @@ mod tests {
         let said = panel.render(&plain());
         assert!(flat(&said).contains("approvals ask"), "{said}");
         assert!(!said.contains("\u{1b}[38;5;214mauto"), "{said}");
+
+        // `#593`: `smart` decides without a card, so it is named — the panel used to print `ask`
+        // for it, which is the one thing it must never do.
+        panel.judged = true;
+        let said = panel.render(&plain());
+        assert!(flat(&said).contains("approvals smart"), "{said}");
+        assert!(
+            panel.render(&coloured).contains("\u{1b}[38;5;214msmart"),
+            "amber while a judge decides: {:?}",
+            panel.render(&coloured)
+        );
+        panel.judged = false;
+        assert!(flat(&panel.render(&plain())).contains("approvals ask"));
     }
 
     #[test]
@@ -861,6 +884,7 @@ mod tests {
             concurrency: 1,
             stream: true,
             approvals: false,
+            judged: false,
             routes: chain(),
             pinned: false,
             roles: roles(Some("cheap")),
@@ -917,6 +941,7 @@ mod tests {
             concurrency: 1,
             stream: true,
             approvals: false,
+            judged: false,
             routes: chain(),
             pinned: false,
             roles: Vec::new(),
@@ -1064,6 +1089,7 @@ mod tests {
             concurrency: 3,
             stream: true,
             approvals: false,
+            judged: false,
             routes: vec![],
             roles: vec![],
             pinned: false,
@@ -1100,6 +1126,7 @@ mod tests {
             concurrency: 1,
             stream: false,
             approvals: false,
+            judged: false,
             routes: vec![],
             roles: vec![],
             pinned: false,

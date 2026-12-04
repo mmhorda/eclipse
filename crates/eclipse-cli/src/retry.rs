@@ -36,8 +36,21 @@ pub fn target(store: &SessionStore, session: Option<&str>) -> Retry {
     };
     // A run answering its own approval prompt is not finished: it is waiting for a person. Running
     // the question again underneath it would put two loops on the same history.
-    if let Some(last) = records.last() {
-        if last.message.role == Role::Assistant && !last.message.tool_calls.is_empty() {
+    // `#605`: the last *record* is not the last *run*. A turn that called three tools and heard
+    // back from one leaves a `Role::Tool` record on top, so this test passed and `/retry` started a
+    // run on a history with two unanswered `tool_call_id`s — which every provider rejects with a
+    // 400. Ask the last assistant message instead: every call it made needs a result after it.
+    if let Some(turn) = records
+        .iter()
+        .rev()
+        .find(|r| r.message.role == Role::Assistant)
+    {
+        let answered = |id: &str| {
+            records.iter().any(|r| {
+                r.message.role == Role::Tool && r.message.tool_call_id.as_deref() == Some(id)
+            })
+        };
+        if turn.message.tool_calls.iter().any(|c| !answered(&c.id)) {
             return Retry::Refused(
                 "the last run is parked on a tool call: answer the approval prompt, then /retry"
                     .into(),
@@ -121,6 +134,36 @@ mod tests {
             }
             other => panic!("a parked run must be refused: {other:?}"),
         }
+    }
+
+    /// `#605`: the guard looked at `records.last()`, so a turn that called two tools and heard back
+    /// from one left a `Role::Tool` row on top and passed — and `/retry` then sent a history with an
+    /// unanswered `tool_call_id`, which every provider rejects with a 400.
+    #[test]
+    fn a_turn_with_one_answer_and_one_outstanding_call_is_still_parked() {
+        let (store, _dir) = store();
+        store.append("s", &Message::user("do both")).unwrap();
+        let mut second = tool_call();
+        second.id = "call_2".into();
+        store
+            .append(
+                "s",
+                &Message::assistant_tool_calls(None, vec![tool_call(), second]),
+            )
+            .unwrap();
+        store
+            .append("s", &Message::tool_result("call_1", "one done"))
+            .unwrap();
+        match target(&store, Some("s")) {
+            Retry::Refused(why) => assert!(why.contains("parked on a tool call"), "{why}"),
+            other => panic!("one unanswered call is a parked run: {other:?}"),
+        }
+
+        // Both answered: the turn is finished, and the question can be sent again.
+        store
+            .append("s", &Message::tool_result("call_2", "two done"))
+            .unwrap();
+        assert_eq!(target(&store, Some("s")), Retry::Ask("do both".into()));
     }
 
     #[test]
