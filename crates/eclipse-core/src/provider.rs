@@ -30,18 +30,24 @@ pub trait ChatProvider: Send + Sync {
         self.chat(messages, tools).await
     }
 
-    /// One streaming turn with a request patch applied.
+    /// One streaming turn with a request patch applied, and what it cost.
+    ///
+    /// The reply and its usage come back together (`#558`). They used to be two facts: the numbers
+    /// were left in a slot on the provider and drained afterwards, so a turn read whatever the
+    /// *last* caller of that provider had spent — the title upgrade shares the provider with the
+    /// turn when no `[provider] aux` is declared, and two sessions on one agent share it too.
     ///
     /// The default refuses a non-empty patch instead of dropping it: a hook that set
     /// `tool_choice` and a provider that ignored it would make the model look irrational for a
-    /// reason nothing in the transcript records.
+    /// reason nothing in the transcript records. A provider that does not override this falls back
+    /// to its own slot, which is as good as its answers get.
     async fn chat_stream_patched(
         &self,
         messages: &[Message],
         tools: &[ToolSpec],
         on_delta: DeltaFn<'_>,
         patch: &crate::hooks::RequestPatch,
-    ) -> Result<Message> {
+    ) -> Result<(Message, Option<TurnUsage>)> {
         if !patch.is_empty() {
             return Err(Error::provider(format!(
                 "this provider cannot apply a request patch ({} set); use an \
@@ -49,7 +55,8 @@ pub trait ChatProvider: Send + Sync {
                 patch.describe()
             )));
         }
-        self.chat_stream(messages, tools, on_delta).await
+        let reply = self.chat_stream(messages, tools, on_delta).await?;
+        Ok((reply, self.take_usage()))
     }
 
     /// What the most recent call cost, if the server said. Taken rather than borrowed so a
@@ -1050,7 +1057,7 @@ impl ChatProvider for OpenAiProvider {
         tools: &[ToolSpec],
         on_delta: DeltaFn<'_>,
         patch: &crate::hooks::RequestPatch,
-    ) -> Result<Message> {
+    ) -> Result<(Message, Option<TurnUsage>)> {
         if !self.stream {
             let started = std::time::Instant::now();
             let resp = self
@@ -1059,8 +1066,7 @@ impl ChatProvider for OpenAiProvider {
             let (msg, usage) =
                 Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64, self.idle)
                     .await?;
-            self.record_usage(usage);
-            return Ok(msg);
+            return Ok((msg, Some(usage)));
         }
         self.stream_with(messages, tools, on_delta, patch).await
     }
@@ -1074,13 +1080,20 @@ impl ChatProvider for OpenAiProvider {
         if !self.stream {
             return self.chat(messages, tools).await;
         }
-        self.stream_with(
-            messages,
-            tools,
-            on_delta,
-            &crate::hooks::RequestPatch::default(),
-        )
-        .await
+        let (reply, usage) = self
+            .stream_with(
+                messages,
+                tools,
+                on_delta,
+                &crate::hooks::RequestPatch::default(),
+            )
+            .await?;
+        // Not the turn's path (a turn reads the numbers off the reply, `#558`), so the slot is only
+        // kept for whoever asks `take_usage` after a plain `chat_stream`.
+        if let Some(usage) = usage {
+            self.record_usage(usage);
+        }
+        Ok(reply)
     }
 }
 
@@ -1097,7 +1110,7 @@ impl OpenAiProvider {
         tools: &[ToolSpec],
         on_delta: DeltaFn<'_>,
         patch: &crate::hooks::RequestPatch,
-    ) -> Result<Message> {
+    ) -> Result<(Message, Option<TurnUsage>)> {
         let mut body = self.request_body_with(messages, tools, patch);
         body["stream"] = json!(true);
         if self.profile.stream_usage {
@@ -1113,8 +1126,10 @@ impl OpenAiProvider {
         loop {
             match self.stream_once(&body, &counting).await {
                 Ok((msg, usage)) => {
-                    self.note_usage(usage);
-                    return Ok(msg);
+                    // The numbers travel with the reply (`#558`): the slot is a fallback for
+                    // callers that ask afterwards, not the turn's source of truth.
+                    self.note_usage(usage.clone());
+                    return Ok((msg, Some(usage)));
                 }
                 Err(e) => {
                     let retry = attempts == 0
@@ -1469,7 +1484,7 @@ mod tests {
             .chat_stream_patched(&[], &[], &|_| {}, &crate::hooks::RequestPatch::default())
             .await
             .unwrap();
-        assert_eq!(ok.content.as_deref(), Some("ok"));
+        assert_eq!(ok.0.content.as_deref(), Some("ok"));
     }
 
     #[test]
@@ -1747,9 +1762,14 @@ mod tests {
             )
             .await
             .unwrap();
-        let text = reply.content.unwrap_or_default();
+        let text = reply.0.content.unwrap_or_default();
         assert!(text.contains("t19"), "the last token arrived: {text:?}");
         assert_eq!(text.matches('t').count(), 20);
+        assert!(
+            reply.1.is_some(),
+            "the reply carries what it cost: {:?}",
+            reply.1
+        );
         h.await.ok();
     }
 
