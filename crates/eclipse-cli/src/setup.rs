@@ -34,6 +34,20 @@ impl Target {
     fn overlay(&self) -> bool {
         self.profile.is_some()
     }
+
+    /// The file the wizard reads its defaults from (`#587`).
+    ///
+    /// A profile reads the base it is merged over, and with no base the loader's own default is
+    /// right. A run with no profile reads **the file it is about to write**: passing `None` sent
+    /// the loader to the default install, so `eclipse --config /custom/config.toml setup` showed
+    /// the stock defaults and Enter wrote them over the custom file.
+    fn config_base(&self) -> Option<&Path> {
+        if self.overlay() {
+            self.base.as_deref()
+        } else {
+            Some(self.path.as_path())
+        }
+    }
 }
 
 /// Enough for the caller to say what to do next. Everything the wizard wants to tell the
@@ -184,7 +198,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // The defaults are the *effective* values: for a profile that means base + overlay, so
     // Enter keeps what the program would actually use rather than what this file repeats.
     let effective = config::Config::load_with_profile(
-        target.base.as_deref(),
+        target.config_base(),
         target.profile.as_deref(),
         &config::process_env,
     )
@@ -402,7 +416,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // Seed the context files (AGENT.md, USER.md, MEMORY.md) in the effective profile's memory
     // directory: an install whose agent cannot say who it is talking to is not finished.
     let saved = config::Config::load_with_profile(
-        target.base.as_deref(),
+        target.config_base(),
         target.profile.as_deref(),
         &config::process_env,
     )
@@ -470,4 +484,49 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     }
 
     Ok(Outcome::Wrote(Done { dashboard }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// `#587`: the wizard starts from the file it is about to write. With `base: None` it read the
+    /// default install's config, so every default it offered belonged to an install the user was
+    /// not editing.
+    #[test]
+    fn a_main_config_run_reads_the_file_it_writes() {
+        let custom = Target {
+            path: PathBuf::from("/custom/config.toml"),
+            base: None,
+            profile: None,
+        };
+        assert_eq!(
+            custom.config_base(),
+            Some(Path::new("/custom/config.toml")),
+            "the defaults come from the custom file, not from ~/.eclipse/config.toml"
+        );
+
+        let overlay = Target {
+            path: PathBuf::from("/home/x/.eclipse/profiles/work/config.toml"),
+            base: Some(PathBuf::from("/home/x/.eclipse/config.toml")),
+            profile: Some("work".into()),
+        };
+        assert_eq!(
+            overlay.config_base(),
+            Some(Path::new("/home/x/.eclipse/config.toml")),
+            "a profile reads the base it is merged over"
+        );
+
+        let lone = Target {
+            path: PathBuf::from("/home/x/.eclipse/profiles/work/config.toml"),
+            base: None,
+            profile: Some("work".into()),
+        };
+        assert_eq!(
+            lone.config_base(),
+            None,
+            "no base means the loader's own default, not the overlay read twice"
+        );
+    }
 }
