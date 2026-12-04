@@ -721,7 +721,7 @@ later winning:
    specific than a standing one.
 
 `tool_choice` is split across the two layers on purpose: the profile's boolean answers *does
-this backend understand the field* (a dialect question, and `llamacpp` says no), while
+this backend understand the field* (a dialect question, and `custom` says no), while
 `provider.tool_choice` answers *what value do we want*. Unset leaves the profile's own
 default (`auto`); an explicit value — including a bare tool name — is the operator's
 decision and is sent even on a profile that would not default to it. `top_p` outside
@@ -3479,11 +3479,12 @@ plugin manifest's `[provider_profile.reasoning]` plus per-model entries under
 the old behaviour (a configured level goes out as `reasoning_effort`, verbatim) while "this model does
 not reason" must send nothing at all.
 
-**`medium` is the shipped level, and it is declared twice on purpose** (`#276`). `Policy::openai()`
-and `Policy::llamacpp()` (and the two manifests in `plugins/`, which win over the built-ins when
-installed) carry `default = medium`, and `config init` writes `reasoning_effort = "medium"` as a live
-key. The pairing is the point: a file that says the level and a resolver that agrees cannot drift,
-`reasoning::SHIPPED_DEFAULT` is the one constant both spell, and
+**`medium` is the shipped level, and it is declared twice on purpose** (`#276`). `Policy::openai()`,
+`Policy::custom()` — `llamacpp` is its old name and resolves to the same profile — and
+`Policy::ollama_cloud()` (and the two manifests in `plugins/`, which win over
+the built-ins when installed) carry `default = medium`, and `config init` writes
+`reasoning_effort = "medium"` as a live key. The pairing is the point: a file that says the level and
+a resolver that agrees cannot drift, `reasoning::SHIPPED_DEFAULT` is the one constant both spell, and
 `the_shipped_profiles_and_the_starter_file_agree_on_the_default` asserts them together. The default
 deliberately does **not** live on `ProviderConfig::default()`: that would hand `reasoning_effort` to
 every backend, including one nobody described, and "unset = do not send" is what keeps a server that
@@ -3567,7 +3568,7 @@ wire, it ignores `think`, and sending it the native flag is the bug the shape in
 `plugins/*/plugin.toml` and go through the same conversion the loader does — a test that
 reimplemented it would only be testing itself.
 
-The shipped manifests are `plugins/provider-profile-llamacpp/plugin.toml` and
+The shipped manifests are `plugins/provider-profile-custom/plugin.toml` and
 `plugins/provider-profile-ollama-cloud/plugin.toml`: install.sh copies them into
 `~/.eclipse/plugins/` when absent (never over an edit), and the release workflow packs `plugins/` into
 the tarball so a release install gets them too. `plugins::declares_only_profiles` is what loads them
@@ -3605,13 +3606,14 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/sessions/:id/plan` | login | `#657`: `{revision, summary, done, total, counts, items:[{id, label, content, status, parent, current}]}`, or `null` for a session with no plan. `plan_json` is the one function that builds it, and the live `tool_result` event carries the same object under `plan` — which is what makes a reloaded panel equal the one a run painted |
 | `GET /api/boot?session=<id>` | login | the boot order for the page (`#643`): `session_id` (a stored id, or `null` when the store is empty and a blank page would open) and `stale` — a URL id that no longer resolves opens the newest row and says so, so the page can say it once instead of opening a blank pane at a session the reader cannot see. A URL id that resolves is returned as-is (even an archived one — a bookmark is not a filter); an empty value is the blank one, not a stale one; an absent `session` is the newest. The order is the store's own (`store.list()`, pinned-first), the same order the sidebar draws |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
+| `GET /api/providers` | login | `{providers: [{name, base_url, model, reachable}], current}` — `Agent::route_infos()`, so the default route and every `[[provider.route]]` in the order `/model` lists them, `current` the route in force; `reachable` is a 400 ms TCP connect, `false` for no route at all; the dashboard's provider step renders exactly this and its pick posts `{model, route}` to `POST /api/model` |
 | `GET /api/context` | login | the three context files as the loader resolves them: `name` (`agent`/`user`/`memory`, a closed set — never a path), `file`, `path` (`~`-shortened), `exists`, `text`, `chars`, `kept` (what the prompt will actually send), `truncated`, `max_chars`, `own_budget` (`MEMORY.md`'s, which is a refusal rather than a clip), `total`/`total_budget`, `position` in the drop order, and `others` (how many wider `AGENT.md` layers ride above the one this row edits). Always a list: a file that does not exist is a row saying where a save would create it, not a 404 (#268) |
 | `POST /api/context` | login + CSRF | `{"name": "user", "text": "…"}` writes that one file and answers with the row it now stands as, plus `applies`. The name is looked up in `context_files::editable`, so a path, a traversal or a typo is a **400** before the disk is touched; `MEMORY.md` goes through `memory::Memory` (lock, budget, rename), the two prose files through `memory::write_file_atomically` (#268) |
 | `GET /api/settings` | login | `{settings: [row], profile, path}` — one row per key: `key`, `section`, `value` (null for a secret), `default`, `is_default`, `set`, `secret`, `applies`, `kind` (`str`/`integer`/`float`/`bool`/`list`/`datetime`, which is what a control is chosen from), `about` (one line, from `config::settings::about`) and `choices` (the values a closed set accepts; empty for an open one) (#267) |
 | `POST /api/settings` | login + CSRF | `{"key": "agent.max_iterations", "value": "40"}` writes that one key and answers with the row the file now holds; `{"value": null}` comments the line out so the key falls back to its default (the browser's `config unset`), and a body with no `value` at all is **400** — `Option<Option<String>>` again, so a forgotten field cannot read as a reset. An unknown key or a value of the wrong shape is **400** in the writer's own sentence; nothing is answered until the file has been re-read (#267) |
 | `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |
 | `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider; nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
-| `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `llamacpp`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Policy::describe` for each word, so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
+| `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `custom`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Policy::describe` for each word, so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
 | `POST /api/reasoning` | login | `{"level": "high"}` applies `Dial::set_session` — the same dial `/reasoning high` turns in the terminal, so it is the next turn that changes, not the next process; `{"level": null}` is `clear_session` ("back to the file"). A level is refused with **400** and the policy's own sentence when `resolve` returns `Omit` (that is what keeps a clamp from being reported as a success), and an undeclared route takes only the ladder; nothing is written to the config — the durable write is `POST /api/settings`. Answers with the same shape as the `GET` |
 | `POST /api/chat` | login | SSE stream (below). A line the command table serves for `Front::Web` never reaches the model (#254): it is parsed first, executed, and answered with one `notice` then `done` — no run, so no session lock, no chat slot, no tokens. A real command this surface does not have is a `notice` with `kind: "refusal"` carrying the table's own sentence; a line starting with `/` that is not a command is refused the way the terminal refuses it (`unknown command; try /help`) rather than sent as prose; everything else is a prompt, unchanged |
 | `POST /api/approvals/:id` | login | `{"approved": bool}` → `{"ok":true}`; 400 non-hex/over-64-char id, 404 unknown or already answered |

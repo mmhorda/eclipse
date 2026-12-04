@@ -2030,16 +2030,24 @@
     rows[(at + delta + rows.length) % rows.length].focus();
   }
 
-  async function pickModel(name) {
+  // `#641`: the provider travels with the model, and the label says which one answered — a
+  // provider step is only honest if the row that already answers "what is this doing" names it.
+  function modelText(name, route) {
+    return (name || '(not configured)') + (route && route !== 'default' ? ' · ' + route : '');
+  }
+
+  async function pickModel(name, route) {
     try {
-      const r = await post('/api/model', { model: name });
+      const body = { model: name };
+      if (route) body.route = route;
+      const r = await post('/api/model', body);
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
-      modelLabel.textContent = data.model || '(not configured)';
+      modelLabel.textContent = modelText(data.model, data.route);
       closeModels();
       modelLabel.focus();
-      status.textContent = 'the next turn uses ' + (data.model || 'the configured model');
+      status.textContent = 'the next turn uses ' + modelText(data.model, data.route);
     } catch (e) { modelNote.textContent = String(e); }
   }
 
@@ -2178,6 +2186,10 @@
     renderReasoning(data);
   }
 
+  // `#641`: two steps, the same two `/model` has had in the terminal — where to look, then what.
+  // The provider list is the agent's own (`Agent::route_infos`, the call the terminal's step
+  // makes), so the two surfaces cannot disagree about names or order. One provider draws no step
+  // at all: a menu with one row is a click that teaches nothing.
   async function openModels() {
     const mine = ++modelSeq;
     models.hidden = false;
@@ -2187,25 +2199,67 @@
     modelList.textContent = '';
     modelSub.textContent = '';
     modelNote.textContent = '';
-    modelRow('listing models…', 'dim');
+    modelRow('listing providers…', 'dim');
+    let providers = null;
+    let current = null;
+    try {
+      const pr = await fetch('/api/providers');
+      if (pr.status === 401) return location.reload();
+      if (pr.ok) {
+        const data = await pr.json().catch(() => ({}));
+        providers = data.providers || null;
+        current = data.current || null;
+      }
+    } catch (e) { /* a dashboard without the route keeps the one-provider shape */ }
+    if (mine !== modelSeq) return;
+    if (providers && providers.length > 1) {
+      modelList.textContent = '';
+      modelRow('provider', 'head');
+      for (const p of providers) {
+        const dead = p.reachable === false;
+        modelRow(p.name + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
+          (p.name === current ? 'current' : '') + (dead ? ' dim' : ''),
+          dead ? null : () => loadModels(p.name, current));
+      }
+      modelNote.textContent = providers.length + ' providers · pick where to look, then the model';
+      const first = modelRows()[0];
+      if (first) first.focus();
+      return;
+    }
+    await loadModels(null, current);
+  }
+
+  // The model list for one route. `null` is the route in force, which is what a one-provider
+  // install always has.
+  async function loadModels(route, current) {
+    const mine = ++modelSeq;
+    models.hidden = false;
+    modelList.hidden = false;
+    modelSub.hidden = true;
+    modelLabel.setAttribute('aria-expanded', 'true');
+    modelList.textContent = '';
+    modelNote.textContent = '';
+    modelRow(route ? 'listing ' + route + '…' : 'listing models…', 'dim');
     let r;
-    try { r = await fetch('/api/models'); }
+    const url = '/api/models' + (route ? '?route=' + encodeURIComponent(route) : '');
+    try { r = await fetch(url); }
     catch (e) { if (mine === modelSeq) { modelList.textContent = ''; modelNote.textContent = String(e); } return; }
     if (r.status === 401) return location.reload();
     const data = await r.json().catch(() => ({}));
     if (mine !== modelSeq) return;
     modelList.textContent = '';
     if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
-    const current = data.model || null;
+    const now = data.model || null;
     const configured = data.configured || null;
     const listed = data.models || [];
+    if (route) modelRow('‹ providers', 'dim', openModels);
     for (const name of listed) {
-      modelRow(name === current ? name + ' · current' : name,
-        name === current ? 'current' : '', () => pickModel(name));
+      modelRow(name === now ? name + ' · current' : name,
+        name === now ? 'current' : '', () => pickModel(name, route));
     }
     // Only when a runtime choice is in force is there anything to go back to.
-    if (configured && configured !== current) {
-      modelRow('back to ' + configured + ' (what the config names)', 'dim', () => pickModel(null));
+    if (configured && configured !== now) {
+      modelRow('back to ' + configured + ' (what the config names)', 'dim', () => pickModel(null, route));
     }
     modelRow('Reasoning ›', '', showReasoning);
     if (listed.length === 0) {
@@ -2914,6 +2968,8 @@
         // A turn in flight is the one row that is current, so it carries no `… ago` (#344).
         paintLive(data);
         if (data.effort) setEffort(data.effort, data.effort_detail, data.effort_session);
+        // `#641`: the row names the provider when one is in force, not only the model.
+        if (data.model) modelLabel.textContent = modelText(data.model, data.route);
         break;
       case 'steered': {
         // `#646`: the run read the words at its iteration boundary. The bubble is already in the
