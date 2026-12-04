@@ -21,6 +21,7 @@ use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::loops::{Owner, State as LoopState};
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
+use eclipse_core::steer::{Steer, SteerPush};
 use eclipse_core::tools::{AllowAll, Approver};
 use eclipse_core::Error;
 use ratatui::crossterm::event::{
@@ -359,7 +360,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
 
     let (guard, mut terminal) = Terminal::enter()?;
 
-    let mut running_cancel: Option<Cancel> = None;
+    // What the interface holds about the run in flight: the flag `esc` sets, and the queue Enter
+    // fills while the model is working (`#646`). One struct, because a cancel with no queue next
+    // to it is how a surface ends up with two ideas of what "the run in flight" is.
+    let mut running: Option<Running> = None;
     // `#173`: the tick that is running right now, with the root its record lives under. It is the
     // interface's own copy of "a tick of mine is in flight" — the file answers that question for
     // another process, and this answers it for this one, so the run's end is reported once.
@@ -432,7 +436,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                         format!("loop tick {n} · {}", state.interval),
                                     );
                                     ticking = Some((root.clone(), state));
-                                    submit(&l, &mut app, &mut running_cancel, prompt, &yolo);
+                                    submit(&l, &mut app, &mut running, prompt, &yolo);
                                 }
                                 Ok(false) => {
                                     app.note(
@@ -486,6 +490,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         }
                     });
                 }
+                // `#646`: words typed while the run worked that no boundary ever read. They were
+                // echoed into the transcript when they were typed, so they are not lost — they
+                // become the next turn, and the transcript says which of the two happened. A
+                // goal's continuation waits behind them: the person's words outrank the plan.
+                let leftover = running
+                    .as_ref()
+                    .map(|flight| flight.steer.drain().join("\n\n"))
+                    .unwrap_or_default();
                 app.on_done(outcome);
                 // `#172`: a turn that just finished may owe the goal another one. The judge has
                 // already run inside the runtime, so this only reads the row.
@@ -493,8 +505,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // The finished run's handle goes first, then the continuation may arm one
                 // (#607). Clearing it afterwards wiped the handle `continue_goal` had just
                 // stored, so Esc did nothing for any continuation turn of a goal.
-                end_run(&mut running_cancel, |slot| {
-                    if !app.running {
+                end_run(&mut running, |slot| {
+                    if !leftover.is_empty() {
+                        app.note(
+                            NoteKind::Info,
+                            "the run had finished — that message starts the next turn",
+                        );
+                        submit_as(&l, &mut app, slot, leftover, &yolo, Sent::Echoed);
+                    } else if !app.running {
                         continue_goal(&l, &mut app, slot, &yolo);
                     }
                 });
@@ -588,6 +606,15 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         if let bang::Line::Bang(b) = bang::parse(&text) {
                             if let Some(why) = bang::refusal(bang::Surface::Tui) {
                                 app.note(NoteKind::Warn, why);
+                            } else if app.busy() {
+                                // A shell command is not a message, so there is no boundary to
+                                // hand it to: it waits, and the line goes back into the composer.
+                                app.restore_line(text);
+                                app.note(
+                                    NoteKind::Warn,
+                                    "a run is in flight — a `!` command waits for it (esc to \
+                                     stop the run)",
+                                );
                             } else {
                                 app.note(NoteKind::Info, format!("! {}", b.script));
                                 let tx = l.tx.clone();
@@ -598,15 +625,26 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     let _ = tx.send(UiEvent::Bang(ran));
                                 });
                             }
+                        } else if let Some(flight) = &running {
+                            // `#646`: Enter while busy steers the turn in flight instead of
+                            // queueing a second run behind it. The words join the conversation at
+                            // the run's next boundary, so the request it is already making is not
+                            // rewritten and the model's next one carries them.
+                            steer(&mut app, flight, text);
                         } else {
-                            submit(&l, &mut app, &mut running_cancel, text, &yolo);
+                            submit(&l, &mut app, &mut running, text, &yolo);
                         }
                         redraw = true;
                     }
                     Action::CancelRun => {
-                        if let Some(c) = &running_cancel {
-                            c.cancel();
-                            app.note(NoteKind::Warn, "stopping…");
+                        if let Some(flight) = &running {
+                            flight.cancel.cancel();
+                            // A stopped run has no next boundary, so a queue left behind would
+                            // never be read. `#645`'s sentence already says the turn ends where
+                            // it is; the drop is named when there was something to drop.
+                            let dropped = flight.steer.clear();
+                            app.queued = 0;
+                            app.note(NoteKind::Warn, stop_line(dropped));
                         }
                         redraw = true;
                     }
@@ -644,10 +682,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             // `#645`: the same cancel `esc` reaches. A run that has already
                             // settled is not a silent no-op — the word has to answer, or nobody
                             // trusts it. The turn's own end is what reports how it went.
-                            Command::Stop => match &running_cancel {
-                                Some(c) => {
-                                    c.cancel();
-                                    app.note(NoteKind::Warn, "stopping…");
+                            Command::Stop => match &running {
+                                Some(flight) => {
+                                    flight.cancel.cancel();
+                                    // `#646`: `/stop` drops the queue too — a stopped run has no
+                                    // next boundary to read it at.
+                                    let dropped = flight.steer.clear();
+                                    app.queued = 0;
+                                    app.note(NoteKind::Warn, stop_line(dropped));
                                 }
                                 None => app.note(NoteKind::Info, "nothing is running"),
                             },
@@ -668,7 +710,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                         submit_as(
                                             &l,
                                             &mut app,
-                                            &mut running_cancel,
+                                            &mut running,
                                             text,
                                             &yolo,
                                             Sent::Again,
@@ -717,7 +759,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 // `status` or `pause` owes none, and `goal_continuation` is the
                                 // one place that decides.
                                 if !app.running {
-                                    continue_goal(&l, &mut app, &mut running_cancel, &yolo);
+                                    continue_goal(&l, &mut app, &mut running, &yolo);
                                 }
                             }
                             Command::Loop(arg) => {
@@ -1260,10 +1302,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             }
         }
         KeyCode::Enter => {
-            if app.busy() {
-                app.note(NoteKind::Warn, "a run is in flight (esc to stop it)");
-                return Action::None;
-            }
+            // `#646`: Enter while a run is working is no longer swallowed — nor queued behind it
+            // as a second run. The loop decides: a run in flight takes the words as a steer, and
+            // with nothing running this is the ordinary submit it always was.
             let text = app.take();
             let trimmed = text.trim().to_string();
             if trimmed.is_empty() {
@@ -1435,22 +1476,70 @@ enum Sent {
     /// It is already both. The attempt adds only what it produces — which is what keeps the store
     /// holding one copy of the question however many times the answer was tried.
     Again,
+    /// `#646`: it was drawn when it was typed as a steer, and the run reached its end before
+    /// reading it. The row is still owed to the store, so the turn is a normal one — only the
+    /// transcript block is not drawn twice.
+    Echoed,
+}
+
+/// The run in flight: the flag `esc` sets and the queue Enter fills (`#646`).
+///
+/// One struct rather than two locals, because every path that cancels has to drop the queue and
+/// every path that starts a run has to arm both. Two variables side by side is two places to
+/// forget one of them.
+struct Running {
+    cancel: Cancel,
+    steer: Steer,
+}
+
+/// What the interface says when a run is stopped, naming any words that went with it.
+fn stop_line(dropped: usize) -> String {
+    match dropped {
+        0 => "stopping…".to_string(),
+        1 => "stopping… the 1 message queued for it was dropped".to_string(),
+        n => format!("stopping… the {n} messages queued for it were dropped"),
+    }
+}
+
+/// `#646`: hold words for the run in flight instead of starting a second one behind it.
+///
+/// The bubble is drawn immediately — the person said it, and the transcript is where they look
+/// for confirmation — and the words join the conversation at the run's next iteration boundary,
+/// where the model's next request carries them. A refusal (the queue is full, the words are too
+/// long) is not drawn at all: the sentence explains, and a bubble that was never read would be a
+/// transcript claiming the model was told.
+fn steer(app: &mut App, flight: &Running, text: String) {
+    let words = app.expand_pastes(&text);
+    match flight.steer.push(words.clone()) {
+        SteerPush::Queued { pending } => {
+            // Only now do the chips go: a refusal has to leave the line exactly as it was.
+            app.pastes.clear();
+            app.history.push(&words);
+            app.blocks.push(Block::User(words));
+            app.queued = pending;
+            app.activity = Activity::Requesting;
+        }
+        SteerPush::Refused(sentence) => {
+            app.restore_line(text);
+            app.note(NoteKind::Warn, sentence);
+        }
+    }
 }
 
 fn submit(
     l: &Loop,
     app: &mut App,
-    running_cancel: &mut Option<Cancel>,
+    running: &mut Option<Running>,
     text: String,
     yolo: &crate::yolo::Yolo,
 ) {
-    submit_as(l, app, running_cancel, text, yolo, Sent::New);
+    submit_as(l, app, running, text, yolo, Sent::New);
 }
 
 fn submit_as(
     l: &Loop,
     app: &mut App,
-    running_cancel: &mut Option<Cancel>,
+    running: &mut Option<Running>,
     text: String,
     yolo: &crate::yolo::Yolo,
     how: Sent,
@@ -1464,6 +1553,7 @@ fn submit_as(
         app.blocks.push(Block::User(text.clone()));
     }
     app.running = true;
+    app.queued = 0;
     app.activity = Activity::Requesting;
     app.ticks = 0;
 
@@ -1475,7 +1565,13 @@ fn submit_as(
     app.status.session = Some(id.clone());
 
     let cancel = Cancel::new();
-    *running_cancel = Some(cancel.clone());
+    // `#646`: the queue this run reads at its boundaries. Kept beside the cancel so Enter can
+    // reach it while the run is working, and so `/stop` can drop it.
+    let steer = Steer::new();
+    *running = Some(Running {
+        cancel: cancel.clone(),
+        steer: steer.clone(),
+    });
 
     let agent = Arc::clone(&l.agent);
     let tx = l.tx.clone();
@@ -1505,6 +1601,9 @@ fn submit_as(
         // question. The attempt's own rows join that same question.
         let opts = RunOptions {
             resume: how == Sent::Again,
+            // `#646`: Enter while this turn is working fills this, and the loop reads it at its
+            // next boundary — the same one the hooks fire on.
+            steer,
             ..RunOptions::default()
         };
         let result = agent
@@ -1529,9 +1628,9 @@ fn submit_as(
 /// discarded the handle `continue_goal` had just stored and Esc could not stop a continuation
 /// turn at all. Keeping the two steps in one function is what makes the order a fact instead
 /// of a convention two lines apart.
-fn end_run(running_cancel: &mut Option<Cancel>, start_next: impl FnOnce(&mut Option<Cancel>)) {
-    *running_cancel = None;
-    start_next(running_cancel);
+fn end_run(running: &mut Option<Running>, start_next: impl FnOnce(&mut Option<Running>)) {
+    *running = None;
+    start_next(running);
 }
 
 /// `#172`: give the session's goal its next turn, when it owes one.
@@ -1539,12 +1638,7 @@ fn end_run(running_cancel: &mut Option<Cancel>, start_next: impl FnOnce(&mut Opt
 /// Through the same `submit` a typed prompt takes, so the transcript, the spinner and the approval
 /// modal are unchanged — a goal turn is a turn, not a second kind of run. The budget and the state
 /// are on the row, so a paused, finished or blocked goal stops this immediately.
-fn continue_goal(
-    l: &Loop,
-    app: &mut App,
-    running_cancel: &mut Option<Cancel>,
-    yolo: &crate::yolo::Yolo,
-) {
+fn continue_goal(l: &Loop, app: &mut App, running: &mut Option<Running>, yolo: &crate::yolo::Yolo) {
     let Some(id) = app.session.clone() else {
         return;
     };
@@ -1559,7 +1653,7 @@ fn continue_goal(
                 .map(|g| g.readout())
                 .unwrap_or_default();
             app.note(NoteKind::Info, format!("goal: {readout}"));
-            submit(l, app, running_cancel, prompt, yolo);
+            submit(l, app, running, prompt, yolo);
         }
         Ok(None) => {}
         Err(why) => app.note(NoteKind::Warn, format!("could not read the goal: {why:#}")),
@@ -2005,22 +2099,20 @@ mod tests {
         );
     }
 
+    /// `#646`: a `/` line typed while a run is working is still a command. Steering is for words
+    /// the model reads; `/stop` in particular has to reach the loop while the run it stops is in
+    /// flight, or the surface would be offering a verb with no moment to use it.
     #[test]
-    fn a_second_enter_while_running_is_refused_rather_than_queued() {
+    fn a_command_typed_while_running_is_still_a_command() {
         let mut a = app();
         a.running = true;
-        for ch in "more".chars() {
+        for ch in "/stop".chars() {
             act(&mut a, key(KeyCode::Char(ch)));
         }
-        assert_eq!(act(&mut a, key(KeyCode::Enter)), Action::None);
-        assert_eq!(a.input, "more", "the text is kept for after the run");
-        assert!(matches!(
-            a.blocks.last(),
-            Some(Block::Note {
-                kind: NoteKind::Warn,
-                ..
-            })
-        ));
+        assert_eq!(
+            act(&mut a, key(KeyCode::Enter)),
+            Action::Command("/stop".into())
+        );
     }
 
     #[test]
@@ -3294,22 +3386,122 @@ mod wheel_and_paste_tests {
         );
     }
 
+    /// `#646`: Enter while a run is working hands the words to that run. It used to be swallowed
+    /// with a note, which is a keystroke that did nothing for the one person who thought of
+    /// something mid-answer.
+    #[test]
+    fn enter_while_a_run_is_working_is_a_steer_not_a_note() {
+        let mut a = app();
+        a.running = true;
+        a.activity = Activity::Tool("read_file".into());
+        for ch in "use the other file".chars() {
+            assert_eq!(act(&mut a, key(KeyCode::Char(ch))), Action::None);
+        }
+        assert_eq!(
+            act(&mut a, key(KeyCode::Enter)),
+            Action::Submit("use the other file".into()),
+            "the same action an idle Enter produces — the loop routes it, not the keyboard"
+        );
+        assert_eq!(a.input, "", "and the line is spent");
+        assert!(a.running, "the run it steered is still running");
+    }
+
+    /// `#646`: a steer is drawn where it was typed and held for the run, and the readout says so.
+    /// The bubble is not the transcript's guess: the message is stored by the run at the boundary
+    /// it is read at, so what is on screen is what will be in the session.
+    #[test]
+    fn a_steer_draws_its_bubble_and_waits_for_the_run_to_read_it() {
+        let mut a = app();
+        a.running = true;
+        let flight = Running {
+            cancel: Cancel::new(),
+            steer: Steer::new(),
+        };
+        steer(&mut a, &flight, "check the tests first".into());
+        assert_eq!(
+            a.blocks.last(),
+            Some(&Block::User("check the tests first".into())),
+            "the bubble appears at once, where it was typed"
+        );
+        assert_eq!(
+            flight.steer.pending(),
+            1,
+            "and the run has something to read"
+        );
+        assert_eq!(a.queued, 1, "the readout counts it");
+
+        // The run reads it: the words are in the queue exactly once, and the bar stops counting.
+        assert_eq!(
+            flight.steer.drain(),
+            vec!["check the tests first".to_string()]
+        );
+        a.on_event(AgentEvent::Steered {
+            text: "check the tests first".into(),
+            pending: 0,
+        });
+        assert_eq!(a.queued, 0);
+    }
+
+    /// `#646`: a queue that is full says so and does not draw a bubble. A refusal that looked like
+    /// a message would be a transcript claiming the model was told something it never read.
+    #[test]
+    fn a_refused_steer_draws_no_bubble_and_names_the_cap() {
+        let mut a = app();
+        a.running = true;
+        let flight = Running {
+            cancel: Cancel::new(),
+            steer: Steer::new(),
+        };
+        for i in 0..eclipse_core::steer::STEER_CAP {
+            assert!(matches!(
+                flight.steer.push(format!("queued {i}")),
+                SteerPush::Queued { .. }
+            ));
+        }
+        steer(&mut a, &flight, "one too many".into());
+        match a.blocks.last() {
+            Some(Block::Note { text, .. }) => assert!(
+                text.contains(&eclipse_core::steer::STEER_CAP.to_string()),
+                "the sentence names the cap: {text}"
+            ),
+            other => panic!("expected the refusal as a note, got {other:?}"),
+        }
+        assert!(
+            !a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::User(t) if t == "one too many")),
+            "no bubble for a message nobody held"
+        );
+        assert_eq!(
+            a.input, "one too many",
+            "and the words go back into the line: a refusal is not a second way to lose them"
+        );
+    }
+
     /// `#607`: a goal continuation starts a turn of its own and arms a cancel handle for it.
     /// Clearing the finished turn's handle after that wiped the new one, so Esc did nothing for
     /// every continuation turn — the goal ran on to its budget whatever the reader pressed.
     #[test]
     fn a_goal_continuation_keeps_the_cancel_its_own_turn_armed() {
-        let mut handle: Option<Cancel> = Some(Cancel::new());
+        let mut handle: Option<Running> = Some(Running {
+            cancel: Cancel::new(),
+            steer: Steer::new(),
+        });
         let next = Cancel::new();
         let keep = next.clone();
-        end_run(&mut handle, move |slot| *slot = Some(next));
+        end_run(&mut handle, move |slot| {
+            *slot = Some(Running {
+                cancel: next,
+                steer: Steer::new(),
+            })
+        });
         let armed = handle.expect("the continuation's handle survives the turn that ended");
         assert!(
-            !armed.is_cancelled(),
+            !armed.cancel.is_cancelled(),
             "and it is the new turn's handle, still live"
         );
         // Esc presses this one: proving the handle is the continuation's, not a stale copy.
         keep.cancel();
-        assert!(armed.is_cancelled());
+        assert!(armed.cancel.is_cancelled());
     }
 }

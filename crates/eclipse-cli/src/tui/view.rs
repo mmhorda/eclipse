@@ -1189,6 +1189,18 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(FAINT),
         ));
     }
+    // `#646`: words typed while the run works that it has not read yet. On the bar for as long as
+    // they wait, because a message the model has not seen must never look like one it has.
+    if app.queued > 0 {
+        left.push(Span::styled(
+            if app.queued == 1 {
+                " · 1 message queued for this run".to_string()
+            } else {
+                format!(" · {} messages queued for this run", app.queued)
+            },
+            Style::default().fg(WARN),
+        ));
+    }
     if app.listing_models {
         left.push(Span::styled(
             " · listing models",

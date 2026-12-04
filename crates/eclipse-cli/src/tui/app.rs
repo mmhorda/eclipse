@@ -225,6 +225,9 @@ pub struct App {
     pub activity: Activity,
     pub approval: Option<Approval>,
     pub running: bool,
+    /// `#646`: messages typed into the composer while this run is working and not yet read by it.
+    /// Painted in the readout, so words the model has not seen yet never wait invisibly.
+    pub queued: usize,
     pub session: Option<String>,
     pub profile: Option<String>,
     pub model: String,
@@ -694,6 +697,7 @@ impl App {
             activity: Activity::Idle,
             approval: None,
             running: false,
+            queued: 0,
             profile,
             model: model.to_string(),
             models: Vec::new(),
@@ -986,8 +990,8 @@ impl App {
         });
     }
 
-    /// True while a run is in flight: the composer refuses new prompts then, because the
-    /// session is being written to by the run.
+    /// True while a run is in flight. `#646`: the composer stays live then — Enter steers the run
+    /// instead of starting a second one, so the session is written to by one turn at a time.
     pub fn busy(&self) -> bool {
         self.running
     }
@@ -1165,6 +1169,13 @@ impl App {
                 self.status
                     .record_with_context(usage, context_tokens, budget_tokens);
             }
+            // `#646`: the run read the words at its iteration boundary. They are already in the
+            // transcript as the `User` block they were echoed as, so nothing is drawn here — only
+            // the count of what is still waiting moves.
+            AgentEvent::Steered { pending, .. } => {
+                self.queued = pending;
+                self.activity = Activity::Requesting;
+            }
             AgentEvent::SchemaRejected { error, retrying } => {
                 let what = if retrying {
                     "reply did not match the schema; asking once more with the error"
@@ -1220,6 +1231,9 @@ impl App {
     pub fn on_done(&mut self, outcome: Result<String, String>) {
         self.running = false;
         self.activity = Activity::Idle;
+        // Whatever was still queued is no longer this run's: the loop either read it, or hands it
+        // to the next turn. Either way the readout stops counting it here.
+        self.queued = 0;
         // `#615`: a cancel lands here too, and this used to settle only the last reply. A run
         // stopped mid-thought then committed a `thinking` line that never ended, and one stopped
         // mid-tool a running `⏺` that never resolved — the transcript went on saying that work was
@@ -1407,6 +1421,14 @@ impl App {
         self.menu_dismissed = false;
         self.history.reset();
         text
+    }
+
+    /// Put a line back after a press that could not be taken — a steer the queue refused, a `!`
+    /// line that arrived while a run was working. The words were already taken off the line, and
+    /// a refusal that also swallowed what was typed is two failures.
+    pub fn restore_line(&mut self, text: impl Into<String>) {
+        self.input = text.into();
+        self.cursor = self.input.chars().count();
     }
 
     pub fn backspace(&mut self) {
