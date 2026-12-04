@@ -65,7 +65,8 @@
   #planall { flex:none; background:transparent; border:1px solid var(--line); border-radius:999px;
     color:var(--faint); font:11px/1.4 ui-monospace, monospace; padding:0 8px; cursor:pointer; }
   #planall:hover, #planall[aria-pressed="true"] { color:var(--fg); border-color:var(--accent); }
-  #planitems { list-style:none; margin:2px 0 0; padding:0; max-height:5.2em; overflow:hidden; }
+  /* Three steps and the counting line: the panel has room for three, like the full-screen one. */
+  #planitems { list-style:none; margin:2px 0 0; padding:0; max-height:6.2em; overflow:hidden; }
   #planitems li { display:flex; gap:8px; color:var(--dim); white-space:nowrap; overflow:hidden;
     text-overflow:ellipsis; }
   #planitems li .mark { flex:none; color:var(--faint); }
@@ -74,6 +75,7 @@
      and the terminal's status line follow. */
   #planitems li.current { color:var(--accent); }
   #planitems li.finished { color:var(--faint); text-decoration:line-through; }
+  #planitems li.more { color:var(--faint); }
   #models { position:absolute; right:20px; bottom:calc(100% + 6px); z-index:20; min-width:280px;
     max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
     border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); }
@@ -937,6 +939,7 @@
   const planAllBtn = document.getElementById('planall');
   let planData = null;
   let planAll = false;
+  const PLAN_ROWS = 3;
   let sessionId = null;
   let runId = null;   // id of the chat run in flight; the one control cancels it
   // `#643`: the URL names the session that is on screen, so a reload, a bookmark and a second
@@ -1397,7 +1400,10 @@
     if (!planData) { planItems.replaceChildren(); planSummary.textContent = ''; return; }
     planSummary.textContent = planData.summary;
     const marks = { pending: '[ ]', in_progress: '[~]', done: '[x]', cancelled: '[-]' };
-    const shown = planData.items.filter(item => planAll || (item.status !== 'done' && item.status !== 'cancelled'));
+    // The three steps the panel has room for, as the full-screen panel draws three: the rest are
+    // counted, never silently dropped. `all` is the page's own choice, like `/plan --all`.
+    const active = planData.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    const shown = planAll ? planData.items : active.slice(0, PLAN_ROWS);
     planItems.replaceChildren(...shown.map(item => {
       const li = document.createElement('li');
       // The one step being done is the server's answer (`current`), not a position this page
@@ -1418,9 +1424,10 @@
     const hidden = planData.items.length - shown.length;
     if (hidden > 0) {
       const li = document.createElement('li');
+      li.className = 'more';
       const what = document.createElement('span');
       what.className = 'what';
-      what.textContent = '(' + hidden + ' finished step(s) left out; `all` shows them)';
+      what.textContent = '(' + hidden + ' more step(s) not shown; `all` shows them)';
       li.append(what);
       planItems.appendChild(li);
     }
