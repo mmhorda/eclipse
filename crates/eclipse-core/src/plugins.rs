@@ -1252,7 +1252,15 @@ async fn run_command(
         let (out, err) = tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap));
         (out, err, child.wait().await)
     };
-    match tokio::time::timeout(timeout, run).await {
+    let outcome = tokio::time::timeout(timeout, run).await;
+    if outcome.is_err() {
+        // `#569`: `process_group(0)` is set at the spawn, so the group is ours to stop — but
+        // `kill_on_drop` only signals the direct child. A plugin that shells out (`sh -c '… | …'`,
+        // a wrapper script, an MCP server started by one) left its grandchildren running past the
+        // timeout, holding the pipes and the machine.
+        stop_group(&mut child).await;
+    }
+    match outcome {
         Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
         Ok(((out, out_cut), (err, _), status)) => {
             let status = status.map_err(|e| format!("failed to wait: {e}"))?;
@@ -1264,6 +1272,20 @@ async fn run_command(
             })
         }
     }
+}
+
+/// Stop a plugin process and everything it started (`#569`).
+async fn stop_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: a negative pid names a process *group*, and this is the group the child leads
+        // (`process_group(0)` at the spawn). Nothing else of ours is in it.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 /// A tool implemented by a plugin command.
@@ -1516,6 +1538,49 @@ pub fn discover_all(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#569`: a plugin that times out takes its process group with it. `process_group(0)` was
+    /// already set and `kill_on_drop` was armed, but drop signals only the direct child — so a
+    /// plugin that shelled out left its grandchild running past the timeout, holding the pipes and
+    /// the machine. That is the leak `#418` fixed for MCP stdio, in the other place a plugin runs.
+    #[tokio::test]
+    async fn a_timed_out_plugin_takes_its_grandchild_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let ctx = Context {
+            plugin_dir: dir.path(),
+            workspace: dir.path(),
+            extra_env: &[],
+            scripts_dir: None,
+            max_bytes: 64 * 1024,
+        };
+        let out = run_command(
+            &["sh".into(), "-c".into(), script],
+            dir.path(),
+            std::time::Duration::from_millis(400),
+            ctx,
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(out.is_err(), "the timeout is the answer");
+
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .expect("the grandchild wrote its pid before the timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..20 {
+            // SAFETY: signal 0 asks whether the process exists; nothing is delivered.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(gone, "the grandchild outlived the plugin that started it");
+    }
 
     /// `#539`: the same endpoint `config show` scrubs was printed verbatim in the one line `mcp list`
     /// and the dashboard use — `http https://user:pw@host/mcp` is the password on screen.

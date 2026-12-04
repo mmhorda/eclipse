@@ -1198,13 +1198,20 @@ impl App {
     pub fn on_done(&mut self, outcome: Result<String, String>) {
         self.running = false;
         self.activity = Activity::Idle;
-        if let Some(Block::Reply { done, .. }) = self
-            .blocks
-            .iter_mut()
-            .rev()
-            .find(|b| matches!(b, Block::Reply { .. }))
-        {
-            *done = true;
+        // `#615`: a cancel lands here too, and this used to settle only the last reply. A run
+        // stopped mid-thought then committed a `thinking` line that never ended, and one stopped
+        // mid-tool a running `⏺` that never resolved — the transcript went on saying that work was
+        // happening when nothing was.
+        for block in self.blocks.iter_mut() {
+            match block {
+                Block::Reply { done, .. } | Block::Reasoning { done, .. } => *done = true,
+                Block::Tool { state, output, .. } if *state == ToolState::Running => {
+                    *state = ToolState::Failed;
+                    *output =
+                        "no result: the run was interrupted before this call returned".to_string();
+                }
+                _ => {}
+            }
         }
         match outcome {
             Ok(id) => {
@@ -1763,6 +1770,41 @@ mod tests {
             ],
             "the oldest running call is closed first, so a failure stays attached to its call"
         );
+    }
+
+    /// `#615`: a cancel arrives as `on_done`, and it settles everything the run left open. It used
+    /// to settle only the last reply, so a run stopped mid-thought kept a `thinking` line forever
+    /// and one stopped mid-tool kept a running `⏺`.
+    #[test]
+    fn a_run_stopped_mid_thought_or_mid_tool_leaves_nothing_running() {
+        let mut a = app();
+        a.on_event(AgentEvent::ReasoningDelta("half a thought".into()));
+        a.on_event(AgentEvent::ToolCall {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+        });
+        assert!(a.blocks.iter().any(|b| matches!(
+            b,
+            Block::Tool {
+                state: ToolState::Running,
+                ..
+            }
+        )));
+
+        a.on_done(Ok("s1".into()));
+
+        for block in &a.blocks {
+            match block {
+                Block::Reasoning { done, .. } => assert!(*done, "the thinking line still spins"),
+                Block::Reply { done, .. } => assert!(*done),
+                Block::Tool { state, output, .. } => {
+                    assert_eq!(*state, ToolState::Failed, "a ⏺ that never resolves");
+                    assert!(output.starts_with("no result:"), "{output}");
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]
