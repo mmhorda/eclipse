@@ -1689,6 +1689,76 @@ impl SessionStore {
         })
     }
 
+    /// `#723`: record one child a run has finished delegating.
+    ///
+    /// Written where the run's in-memory ledger is written, so the two cannot disagree, and
+    /// keyed by the parent's session id so a reopened session lists the children it started
+    /// yesterday. A child that is still in flight has a session row (`begin_subagent` makes it
+    /// before anything runs) but no row here: this is the record of how it *ended*.
+    pub fn record_child(
+        &self,
+        parent: &str,
+        child: &crate::tools_delegate::ChildRun,
+    ) -> Result<()> {
+        validate_id(parent)?;
+        validate_id(&child.session_id)?;
+        self.with_db(|db| {
+            let n: i64 = db.conn.query_row(
+                "SELECT COUNT(*) FROM child_runs WHERE parent = ?1",
+                params![parent],
+                |r| r.get(0),
+            )?;
+            db.conn.execute(
+                "INSERT INTO child_runs
+                     (parent, n, route, session_id, prompt_tokens, completion_tokens,
+                      iterations, failed, at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(parent, session_id) DO UPDATE SET
+                     route = excluded.route,
+                     prompt_tokens = excluded.prompt_tokens,
+                     completion_tokens = excluded.completion_tokens,
+                     iterations = excluded.iterations,
+                     failed = excluded.failed",
+                params![
+                    parent,
+                    n + 1,
+                    child.route,
+                    child.session_id,
+                    child.prompt_tokens.map(|v| v as i64),
+                    child.completion_tokens.map(|v| v as i64),
+                    child.iterations as i64,
+                    i64::from(child.failed),
+                    now_ms() as i64,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The children one session delegated, oldest first — the rows the panel's delegate section
+    /// and the dashboard's children route both draw. A session that delegated nothing answers an
+    /// empty list rather than an error: most sessions do.
+    pub fn children(&self, parent: &str) -> Result<Vec<crate::tools_delegate::ChildRun>> {
+        validate_id(parent)?;
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT route, session_id, prompt_tokens, completion_tokens, iterations, failed
+                   FROM child_runs WHERE parent = ?1 ORDER BY n",
+            )?;
+            let rows = stmt.query_map(params![parent], |r| {
+                Ok(crate::tools_delegate::ChildRun {
+                    route: r.get(0)?,
+                    session_id: r.get(1)?,
+                    prompt_tokens: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                    completion_tokens: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    iterations: r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as usize,
+                    failed: r.get::<_, i64>(5)? != 0,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// The flares a run started, in the order the lead asked for them.
     ///
     /// A run that was cancelled part-way has fewer rows than jobs, and that is the honest answer:
@@ -3323,6 +3393,24 @@ CREATE TABLE IF NOT EXISTS flare_jobs (
   why        TEXT,
   PRIMARY KEY (run_id, n)
 );
+
+-- `#723`: the children a run *delegated*, in the shape `flare_jobs` keeps a flare's. The panel
+-- above the composer lists them, the dashboard's `/api/sessions/<id>/children` reads the same
+-- rows, and a child is one record with one state instead of a field that dies with the process
+-- that started it. `n` is the order they finished in, which is the order they are read in.
+CREATE TABLE IF NOT EXISTS child_runs (
+  parent    TEXT NOT NULL,
+  n         INTEGER NOT NULL,
+  route     TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  prompt_tokens     INTEGER,
+  completion_tokens INTEGER,
+  iterations INTEGER NOT NULL DEFAULT 0,
+  failed     INTEGER NOT NULL DEFAULT 0,
+  at_ms      INTEGER NOT NULL,
+  PRIMARY KEY (parent, session_id)
+);
+CREATE INDEX IF NOT EXISTS child_runs_by_parent ON child_runs(parent, n);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
@@ -6145,5 +6233,55 @@ mod tests {
             "a title that existed before the column is a person's — the half-run migration left \
              it unranked, so the naming pass could have relabelled it"
         );
+    }
+
+    /// `#723`: a child the run delegated is a session the listing already shows, and its row —
+    /// route, what it cost, whether it failed — survives the process that ran it. That is what
+    /// lets the panel list a reopened session's children, and what the dashboard's children route
+    /// reads.
+    #[test]
+    fn a_recorded_child_is_a_session_the_listing_shows_and_its_row_survives() {
+        use crate::tools_delegate::ChildRun;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let parent = store.new_id();
+        store
+            .append(&parent, &Message::user("delegate it"))
+            .unwrap();
+        let first = store.new_id();
+        let second = store.new_id();
+        store.begin_subagent(&first, &parent, "fast").unwrap();
+        store.begin_subagent(&second, &parent, "big").unwrap();
+        for (id, route, failed) in [(&first, "fast", false), (&second, "big", true)] {
+            store
+                .record_child(
+                    &parent,
+                    &ChildRun {
+                        route: route.into(),
+                        session_id: id.clone(),
+                        prompt_tokens: Some(100),
+                        completion_tokens: Some(10),
+                        iterations: 2,
+                        failed,
+                    },
+                )
+                .unwrap();
+        }
+
+        let rows = store.children(&parent).unwrap();
+        assert_eq!(rows.len(), 2, "both children, in the order they finished");
+        assert_eq!(rows[0].session_id, first);
+        assert_eq!(rows[1].route, "big");
+        assert!(rows[1].failed, "the failure is part of the record");
+        assert_eq!(rows[1].prompt_tokens, Some(100));
+
+        // A child is not a footnote: the listing `sessions` reads already shows it.
+        let listed: Vec<String> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert!(
+            listed.contains(&first) && listed.contains(&second),
+            "the children are not in the session listing"
+        );
+        // A session that delegated nothing answers an empty list, not an error.
+        assert!(store.children(&second).unwrap().is_empty());
     }
 }

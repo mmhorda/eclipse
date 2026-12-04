@@ -148,8 +148,12 @@ struct Terminal;
 
 /// The live region at the bottom of the screen. The transcript is not drawn in it: the transcript
 /// is printed above it, into the terminal's own scrollback, the way a command's output is. So this
-/// is only as tall as the turn still being written plus the two lines that belong to the reader.
-pub const LIVE_HEIGHT: u16 = 10;
+/// is only as tall as the turn still being written plus the lines that belong to the reader.
+///
+/// Thirteen, and the arithmetic is the whole reason (`#726`): a list box spends three lines on its
+/// borders and its keys line, so a region of `13 - 3` leaves the non-modal menu seven command rows
+/// above the rule, the composer and the readout — the floor both lists keep. Ten left it three.
+pub const LIVE_HEIGHT: u16 = 13;
 
 impl Terminal {
     fn enter() -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
@@ -515,6 +519,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             }
             Ok(UiEvent::Delegated(children)) => {
                 app.on_delegated(&children);
+                // The same rows the panel draws and the page's children route answers with: the
+                // store's record of how each child ended, written by the `delegate` call.
+                refresh_children(&l, &mut app);
                 redraw = true;
             }
             Ok(UiEvent::Done(outcome)) => {
@@ -614,6 +621,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // in `apply_session`, which has no store — and cleared inside it, so a session
                 // that has none cannot inherit the last one's list.
                 refresh_plan(&l, &mut app);
+                refresh_children(&l, &mut app);
                 redraw = true;
             }
             Ok(UiEvent::Resumed(Err(why))) => {
@@ -704,7 +712,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             // never be read. `#645`'s sentence already says the turn ends where
                             // it is; the drop is named when there was something to drop.
                             let dropped = flight.steer.clear();
-                            app.queued = 0;
+                            app.queued.clear();
                             app.note(NoteKind::Warn, stop_line(dropped));
                         }
                         redraw = true;
@@ -750,7 +758,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     // `#646`: `/stop` drops the queue too — a stopped run has no
                                     // next boundary to read it at.
                                     let dropped = flight.steer.clear();
-                                    app.queued = 0;
+                                    app.queued.clear();
                                     app.note(NoteKind::Warn, stop_line(dropped));
                                 }
                                 None => app.note(NoteKind::Info, "nothing is running"),
@@ -889,7 +897,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     // `#713`: the panel above the prompt opens on the same word,
                                     // and the picker still opens below it — the panel is the
                                     // read-out, the picker is where `enter` opens a transcript.
-                                    app.tasks_open = true;
+                                    app.set_section_open(
+                                        eclipse_core::panel::Kind::Background,
+                                        true,
+                                    );
                                     app.set_task_rows(spawner.registry.rows());
                                     app.set_tasks(spawner.registry.list());
                                 }
@@ -928,6 +939,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if redraw {
+            // `#723`: the queued section reads the run's own queue, so a message leaves the list at
+            // the moment the run drains it. There is no second copy of the words to go stale, and
+            // no count that can disagree with the rows.
+            app.queued = running
+                .as_ref()
+                .map(|flight| flight.steer.waiting())
+                .unwrap_or_default();
             paint(&mut terminal, &mut app)?;
         }
     }
@@ -966,6 +984,17 @@ fn refresh_plan(l: &Loop, app: &mut App) {
         .as_deref()
         .and_then(|id| l.agent.store().plan(id).ok().flatten());
     app.set_plan(plan);
+}
+
+/// `#723`: the children a session delegated, read from the store — the rows the panel's delegate
+/// section draws and the page's children route answers with. A session that delegated nothing
+/// clears the list rather than inheriting the last session's.
+fn refresh_children(l: &Loop, app: &mut App) {
+    app.children = app
+        .session
+        .as_deref()
+        .and_then(|id| l.agent.store().children(id).ok())
+        .unwrap_or_default();
 }
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.
@@ -1438,9 +1467,12 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return match chosen {
                     // A task is a session: opening it reads that transcript, whether the run
                     // behind it is still writing or long finished.
-                    Some((app::PickerKind::Sessions | app::PickerKind::Tasks, item)) => {
-                        Action::Resume(item.id)
-                    }
+                    Some((
+                        app::PickerKind::Sessions
+                        | app::PickerKind::Tasks
+                        | app::PickerKind::Children,
+                        item,
+                    )) => Action::Resume(item.id),
                     // The list closes here; switching the model is the loop's job, because it
                     // holds the agent.
                     // Step one: the route names the next list, so the menu closes and a request
@@ -1759,12 +1791,12 @@ fn stop_line(dropped: usize) -> String {
 fn steer(app: &mut App, flight: &Running, text: String) {
     let words = app.expand_pastes(&text);
     match flight.steer.push(words.clone()) {
-        SteerPush::Queued { pending } => {
+        SteerPush::Queued { .. } => {
             // Only now do the chips go: a refusal has to leave the line exactly as it was.
             app.pastes.clear();
             app.history.push(&words);
-            app.blocks.push(Block::User(words));
-            app.queued = pending;
+            app.blocks.push(Block::User(words.clone()));
+            app.queued.push(words);
             app.activity = Activity::Requesting;
         }
         SteerPush::Refused(sentence) => {
@@ -1801,7 +1833,7 @@ fn submit_as(
         app.blocks.push(Block::User(text.clone()));
     }
     app.running = true;
-    app.queued = 0;
+    app.queued.clear();
     app.activity = Activity::Requesting;
     app.ticks = 0;
 
@@ -2170,6 +2202,64 @@ fn command(app: &mut App, cmd: &str) -> Command {
             return Command::Bg(arg.to_string());
         }
         "/tasks" => return Command::Tasks,
+        // `#723`: the panel above the composer is a read-out and owns no keys, so this is how a
+        // section is opened or closed. Bare, it prints every section and every row — which is what
+        // the panel's `+N more in /activity` names.
+        "/activity" => {
+            let word = arg.trim();
+            if word.is_empty() {
+                let sections = eclipse_core::panel::sections_whole(
+                    app.plan.as_ref(),
+                    &app.tasks,
+                    &app.queued,
+                    &app.children,
+                );
+                app.note(NoteKind::Info, eclipse_core::panel::render_text(&sections));
+                return Command::Keep;
+            }
+            let Some(kind) = eclipse_core::panel::Kind::parse(word) else {
+                let names: Vec<&str> = eclipse_core::panel::ORDER
+                    .iter()
+                    .map(|k| k.word())
+                    .collect();
+                app.note(
+                    NoteKind::Warn,
+                    format!(
+                        "/activity takes one of {}, or nothing for the whole stack — not `{word}`",
+                        names.join(", ")
+                    ),
+                );
+                return Command::Keep;
+            };
+            let open = app.toggle_section(kind);
+            if kind == eclipse_core::panel::Kind::Delegates && open {
+                // The delegates rows are sessions, and the region owns no keys: opening the
+                // section opens the list `enter` acts in.
+                let children = match (
+                    app.place.as_ref().and_then(|p| p.sessions.clone()),
+                    app.session.clone(),
+                ) {
+                    (Some(dir), Some(id)) => eclipse_core::session::SessionStore::new(dir)
+                        .children(&id)
+                        .unwrap_or_default(),
+                    _ => app.children.clone(),
+                };
+                app.set_children(children);
+            }
+            app.note(
+                NoteKind::Info,
+                if open {
+                    format!(
+                        "{} open · /activity {} collapses it",
+                        kind.word(),
+                        kind.word()
+                    )
+                } else {
+                    format!("{} collapsed to one line · /activity lists it", kind.word())
+                },
+            );
+            return Command::Keep;
+        }
         "/compress" => return Command::Compress,
         // `#240`: the same three words the REPL answers, from the same renderer for `list`. The
         // store is opened for the one `UPDATE`; the interface holds no handle to it.
@@ -2765,6 +2855,145 @@ mod tests {
         assert_eq!(command(&mut a, "/sessions"), Command::Sessions);
     }
 
+    /// `#723`: `/activity` prints every section and every row — the destination `+N more in
+    /// /activity` names — and `/activity <section>` folds that section to its header and back.
+    /// The region itself owns no keys, so this is the only way it moves.
+    #[test]
+    fn activity_prints_the_whole_stack_and_a_section_word_folds_it() {
+        use eclipse_core::plans::Status as EclipseStep;
+        let mut a = app();
+        a.set_plan(Some(eclipse_core::plans::Plan {
+            revision: 1,
+            items: vec![
+                eclipse_core::plans::Item::new("550", "#550 the header", EclipseStep::Done),
+                eclipse_core::plans::Item::new("551", "#551 the writer", EclipseStep::Pending),
+            ],
+        }));
+        a.set_task_rows(vec![eclipse_core::tasks::Row {
+            session: "111-1-0".into(),
+            state: "running",
+            alive: true,
+            pid: 42,
+            age: "2m".into(),
+            last: "tool shell".into(),
+            prompt: "watch the build".into(),
+            detail: String::new(),
+        }]);
+        a.queued = vec!["check the tests first".into()];
+        a.children = vec![eclipse_core::tools_delegate::ChildRun {
+            route: "fast".into(),
+            session_id: "333-3-0".into(),
+            prompt_tokens: Some(100),
+            completion_tokens: Some(10),
+            iterations: 2,
+            failed: true,
+        }];
+
+        assert_eq!(command(&mut a, "/activity"), Command::Keep);
+        let Some(app::Block::Note { kind, text }) = a.blocks.last() else {
+            panic!("`/activity` said nothing");
+        };
+        assert_eq!(*kind, app::NoteKind::Info);
+        for want in [
+            "plan 1/2 · next #551",
+            "background · 1 · 1 running",
+            "queued · 1",
+            "delegates · 1 · 1 failed",
+            "#551 the writer",
+            "check the tests first",
+            "333-3-0",
+        ] {
+            assert!(
+                text.contains(want),
+                "{want:?} is not in the printed stack: {text}"
+            );
+        }
+
+        // Folding and unfolding is the section's state, and it says which way it went.
+        assert!(a.section_open(eclipse_core::panel::Kind::Plan));
+        assert_eq!(command(&mut a, "/activity plan"), Command::Keep);
+        assert!(!a.section_open(eclipse_core::panel::Kind::Plan));
+        let Some(app::Block::Note { text, .. }) = a.blocks.last() else {
+            panic!("the fold said nothing");
+        };
+        assert!(text.contains("collapsed to one line"), "{text}");
+        assert_eq!(command(&mut a, "/activity plan"), Command::Keep);
+        assert!(a.section_open(eclipse_core::panel::Kind::Plan));
+
+        // A word that names no section is refused by name, not ignored.
+        assert_eq!(command(&mut a, "/activity everything"), Command::Keep);
+        let Some(app::Block::Note { kind, text }) = a.blocks.last() else {
+            panic!("the refusal said nothing");
+        };
+        assert_eq!(*kind, app::NoteKind::Warn);
+        for want in ["plan", "background", "queued", "delegates"] {
+            assert!(text.contains(want), "{want:?} is not named: {text}");
+        }
+    }
+
+    /// `#723`: a child's row opens its session through the list `/activity delegates` puts up —
+    /// `enter` sends the same `Resume` a task row does, and the child is a session the store
+    /// already lists.
+    #[test]
+    fn enter_on_a_child_opens_the_childs_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let parent = store.new_id();
+        store
+            .append(
+                &parent,
+                &eclipse_core::message::Message::user("delegate it"),
+            )
+            .unwrap();
+        let child = store.new_id();
+        store.begin_subagent(&child, &parent, "fast").unwrap();
+        store
+            .record_child(
+                &parent,
+                &eclipse_core::tools_delegate::ChildRun {
+                    route: "fast".into(),
+                    session_id: child.clone(),
+                    prompt_tokens: Some(100),
+                    completion_tokens: Some(10),
+                    iterations: 2,
+                    failed: true,
+                },
+            )
+            .unwrap();
+
+        let mut a = app();
+        a.session = Some(parent.clone());
+        a.place = Some(eclipse_core::config::Where {
+            profile: None,
+            config: None,
+            overlay: None,
+            home: None,
+            sessions: Some(dir.path().join("sessions")),
+        });
+        assert_eq!(command(&mut a, "/activity delegates"), Command::Keep);
+        let picker = a.picker.as_ref().expect("the children list is up");
+        assert_eq!(picker.kind, app::PickerKind::Children);
+        assert_eq!(
+            picker.cursor_name(),
+            Some(child.as_str()),
+            "the cursor rests on the child that failed"
+        );
+        let action = act(
+            &mut a,
+            ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Enter),
+        );
+        assert!(
+            matches!(&action, Action::Resume(id) if id == &child),
+            "enter opens the child's session: {action:?}"
+        );
+        // And the session is one `sessions list` already shows.
+        let listed = store.list().unwrap();
+        assert!(
+            listed.iter().any(|s| s.id == child),
+            "the child is not in the listing"
+        );
+    }
+
     /// `#657`: `/plan` prints the list the panel summarises, from the store rather than from a copy
     /// of the last frame — and `--all` is the one argument it takes, because everything else about a
     /// plan is the model's to write.
@@ -2853,6 +3082,7 @@ mod tests {
                 "/stop",
                 "/bg",
                 "/tasks",
+                "/activity",
                 "/model",
                 "/route",
                 "/id",
@@ -2985,7 +3215,7 @@ mod tests {
         // 25 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`) and `/route`
         // beside `/model` (`#718`), and this asserts the menu shows every command the interface
         // has rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 25, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 26, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -3012,7 +3242,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            25,
+            26,
             "and all the way back to everything"
         );
 
@@ -3030,7 +3260,7 @@ mod tests {
         assert_eq!(a.input, "/");
         // 25: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), and `/route`
         // beside `/model` (`#718`).
-        assert_eq!(menu_names(&a).len(), 25);
+        assert_eq!(menu_names(&a).len(), 26);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }
@@ -3869,7 +4099,11 @@ mod wheel_and_paste_tests {
             1,
             "and the run has something to read"
         );
-        assert_eq!(a.queued, 1, "the readout counts it");
+        assert_eq!(
+            a.queued,
+            vec!["check the tests first".to_string()],
+            "the readout lists it"
+        );
 
         // The run reads it: the words are in the queue exactly once, and the bar stops counting.
         assert_eq!(
@@ -3880,7 +4114,7 @@ mod wheel_and_paste_tests {
             text: "check the tests first".into(),
             pending: 0,
         });
-        assert_eq!(a.queued, 0);
+        assert!(a.queued.is_empty());
     }
 
     /// `#646`: a queue that is full says so and does not draw a bubble. A refusal that looked like

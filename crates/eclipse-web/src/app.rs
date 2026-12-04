@@ -820,6 +820,14 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // `#657`: the plan above the composer, for a session opened from the sidebar or reloaded
         // in a tab. The live run is handed the same object by the `tool_result` event.
         .route("/api/sessions/:id/plan", get(get_plan))
+        // `#723`: the panel above the composer, in one answer — the plan, the background runs, the
+        // words waiting for the live run, and the children the session delegated. The four counts
+        // are `eclipse_core::panel`'s, the same function the terminal's region draws from.
+        .route("/api/sessions/:id/activity", get(get_activity))
+        // `#723`: the children one chat run delegated, as the panel's fourth section draws them —
+        // route, session, tokens and whether it failed, read from the store the `delegate` call
+        // wrote, so a reopened session lists them too.
+        .route("/api/sessions/:id/children", get(get_children))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -1442,7 +1450,11 @@ fn palette_css() -> String {
     )
 }
 
-async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
+async fn index(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Query(boot): Query<BootQuery>,
+) -> Html<String> {
     // The page echoes this in `X-Eclipse-CSRF` on anything that changes something, so a request
     // that a browser will not attribute to this origin can still prove which page made it.
     let csrf = cookie_value(&headers, SESSION_COOKIE)
@@ -1537,6 +1549,40 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
     // from a live one, never from a window frozen into the HTML when the page was served — that
     // string was a fact about the model at serve time, printed as though it were the one about to
     // run.
+    // `#723`: the four sections for the session the URL names, built by the same function the
+    // terminal draws from. No session, or one the store has never seen, is an empty panel — the
+    // page then paints whatever the client opens.
+    let panel = match boot
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) if eclipse_core::session::validate_id(id).is_ok() => {
+            let id = id.to_string();
+            let queued = waiting_for(&st, &id);
+            let tasks = match st.task_root.clone() {
+                Some(root) => blocking(move || eclipse_core::tasks::Registry::new(root).rows())
+                    .await
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let store = st.store.clone();
+            let plan_id = id.clone();
+            let plan = blocking(move || store.plan(&plan_id))
+                .await
+                .and_then(std::result::Result::ok)
+                .flatten();
+            let store = st.store.clone();
+            let child_id = id.clone();
+            let children = blocking(move || store.children(&child_id))
+                .await
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default();
+            panel_html(plan.as_ref(), &tasks, &queued, &children)
+        }
+        _ => "<div id=\"panel\" hidden></div>".to_string(),
+    };
     let page = fill(
         INDEX_HTML,
         &[
@@ -1625,6 +1671,10 @@ title=\"background runs: start one with /bg in a terminal, watch it and stop it 
                 },
             ),
             ("TASKS_PANE", TASKS_PANE.to_string()),
+            // `#723`: the panel above the composer, for the session the URL names. The client
+            // repaints it from `/api/sessions/:id/activity`; this is what a reload shows before a
+            // line of script has run, and what a reader with no session gets: nothing.
+            ("PANEL", panel),
         ],
     );
     Html(page)
@@ -3214,6 +3264,155 @@ async fn get_plan(State(st): State<Shared>, Path(id): Path<String>) -> Response 
     };
     match found {
         Ok(plan) => Json(plan_json(plan.as_ref())).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// The words waiting for a session's live run, read from that run's own queue (`#723`).
+///
+/// One queue per run, keyed by the run id the browser holds; the panel asks by session, because a
+/// session is what the page is showing and a run id is not something a person remembers.
+fn waiting_for(st: &Shared, session: &str) -> Vec<String> {
+    st.cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .find(|run| run.session == session)
+        .map(|run| run.steer.waiting())
+        .unwrap_or_default()
+}
+
+/// `#723`: the panel as JSON — four counts and the sections with content, in the fixed order.
+///
+/// Everything is built by [`eclipse_core::panel`], which is also what the terminal's region draws
+/// from: the page does not count anything itself, so the two fronts cannot disagree.
+fn panel_json(
+    plan: Option<&eclipse_core::plans::Plan>,
+    tasks: &[eclipse_core::tasks::Row],
+    queued: &[String],
+    children: &[eclipse_core::tools_delegate::ChildRun],
+) -> serde_json::Value {
+    let counts = eclipse_core::panel::counts(plan, tasks, queued, children);
+    let sections = eclipse_core::panel::sections_whole(plan, tasks, queued, children);
+    json!({
+        "counts": {
+            "plan": counts.plan.0,
+            "plan_total": counts.plan.1,
+            "background": counts.background,
+            "queued": counts.queued,
+            "delegates": counts.delegates,
+        },
+        "sections": sections.iter().map(|s| json!({
+            "kind": s.kind.word(),
+            "header": s.header,
+            "news": s.has_news(),
+            "rows": s.rows.iter().map(|r| json!({
+                "cells": r.cells,
+                "text": r.line(),
+                "session": r.session,
+                "bad": r.bad,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The panel as the page is served it (`#723`): the same sections, drawn into the document so a
+/// reload paints the region before a byte of script runs. An empty panel is a `hidden` div, the
+/// rule an empty plan already followed.
+fn panel_html(
+    plan: Option<&eclipse_core::plans::Plan>,
+    tasks: &[eclipse_core::tasks::Row],
+    queued: &[String],
+    children: &[eclipse_core::tools_delegate::ChildRun],
+) -> String {
+    let sections = eclipse_core::panel::sections_whole(plan, tasks, queued, children);
+    if sections.is_empty() {
+        return "<div id=\"panel\" hidden></div>".to_string();
+    }
+    let mut out = String::from("<div id=\"panel\">");
+    for section in &sections {
+        // The plan is open at rest, as it was under `#657`; the rest cost a line until something
+        // opens them — a click, or news of their own.
+        let open = section.kind == eclipse_core::panel::Kind::Plan || section.has_news();
+        out.push_str(&format!(
+            "<section class=\"psec\" data-section=\"{}\"><button class=\"phead\" type=\"button\" \
+             aria-expanded=\"{}\"><span class=\"mark\">{}</span>{}</button>",
+            section.kind.word(),
+            open,
+            if open { "▾" } else { "▸" },
+            escape_html(&section.header),
+        ));
+        out.push_str("<ul class=\"prows\"");
+        if !open {
+            out.push_str(" hidden");
+        }
+        out.push('>');
+        for row in &section.rows {
+            out.push_str(&format!(
+                "<li{}>{}</li>",
+                if row.bad { " class=\"bad\"" } else { "" },
+                escape_html(&row.line())
+            ));
+        }
+        out.push_str("</ul></section>");
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// `GET /api/sessions/:id/activity` — the panel above the composer, for a session opened from the
+/// sidebar, reloaded in a tab, or painted again after a run read a queued message (`#723`).
+async fn get_activity(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+    if eclipse_core::session::validate_id(&id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    }
+    let queued = waiting_for(&st, &id);
+    let tasks = match st.task_root.clone() {
+        Some(root) => blocking(move || eclipse_core::tasks::Registry::new(root).rows())
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let store = st.store.clone();
+    let plan_id = id.clone();
+    let plan = blocking(move || store.plan(&plan_id))
+        .await
+        .and_then(std::result::Result::ok)
+        .flatten();
+    let store = st.store.clone();
+    let child_id = id.clone();
+    let children = blocking(move || store.children(&child_id))
+        .await
+        .and_then(std::result::Result::ok)
+        .unwrap_or_default();
+    Json(panel_json(plan.as_ref(), &tasks, &queued, &children)).into_response()
+}
+
+/// `GET /api/sessions/:id/children` — the children one chat run delegated (`#723`).
+async fn get_children(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+    if eclipse_core::session::validate_id(&id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    }
+    let store = st.store.clone();
+    let Some(found) = blocking(move || store.children(&id)).await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response();
+    };
+    match found {
+        Ok(rows) => Json(json!({
+            "children": rows.iter().map(|c| json!({
+                "route": c.route,
+                "session_id": c.session_id,
+                "prompt_tokens": c.prompt_tokens,
+                "completion_tokens": c.completion_tokens,
+                "iterations": c.iterations,
+                "failed": c.failed,
+            })).collect::<Vec<_>>(),
+        }))
+        .into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -10245,7 +10444,12 @@ mod tests {
         assert!(!st.yolo.on());
         // Rendered through the same handler the route uses, without the host/auth plumbing the
         // router needs: what is under test is the markup the server paints, not the door.
-        let Html(html) = index(State(st.clone()), HeaderMap::new()).await;
+        let Html(html) = index(
+            State(st.clone()),
+            HeaderMap::new(),
+            Query(BootQuery { session: None }),
+        )
+        .await;
         assert!(
             html.contains("id=\"yolo\""),
             "the chip exists: {html:.4000}"
@@ -10277,7 +10481,12 @@ mod tests {
         );
 
         // The page now renders it visible, because the server is what it asks.
-        let Html(html) = index(State(st.clone()), HeaderMap::new()).await;
+        let Html(html) = index(
+            State(st.clone()),
+            HeaderMap::new(),
+            Query(BootQuery { session: None }),
+        )
+        .await;
         assert!(
             !html.contains("id=\"yolo\" hidden"),
             "a reload shows a mode that is still in force: {html:.4000}"
@@ -14406,6 +14615,218 @@ adapter = "telegram"
         assert!(
             page.contains("id=\"taskspane\""),
             "the pane is in the document"
+        );
+    }
+
+    /// `#723`: the panel is in the bytes the server serves — four headers in the fixed order for a
+    /// session that has a plan, a live background task, a message waiting and a finished child — and
+    /// a session with one of them gets one header and no empty ones.
+    #[tokio::test]
+    async fn the_served_page_carries_the_four_panel_headers_in_their_fixed_order() {
+        use eclipse_core::plans::{Item, Status as Step};
+        let dir = tempfile::tempdir().unwrap();
+        let tasks_root = dir.path().join("tasks");
+        let st = match Arc::try_unwrap(state(dir.path(), true)) {
+            Ok(mut st) => {
+                st.task_root = Some(tasks_root.clone());
+                Arc::new(st)
+            }
+            Err(_) => panic!("a state built here is not shared yet"),
+        };
+        let id = st.store.new_id();
+        st.store
+            .append(
+                &id,
+                &eclipse_core::message::Message::user("write the panel"),
+            )
+            .unwrap();
+        st.store
+            .set_plan(
+                &id,
+                &[
+                    Item::new("550", "#550 the header", Step::Done),
+                    Item::new("551", "#551 the writer", Step::InProgress),
+                ],
+            )
+            .unwrap();
+
+        // A background run that is alive: this very process, recorded in the registry.
+        let background = st.store.new_id();
+        let mut task =
+            eclipse_core::tasks::Task::spawned(&background, std::process::id(), "watch the build");
+        task.last = "tool shell".to_string();
+        eclipse_core::tasks::Registry::new(&tasks_root)
+            .write_new(&task)
+            .unwrap();
+
+        // A child that finished and failed.
+        let child = st.store.new_id();
+        st.store.begin_subagent(&child, &id, "fast").unwrap();
+        st.store
+            .record_child(
+                &id,
+                &eclipse_core::tools_delegate::ChildRun {
+                    route: "fast".into(),
+                    session_id: child.clone(),
+                    prompt_tokens: Some(100),
+                    completion_tokens: Some(10),
+                    iterations: 2,
+                    failed: true,
+                },
+            )
+            .unwrap();
+
+        // A message waiting for a run of this session.
+        let steer = eclipse_core::steer::Steer::new();
+        steer.push("check the tests first");
+        st.cancels.lock().unwrap().insert(
+            "run-1".into(),
+            LiveRun {
+                session: id.clone(),
+                cancel: eclipse_core::cancel::Cancel::new(),
+                steer,
+            },
+        );
+
+        let r = router(st.clone())
+            .oneshot(get_req(&format!("/?session={id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let html = text(r).await;
+        let at = |name: &str| {
+            html.find(&format!("data-section=\"{name}\""))
+                .unwrap_or_else(|| panic!("no {name} header in the served page"))
+        };
+        assert!(
+            at("plan") < at("background")
+                && at("background") < at("queued")
+                && at("queued") < at("delegates"),
+            "the fixed order is plan, background, queued, delegates"
+        );
+
+        // The four counts are `eclipse_core::panel`'s, and the same numbers the headers print.
+        let counts = eclipse_core::panel::counts(
+            st.store.plan(&id).unwrap().as_ref(),
+            &eclipse_core::tasks::Registry::new(&tasks_root).rows(),
+            &["check the tests first".to_string()],
+            &st.store.children(&id).unwrap(),
+        );
+        assert_eq!(counts.plan, (1, 2));
+        assert_eq!(counts.background, 1);
+        assert_eq!(counts.queued, 1);
+        assert_eq!(counts.delegates, 1);
+        for want in [
+            "plan 1/2 · next #551".to_string(),
+            // The registry records a task as `starting` from the write until its child reports a
+            // first line; that is the live row at the moment the page is served.
+            "background · 1 · 1 starting".to_string(),
+            "queued · 1".to_string(),
+            "delegates · 1 · 1 failed".to_string(),
+            "check the tests first".to_string(),
+            child.clone(),
+            "failed".to_string(),
+        ] {
+            assert!(html.contains(&want), "{want:?} is not in the served page");
+        }
+
+        // A session with a plan and nothing else carries one header and no empty ones. The
+        // background registry is the install's, not the session's, so this half gets a state of
+        // its own rather than the four-section one above.
+        let quiet_dir = tempfile::tempdir().unwrap();
+        let quiet = state(quiet_dir.path(), true);
+        let alone = quiet.store.new_id();
+        quiet
+            .store
+            .append(&alone, &eclipse_core::message::Message::user("only a plan"))
+            .unwrap();
+        quiet
+            .store
+            .set_plan(
+                &alone,
+                &[Item::new("600", "#600 the one step", Step::Pending)],
+            )
+            .unwrap();
+        let r = router(quiet)
+            .oneshot(get_req(&format!("/?session={alone}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let html = text(r).await;
+        assert!(html.contains("data-section=\"plan\""), "the plan is there");
+        for empty in ["background", "queued", "delegates"] {
+            assert!(
+                !html.contains(&format!("data-section=\"{empty}\"")),
+                "an empty {empty} section drew a header"
+            );
+        }
+    }
+
+    /// `#723`: the activity route answers the whole panel from the same functions, including the
+    /// words waiting for the live run — which leave the list the moment the run drains the queue.
+    #[tokio::test]
+    async fn the_activity_route_lists_the_waiting_words_and_they_leave_when_the_run_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let id = st.store.new_id();
+        st.store
+            .append(&id, &eclipse_core::message::Message::user("go"))
+            .unwrap();
+        let steer = eclipse_core::steer::Steer::new();
+        steer.push("check the tests first");
+        steer.push("and then the changelog");
+        st.cancels.lock().unwrap().insert(
+            "run-2".into(),
+            LiveRun {
+                session: id.clone(),
+                cancel: eclipse_core::cancel::Cancel::new(),
+                steer: steer.clone(),
+            },
+        );
+
+        let r = router(st.clone())
+            .oneshot(get_req(
+                &format!("/api/sessions/{id}/activity"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).expect("json");
+        assert_eq!(body["counts"]["queued"], json!(2));
+        let queued = body["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["kind"] == json!("queued"))
+            .expect("the queued section");
+        let rows: Vec<&str> = queued["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            vec!["check the tests first", "and then the changelog"]
+        );
+
+        // The run reads one of them: the queue is drained, and the section stops listing it.
+        assert_eq!(steer.drain().len(), 2);
+        let r = router(st)
+            .oneshot(get_req(
+                &format!("/api/sessions/{id}/activity"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).expect("json");
+        assert_eq!(body["counts"]["queued"], json!(0));
+        assert!(
+            !body["sections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["kind"] == json!("queued")),
+            "an emptied section is absent, not an empty header: {body}"
         );
     }
 }

@@ -576,14 +576,22 @@ impl Tool for DelegateTool {
                 &scope.run.cancel,
             )
             .await;
-        scope.run.children.record(ChildRun {
+        let child = ChildRun {
             route: outcome.route.clone(),
             session_id: outcome.session_id.clone(),
             prompt_tokens: outcome.prompt_tokens,
             completion_tokens: outcome.completion_tokens,
             iterations: outcome.iterations,
             failed: outcome.failed(),
-        });
+        };
+        // `#723`: the same row goes to the store, so the panel above the composer can list it
+        // after the run has ended — and so the dashboard's children route answers with the same
+        // rows the terminal draws, rather than a second ledger that lives only as long as the
+        // process. A store that refuses costs a note in the transcript, never the child's answer.
+        if let Err(e) = self.store.record_child(&scope.run.session, &child) {
+            tracing::debug!("child run not recorded: {e:#}");
+        }
+        scope.run.children.record(child);
         let footer = usage_line(
             outcome.prompt_tokens,
             outcome.completion_tokens,

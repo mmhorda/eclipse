@@ -91,6 +91,15 @@ impl Steer {
         queue.drain(..).collect()
     }
 
+    /// Everything waiting, oldest first, without taking it.
+    ///
+    /// `#723`: the panel above the composer lists the *words* of each waiting message, not only
+    /// how many there are — so this reads the queue rather than a copy of the count, and the list
+    /// empties itself at the moment the run drains it. A front holding this answer keeps nothing.
+    pub fn waiting(&self) -> Vec<String> {
+        self.lock().iter().cloned().collect()
+    }
+
     /// How many messages are waiting. What a readout paints, so a steer never waits invisibly.
     pub fn pending(&self) -> usize {
         self.lock().len()
