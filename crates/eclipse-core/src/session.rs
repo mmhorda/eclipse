@@ -1898,9 +1898,15 @@ impl SessionStore {
         if title.chars().any(char::is_control) {
             return Err(Error::Session("title contains control characters".into()));
         }
-        let landed = self.set_title(id, title, TitleSource::User)?;
-        if !landed {
-            return Err(Error::Session(format!("no such session {id:?}")));
+        if !self.set_title(id, title, TitleSource::User)? {
+            // `#563`: "the row is there but the write did not land" is not "there is no such
+            // session" — blaming the id sends the reader looking for a session that is open in
+            // front of them.
+            return Err(Error::Session(if self.exists(id) {
+                format!("session {id:?} did not accept the rename")
+            } else {
+                format!("no such session {id:?}")
+            }));
         }
         Ok(())
     }
@@ -1920,10 +1926,14 @@ impl SessionStore {
                 // place for the ranking to live.
                 "UPDATE sessions SET title = ?2, title_source = ?3, title_note = NULL
                   WHERE id = ?1
-                    AND (CASE title_source WHEN 'user' THEN 3 WHEN 'llm' THEN 2
-                                           WHEN 'derived' THEN 1 ELSE 0 END)
-                      < (CASE ?3 WHEN 'user' THEN 3 WHEN 'llm' THEN 2
-                                 WHEN 'derived' THEN 1 ELSE 0 END)",
+                    AND ((CASE title_source WHEN 'user' THEN 3 WHEN 'llm' THEN 2
+                                            WHEN 'derived' THEN 1 ELSE 0 END)
+                         < (CASE ?3 WHEN 'user' THEN 3 WHEN 'llm' THEN 2
+                                    WHEN 'derived' THEN 1 ELSE 0 END)
+                         -- `#563`: a person's rename always wins, including over an earlier
+                         -- person's title. Without this a session named once could never be
+                         -- renamed again, and `rename` blamed the id for it.
+                         OR ?3 = 'user')",
                 params![id, title, source.as_str()],
             )?;
             Ok(n > 0)
@@ -2924,7 +2934,7 @@ impl Db {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
         let path = dir.join(DB_FILE);
-        let conn = Connection::open(&path).map_err(db_err(&path))?;
+        let mut conn = Connection::open(&path).map_err(db_err(&path))?;
         // WAL: a reader (the dashboard, a `sessions list`) never blocks the CLI's writes.
         let _: String = conn
             .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
@@ -2956,51 +2966,68 @@ impl Db {
         // column added after the first release needs its own step here. Without it an older
         // `sessions.db` keeps opening and simply has no `pinned`, which shows up much later as
         // "no such column" on someone's real state directory.
-        if !has_column(&conn, "sessions", "pinned").map_err(db_err(&path))? {
-            conn.execute_batch("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        {
+            // `#570`: one immediate transaction for the whole block. Every step used to commit on its
+            // own, so two processes opening an old database could collide on `duplicate column name`,
+            // and a crash between an ALTER and the `title_source` backfill left the column added with
+            // no backfill — every pre-existing human title at rank 0, and the naming pass free to
+            // relabel it. IMMEDIATE takes the write lock at BEGIN, so a second opener waits and then
+            // sees the columns the first one added.
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_err(&path))?;
-        }
-        // `#240`: an archive flag. The `DEFAULT 0` is the whole migration — every session that
-        // existed before this column was in the list, and stays there.
-        if !has_column(&conn, "sessions", "archived").map_err(db_err(&path))? {
-            conn.execute_batch(
-                "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
-            )
-            .map_err(db_err(&path))?;
-        }
-        // `#344`: the last turn's numbers, as one JSON snapshot. Nullable on purpose — a session
-        // that has never finished a turn has none, and "no record" must not look like a zero.
-        // `#340`: who decided. `NULL` on a row written before the column existed is honest —
-        // nobody recorded it — and `user` is what every answer through `eclipse approve` writes.
-        if !has_column(&conn, "approvals", "by").map_err(db_err(&path))? {
-            conn.execute_batch("ALTER TABLE approvals ADD COLUMN by TEXT")
+            if !has_column(&tx, "sessions", "pinned").map_err(db_err(&path))? {
+                tx.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+                )
                 .map_err(db_err(&path))?;
-        }
-        if !has_column(&conn, "sessions", "last_cost").map_err(db_err(&path))? {
-            conn.execute_batch("ALTER TABLE sessions ADD COLUMN last_cost TEXT")
+            }
+            // `#240`: an archive flag. The `DEFAULT 0` is the whole migration — every session that
+            // existed before this column was in the list, and stays there.
+            if !has_column(&tx, "sessions", "archived").map_err(db_err(&path))? {
+                tx.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+                )
                 .map_err(db_err(&path))?;
-        }
-        // `title_source` says who wrote a title and `title_note` says what happened to the naming
-        // attempt, which is also what stops a second one. Added as a pair: a database with one and
-        // not the other would open and then fail on the first `NULL` it read.
-        let title_source_added =
-            !has_column(&conn, "sessions", "title_source").map_err(db_err(&path))?;
-        if title_source_added {
-            conn.execute_batch(
-                "ALTER TABLE sessions ADD COLUMN title_source TEXT;
+            }
+            // `#344`: the last turn's numbers, as one JSON snapshot. Nullable on purpose — a session
+            // that has never finished a turn has none, and "no record" must not look like a zero.
+            // `#340`: who decided. `NULL` on a row written before the column existed is honest —
+            // nobody recorded it — and `user` is what every answer through `eclipse approve` writes.
+            if !has_column(&tx, "approvals", "by").map_err(db_err(&path))? {
+                tx.execute_batch("ALTER TABLE approvals ADD COLUMN by TEXT")
+                    .map_err(db_err(&path))?;
+            }
+            if !has_column(&tx, "sessions", "last_cost").map_err(db_err(&path))? {
+                tx.execute_batch("ALTER TABLE sessions ADD COLUMN last_cost TEXT")
+                    .map_err(db_err(&path))?;
+            }
+            // `title_source` says who wrote a title and `title_note` says what happened to the naming
+            // attempt, which is also what stops a second one. Added as a pair: a database with one and
+            // not the other would open and then fail on the first `NULL` it read.
+            let title_source_added =
+                !has_column(&tx, "sessions", "title_source").map_err(db_err(&path))?;
+            if title_source_added {
+                tx.execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN title_source TEXT;
                  ALTER TABLE sessions ADD COLUMN title_note TEXT;",
-            )
-            .map_err(db_err(&path))?;
-        } else if !has_column(&conn, "sessions", "title_note").map_err(db_err(&path))? {
-            conn.execute_batch("ALTER TABLE sessions ADD COLUMN title_note TEXT")
+                )
                 .map_err(db_err(&path))?;
-        }
-        if title_source_added {
-            // Every title that exists before this column came into being was typed by a person:
-            // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
-            // naming pass from relabelling somebody's session as machine-named.
-            conn.execute_batch("UPDATE sessions SET title_source = 'user' WHERE title IS NOT NULL")
+            } else if !has_column(&tx, "sessions", "title_note").map_err(db_err(&path))? {
+                tx.execute_batch("ALTER TABLE sessions ADD COLUMN title_note TEXT")
+                    .map_err(db_err(&path))?;
+            }
+            if title_source_added {
+                // Every title that exists before this column came into being was typed by a person:
+                // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
+                // naming pass from relabelling somebody's session as machine-named.
+                tx.execute_batch(
+                    "UPDATE sessions SET title_source = 'user' WHERE title IS NOT NULL",
+                )
                 .map_err(db_err(&path))?;
+            }
+
+            tx.commit().map_err(db_err(&path))?;
         }
 
         let fts = match conn.execute_batch(FTS_SCHEMA) {
@@ -6014,6 +6041,94 @@ mod tests {
         assert_eq!(
             rows[0].decision, None,
             "the answer landed without the log row that says who gave it"
+        );
+    }
+
+    /// `#563`: a session a person named can be named again. The rank rule kept the first user
+    /// title forever, and `rename` blamed the id for a row that was open in front of the caller.
+    #[test]
+    fn a_session_a_person_named_can_be_named_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store.append(&id, &Message::user("hello")).unwrap();
+        store.rename(&id, "first name").unwrap();
+        store.rename(&id, "second name").unwrap();
+        let seen = store
+            .with_db(|db| {
+                Ok(db.conn.query_row(
+                    "SELECT title, title_source FROM sessions WHERE id = ?1",
+                    [&id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            seen,
+            (Some("second name".into()), Some("user".into())),
+            "the second rename is the title, and it is still a person's"
+        );
+    }
+
+    /// `#570`: the schema migration is one transaction. A crash between the `ALTER` and the
+    /// `title_source` backfill used to leave the column committed with no backfill — every title
+    /// that existed before it at rank 0, and the naming pass free to relabel somebody's session.
+    /// Here the backfill is refused once, which is where that crash lands; then the trigger goes
+    /// away and the store is opened again, as it would be after a restart.
+    #[test]
+    fn a_migration_that_fails_halfway_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions");
+        let id = {
+            let store = SessionStore::new(path.clone());
+            let id = store.new_id();
+            store.append(&id, &Message::user("hello")).unwrap();
+            store.rename(&id, "typed by a person").unwrap();
+            id
+        };
+        let db = path.join("sessions.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            // The database an older build left behind: no title columns at all.
+            conn.execute_batch(
+                "ALTER TABLE sessions DROP COLUMN title_source;
+                 ALTER TABLE sessions DROP COLUMN title_note;
+                 CREATE TRIGGER no_backfill BEFORE UPDATE OF title_source ON sessions
+                 BEGIN SELECT RAISE(ABORT, 'the backfill cannot run'); END;",
+            )
+            .unwrap();
+        }
+
+        let refused = SessionStore::new(path.clone()).list();
+        assert!(
+            refused.is_err(),
+            "the migration cannot finish, so opening the store must fail"
+        );
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("DROP TRIGGER no_backfill").unwrap();
+        }
+        let store = SessionStore::new(path.clone());
+        let source: Option<String> = store
+            .with_db(|db| {
+                Ok(db.conn.query_row(
+                    "SELECT title_source FROM sessions WHERE id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            source.as_deref(),
+            Some("user"),
+            "a title that existed before the column is a person's — the half-run migration left \
+             it unranked, so the naming pass could have relabelled it"
         );
     }
 }
