@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **`/stop` is a command** (`#645`). Stopping a run had three spellings and all of them were
+  gestures: `esc` in the full-screen interface, `⌃C` in the terminal, and a Send button in the
+  dashboard that relabels itself Stop while a turn is in flight — which is also why the dashboard
+  had no way to say it at all, since its composer refuses input while busy and `/stop` was an
+  unknown word that went to the model as prose. The table now carries it for the full-screen
+  interface and the dashboard, both reaching the same `Cancel` their existing gesture does;
+  nothing running is answered *"nothing is running"* rather than silence, and the turn's own end
+  reports how it went.
+
 ## [0.17.0] — 2026-12-04
 
 Two commits: a display choice the file can own, and the config stamp 0.16.0 left behind.

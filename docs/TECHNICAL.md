@@ -1269,6 +1269,15 @@ A cancelled run returns `Error::Cancelled` and:
 Front-ends: the CLI cancels on SIGINT (a second SIGINT exits 130 at once), the dashboard
 on `POST /api/runs/:id/cancel` or when the response body is dropped.
 
+**`/stop` is the word for that token** (`#645`), and each front end reaches the *same* handle its
+gesture does rather than growing a second path. The full-screen interface holds the run's `Cancel`
+in `running_cancel` — the one `esc` and the Stop key cancel — so `/stop` sets that flag and the
+turn's own end is what reports it. The dashboard cannot name a run id, so `AppState::cancels` keys
+each live run by run id *and* records its session; `/stop` cancels every entry whose session is the
+open one, which is the same `Cancel` `POST /api/runs/:id/cancel` takes off the same map. The table
+marks the word for `Tui` and `Web` only: the plain REPL reads no input while a turn runs, so a
+`/stop` typed there could only ever answer "nothing is running" — `^C` is that front's gesture.
+
 ## Context management
 
 **On by default, at 85% of the window.** `provider.context_budget_tokens` wins when it is set;

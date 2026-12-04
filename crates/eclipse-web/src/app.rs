@@ -176,6 +176,12 @@ struct RunScope {
     token: String,
 }
 
+/// One live dashboard run: the session it belongs to and the flag that ends it.
+struct LiveRun {
+    session: String,
+    cancel: Cancel,
+}
+
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
@@ -386,8 +392,9 @@ pub struct AppState {
     chat_slots: Arc<Semaphore>,
     approvals: Approvals,
     /// Running chats by run id, so `POST /api/runs/:id/cancel` (or a closed browser
-    /// connection) can stop one. Removed when the run ends.
-    cancels: Mutex<HashMap<String, Cancel>>,
+    /// connection) can stop one. Removed when the run ends. Each entry carries the session it is
+    /// running for, because `/stop` is typed into a transcript and names no run id (`#645`).
+    cancels: Mutex<HashMap<String, LiveRun>>,
     approval_timeout: Duration,
     /// `#285`: `/yolo` for this dashboard process. One server, many tabs — so the switch is the
     /// server's, read per run when the approver decides, and every tab sees the same state after a
@@ -3930,7 +3937,7 @@ async fn cancel_run(State(st): State<Shared>, Path(id): Path<String>) -> Respons
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .cloned();
+        .map(|run| run.cancel.clone());
     match cancel {
         Some(cancel) => {
             cancel.cancel();
@@ -3938,6 +3945,21 @@ async fn cancel_run(State(st): State<Shared>, Path(id): Path<String>) -> Respons
         }
         None => error(StatusCode::NOT_FOUND, "no such run").into_response(),
     }
+}
+
+/// Cancel every live dashboard run on `session`, answering how many were stopped.
+///
+/// `/stop` reaches the same `Cancel` the run's own stream holds, so a word typed into the composer
+/// ends the turn exactly where `POST /api/runs/:id/cancel` ends it (`#645`). A session with nothing
+/// in flight is not an error: the caller says so in the transcript.
+pub(crate) fn cancel_session_runs(st: &AppState, session: &str) -> usize {
+    let runs = st.cancels.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stopped = 0;
+    for run in runs.values().filter(|run| run.session == session) {
+        run.cancel.cancel();
+        stopped += 1;
+    }
+    stopped
 }
 
 /// `POST /api/approvals/:id` `{"approved": bool}` answers a pending `approval_request`.
@@ -4121,10 +4143,13 @@ async fn chat(
     let run_id = eclipse_core::token::random_hex(16)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cancel = Cancel::new();
-    st.cancels
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(run_id.clone(), cancel.clone());
+    st.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        run_id.clone(),
+        LiveRun {
+            session: session_id.clone(),
+            cancel: cancel.clone(),
+        },
+    );
     let run_token = run_id.clone();
     let guard_cancel = cancel.clone();
     // The budget this run gets, decided once: the body's override, else the agent's own.
@@ -10456,6 +10481,76 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let again = router(st).oneshot(cancel_req(&run_id)).await.unwrap();
         assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `#645`: the word reaches the run by the session the composer is holding, because a page has
+    /// no run id to name and no keyboard to press. The cancellation is the stream's own token.
+    #[tokio::test]
+    async fn stop_typed_into_the_composer_cancels_the_session_s_run() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (st, entered, dropped) = hanging_state(dir.path());
+
+        let resp = router(st.clone())
+            .oneshot(chat_req(json!({"message": "hang"})))
+            .await
+            .unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        let first = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+        let session_id = first
+            .split("session_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no session_id in {first}"))
+            .to_string();
+        assert!(
+            wait_for(&entered, 2000).await,
+            "the model call never started"
+        );
+
+        let r = router(st.clone())
+            .oneshot(chat_req(
+                json!({"message": "/stop", "session_id": session_id}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let notice = text(r).await;
+        assert!(
+            notice.contains("stopping the run in flight"),
+            "the word has to answer: {notice}"
+        );
+
+        let mut all = String::new();
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_secs(5), body.next()).await
+        {
+            all.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(all.contains("event: cancelled"), "{all}");
+        assert!(all.contains("event: done"), "{all}");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the provider request must be dropped, not waited out"
+        );
+    }
+
+    /// With nothing in flight the word is still answered, once, in the transcript — a verb that
+    /// does nothing visible is a verb nobody trusts.
+    #[tokio::test]
+    async fn stop_with_nothing_running_says_so_and_starts_no_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _entered, _dropped) = hanging_state(dir.path());
+        let r = router(st.clone())
+            .oneshot(chat_req(
+                json!({"message": "/stop", "session_id": "0123456789abcdef0123456789abcdef"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let notice = text(r).await;
+        assert!(notice.contains("nothing is running"), "{notice}");
+        assert!(st.store.list().unwrap().is_empty(), "no turn was written");
     }
 
     #[tokio::test]

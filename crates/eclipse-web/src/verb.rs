@@ -252,6 +252,19 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
                 other => Answer::refused(format!("/archive takes `list` or `off`, not {other:?}")),
             }
         }
+        // `#645`: the word the dashboard had no way to say. A run belongs to the server, so the
+        // cancellation is the same one `POST /api/runs/:id/cancel` performs on the stream's own
+        // token — the composer cannot name a run id, and should not have to.
+        "/stop" => {
+            let stopped = session
+                .filter(|id| !id.is_empty())
+                .map_or(0, |id| crate::app::cancel_session_runs(st, id));
+            match stopped {
+                0 => Answer::said("nothing is running"),
+                1 => Answer::said("stopping the run in flight — the turn ends where it is"),
+                n => Answer::said(format!("stopping {n} runs in flight")),
+            }
+        }
         // Unreachable while the table and this module agree: `Front::Web` is only marked on names
         // with an arm above. Said plainly rather than invented, because a silent no is what this
         // change exists to remove.

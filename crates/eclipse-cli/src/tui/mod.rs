@@ -641,6 +641,16 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         match command(&mut app, &cmd) {
                             Command::Quit => app.quit = true,
                             Command::Keep | Command::Unknown => {}
+                            // `#645`: the same cancel `esc` reaches. A run that has already
+                            // settled is not a silent no-op — the word has to answer, or nobody
+                            // trusts it. The turn's own end is what reports how it went.
+                            Command::Stop => match &running_cancel {
+                                Some(c) => {
+                                    c.cancel();
+                                    app.note(NoteKind::Warn, "stopping…");
+                                }
+                                None => app.note(NoteKind::Info, "nothing is running"),
+                            },
                             Command::Ask(arg) => {
                                 ask_models(&l, &mut app, &arg, &mut model);
                             }
@@ -1573,6 +1583,9 @@ enum Command {
     /// `/retry`: the last question, again, against the same stored row (#224). The text is read in
     /// the loop, because the store is the loop's to reach for.
     Retry,
+    /// `/stop` (`#645`): cancel the run in flight. The handle is the loop's, so the word is parsed
+    /// here and the cancelling happens where `esc` and the Stop button already do it.
+    Stop,
     /// `/bg <prompt>`: start it as a task the composer returns from at once (#225). The spawn is
     /// the loop's, because it holds the handles a child inherits.
     Bg(String),
@@ -1752,6 +1765,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
         "/goal" => return Command::Goal(arg.to_string()),
         "/clear" => app.clear_transcript(),
         "/retry" => return Command::Retry,
+        "/stop" => return Command::Stop,
         // The spawn and the registry read are the loop's: it owns the handles a child inherits,
         // and the same one `/tasks` reads back. A missing argument is said here, where the
         // composer can still be corrected.
@@ -2347,6 +2361,14 @@ mod tests {
         assert_eq!(a.blocks.len(), 2);
     }
 
+    /// `#645`: `/stop` is a word, not an unknown line and not a prompt. The cancelling itself is
+    /// the loop's handle, so this only proves the parser hands it on.
+    #[test]
+    fn stop_is_a_command_and_not_a_prompt() {
+        let mut a = app();
+        assert_eq!(command(&mut a, "/stop"), Command::Stop);
+    }
+
     #[test]
     fn resume_asks_the_loop_for_the_list() {
         let mut a = app();
@@ -2377,6 +2399,7 @@ mod tests {
                 "/new",
                 "/resume",
                 "/retry",
+                "/stop",
                 "/bg",
                 "/tasks",
                 "/model",
@@ -2484,15 +2507,31 @@ mod tests {
     fn a_typed_letter_refilters_and_no_match_closes_the_menu() {
         let mut a = app();
         typed(&mut a, "/s");
-        assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
+        assert_eq!(
+            menu_names(&a),
+            ["/resume", "/stop", "/settings", "/set", "/status"]
+        );
         typed(&mut a, "t");
-        assert_eq!(menu_names(&a), ["/status"], "`/st` matches one command");
+        // `#645`: `/st` stopped being one command when `/stop` joined the table. Two run words
+        // now, and one more letter is what tells them apart — the filter still narrows.
+        assert_eq!(
+            menu_names(&a),
+            ["/stop", "/status"],
+            "`/st` matches the two run words"
+        );
+        typed(&mut a, "a");
+        assert_eq!(menu_names(&a), ["/status"], "`/sta` is one command");
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
+        assert_eq!(menu_names(&a), ["/stop", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        // 21 now, not 20: `/loop` joined the table (`#173`), and this asserts the menu shows
+        assert_eq!(
+            menu_names(&a),
+            ["/resume", "/stop", "/settings", "/set", "/status"]
+        );
+        act(&mut a, key(KeyCode::Backspace));
+        // 22 now, not 21: `/stop` joined the table (`#645`), and this asserts the menu shows
         // every command the interface has rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 22, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 23, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -2511,12 +2550,15 @@ mod tests {
 
         // The same keystroke that dropped it for good now puts the list back.
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
+        assert_eq!(
+            menu_names(&a),
+            ["/resume", "/stop", "/settings", "/set", "/status"]
+        );
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            22,
+            23,
             "and all the way back to everything"
         );
 
@@ -2532,8 +2574,8 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        // 21: `/loop` is in the table now (`#173`).
-        assert_eq!(menu_names(&a).len(), 22);
+        // 22: `/stop` is in the table now (`#645`).
+        assert_eq!(menu_names(&a).len(), 23);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }
@@ -2607,7 +2649,10 @@ mod tests {
         act(&mut a, key(KeyCode::Esc));
         assert!(a.menu.is_none());
         act(&mut a, key(KeyCode::Tab));
-        assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
+        assert_eq!(
+            menu_names(&a),
+            ["/resume", "/stop", "/settings", "/set", "/status"]
+        );
         assert_eq!(a.input, "/s", "opening it does not touch the line");
     }
 

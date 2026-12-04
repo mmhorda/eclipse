@@ -124,6 +124,16 @@ pub const COMMANDS: &[Command] = &[
         help: "run the last question again, without asking it twice",
         fronts: &[Tui, Repl],
     },
+    // `#645`: stopping was three gestures (esc, ctrl+c, a button that relabels itself) and no
+    // word. The dashboard has no keyboard at all, so the word is the only way to say it there —
+    // and a run is the front end's own continuation as often as it is something a person started.
+    Command {
+        name: "/stop",
+        aliases: &[],
+        args: Args::None,
+        help: "stop the run in flight",
+        fronts: &[Tui, Web],
+    },
     Command {
         name: "/bg",
         aliases: &[],
@@ -539,7 +549,7 @@ mod tests {
     fn matching_lists_names_and_aliases_in_table_order() {
         assert_eq!(
             names(&matching("/s", Front::Tui)),
-            ["/resume", "/settings", "/set", "/status"]
+            ["/resume", "/stop", "/settings", "/set", "/status"]
         );
         assert_eq!(names(&matching("/ses", Front::Tui)), ["/resume"]);
         assert_eq!(names(&matching("/qu", Front::Tui)), ["/exit"]);
@@ -549,6 +559,7 @@ mod tests {
                 "/new",
                 "/resume",
                 "/retry",
+                "/stop",
                 "/bg",
                 "/tasks",
                 "/model",
@@ -615,7 +626,10 @@ mod tests {
         );
         match complete("/s", Front::Tui) {
             Completion::Several(found) => {
-                assert_eq!(names(&found), ["/resume", "/settings", "/set", "/status"])
+                assert_eq!(
+                    names(&found),
+                    ["/resume", "/stop", "/settings", "/set", "/status"]
+                )
             }
             other => panic!("expected several, got {other:?}"),
         }
@@ -667,7 +681,7 @@ mod tests {
         let col = |l: &str, needle: &str| l.find(needle);
         assert_eq!(
             col(tui.lines().nth(1).unwrap_or(""), "open a stored"),
-            col(tui.lines().nth(5).unwrap_or(""), "pick a model")
+            col(tui.lines().nth(6).unwrap_or(""), "pick a model")
         );
         assert!(tui.lines().all(|l| l == l.trim_end()));
 
@@ -769,10 +783,12 @@ mod tests {
         // composer gives words to. Two deliberate absences — `/resume`, because opening a stored
         // session in the browser is the sidebar rather than a line to type, and `/yolo`, because
         // approvals off has to be *visible* and this surface has nowhere to show it (#285).
+        // `/stop` is here because a keyboard is not how that surface says anything (#645).
         assert_eq!(
             web,
             [
                 "/new",
+                "/stop",
                 "/model",
                 "/id",
                 "/goal",
