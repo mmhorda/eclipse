@@ -77,6 +77,8 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools_script` | The `script` tool: `list` (no approval) and run-by-name over `<config dir>/scripts/`, with the refusal table, the process environment and `run_to_completion` shared with `shell`. The description is built once, when the registry is, from the names it could see. |
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
 | `tools_web_search` | `web_search` (`ask`): one `GET <url>/search?format=json` to the SearXNG in `[search]`, rows out (title, URL, snippet, published when given). Registered only when `[search] url` is non-empty; `probe` is the same request `setup` and `doctor` make. See *`web_search`*. |
+| `audio` | `#648`: OpenAI-compatible audio client (`transcribe_bytes` via hand-built RFC 7578 multipart POST to `/audio/transcriptions`, `speak_bytes` via JSON POST to `/audio/speech`), zero-dep container duration inspection (WAV, M4A/MP4 `moov`/`mvhd`, FLAC, OGG, MP3), pre-upload byte/duration caps, 1-second silent WAV probe (`probe_transcribe`), secret redaction + output capping (`sanitize_transcript`), labelled transcript block (`transcript_block`), and chat-endpoint route diagnostics (`check_routes`). |
+| `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes, with workspace confinement naming both paths on escape (`confine_workspace`). |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
@@ -2175,10 +2177,12 @@ file the page read (a `File` object, which is bytes and not a path), `path` and 
 *references* spelled into the message, deliberately, because `tools::confine` and `fetch` are the
 implementations of those rules and a web route that read a path itself would be a second, weaker
 one, and `image` is the one kind that is neither a reference nor text — it travels as the message's
-own part (`#346`), with a one-line block saying so in its place. `audio` and anything else are
-refused by name rather than accepted and dropped: the wire has no part for them (`docs/TODO.md`,
-"the auxiliaries"), so accepting one would hand the model a filename and let it answer as if it had
-heard something. Two caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and `MAX_ATTACHED_CHARS`
+own part (`#346`), with a one-line block saying so in its place, and `audio` (`#648`) is decoded
+and transcribed via `compose_attachments_with_audio` against `[audio] transcribe` into a labelled
+transcript block (`transcript of <file>, written by <model>`) persisted on the user message (or
+refused by name with 400 when `[audio] transcribe` is unset). Any unknown kind is still refused by
+name rather than accepted and dropped. Two caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and
+`MAX_ATTACHED_CHARS`
 (192 KiB per turn) — and every refusal is a 400 with a sentence naming the item, because each is
 something the page could have caught. A command line carrying an attachment is refused instead of
 run: the verb answers and

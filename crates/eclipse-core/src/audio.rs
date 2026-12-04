@@ -1,0 +1,1229 @@
+//! Audio lane: speech-to-text (`/audio/transcriptions`) and text-to-speech (`/audio/speech`)
+//! (`#648`).
+//!
+//! Input enters the turn as a labelled transcript — never as a wire audio part — so every model
+//! can read it, the session store persists it verbatim, and the model is told plainly that it is
+//! reading a transcript rather than having listened. Output writes a playable audio file inside
+//! the workspace and reports bytes and duration.
+//!
+//! Every call is bounded: file size and duration caps are checked **before** upload, each request
+//! runs with a single timeout and no retry storm, and every transcript passes through
+//! `redact-secrets` and the output cap.
+
+use crate::config::{Config, DEFAULT_ROUTE};
+use crate::vision::is_local_url;
+use serde::Deserialize;
+use std::time::Duration;
+
+/// Maximum audio payload size accepted for upload or download (25 MiB, OpenAI Whisper ceiling).
+pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
+/// Maximum input characters accepted by `speak` in one call.
+pub const MAX_SPEECH_CHARS: usize = 16_384;
+/// Ceiling on the JSON response body returned by `/audio/transcriptions`.
+const TRANSCRIPT_READ_CAP: usize = 2 * 1024 * 1024;
+/// Default OpenAI-compatible voice sent to `/audio/speech` when the caller omits `voice`.
+pub const DEFAULT_VOICE: &str = "alloy";
+/// Maximum characters kept in a sanitized audio filename label.
+const MAX_FILENAME_CHARS: usize = 100;
+
+/// Resolved route settings for one audio half (`transcribe` or `speak`).
+#[derive(Debug, Clone)]
+pub struct AudioRoute {
+    pub route_name: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub timeout: Duration,
+}
+
+impl AudioRoute {
+    /// Resolve `[audio] transcribe` against the routes declared in `cfg`.
+    pub fn transcribe_from(cfg: &Config) -> Option<Self> {
+        resolve_route(cfg, cfg.audio.transcribe.trim())
+    }
+
+    /// Resolve `[audio] speak` against the routes declared in `cfg`.
+    pub fn speak_from(cfg: &Config) -> Option<Self> {
+        resolve_route(cfg, cfg.audio.speak.trim())
+    }
+
+    /// `<base_url>/audio/transcriptions`
+    pub fn transcriptions_url(&self) -> String {
+        format!(
+            "{}/audio/transcriptions",
+            self.base_url.trim().trim_end_matches('/')
+        )
+    }
+
+    /// `<base_url>/audio/speech`
+    pub fn speech_url(&self) -> String {
+        format!(
+            "{}/audio/speech",
+            self.base_url.trim().trim_end_matches('/')
+        )
+    }
+}
+
+fn resolve_route(cfg: &Config, name: &str) -> Option<AudioRoute> {
+    if name.is_empty() {
+        return None;
+    }
+    let found = cfg.declared_routes().into_iter().find(|r| r.name == name)?;
+    Some(AudioRoute {
+        route_name: found.name,
+        base_url: found
+            .config
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string(),
+        model: found.config.model.trim().to_string(),
+        api_key: found.config.api_key.filter(|k| !k.trim().is_empty()),
+        timeout: Duration::from_secs(found.config.timeout_secs.max(1)),
+    })
+}
+
+/// One route warning from [`check_routes`], shared by `eclipse config check` and `eclipse doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteWarning {
+    pub key: &'static str,
+    pub detail: String,
+    pub fix: String,
+}
+
+/// Hosts that only serve chat/completion APIs and do not serve OpenAI `/audio/*` endpoints.
+const CHAT_ONLY_HOSTS: &[&str] = &[
+    "api.anthropic.com",
+    "openrouter.ai",
+    "api.deepseek.com",
+    "ollama.com",
+    "generativelanguage.googleapis.com",
+];
+
+/// Hosts known to serve chat and OpenAI `/audio/*` from the same `/v1` base URL.
+const MULTI_ENDPOINT_HOSTS: &[&str] = &["api.openai.com", "api.groq.com"];
+
+/// Inspect `[audio] transcribe` and `[audio] speak` routes for shapes that do not look like
+/// audio endpoints (e.g. pointing at a chat endpoint, `[provider] aux`, or `llamacpp`).
+pub fn check_routes(cfg: &Config) -> Vec<RouteWarning> {
+    let mut warnings = Vec::new();
+    let declared = cfg.declared_routes();
+    let default_base = cfg.provider.base_url.trim().trim_end_matches('/');
+    let aux_name = cfg.provider.aux.as_deref().map(str::trim);
+    let aux_base = aux_name.and_then(|name| {
+        declared
+            .iter()
+            .find(|r| r.name == name)
+            .map(|r| r.config.base_url.trim().trim_end_matches('/').to_string())
+    });
+
+    for (key, route_name, expected_path, wrong_audio_path) in [
+        (
+            "audio.transcribe",
+            cfg.audio.transcribe.trim(),
+            "/audio/transcriptions",
+            "/audio/speech",
+        ),
+        (
+            "audio.speak",
+            cfg.audio.speak.trim(),
+            "/audio/speech",
+            "/audio/transcriptions",
+        ),
+    ] {
+        if route_name.is_empty() {
+            continue;
+        }
+        let Some(route) = declared.iter().find(|r| r.name == route_name) else {
+            continue;
+        };
+        let raw_base = route.config.base_url.trim();
+        let trimmed_base = raw_base.trim_end_matches('/');
+        let parsed = match reqwest::Url::parse(raw_base) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+            _ => {
+                warnings.push(RouteWarning {
+                    key,
+                    detail: format!(
+                        "`[{key}]` route `{route_name}` has `base_url = {raw_base:?}`, which is not an http(s) URL serving `{expected_path}`"
+                    ),
+                    fix: format!(
+                        "set `base_url` on route `{route_name}` to an OpenAI-compatible audio endpoint (e.g. `http://127.0.0.1:18001/v1`)"
+                    ),
+                });
+                continue;
+            }
+        };
+
+        let path = parsed.path().trim_end_matches('/').to_ascii_lowercase();
+        let host = parsed
+            .host_str()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+
+        if path.ends_with("/chat/completions")
+            || path.ends_with("/completions")
+            || path.ends_with("/responses")
+            || path.ends_with("/messages")
+            || path.ends_with("/api/chat")
+            || path.ends_with("/api/generate")
+        {
+            warnings.push(RouteWarning {
+                key,
+                detail: format!(
+                    "`[{key}]` route `{route_name}` (`{raw_base}`) looks like a chat endpoint, not a base URL serving `{expected_path}`"
+                ),
+                fix: format!(
+                    "point `[{key}]` at a dedicated route whose `base_url` serves `{expected_path}`"
+                ),
+            });
+            continue;
+        }
+
+        if path.ends_with(wrong_audio_path) {
+            warnings.push(RouteWarning {
+                key,
+                detail: format!(
+                    "`[{key}]` route `{route_name}` (`{raw_base}`) points at `{wrong_audio_path}` instead of a base URL serving `{expected_path}`"
+                ),
+                fix: format!(
+                    "set `base_url` on route `{route_name}` to the prefix up to `/v1` of an endpoint serving `{expected_path}`"
+                ),
+            });
+            continue;
+        }
+
+        if path.ends_with(expected_path) {
+            warnings.push(RouteWarning {
+                key,
+                detail: format!(
+                    "`[{key}]` route `{route_name}` (`{raw_base}`) already ends with `{expected_path}`; Eclipse appends `{expected_path}` to `base_url`"
+                ),
+                fix: format!(
+                    "strip `{expected_path}` from `base_url` on route `{route_name}` so it ends at the prefix (e.g. `/v1`)"
+                ),
+            });
+            continue;
+        }
+
+        if CHAT_ONLY_HOSTS.contains(&host.as_str()) {
+            warnings.push(RouteWarning {
+                key,
+                detail: format!(
+                    "`[{key}]` route `{route_name}` (`{raw_base}`) points at `{host}`, which is a chat provider and does not serve `{expected_path}`"
+                ),
+                fix: format!(
+                    "point `[{key}]` at a dedicated route serving `{expected_path}`"
+                ),
+            });
+            continue;
+        }
+
+        if route
+            .config
+            .profile
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("llamacpp"))
+        {
+            warnings.push(RouteWarning {
+                key,
+                detail: format!(
+                    "`[{key}]` route `{route_name}` (`{raw_base}`) uses wire profile `llamacpp`, which is a chat server and does not serve `{expected_path}`"
+                ),
+                fix: format!(
+                    "declare a dedicated audio route for `[{key}]` pointing at an endpoint that serves `{expected_path}`"
+                ),
+            });
+            continue;
+        }
+
+        let is_multi_endpoint = MULTI_ENDPOINT_HOSTS.contains(&host.as_str());
+        let shares_chat_role = route_name == DEFAULT_ROUTE
+            || aux_name == Some(route_name)
+            || (!is_multi_endpoint
+                && is_local_url(raw_base)
+                && ((!default_base.is_empty() && trimmed_base == default_base)
+                    || aux_base.as_deref() == Some(trimmed_base)));
+
+        if shares_chat_role {
+            warnings.push(RouteWarning {
+                key,
+                detail: format!(
+                    "`[{key}]` route `{route_name}` (`{raw_base}`) points at a chat/aux route; an audio endpoint is its own route serving `{expected_path}` (not `[provider]` or `[provider] aux`)"
+                ),
+                fix: format!(
+                    "declare a dedicated `[[provider.route]]` for `[{key}]` whose `base_url` serves `{expected_path}`"
+                ),
+            });
+        }
+    }
+
+    warnings
+}
+
+/// The result of one transcription request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transcript {
+    pub filename: String,
+    pub model: String,
+    pub text: String,
+    pub duration_secs: Option<f64>,
+}
+
+/// Clean a filename so it is safe in a single-line transcript label and multipart header.
+pub fn clean_filename(raw: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '\\' | '/' | '\r' | '\n') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "audio".to_string();
+    }
+    trimmed.chars().take(MAX_FILENAME_CHARS).collect()
+}
+
+/// Format a transcript as a labelled block that enters the turn and is persisted in the session
+/// store. Names the file and the model explicitly and never claims the turn model heard the audio.
+pub fn transcript_block(filename: &str, model: &str, transcript: &str) -> String {
+    let file = clean_filename(filename);
+    let who = if model.trim().is_empty() {
+        "unknown"
+    } else {
+        model.trim()
+    };
+    format!(
+        "[transcript of {file}, written by {who} — you did not hear the audio yourself; this is a transcript.]\n\n{transcript}"
+    )
+}
+
+/// Redact secrets and cap the transcript text to `max_output_bytes`.
+pub fn sanitize_transcript(raw: &str, max_output_bytes: usize) -> String {
+    let redacted = crate::redact::redact(raw.trim(), &[]).text;
+    crate::tools::truncate(redacted, max_output_bytes)
+}
+
+/// Guess the audio MIME type from magic bytes first, then filename extension.
+pub fn mime_for(filename: &str, bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "audio/wav";
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return "audio/mp4";
+    }
+    if bytes.starts_with(b"fLaC") {
+        return "audio/flac";
+    }
+    if bytes.starts_with(b"OggS") {
+        return "audio/ogg";
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        return "audio/mpeg";
+    }
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("wav") => "audio/wav",
+        Some("m4a" | "mp4" | "m4b") => "audio/mp4",
+        Some("mp3" | "mpeg" | "mpga") => "audio/mpeg",
+        Some("ogg") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("flac") => "audio/flac",
+        Some("webm") => "audio/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Check size and duration caps before uploading any bytes to a transcription endpoint.
+pub fn check_upload_caps(
+    filename: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+    max_seconds: u64,
+) -> Result<Option<f64>, String> {
+    let name = clean_filename(filename);
+    if bytes.is_empty() {
+        return Err(format!(
+            "`{name}` is empty (0 bytes) — nothing to transcribe"
+        ));
+    }
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "`{name}` is {} bytes, over the {max_bytes}-byte upload limit — trim or split the file before transcribing",
+            bytes.len()
+        ));
+    }
+    let dur = duration_seconds(bytes);
+    if let Some(secs) = dur {
+        if secs > max_seconds as f64 {
+            return Err(format!(
+                "`{name}` is {secs:.1}s long, over `[audio] max_seconds` ({max_seconds}s) — refused before upload"
+            ));
+        }
+    }
+    Ok(dur)
+}
+
+/// Decode a browser `data:` URL carrying audio bytes (`#648`).
+pub fn decode_audio_data_url(name: &str, url: &str) -> Result<(String, String, Vec<u8>), String> {
+    let clean = clean_filename(name);
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return Err(format!(
+            "{clean}: an audio attachment has to be a base64 data: URL"
+        ));
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return Err(format!("{clean}: that data URL has no body"));
+    };
+    let mut bits = meta.split(';');
+    let declared_mime = bits.next().unwrap_or("").trim().to_ascii_lowercase();
+    if !bits.any(|bit| bit.eq_ignore_ascii_case("base64")) {
+        return Err(format!("{clean}: only base64 data URLs are accepted"));
+    }
+    let decoded = crate::message::decode_base64(payload)
+        .ok_or_else(|| format!("{clean}: that data URL is not valid base64"))?;
+    if decoded.is_empty() {
+        return Err(format!("{clean}: that audio attachment is empty"));
+    }
+    let mime = if declared_mime.starts_with("audio/") {
+        declared_mime
+    } else {
+        mime_for(&clean, &decoded).to_string()
+    };
+    Ok((clean, mime, decoded))
+}
+
+/// Build an RFC 7578 `multipart/form-data` body for `/audio/transcriptions`.
+pub fn build_transcription_multipart(
+    boundary: &str,
+    model: &str,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+    language: Option<&str>,
+) -> Vec<u8> {
+    let safe_name = clean_filename(filename);
+    let mut body = Vec::with_capacity(bytes.len() + 512);
+    if !model.trim().is_empty() {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
+        body.extend_from_slice(model.trim().as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\r\n\r\n");
+        body.extend_from_slice(lang.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {mime}\r\n\r\n").as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[derive(Debug, Deserialize)]
+struct TranscriptionAnswer {
+    text: String,
+}
+
+/// Upload audio bytes to `<route>/audio/transcriptions` with byte/duration caps checked up front,
+/// a single timeout (no retry storm), secret redaction, and output capping.
+#[allow(clippy::too_many_arguments)]
+pub async fn transcribe_bytes(
+    route: &AudioRoute,
+    filename: &str,
+    bytes: &[u8],
+    language: Option<&str>,
+    max_bytes: usize,
+    max_seconds: u64,
+    max_output_bytes: usize,
+) -> Result<Transcript, String> {
+    let duration_secs = check_upload_caps(filename, bytes, max_bytes, max_seconds)?;
+    let mime = mime_for(filename, bytes);
+    let raw_text = post_transcription(route, filename, mime, bytes, language, false).await?;
+    let clean_text = sanitize_transcript(&raw_text, max_output_bytes);
+    if clean_text.trim().is_empty() {
+        return Err(format!(
+            "`[audio] transcribe` ({}) returned an empty transcript for `{}`",
+            route.transcriptions_url(),
+            clean_filename(filename)
+        ));
+    }
+    Ok(Transcript {
+        filename: clean_filename(filename),
+        model: route.model.clone(),
+        text: clean_text,
+        duration_secs,
+    })
+}
+
+/// Probe a transcription endpoint with a one-second silent WAV clip (`setup` and `doctor`).
+/// Succeeds when the endpoint answers HTTP 2xx with valid JSON containing `"text"` (empty text is
+/// expected for silence).
+pub async fn probe_transcribe(
+    base_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("`[audio] transcribe` base_url is empty".into());
+    }
+    let parsed = reqwest::Url::parse(base)
+        .map_err(|e| format!("`[audio] transcribe` ({base}) is not a valid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "`[audio] transcribe` ({base}) must be http:// or https://"
+        ));
+    }
+    let route = AudioRoute {
+        route_name: "probe".to_string(),
+        base_url: base.to_string(),
+        model: model.trim().to_string(),
+        api_key: api_key.map(str::to_string).filter(|k| !k.trim().is_empty()),
+        timeout: timeout.max(Duration::from_secs(1)),
+    };
+    let clip = silent_wav_one_second();
+    post_transcription(&route, "probe.wav", "audio/wav", &clip, None, true).await
+}
+
+async fn post_transcription(
+    route: &AudioRoute,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+    language: Option<&str>,
+    allow_empty: bool,
+) -> Result<String, String> {
+    let url = route.transcriptions_url();
+    let parsed = reqwest::Url::parse(&url)
+        .map_err(|e| format!("`[audio] transcribe` ({url}) is not a valid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "`[audio] transcribe` ({url}) must use http:// or https://"
+        ));
+    }
+    let boundary = format!(
+        "eclipse-audio-{}",
+        crate::token::random_hex(12).unwrap_or_else(|_| "boundary0123456789".to_string())
+    );
+    let body =
+        build_transcription_multipart(&boundary, &route.model, filename, mime, bytes, language);
+
+    // Single attempt, bounded timeout, no redirects, no retry storm.
+    let client = reqwest::Client::builder()
+        .timeout(route.timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("`[audio] transcribe` ({url}) client error: {e}"))?;
+
+    let mut req = client
+        .post(parsed)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header(reqwest::header::ACCEPT, "application/json")
+        .body(body);
+    if let Some(key) = &route.api_key {
+        req = req.bearer_auth(key);
+    }
+
+    let mut resp = req.send().await.map_err(|e| {
+        format!(
+            "`[audio] transcribe` ({url}) did not answer within {}s: {e}",
+            route.timeout.as_secs()
+        )
+    })?;
+    let status = resp.status();
+    let mut raw_body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("`[audio] transcribe` ({url}) cut the response mid-transfer: {e}"))?
+    {
+        raw_body.extend_from_slice(&chunk);
+        if raw_body.len() > TRANSCRIPT_READ_CAP {
+            return Err(format!(
+                "`[audio] transcribe` ({url}) returned more than {TRANSCRIPT_READ_CAP} bytes"
+            ));
+        }
+    }
+    if !status.is_success() {
+        let snippet: String = String::from_utf8_lossy(&raw_body)
+            .chars()
+            .take(240)
+            .collect();
+        let snippet = crate::redact::redact(snippet.trim(), &[]).text;
+        return Err(if snippet.is_empty() {
+            format!("`[audio] transcribe` ({url}) answered {status}")
+        } else {
+            format!("`[audio] transcribe` ({url}) answered {status}: {snippet}")
+        });
+    }
+    let answer: TranscriptionAnswer = serde_json::from_slice(&raw_body).map_err(|e| {
+        format!(
+            "`[audio] transcribe` ({url}) answered {status}, but not JSON with a `text` field: {e}"
+        )
+    })?;
+    if !allow_empty && answer.text.trim().is_empty() {
+        return Err(format!(
+            "`[audio] transcribe` ({url}) returned an empty transcript for `{}`",
+            clean_filename(filename)
+        ));
+    }
+    Ok(answer.text)
+}
+
+/// Synthesise speech by posting JSON to `<route>/audio/speech` and returning raw audio bytes.
+pub async fn speak_bytes(
+    route: &AudioRoute,
+    text: &str,
+    voice: Option<&str>,
+    response_format: &str,
+) -> Result<Vec<u8>, String> {
+    let input = text.trim();
+    if input.is_empty() {
+        return Err("`text` is required and cannot be empty".into());
+    }
+    let chars = input.chars().count();
+    if chars > MAX_SPEECH_CHARS {
+        return Err(format!(
+            "`text` is {chars} characters, over the {MAX_SPEECH_CHARS}-character limit for one `speak` call"
+        ));
+    }
+    let url = route.speech_url();
+    let parsed = reqwest::Url::parse(&url)
+        .map_err(|e| format!("`[audio] speak` ({url}) is not a valid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "`[audio] speak` ({url}) must use http:// or https://"
+        ));
+    }
+    let chosen_voice = voice
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_VOICE);
+    let payload = serde_json::json!({
+        "model": route.model,
+        "input": input,
+        "voice": chosen_voice,
+        "response_format": response_format,
+    });
+
+    // Single attempt, bounded timeout, no redirects, no retry storm.
+    let client = reqwest::Client::builder()
+        .timeout(route.timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("`[audio] speak` ({url}) client error: {e}"))?;
+
+    let mut req = client.post(parsed).json(&payload);
+    if let Some(key) = &route.api_key {
+        req = req.bearer_auth(key);
+    }
+
+    let mut resp = req.send().await.map_err(|e| {
+        format!(
+            "`[audio] speak` ({url}) did not answer within {}s: {e}",
+            route.timeout.as_secs()
+        )
+    })?;
+    let status = resp.status();
+    let mut audio = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("`[audio] speak` ({url}) cut the audio stream: {e}"))?
+    {
+        audio.extend_from_slice(&chunk);
+        if audio.len() > MAX_AUDIO_BYTES {
+            return Err(format!(
+                "`[audio] speak` ({url}) returned more than {MAX_AUDIO_BYTES} bytes"
+            ));
+        }
+    }
+    if !status.is_success() {
+        let snippet: String = String::from_utf8_lossy(&audio).chars().take(240).collect();
+        let snippet = crate::redact::redact(snippet.trim(), &[]).text;
+        return Err(if snippet.is_empty() {
+            format!("`[audio] speak` ({url}) answered {status}")
+        } else {
+            format!("`[audio] speak` ({url}) answered {status}: {snippet}")
+        });
+    }
+    if audio.is_empty() {
+        return Err(format!("`[audio] speak` ({url}) returned 0 bytes of audio"));
+    }
+    Ok(audio)
+}
+
+/// Generate a valid 1-second silent PCM WAV clip (16 kHz, 16-bit mono, 32,044 bytes).
+/// Used by `eclipse setup` and `eclipse doctor` to probe `/audio/transcriptions`.
+pub fn silent_wav_one_second() -> Vec<u8> {
+    silent_wav_seconds(1)
+}
+
+/// Generate a valid silent PCM WAV clip of `seconds` duration (16 kHz, 16-bit mono).
+pub fn silent_wav_seconds(seconds: u32) -> Vec<u8> {
+    let sample_rate: u32 = 16_000;
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let byte_rate: u32 = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let data_bytes: u32 = byte_rate.saturating_mul(seconds);
+    let riff_size: u32 = 36u32.saturating_add(data_bytes);
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.resize(44 + data_bytes as usize, 0);
+    out
+}
+
+/// Parse audio duration in seconds from container headers without external dependencies.
+/// Supports WAV, M4A/MP4 (`moov`/`mvhd`), FLAC (`STREAMINFO`), OGG (Opus/Vorbis), and MP3.
+pub fn duration_seconds(bytes: &[u8]) -> Option<f64> {
+    wav_duration(bytes)
+        .or_else(|| mp4_duration(bytes))
+        .or_else(|| flac_duration(bytes))
+        .or_else(|| ogg_duration(bytes))
+        .or_else(|| mp3_duration(bytes))
+}
+
+fn wav_duration(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut byte_rate: Option<u32> = None;
+    let mut data_size: Option<u32> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?);
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size as usize);
+        if id == b"fmt " && payload_start + 16 <= bytes.len() {
+            let channels = u16::from_le_bytes(
+                bytes[payload_start + 2..payload_start + 4]
+                    .try_into()
+                    .ok()?,
+            );
+            let sample_rate = u32::from_le_bytes(
+                bytes[payload_start + 4..payload_start + 8]
+                    .try_into()
+                    .ok()?,
+            );
+            let br = u32::from_le_bytes(
+                bytes[payload_start + 8..payload_start + 12]
+                    .try_into()
+                    .ok()?,
+            );
+            let bps = u16::from_le_bytes(
+                bytes[payload_start + 14..payload_start + 16]
+                    .try_into()
+                    .ok()?,
+            );
+            let computed = sample_rate
+                .saturating_mul(u32::from(channels))
+                .saturating_mul(u32::from(bps / 8));
+            byte_rate = Some(if br > 0 { br } else { computed });
+        } else if id == b"data" {
+            // Allow truncated streaming/test buffers where header declares data size
+            data_size = Some(size);
+        }
+        // Chunks are word-aligned (padded to even size).
+        let step = (size as usize).saturating_add(size as usize & 1);
+        pos = payload_start.checked_add(step)?;
+        if payload_end > bytes.len() && id == b"data" {
+            break;
+        }
+    }
+    let br = byte_rate.filter(|&r| r > 0)?;
+    let ds = data_size?;
+    Some(f64::from(ds) / f64::from(br))
+}
+
+fn mp4_duration(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    find_mvhd_duration(bytes, 0, bytes.len())
+}
+
+fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize) -> Option<f64> {
+    let mut pos = start;
+    while pos + 8 <= end {
+        let raw_size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?);
+        let kind = &bytes[pos + 4..pos + 8];
+        let (header_len, box_len) = match raw_size {
+            0 => (8usize, end.saturating_sub(pos)),
+            1 => {
+                if pos + 16 > end {
+                    return None;
+                }
+                let ext = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().ok()?);
+                (16usize, usize::try_from(ext).ok()?)
+            }
+            n => (8usize, n as usize),
+        };
+        if box_len < header_len {
+            return None;
+        }
+        let box_end = pos.saturating_add(box_len).min(end);
+        let content_start = pos + header_len;
+        if kind == b"moov" {
+            if let Some(d) = find_mvhd_duration(bytes, content_start, box_end) {
+                return Some(d);
+            }
+        } else if kind == b"mvhd" && content_start < box_end {
+            let version = bytes[content_start];
+            if version == 0 && content_start + 20 <= box_end {
+                let timescale = u32::from_be_bytes(
+                    bytes[content_start + 12..content_start + 16]
+                        .try_into()
+                        .ok()?,
+                );
+                let duration = u32::from_be_bytes(
+                    bytes[content_start + 16..content_start + 20]
+                        .try_into()
+                        .ok()?,
+                );
+                if timescale > 0 {
+                    return Some(f64::from(duration) / f64::from(timescale));
+                }
+            } else if version == 1 && content_start + 32 <= box_end {
+                let timescale = u32::from_be_bytes(
+                    bytes[content_start + 20..content_start + 24]
+                        .try_into()
+                        .ok()?,
+                );
+                let duration = u64::from_be_bytes(
+                    bytes[content_start + 24..content_start + 32]
+                        .try_into()
+                        .ok()?,
+                );
+                if timescale > 0 {
+                    return Some(duration as f64 / f64::from(timescale));
+                }
+            }
+        }
+        pos = box_end;
+    }
+    None
+}
+
+fn flac_duration(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 42 || &bytes[0..4] != b"fLaC" {
+        return None;
+    }
+    // First metadata block must be STREAMINFO (type 0) of length 34.
+    let block_type = bytes[4] & 0x7F;
+    let block_len = ((bytes[5] as usize) << 16) | ((bytes[6] as usize) << 8) | (bytes[7] as usize);
+    if block_type != 0 || block_len < 34 {
+        return None;
+    }
+    let info = &bytes[8..42];
+    let sample_rate = ((u32::from(info[10]) << 12)
+        | (u32::from(info[11]) << 4)
+        | (u32::from(info[12]) >> 4)) as f64;
+    if sample_rate <= 0.0 {
+        return None;
+    }
+    let total_samples = ((u64::from(info[13] & 0x0F)) << 32)
+        | (u64::from(info[14]) << 24)
+        | (u64::from(info[15]) << 16)
+        | (u64::from(info[16]) << 8)
+        | u64::from(info[17]);
+    if total_samples == 0 {
+        return None;
+    }
+    Some(total_samples as f64 / sample_rate)
+}
+
+fn ogg_duration(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 28 || &bytes[0..4] != b"OggS" {
+        return None;
+    }
+    let segs = bytes[26] as usize;
+    let payload_start = 27usize.checked_add(segs)?;
+    if payload_start >= bytes.len() {
+        return None;
+    }
+    let payload = &bytes[payload_start..];
+    let sample_rate: f64 = if payload.starts_with(b"OpusHead") {
+        48_000.0
+    } else if payload.len() >= 16 && payload.starts_with(b"\x01vorbis") {
+        f64::from(u32::from_le_bytes(payload[12..16].try_into().ok()?))
+    } else {
+        return None;
+    };
+    if sample_rate <= 0.0 {
+        return None;
+    }
+    // Scan backwards for the last OggS page header to read its granule position.
+    let search_start = bytes.len().saturating_sub(65_536);
+    let mut pos = bytes.len().saturating_sub(14);
+    while pos >= search_start {
+        if &bytes[pos..pos + 4] == b"OggS" {
+            let granule = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().ok()?);
+            if granule >= 0 {
+                return Some(granule as f64 / sample_rate);
+            }
+        }
+        if pos == 0 {
+            break;
+        }
+        pos -= 1;
+    }
+    None
+}
+
+fn mp3_duration(bytes: &[u8]) -> Option<f64> {
+    let mut pos = 0usize;
+    // Skip optional ID3v2 header.
+    if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
+        let size = ((bytes[6] as usize & 0x7F) << 21)
+            | ((bytes[7] as usize & 0x7F) << 14)
+            | ((bytes[8] as usize & 0x7F) << 7)
+            | (bytes[9] as usize & 0x7F);
+        pos = 10usize.saturating_add(size);
+    }
+    // Search up to 4 KiB past ID3 for the first MPEG audio frame sync.
+    let scan_end = pos.saturating_add(4096).min(bytes.len().saturating_sub(4));
+    while pos <= scan_end {
+        if bytes[pos] == 0xFF && (bytes[pos + 1] & 0xE0) == 0xE0 {
+            let ver_bits = (bytes[pos + 1] >> 3) & 0x03;
+            let layer_bits = (bytes[pos + 1] >> 1) & 0x03;
+            let bitrate_idx = ((bytes[pos + 2] >> 4) & 0x0F) as usize;
+            let sr_idx = ((bytes[pos + 2] >> 2) & 0x03) as usize;
+            if ver_bits == 1
+                || layer_bits != 1
+                || bitrate_idx == 0
+                || bitrate_idx == 15
+                || sr_idx == 3
+            {
+                pos += 1;
+                continue;
+            }
+            // Layer III bitrate tables (kbps) for MPEG1 vs MPEG2/2.5.
+            const BITRATES_V1: [u32; 15] = [
+                0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+            ];
+            const BITRATES_V2: [u32; 15] =
+                [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+            let (bitrate_kbps, sample_rate, samples_per_frame) = match ver_bits {
+                3 => (
+                    BITRATES_V1[bitrate_idx],
+                    [44_100u32, 48_000, 32_000][sr_idx],
+                    1152u32,
+                ),
+                2 => (
+                    BITRATES_V2[bitrate_idx],
+                    [22_050u32, 24_000, 16_000][sr_idx],
+                    576u32,
+                ),
+                0 => (
+                    BITRATES_V2[bitrate_idx],
+                    [11_025u32, 12_000, 8_000][sr_idx],
+                    576u32,
+                ),
+                _ => {
+                    pos += 1;
+                    continue;
+                }
+            };
+            // Check for Xing/Info VBR header inside this first frame.
+            let channel_mode = (bytes[pos + 3] >> 6) & 0x03;
+            let side_info = match (ver_bits == 3, channel_mode == 3) {
+                (true, true) => 17,
+                (true, false) => 32,
+                (false, true) => 9,
+                (false, false) => 17,
+            };
+            let xing = pos + 4 + side_info;
+            if xing + 12 <= bytes.len()
+                && (&bytes[xing..xing + 4] == b"Xing" || &bytes[xing..xing + 4] == b"Info")
+            {
+                let flags = u32::from_be_bytes(bytes[xing + 4..xing + 8].try_into().ok()?);
+                if flags & 1 != 0 {
+                    let frames = u32::from_be_bytes(bytes[xing + 8..xing + 12].try_into().ok()?);
+                    return Some(
+                        f64::from(frames) * f64::from(samples_per_frame) / f64::from(sample_rate),
+                    );
+                }
+            }
+            // Fall back to CBR estimate from remaining audio bytes.
+            let audio_bytes = bytes.len().saturating_sub(pos);
+            return Some((audio_bytes as f64 * 8.0) / (f64::from(bitrate_kbps) * 1000.0));
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Build a minimal valid M4A (`ftyp` + `moov`/`mvhd` + `mdat`) container with the given duration
+/// in seconds. Used by tests to verify M4A duration inspection and multipart uploads offline.
+#[cfg(test)]
+pub(crate) fn test_m4a_bytes(duration_secs: u32) -> Vec<u8> {
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(&20u32.to_be_bytes());
+    ftyp.extend_from_slice(b"ftypM4A \x00\x00\x00\x00M4A ");
+
+    // mvhd version 0: 8-byte header + 100-byte payload (timescale=1000 at +12, duration at +16)
+    let mut mvhd = vec![0u8; 108];
+    mvhd[0..4].copy_from_slice(&108u32.to_be_bytes());
+    mvhd[4..8].copy_from_slice(b"mvhd");
+    let timescale: u32 = 1000;
+    let duration: u32 = duration_secs.saturating_mul(timescale);
+    mvhd[20..24].copy_from_slice(&timescale.to_be_bytes());
+    mvhd[24..28].copy_from_slice(&duration.to_be_bytes());
+
+    let moov_size = (8 + mvhd.len()) as u32;
+    let mut moov = Vec::with_capacity(moov_size as usize);
+    moov.extend_from_slice(&moov_size.to_be_bytes());
+    moov.extend_from_slice(b"moov");
+    moov.extend_from_slice(&mvhd);
+
+    let mut mdat = Vec::new();
+    mdat.extend_from_slice(&16u32.to_be_bytes());
+    mdat.extend_from_slice(b"mdat");
+    mdat.extend_from_slice(b"FAKEAUDI");
+
+    let mut out = Vec::with_capacity(ftyp.len() + moov.len() + mdat.len());
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&moov);
+    out.extend_from_slice(&mdat);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ProviderConfig, RouteConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn local_route(base_url: &str, model: &str) -> AudioRoute {
+        AudioRoute {
+            route_name: "aux-audio".into(),
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: None,
+            timeout: Duration::from_secs(2),
+        }
+    }
+
+    async fn mock_stt(
+        status: &'static str,
+        resp_body: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(idx + 4);
+                        let headers = String::from_utf8_lossy(&raw[..idx]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                    if raw.len() >= hend + clen {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = tx.send(raw);
+        });
+        (base, rx)
+    }
+
+    #[test]
+    fn silent_wav_one_second_parses_as_exact_one_second_wav() {
+        let wav = silent_wav_one_second();
+        assert_eq!(wav.len(), 32_044);
+        assert_eq!(mime_for("probe.wav", &wav), "audio/wav");
+        let dur = duration_seconds(&wav).expect("duration parsed");
+        assert!((dur - 1.0).abs() < 0.001, "expected 1.0s, got {dur}");
+    }
+
+    #[test]
+    fn m4a_duration_is_read_from_moov_mvhd_before_upload() {
+        let m4a = test_m4a_bytes(42);
+        assert_eq!(mime_for("memo.m4a", &m4a), "audio/mp4");
+        let dur = duration_seconds(&m4a).expect("m4a duration parsed");
+        assert!((dur - 42.0).abs() < 0.001, "expected 42.0s, got {dur}");
+    }
+
+    #[test]
+    fn an_over_duration_or_over_byte_cap_file_is_refused_before_upload() {
+        let long_m4a = test_m4a_bytes(720);
+        let err = check_upload_caps("memo.m4a", &long_m4a, MAX_AUDIO_BYTES, 600).unwrap_err();
+        assert!(err.contains("memo.m4a"), "{err}");
+        assert!(err.contains("max_seconds"), "{err}");
+        assert!(err.contains("720.0s"), "{err}");
+
+        let wav = silent_wav_one_second();
+        let err = check_upload_caps("big.wav", &wav, 100, 600).unwrap_err();
+        assert!(err.contains("big.wav"), "{err}");
+        assert!(err.contains("100-byte"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn transcribe_bytes_posts_multipart_with_model_and_file_and_redacts_secrets() {
+        let (base, req_rx) = mock_stt(
+            "200 OK",
+            r#"{"text":"token is sk-live-4f9d8e7c6b5a39281706f5e4d3c2b1a0 please keep it"}"#,
+        )
+        .await;
+        let m4a = test_m4a_bytes(5);
+        let route = local_route(&base, "whisper-large-v3");
+        let out = transcribe_bytes(&route, "memo.m4a", &m4a, None, MAX_AUDIO_BYTES, 600, 4096)
+            .await
+            .unwrap();
+        let raw = req_rx.await.unwrap();
+        let text_req = String::from_utf8_lossy(&raw);
+        assert!(
+            text_req.starts_with("POST /v1/audio/transcriptions HTTP/1.1"),
+            "{text_req}"
+        );
+        assert!(
+            text_req.contains("multipart/form-data; boundary="),
+            "{text_req}"
+        );
+        assert!(
+            text_req.contains("name=\"model\"\r\n\r\nwhisper-large-v3"),
+            "{text_req}"
+        );
+        assert!(
+            text_req.contains("name=\"file\"; filename=\"memo.m4a\""),
+            "{text_req}"
+        );
+        assert!(text_req.contains("Content-Type: audio/mp4"), "{text_req}");
+        assert!(raw.windows(m4a.len()).any(|w| w == m4a.as_slice()));
+
+        assert!(
+            !out.text
+                .contains("sk-live-4f9d8e7c6b5a39281706f5e4d3c2b1a0"),
+            "secret must be redacted: {}",
+            out.text
+        );
+        let block = transcript_block(&out.filename, &out.model, &out.text);
+        assert!(
+            block.contains("transcript of memo.m4a, written by whisper-large-v3"),
+            "{block}"
+        );
+        assert!(!block.to_ascii_lowercase().contains("i heard"), "{block}");
+    }
+
+    #[tokio::test]
+    async fn probe_transcribe_accepts_empty_text_from_silent_clip() {
+        let (base, req_rx) = mock_stt("200 OK", r#"{"text":""}"#).await;
+        let text = probe_transcribe(&base, "whisper-1", None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(text, "");
+        let raw = req_rx.await.unwrap();
+        let head = String::from_utf8_lossy(&raw[..raw.len().min(512)]);
+        assert!(head.contains("filename=\"probe.wav\""), "{head}");
+    }
+
+    #[test]
+    fn check_routes_flags_chat_endpoints_and_allows_dedicated_audio_routes() {
+        let mut cfg = Config::default();
+        cfg.provider.base_url = "http://127.0.0.1:8080/v1".into();
+        cfg.provider.model = "qwen".into();
+        cfg.provider.route.push(RouteConfig {
+            name: "aux-audio".into(),
+            max_parallel: None,
+            group: None,
+            config: ProviderConfig {
+                base_url: "http://127.0.0.1:18001/v1".into(),
+                model: "whisper-large-v3".into(),
+                ..Default::default()
+            },
+        });
+        cfg.audio.transcribe = "aux-audio".into();
+        assert!(
+            check_routes(&cfg).is_empty(),
+            "dedicated local STT route should produce no warnings"
+        );
+
+        // Pointing at the default chat route warns.
+        cfg.audio.transcribe = "default".into();
+        let warnings = check_routes(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].detail.contains("audio.transcribe"));
+
+        // Pointing at a /chat/completions URL warns.
+        cfg.provider.route[0].config.base_url = "http://127.0.0.1:18001/v1/chat/completions".into();
+        cfg.audio.transcribe = "aux-audio".into();
+        let warnings = check_routes(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].detail.contains("chat endpoint"));
+
+        // Pointing at a llamacpp profile warns.
+        cfg.provider.route[0].config.base_url = "http://127.0.0.1:18001/v1".into();
+        cfg.provider.route[0].config.profile = Some("llamacpp".into());
+        let warnings = check_routes(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].detail.contains("llamacpp"));
+    }
+}
