@@ -511,7 +511,10 @@ impl AppState {
     /// its memory, its skills — and every other session runs on the dashboard's. This is the whole
     /// of the send path: the row decides, so a transcript opened from the Bots tab is that bot's
     /// conversation whether it was opened there or by id.
-    fn agent_for(&self, session: &str) -> std::result::Result<Option<Arc<Agent>>, String> {
+    pub(crate) fn agent_for(
+        &self,
+        session: &str,
+    ) -> std::result::Result<Option<Arc<Agent>>, String> {
         let origin = self.store.origin(session).ok().flatten();
         let Some(name) = origin.as_deref().and_then(|o| o.strip_prefix("bot:")) else {
             return Ok(self.agent.clone());
@@ -11910,6 +11913,80 @@ adapter = "telegram"
         // under its instructions rather than the dashboard's.
         let agent = st.bots.agent("nox").unwrap().as_ref().unwrap();
         assert!(agent.system_prompt().contains("you are nox"));
+    }
+
+    /// `#573`: every path that runs a turn asks the same question the send path asks — whose
+    /// conversation is this? A background tick, a goal's continuation and `/compress` used to
+    /// take `st.agent`, which put a bot's `/loop` under the human's instructions, memory and
+    /// skills. `agent_for` is the one answer they all read now.
+    #[tokio::test]
+    async fn a_bot_session_runs_on_the_bots_agent_on_every_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = bot_state(dir.path());
+        let app = router(st.clone());
+        let opened = body_text(
+            app.oneshot(
+                HttpRequest::post("/api/bots/nox/open")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let id = serde_json::from_str::<serde_json::Value>(&opened).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let bot = st.bots.agent("nox").unwrap().as_ref().unwrap();
+        let agent = st.agent_for(&id).unwrap().expect("a session's agent");
+        assert!(
+            std::sync::Arc::ptr_eq(&agent, bot),
+            "the bot's conversation would run on another agent"
+        );
+        assert!(
+            agent.system_prompt().contains("you are nox"),
+            "the turn would run under the dashboard's instructions: {}",
+            agent.system_prompt()
+        );
+
+        // A session the human owns, and an id with no row at all, both answer with the
+        // dashboard's agent — the fallback must not swallow the ordinary case.
+        let own = st.agent.clone().expect("the dashboard's own agent");
+        for session in ["an-unknown-session", ""] {
+            let picked = st
+                .agent_for(session)
+                .unwrap()
+                .expect("the dashboard's agent");
+            assert!(
+                std::sync::Arc::ptr_eq(&picked, &own),
+                "`{session}` did not fall back to the dashboard's agent"
+            );
+        }
+
+        // `/compress` is answered by that same agent, so the row says what happened instead of
+        // refusing or compacting the human's context.
+        let answered = crate::verb::serve(
+            &st,
+            eclipse_core::commands::lookup("/compress").expect("the command is in the table"),
+            "",
+            Some(&id),
+        )
+        .await;
+        assert!(!answered.refused, "{}", answered.text);
+        assert!(answered.text.contains("compacting"), "{}", answered.text);
+        assert!(
+            bot.compaction_armed(),
+            "`/compress` in the bot's conversation did not arm the bot's agent"
+        );
+        assert!(
+            !own.compaction_armed(),
+            "the bot's `/compress` armed the human's agent — the context it compacts is not its own"
+        );
     }
 
     #[tokio::test]
