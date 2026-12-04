@@ -152,6 +152,15 @@ pub fn compare(cfg: &Config, session: &str, chars: Option<usize>, as_json: bool)
             measured.millis(),
             measured.budget_chars
         );
+        // `#606`: `compare` said nothing about whether a compaction would have happened at all, so a
+        // short session read exactly like one whose middle was replaced. `verify` already had the
+        // sentence; this is the same one.
+        if !window.drops {
+            println!(
+                "# nothing is over the rail: this session would not be compacted; the document \
+                 below is what one would say"
+            );
+        }
         if let Some(retention) = &measured.retention {
             for (name, tally) in retention.ledgers() {
                 println!("{name:<9} {}", line_for(tally));
@@ -208,6 +217,10 @@ fn describe(measured: &Measurement) -> serde_json::Value {
     let mut value = json!({
         "session": measured.session,
         "messages": measured.messages,
+        // `#606`: without these a caller could not tell a short session from a compacted one —
+        // `messages` is the size of the middle, which is the whole transcript either way.
+        "drops": measured.drops,
+        "total_messages": measured.total_messages,
         "middle_chars": measured.middle_chars,
         "handoff_chars": measured.handoff_chars,
         "share_of_middle": measured.share(),
