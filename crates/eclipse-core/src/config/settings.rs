@@ -557,6 +557,7 @@ pub fn about(path: &str) -> &'static str {
         // [gateway]
         ("gateway.api_session_ttl_hours", "How long a session made by `POST /v1/chat/completions` is kept"),
         ("gateway.check_interval_hours", "How often the gateway runs the update check and logs what it found"),
+        ("gateway.telegram_poll_timeout_secs", "Long-poll timeout in seconds for the Telegram bot adapter's `getUpdates` calls (clamped to 1–50; hard HTTP ceiling is 10 s higher)"),
         // [hooks]
         // An unlisted hook does not run at all (`hooks.rs`: it is drawn as "(off)"), which is the
         // opposite of what this sentence used to say — an operator who wrote

@@ -484,6 +484,7 @@ dependencies = [
  "clap",
  "eclipse-core",
  "eclipse-web",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

@@ -3044,10 +3044,11 @@ tool are the ones you already have.
 
 ```toml
 [bots.nox]
-instructions = "skills/bot-nox.md"      # its own prompt, added after the agent's
-skills = ["youtube-content"]            # narrows the index to these; unset = every root
+instructions = "skills/bot-nox.md"       # its own prompt, added after the agent's
+skills = ["youtube-content"]             # narrows the index to these; unset = every root
 memory = "~/.eclipse/bots/nox/MEMORY.md" # unset = <profile>/memory/bots/nox/MEMORY.md
-adapter = "telegram"                    # declared lane; unset = web only
+adapter = "telegram"                     # declared lane; unset = web only
+token_env = "NOX_TELEGRAM_TOKEN"         # .env variable name holding the bot token — never the token itself
 ```
 
 The name is the key: lowercase letters, digits, `-` and `_`, at most 32 characters — it ends up in
@@ -3077,10 +3078,48 @@ error.
 run's result lands in the bot's conversation, and each child's transcript stays in its own
 `subagent:` session — nothing about a bot changes what a worker is.
 
-**What is not here yet.** No adapter drives a lane. `adapter` is read, validated and shown in the
-Bots tab as the declared lane, and nothing speaks Telegram or any other network — that is the
-gateway's work (#509's slice 3). A bot with no lane is a saved prompt with a memory, which is
-exactly what this slice is.
+### Putting a bot on Telegram
+
+Set `adapter = "telegram"` and `token_env = "<VAR_NAME>"` under `[bots.<name>]`, put the BotFather
+token in `~/.eclipse/.env` (`0600`), and run `eclipse-gateway`:
+
+```dotenv
+# ~/.eclipse/.env
+NOX_TELEGRAM_TOKEN=123456789:AA...
+```
+
+Bot tokens live in `.env` (or the process environment), never in `config.toml`: writing a literal
+`token = "..."` key or pasting a token into `token_env` is refused at startup without echoing the
+secret. If `token_env` is omitted or its variable is unset, the gateway skips that Telegram lane and
+surfaces the reason in `GET /api/problems` and stderr rather than taking the dashboard down.
+
+Every Telegram message routed to `<name>` runs on that bot's agent and reuses its single
+`origin = "bot:<name>"` session — the same transcript you see in the Bots tab. Because there is no
+approval prompt on Telegram, tools with policy `ask` are refused cleanly rather than waiting
+forever.
+
+**The single-lead rule.** Bots whose `token_env` resolves to the same Telegram token share one lane
+(one poller and one `getUpdates` offset). The single-lead rule belongs to the **lane**:
+
+- **One bot on a lane**: every message on that lane goes to that bot (a leading `@name`, `name:`,
+  `name,` or `/name` prefix is stripped cleanly).
+- **Two or more bots sharing a lane**: only the single addressed bot answers — via leading `@name`,
+  `name:`, `name,`, `/name` (including `/name@bot_username`), or an inline `@name` mention. An
+  unaddressed message stays silent, and if a message mentions two bots (for example `nox: ask @lux`),
+  only the lead addressed first answers.
+
+**What a wedged poll looks like.** Telegram long-polling (`getUpdates`, configured by
+`[gateway] telegram_poll_timeout_secs`, default `25`, clamped to `1–50`) runs on its own OS thread
+with a hard client-side HTTP timeout 10 seconds above the long-poll window. If Telegram or a middlebox
+accepts a connection and stops answering, the poll hits that ceiling, logs a token-scrubbed line to
+stderr:
+
+```text
+[telegram] lane (nox): getUpdates timed out after 35s (wedged poll); retrying (wedged #1, consecutive #1)
+```
+
+backs off exponentially (1 s up to 30 s), and opens a fresh poll. A wedged poll never panics the
+gateway, holds no chat slot while waiting, and never blocks `/api/chat` or the dashboard.
 
 ## Flares: N agents on one task
 
