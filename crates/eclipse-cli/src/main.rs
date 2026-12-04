@@ -2630,6 +2630,30 @@ fn doctor_command(
                     .fix("`eclipse setup` asks for the endpoint and the model"),
                 );
             }
+            // `#644`: an instance that moved or stopped answering is found here rather than
+            // mid-task, where the model would have to explain a tool that failed. One query, the
+            // same one `setup` probes with.
+            if !cfg.search.url.trim().is_empty() {
+                let asked = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(
+                        eclipse_core::tools_web_search::probe(
+                            &cfg.search.url,
+                            std::time::Duration::from_secs(3),
+                        ),
+                    )
+                });
+                findings.push(match asked {
+                    Ok(n) => Finding::ok(
+                        "search",
+                        format!(
+                            "{} answers: {} result(s) for a test query",
+                            cfg.search.url, n
+                        ),
+                    ),
+                    Err(why) => Finding::new(Level::Warn, "search", why)
+                        .fix("correct `[search] url`, or empty it to remove `web_search`"),
+                });
+            }
         }
     }
 
