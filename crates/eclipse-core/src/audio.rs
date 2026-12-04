@@ -778,14 +778,24 @@ fn wav_duration(bytes: &[u8]) -> Option<f64> {
     Some(f64::from(ds) / f64::from(br))
 }
 
+/// A real file has `moov` once, at the top level; nested `moov` boxes are only ever crafted. The
+/// recursion is capped so that a chain of 8-byte `moov` headers cannot walk the stack off its end
+/// (#763).
+const MAX_MOOV_DEPTH: usize = 8;
+
 fn mp4_duration(bytes: &[u8]) -> Option<f64> {
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return None;
     }
-    find_mvhd_duration(bytes, 0, bytes.len())
+    find_mvhd_duration(bytes, 0, bytes.len(), 0)
 }
 
-fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize) -> Option<f64> {
+fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize, depth: usize) -> Option<f64> {
+    // `moov` with size 0 means "to the end", so each level of a crafted chain costs 8 bytes and a
+    // 25 MiB upload is thousands of levels deep. A real file never nests at all (#763).
+    if depth > MAX_MOOV_DEPTH {
+        return None;
+    }
     let mut pos = start;
     while pos + 8 <= end {
         let raw_size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?);
@@ -807,7 +817,7 @@ fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize) -> Option<f64> {
         let box_end = pos.saturating_add(box_len).min(end);
         let content_start = pos + header_len;
         if kind == b"moov" {
-            if let Some(d) = find_mvhd_duration(bytes, content_start, box_end) {
+            if let Some(d) = find_mvhd_duration(bytes, content_start, box_end, depth + 1) {
                 return Some(d);
             }
         } else if kind == b"mvhd" && content_start < box_end {
@@ -1109,6 +1119,42 @@ mod tests {
         let m4a = test_m4a_bytes(42);
         assert_eq!(mime_for("memo.m4a", &m4a), "audio/mp4");
         let dur = duration_seconds(&m4a).expect("m4a duration parsed");
+        assert!((dur - 42.0).abs() < 0.001, "expected 42.0s, got {dur}");
+    }
+
+    #[test]
+    fn a_crafted_moov_chain_is_refused_instead_of_overflowing_the_stack() {
+        // A `moov` with size 0 runs to the end of its parent, so each level costs 8 bytes: a few
+        // hundred KB nests deeper than the stack allows (#763). `duration_seconds` runs on an
+        // uploaded attachment and on any file `transcribe` is pointed at, so this aborted the
+        // whole process, not one request.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&20u32.to_be_bytes());
+        crafted.extend_from_slice(b"ftypM4A \x00\x00\x00\x00M4A ");
+        for _ in 0..60_000 {
+            crafted.extend_from_slice(&0u32.to_be_bytes());
+            crafted.extend_from_slice(b"moov");
+        }
+        // No panic, and no duration invented for a file that carries none.
+        assert_eq!(duration_seconds(&crafted), None);
+    }
+
+    #[test]
+    fn a_real_file_whose_moov_is_nested_a_few_levels_still_reports_its_duration() {
+        // The cap is a guard against crafted files, not a ban on nesting: an encoder that wraps
+        // `moov` one or two levels deep still gets its duration read.
+        let inner = test_m4a_bytes(42);
+        let mvhd = &inner[28..28 + 108]; // past `ftyp` (20) + `moov` header (8)
+        let mut nested = Vec::new();
+        nested.extend_from_slice(&20u32.to_be_bytes());
+        nested.extend_from_slice(b"ftypM4A \x00\x00\x00\x00M4A ");
+        let depth = 3;
+        for _ in 0..depth {
+            nested.extend_from_slice(&0u32.to_be_bytes());
+            nested.extend_from_slice(b"moov");
+        }
+        nested.extend_from_slice(mvhd);
+        let dur = duration_seconds(&nested).expect("nested moov duration parsed");
         assert!((dur - 42.0).abs() < 0.001, "expected 42.0s, got {dur}");
     }
 

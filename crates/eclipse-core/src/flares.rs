@@ -505,7 +505,7 @@ impl Tool for FlareTool {
                     }
                 }
             }
-            match wt_run.merge_back(&committed) {
+            let merged_ok = match wt_run.merge_back(&committed) {
                 Ok(summary) => {
                     result.merge_note = Some(if summary.landed_files.is_empty() {
                         format!(
@@ -531,6 +531,7 @@ impl Tool for FlareTool {
                             summary.landed_files.join(", "),
                         )
                     });
+                    true
                 }
                 Err(WorktreeError::Collisions(collisions)) => {
                     let mut by_second: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -549,6 +550,7 @@ impl Tool for FlareTool {
                     }
                     let summary = WorktreeError::Collisions(collisions).to_string();
                     result.merge_note = Some(format!("worktree merge refused: {summary}"));
+                    false
                 }
                 Err(err) => {
                     let reason = err.to_string();
@@ -565,9 +567,22 @@ impl Tool for FlareTool {
                         }
                     }
                     result.merge_note = Some(format!("worktree merge refused: {reason}"));
+                    false
                 }
+            };
+            // Only a merge that landed may delete the branches. A refusal keeps them and says so:
+            // they hold the only copy of what each flare wrote (#784).
+            if merged_ok {
+                wt_run.cleanup();
+            } else {
+                let kept = wt_run.keep();
+                let note = result
+                    .merge_note
+                    .take()
+                    .unwrap_or_else(|| "the merge did not land".to_string());
+                result.merge_note =
+                    Some(format!("{note}; kept flare branches: {}", kept.join(", ")));
             }
-            wt_run.cleanup();
         }
 
         let merged = result.merge(merge);
@@ -902,6 +917,13 @@ impl FlareTool {
                     )
                     .await;
                     watch.abort();
+                    // The reservation is what stops one flare eating the run's turns; what it did
+                    // not use goes back, or the fifth one-iteration job is dropped for a budget
+                    // nobody spent (#755).
+                    let used = outcome.iterations.min(take);
+                    if take > used {
+                        *budget.lock().unwrap_or_else(|e| e.into_inner()) += take - used;
+                    }
                     let (state, text, why) = match outcome.answer {
                         Ok(text) => (State::Done, text, None),
                         Err(reason) => (State::Failed, String::new(), Some(reason)),
@@ -2043,7 +2065,17 @@ mod tests {
             "original\n"
         );
         assert!(git_in(repo.path(), &["status", "--porcelain"]).is_empty());
-        assert!(git_in(repo.path(), &["branch", "--list", "eclipse/flare/*"]).is_empty());
+        // The branches stay: a refused merge used to delete them and with them the only copy of
+        // what each flare wrote (#784). The note has to say where the work is.
+        let branches = git_in(repo.path(), &["branch", "--list", "eclipse/flare/*"]);
+        assert!(
+            !branches.trim().is_empty(),
+            "a refused merge discarded the flare branches"
+        );
+        assert!(
+            text.contains("kept flare branches"),
+            "the refusal must name the kept branches: {text}"
+        );
     }
 
     #[tokio::test]

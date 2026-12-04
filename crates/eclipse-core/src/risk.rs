@@ -162,31 +162,48 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
 /// the segment after the `;` starts with `do`, so `rm` was never looked at — and a loop over `rm` is
 /// ordinary model output under a policy whose default word is `Dangerous`.
 fn program_position(words: &[&str]) -> Option<usize> {
-    words.iter().position(|word| {
-        !(word.contains('=') && !word.starts_with('-'))
-            && !matches!(
-                *word,
-                "nohup"
-                    | "time"
-                    | "command"
-                    | "exec"
-                    | "env"
-                    | "nice"
-                    | "xargs"
-                    // Shell keywords that end one command and introduce the next.
-                    | "do"
-                    | "then"
-                    | "else"
-                    | "elif"
-                    | "while"
-                    | "until"
-                    | "if"
-                    | "{"
-                    | "}"
-                    | "!"
-            )
-            && !word.starts_with('-')
-    })
+    // Flags whose next word is a value, not the program: `xargs -n 1 rm`, `nice -n 10 rm -rf x`.
+    // Without this the value (`1`, `10`, `{}`) is taken for the program and matches nothing.
+    const VALUE_FLAGS: &[&str] = &[
+        "-n", "-i", "-I", "-P", "-L", "-s", "-S", "-E", "-d", "-a", "-u", "-p", "-e",
+    ];
+    const WRAPPERS: &[&str] = &["nohup", "time", "command", "exec", "env", "nice", "xargs"];
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        if word.contains('=') && !word.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            word,
+            // Shell keywords that end one command and introduce the next.
+            "do" | "then" | "else" | "elif" | "while" | "until" | "if" | "{" | "}" | "!"
+        ) || WRAPPERS.contains(&word)
+        {
+            i += 1;
+            // A wrapper carries its own flags, and some of those take a value.
+            while i < words.len() {
+                let next = words[i];
+                if VALUE_FLAGS.contains(&next) {
+                    i += 2;
+                    continue;
+                }
+                if next.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if word.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(i);
+    }
+    None
 }
 
 /// The command line a shell was told to run: what follows a `-c`-style flag.
@@ -196,7 +213,12 @@ fn program_position(words: &[&str]) -> Option<usize> {
 /// (`bash script.sh`) or no `-c` at all, and there is nothing to follow.
 fn shell_payload(rest: &[&str]) -> Option<String> {
     for (i, word) in rest.iter().enumerate() {
-        let flags = word.strip_prefix('-')?;
+        // A word with no leading dash is the script file (`bash script.sh`) or a wrapper's
+        // value — not a flag, so this one is skipped rather than ending the search: `bash -o
+        // pipefail -c '…'` used to return `None` here and leave the payload unclassified.
+        let Some(flags) = word.strip_prefix('-') else {
+            continue;
+        };
         if flags.starts_with('-') {
             continue; // `--norc` and friends carry no command
         }
@@ -375,6 +397,38 @@ mod tests {
         ] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }
+    }
+
+    /// A wrapper's flag value is not the program: `xargs -n 1 rm` runs `rm`, and the value `1`
+    /// matched nothing (#743).
+    #[test]
+    fn a_wrappers_flag_value_is_not_the_program() {
+        assert_eq!(danger("xargs -n 1 rm"), Some("deletes files"));
+        assert_eq!(
+            danger("find . -name '*.o' | xargs -I {} rm {}"),
+            Some("deletes files")
+        );
+        assert_eq!(danger("nice -n 10 rm -rf dir"), Some("deletes files"));
+        assert_eq!(danger("nohup nice -n 10 rm -rf dir"), Some("deletes files"));
+        // Still quiet when nothing dangerous is being run.
+        assert_eq!(danger("xargs -n 1 echo"), None);
+        assert_eq!(danger("nice -n 10 make"), None);
+    }
+
+    /// `bash -o pipefail -c '…'` used to end the search at `pipefail`, so the payload was never
+    /// classified (#778).
+    #[test]
+    fn a_shell_wrapper_before_the_c_flag_does_not_hide_the_payload() {
+        assert_eq!(
+            danger("bash -o pipefail -c 'rm -rf build'"),
+            Some("deletes files")
+        );
+        assert_eq!(
+            danger("bash -O extglob -c 'rm -rf build'"),
+            Some("deletes files")
+        );
+        // A script file is still not a command line to follow.
+        assert_eq!(danger("bash script.sh"), None);
     }
 
     /// A dangerous program is caught wherever it appears in a pipeline, and a path does not hide it.

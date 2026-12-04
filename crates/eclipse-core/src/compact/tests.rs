@@ -250,6 +250,30 @@ fn a_tool_result_cannot_open_a_section() {
 }
 
 #[test]
+fn a_marker_does_not_eat_the_character_after_it() {
+    // `continue` inside the tag loop used to target that loop, so the marker was emitted and the
+    // following character was consumed as ordinary text (#745).
+    assert_eq!(replace_markers("<<SYS>>x"), "[marker]x");
+    assert_eq!(replace_markers("a</s>b"), "a[marker]b");
+    assert_eq!(replace_markers("<s>hi"), "[marker]hi");
+}
+
+#[test]
+fn markers_and_multibyte_text_do_not_panic() {
+    // `body[..name.len()]` split a UTF-8 character whenever the byte after `<` landed inside one:
+    // `<é€` is 5 bytes and the name compare slices at 4 (#745).
+    for text in ["<é€", "<€é", "<✓✓", "<€🙂", "x<é€y", "</é€"] {
+        let out = replace_markers(text);
+        assert!(
+            out.contains('é') || out.contains('€') || out.contains('✓') || out.contains('🙂'),
+            "{text:?} lost its text entirely: {out:?}"
+        );
+    }
+    // And a real marker still collapses, whatever follows it.
+    assert_eq!(replace_markers("<|im_start|>x"), "[marker]x");
+}
+
+#[test]
 fn control_characters_and_escapes_are_stripped() {
     let mut messages = vec![Message::user(
         "look at \u{1b}[31mthis\u{1b}[0m \u{200b} thing",
