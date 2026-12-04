@@ -180,15 +180,25 @@ impl Tool for ExecuteCode {
             return Err(ToolError::InvalidArgs("`code` is empty".into()));
         }
         let language = args["language"].as_str().unwrap_or(DEFAULT_LANGUAGE);
-        let script_args: Vec<String> = args["args"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // A wrong type is refused, not dropped: `{"args": ["a", 7]}` used to run with only `["a"]`
+        // and `{"args": "x"}` with none, and both reported success. Every other field in this file
+        // refuses the same way.
+        let script_args: Vec<String> = match args.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_string).ok_or_else(|| {
+                        ToolError::InvalidArgs("`args` must be a list of strings".into())
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => {
+                return Err(ToolError::InvalidArgs(
+                    "`args` must be a list of strings".into(),
+                ))
+            }
+        };
         let text = script_text(language, code)?;
 
         std::fs::create_dir_all(&self.dir)
@@ -219,12 +229,16 @@ impl Tool for ExecuteCode {
                 return Err(why);
             }
         };
-        let mut cmd = tokio::process::Command::new(&plan.program);
-        cmd.args(&plan.args);
-        cmd.current_dir(&self.workspace);
-        crate::tools_script::apply_env(&mut cmd, &self.dir);
+        // Built inside the closure, not before it: a start refused with `ETXTBSY` is retried, and
+        // the retry needs a fresh `Command` (#740).
         let result = crate::tools_bridge::run_with_bridge(
-            cmd,
+            || {
+                let mut cmd = tokio::process::Command::new(&plan.program);
+                cmd.args(&plan.args);
+                cmd.current_dir(&self.workspace);
+                crate::tools_script::apply_env(&mut cmd, &self.dir);
+                cmd
+            },
             &bridge,
             self.max_bytes,
             self.timeout,
@@ -310,6 +324,26 @@ mod tests {
         let e = script_text("ruby", "puts 1").unwrap_err().to_string();
         assert!(e.contains("unknown language"), "{e}");
         assert!(e.contains("python3"), "the list is the fix: {e}");
+    }
+
+    #[tokio::test]
+    async fn a_wrongly_typed_args_field_is_refused_not_dropped() {
+        // `filter_map` used to drop the non-string and run anyway (#791): the program then ran
+        // with fewer arguments than the model asked for, and reported success.
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let e = tool(dir.path())
+            .call_scoped(json!({"code": "echo \"$@\"", "args": ["a", 7]}), &s)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("list of strings"), "{e}");
+        let e = tool(dir.path())
+            .call_scoped(json!({"code": "echo hi", "args": "x"}), &s)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("list of strings"), "{e}");
     }
 
     #[tokio::test]
