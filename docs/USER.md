@@ -2486,8 +2486,36 @@ transcript it has written so far.
 running is `died` however long its entry says `running`, and the age column is when it was last
 seen. `eclipse doctor` reports the same entries, so a stale one is a finding rather than a mystery.
 
+**The panel above the prompt.** The full-screen interface draws the same list as a read-out, one
+line while nothing needs you —
+
+```text
+ ▸ 2 background · 1 running · 1 died
+```
+
+— and the rows themselves once you type `/tasks`:
+
+```text
+ ▸ 2 background · 1 running · 1 died
+   1795859530123-40  running    8s     tool read_file
+   1795859530111-39  died       1h     replied
+```
+
+It refreshes once a second from the registry, not only when you type the word: "was it still alive
+when I asked" is the question a background run makes people ask, so the answer cannot be a value
+that waits for you to poke it. With no tasks at all the line is not drawn — an install that has
+never used `/bg` gains nothing above its prompt.
+
+**In the browser.** The dashboard has the same list as a section in the sidebar, under
+`background`, with the count of live runs and the state, age, prompt and last line of each. It is
+absent while there is nothing to show, and it keeps itself current on the event stream the page
+already holds rather than on a timer of its own. Each running row has a **stop** that sends the
+same `SIGTERM` `kill <pid>` sends; the row then says `stopped` because the child wrote that, not
+because a button was pressed — a task killed with `kill -9` still reads `died`.
+
 **Stopping one.** A task is a detached process, so it is stopped the way any process is:
-`kill <pid>`, with the pid on the row while it is still running. `SIGTERM` is a request, not an
+`kill <pid>`, with the pid on the row while it is still running — or the **stop** control on the
+row in the interface's panel and in the dashboard, which sends the same signal. `SIGTERM` is a request, not an
 instruction — the turn is cancelled the way `esc` cancels one, the entry says `stopped`, and the
 question stays in the session. `kill -9` cannot be caught, which is what `died` is for.
 
@@ -2502,6 +2530,13 @@ sessions.
 **Refused where there is no keyboard.** `eclipse run`, `eclipse cron add` and the gateway (the
 `/v1` endpoint and the dashboard's composer) all refuse a line starting with `/bg`, with the reason:
 `/bg` returns to a prompt, and a job that spawns background jobs is a fork bomb with a schedule.
+
+The dashboard could start one — it has a prompt to return to and a registry to write — and this
+build does not, on purpose. A task is a *conversation you leave*: the page's composer is bound to
+the transcript on screen, and a run started there would either hijack that transcript or need a
+second id the page never shows you. Watching and stopping a run is what the browser is for; starting
+one is a keystroke in the terminal you are already in. If that changes, the pane grows a `+ new
+task` and this paragraph changes with it.
 
 ## Where everything lives
 
