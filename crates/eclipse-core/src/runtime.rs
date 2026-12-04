@@ -579,6 +579,10 @@ fn base_registry(
         roots.clone(),
         cfg.scripts_dir(env),
     );
+    // `web_search` exists only where an instance is configured (`#644`): an empty `[search] url`
+    // is a build with no search, not a tool whose every call fails. A URL that does not parse is a
+    // problem for `doctor` and the problems pane, and costs this run only the tool.
+    crate::tools_web_search::register(&mut registry, cfg, problems);
     // Before the plugin tools are matched against the built-in names, so a plugin that
     // claims `delegate` is refused like one that claims `shell`.
     if let Some(delegate) = parts.delegate.clone() {

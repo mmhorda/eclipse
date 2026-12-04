@@ -76,6 +76,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools_delegate` | The `delegate` tool: a child `Agent` on a named route, its `ChildLedger` (the per-run cap), `ConfigRoutes` (the production route lookup), `ChildApprover`, and `describe_children` for the readout. |
 | `tools_script` | The `script` tool: `list` (no approval) and run-by-name over `<config dir>/scripts/`, with the refusal table, the process environment and `run_to_completion` shared with `shell`. The description is built once, when the registry is, from the names it could see. |
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
+| `tools_web_search` | `web_search` (`ask`): one `GET <url>/search?format=json` to the SearXNG in `[search]`, rows out (title, URL, snippet, published when given). Registered only when `[search] url` is non-empty; `probe` is the same request `setup` and `doctor` make. See *`web_search`*. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
@@ -430,8 +431,10 @@ with a `ChainSource` of `Pinned`, `Fallback` or `Default`, and `require_provider
 Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retry_base_delay_ms = 2000`, `context_budget_tokens = 0`;
 `agent.max_iterations = "unlimited"`; tools `read_file`/`write_file`/`patch = allow`,
-`shell/fetch/script/execute_code/delegate = ask`,
+`shell/fetch/search/script/execute_code/delegate = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
+`search.url = ""` (no `web_search`), `search.results = 5`, `search.safesearch = 0`,
+`search.timeout_secs = 8`,
 `max_output_bytes = 32768`, `concurrency = 1`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
 `retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =
 127.0.0.1`, `web.port = 8787`, `web.session_ttl_hours = 12`; `cli.color = None`,
@@ -2985,6 +2988,28 @@ mitigated and not tested.
   If so, the connection would go to the proxy and the IP pinning/classification would not
   describe where the request actually lands. This is inferred from reading the code and
   was not tested (it needs a working public DNS, which the test environment lacked).
+
+### `web_search`: a client for an instance you already run (`#644`)
+
+- One `GET <url>/search?q=…&format=json&pageno=1&safesearch=N`, plus `categories` and
+  `time_range` when the section or the call sets them. No key, no engine of its own, no public
+  fallback: the feature is a client for a self-hoster's SearXNG, not a search backend.
+- **Reach is `Anywhere`.** The URL is the user's config, not a model-chosen target — the same
+  reason the update notice may point at a LAN mirror. The model chooses the query only. `fetch`
+  stays `Public` because there the model does choose the URL.
+- The tool is registered only when `[search] url` is non-empty. A URL that does not parse is a
+  problem for `doctor` and the dashboard's problems pane, never a start-up failure.
+- An answer is rows: `N. title`, the URL, the snippet, `published …` when the engine sent one; a
+  hit with no URL is dropped. Rows go through the registry's output cap and the `redact-secrets`
+  hook like every other result.
+- A non-2xx is an error naming `[search] url` and the URL; a 403 adds the sentence about
+  `format=json` and `search.formats`. A zero-result answer says `no results for "…"` and names the
+  instance, because an empty list is a fact about the query, not about the instance.
+- `probe(base, timeout)` is the same request `setup` and `eclipse doctor` make, so the three
+  cannot disagree about what "the instance answers" means. `doctor --offline` skips it.
+- **No `web_extract`.** `fetch` already turns a page into text, has a policy and a timeout, and a
+  result URL is exactly what it takes; a second tool would be a second implementation of the same
+  `GET`. The tool's description says "read one with `fetch`" instead.
 
 ### Provider requests
 

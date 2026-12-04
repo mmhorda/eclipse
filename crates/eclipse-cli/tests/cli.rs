@@ -2011,8 +2011,8 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small", "big"], "hello from the model", 2);
 
-    // url, key (none), model by its number, profile, tools, dashboard
-    let answers = format!("{base}\n\n2\n1\n1\ny\n");
+    // url, key (none), model by its number, profile, tools, search (none), dashboard
+    let answers = format!("{base}\n\n2\n1\n1\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     assert!(out.status.success(), "{out:?}");
 
@@ -2053,14 +2053,101 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
     assert!(stdout(&run).contains("hello from the model"), "{run:?}");
 }
 
+/// A SearXNG that answers `accepts` requests with one canned JSON answer. Enough for `setup`'s
+/// probe and a `web_search` call; nothing else about the instance is simulated.
+fn serve_searxng(
+    status: &'static str,
+    body: &'static str,
+    accepts: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let handle = std::thread::spawn(move || {
+        let mut served = 0;
+        while served < accepts && std::time::Instant::now() < deadline {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            served += 1;
+            s.set_nonblocking(false).unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, handle)
+}
+
+#[test]
+fn setup_writes_the_search_url_only_when_the_instance_answers() {
+    const ANSWER: &str =
+        r#"{"results":[{"title":"T","url":"https://example.invalid","content":"C"}]}"#;
+
+    // It answers: the section is written with the URL that was probed.
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
+    let (search, searx) = serve_searxng("200 OK", ANSWER, 1);
+    // url, key, model, profile, tools, search, dashboard
+    let answers = format!("{base}\n\n1\n1\n1\n{search}\ny\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    server.join().unwrap();
+    searx.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+    let section = text
+        .split("[search]")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("a [search] section");
+    assert!(section.contains(&format!("url = \"{search}\"")), "{text}");
+
+    // It does not answer: the key is left empty and the refusal is said out loud, because a
+    // `[search] url` that points at nothing is a tool that fails on every call.
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
+    let (dead, searx) = serve_searxng("403 Forbidden", "", 1);
+    let answers = format!("{base}\n\n1\n1\n1\n{dead}\ny\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    server.join().unwrap();
+    searx.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("did not answer") && stdout(&out).contains("format=json"),
+        "the wizard says why: {out:?}"
+    );
+    let text = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+    let section = text
+        .split("[search]")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("a [search] section");
+    assert!(
+        section.contains("url = \"\""),
+        "a dead instance is not written: {text}"
+    );
+}
+
 #[test]
 fn setup_with_a_profile_writes_its_overlay_and_leaves_the_base_alone() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["work-model"], "hello from the profile", 2);
 
-    // url, key (none), model by its number, wire profile, tools. No dashboard question: the
-    // dashboard reads the base config, so a profile has nothing to say about it.
-    let answers = format!("{base}\n\n1\n1\n1\n");
+    // url, key (none), model by its number, wire profile, tools, search (none). No dashboard
+    // question: the dashboard reads the base config, so a profile has nothing to say about it.
+    let answers = format!("{base}\n\n1\n1\n1\n\n");
     let out = run_with_stdin(home.path(), &["--profile", "work", "setup"], &answers);
     assert!(out.status.success(), "{out:?}");
 
@@ -2090,7 +2177,7 @@ fn setup_with_a_profile_writes_its_overlay_and_leaves_the_base_alone() {
 fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = format!("{base}\n\n1\n1\n1\ny\n");
+    let answers = format!("{base}\n\n1\n1\n1\n\ny\n");
     assert!(run_with_stdin(home.path(), &["setup"], &answers)
         .status
         .success());
@@ -2115,7 +2202,7 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
 
     // Second run: keep the URL and the model, add a key, keep the rest.
     let (base2, server2) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = "\nsk-typed\n\n\n\n\n";
+    let answers = "\nsk-typed\n\n\n\n\n\n";
     let _ = base2;
     let out = run_with_stdin(home.path(), &["setup"], answers);
     assert!(out.status.success(), "{out:?}");
@@ -2142,7 +2229,7 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
 fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = format!("{base}\n\n1\n1\n1\ny\n");
+    let answers = format!("{base}\n\n1\n1\n1\n\ny\n");
     assert!(run_with_stdin(home.path(), &["setup"], &answers)
         .status
         .success());
@@ -2164,7 +2251,7 @@ fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
     // Second run, and every answer is Enter: nothing was decided, so nothing may be rewritten.
     let (base2, _server2) = serve_models_and_replies(&["small"], "ok", 1);
     let _ = base2;
-    let out = run_with_stdin(home.path(), &["setup"], "\n\n\n\n\n\n");
+    let out = run_with_stdin(home.path(), &["setup"], "\n\n\n\n\n\n\n");
     assert!(out.status.success(), "{out:?}");
 
     let text = std::fs::read_to_string(&cfg).unwrap();
@@ -2217,8 +2304,8 @@ fn bare_eclipse_with_nothing_configured_says_what_to_do_and_does_not_hang() {
 fn the_first_run_question_can_set_everything_up_in_one_go() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["only-model"], "hi", 1);
-    // "y" answers the first-run question, then the wizard's six answers.
-    let answers = format!("y\n{base}\n\n1\n1\n1\nn\n");
+    // "y" answers the first-run question, then the wizard's seven answers.
+    let answers = format!("y\n{base}\n\n1\n1\n1\n\nn\n");
     let out = run_with_stdin(home.path(), &[], &answers);
     server.join().unwrap();
     assert!(out.status.success(), "{out:?}");

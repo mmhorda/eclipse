@@ -905,6 +905,9 @@ pub struct ToolsConfig {
     pub memory: Policy,
     pub shell: Policy,
     pub fetch: Policy,
+    /// The `web_search` tool: ask a SearXNG instance. `ask` by default, like `fetch` — it is a
+    /// request to the network that the model, not the person, decided to make.
+    pub search: Policy,
     /// The `script` tool, which runs a file from the scripts directory. `ask` by default: a
     /// script is arbitrary code, and one the agent wrote itself is no more trustworthy for it.
     /// A bare `{"list": true}` is a read of a directory the user owns and is not asked about.
@@ -1024,6 +1027,10 @@ impl Default for ToolsConfig {
             memory: Policy::Ask,
             shell: Policy::Ask,
             fetch: Policy::Ask,
+            // Search reaches the network on the model's initiative, like `fetch`, so it asks for
+            // the same reason. An instance the user configured is still a request the user did
+            // not type this turn.
+            search: Policy::Ask,
             script: Policy::Ask,
             execute_code: Policy::Ask,
             delegate: Policy::Ask,
@@ -1337,6 +1344,45 @@ impl fmt::Debug for WebConfig {
     }
 }
 
+/// `[search]`: the SearXNG instance `web_search` asks (`#644`).
+///
+/// A client for something a self-hoster already runs, not a new dependency: one `GET` with
+/// `format=json`, no key, no cloud fallback. An empty `url` means the tool is not registered at
+/// all — the model is never told there is a search, which is the honest shape when there is none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    /// Base URL of the SearXNG, e.g. `https://search.example.com`. The tool asks
+    /// `<url>/search?q=…&format=json`. Empty = no `web_search` tool.
+    pub url: String,
+    /// What the tool asks for when the model does not say: 5 by default. The model's `count`
+    /// overrides it, up to [`crate::tools_web_search::MAX_RESULTS`].
+    pub results: usize,
+    /// SearXNG categories to search, e.g. `["general"]`, `["news"]`. Empty = the instance's own
+    /// default, which is where a new instance starts.
+    pub categories: Vec<String>,
+    /// `0` off, `1` moderate, `2` strict. Passed through as the instance spells it.
+    pub safesearch: u8,
+    /// `""`, `day`, `week`, `month` or `year`.
+    pub time_range: String,
+    /// Ceiling on one search. A LAN instance answers in milliseconds; the timeout is for the one
+    /// that does not, and it names the key and the URL when it fires.
+    pub timeout_secs: u64,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            results: 5,
+            categories: Vec::new(),
+            safesearch: 0,
+            time_range: String::new(),
+            timeout_secs: 8,
+        }
+    }
+}
+
 /// `[attachments]`: where the pictures someone attaches are kept (`#499`).
 ///
 /// A picture has two facts that used to conflict — the original file, and a small payload the wire
@@ -1377,6 +1423,9 @@ pub struct Config {
     pub provider: ProviderConfig,
     pub agent: AgentConfig,
     pub tools: ToolsConfig,
+    /// `[search]`: the SearXNG instance `web_search` asks. Empty `url` means there is no search
+    /// tool at all — not a tool that fails, a tool the model is never told about.
+    pub search: SearchConfig,
     pub sessions: SessionsConfig,
     pub attachments: AttachmentsConfig,
     pub plugins: PluginsConfig,
@@ -2522,6 +2571,7 @@ const SECTION_ORDER: &[&str] = &[
     "provider",
     "agent",
     "tools",
+    "search",
     "flares",
     "sessions",
     "attachments",
@@ -2693,6 +2743,7 @@ pub const ENV_ABOUT: &[(&str, &str)] = &[
     ("ECLIPSE_WORKSPACE", "The workspace root, given to a child process; set by this tool from `[tools] workspace_root`"),
     ("ECLIPSE_PLUGIN_DIR", "The plugin directory, given to a child process; set by this tool"),
     ("ECLIPSE_SCRIPTS_DIR", "The scripts directory, given to a child process; set by this tool"),
+    ("ECLIPSE_SEARCH_URL", "The SearXNG the ignored live `web_search` test asks; the tool itself reads `[search] url` from the config"),
 ];
 
 /// What one variable is for, or `""` — the same lookup shape as [`settings::about`].
@@ -2719,6 +2770,7 @@ pub const ENV_INTERNAL: &[&str] = &[
     "ECLIPSE_WORKSPACE",
     "ECLIPSE_PLUGIN_DIR",
     "ECLIPSE_SCRIPTS_DIR",
+    "ECLIPSE_SEARCH_URL",
 ];
 
 /// The shipped `.env`: every variable, nothing set, and the dashboard token already generated.

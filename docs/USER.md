@@ -342,6 +342,7 @@ order:
 | Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
 | Wire profile | `provider.profile` — `openai` for almost everything, `llamacpp` for llama.cpp's quirks |
 | Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the four policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Picking a preset writes all four |
+| SearXNG URL | `search.url`, and with it the `web_search` tool. The wizard probes `GET <url>/search?q=test&format=json`; a URL that does not answer is said plainly and left unwritten, because a search pointed at nothing fails on every call. Empty means no search tool at all |
 | Dashboard | whether the wizard sets up and tells you about `eclipse-web`. The login token goes to `.env` either way, because the starter config refers to it |
 
 Every answer defaults to what is already there, so running it a second time changes one thing
@@ -2510,6 +2511,7 @@ The model can call:
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
+| `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -2565,6 +2567,48 @@ crates/eclipse-cli/Cargo.toml
 - **It does not walk `.git`, `node_modules`, `target`, `.venv`, `venv`, `__pycache__`** and it
   does not follow symlinks. Files over 2 MiB and files that look binary are skipped, and the
   answer says how many were, so "no match" never means "no match in what I happened to read".
+
+### Searching the web
+
+`fetch` needs a URL you already have. `web_search` finds one, by asking a SearXNG instance — one
+you run yourself, on this machine or the LAN, with no key and no cloud behind it:
+
+```toml
+[search]
+url = "https://search.example.com"   # empty = there is no `web_search` tool
+results = 5                          # what one call asks for unless the model says otherwise
+categories = []                      # e.g. ["general"], ["news"]; empty = the instance's default
+safesearch = 0                       # 0 off, 1 moderate, 2 strict
+time_range = ""                      # "", day, week, month, year
+timeout_secs = 8
+```
+
+The tool answers rows, not markup — a title, a URL, a snippet and the date when the engine has
+one:
+
+```
+1. Eclipse IDE for Rust Developers
+   https://www.eclipse.org/downloads/packages/…
+   The essential tools for any Rust developer, including Rust language support…
+   published 2026-11-30T00:00:00+00:00
+```
+
+Read a result with `fetch`; that is the whole loop, and a second extract tool would be a second
+implementation of the same GET. The args are `{query, count?, categories?, time_range?}`, each
+overriding the section for that call.
+
+- **Your instance must answer JSON.** `format=json` is off in a stock SearXNG; enable it by
+  putting `json` in `search.formats` under `formats:` in the instance's `settings.yml`, then
+  restart it. A 403 is reported with that sentence, not as an empty result list.
+- **An instance that is down is an error naming `[search] url` and the URL.** An empty answer
+  means the query found nothing — the tool says `no results for "…"` and quotes what it sent,
+  because the two are different facts and only one of them is about your query.
+- **The URL is yours, so it may be on the LAN.** The instance is fixed in your config; the model
+  chooses only the words. `eclipse doctor` probes it, and `eclipse setup` offers the question,
+  with the same one-query probe, so a moved instance is found at start-up rather than mid-task.
+- **`[tools] search` is the policy**, default `ask` like `fetch` — it is a request the model
+  decided to make. With `url` empty the tool is not registered at all: not offered, not
+  described, and a call naming it is refused.
 
 ### What a shell command may reach
 
