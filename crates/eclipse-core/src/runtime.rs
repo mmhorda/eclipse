@@ -535,12 +535,10 @@ fn registry_sharing_model(
             )
             .with_hooks(hooks),
         );
-        let flares = Arc::new(crate::flares::FlareTool::new(
-            Arc::clone(&delegate),
-            store,
-            cfg.flares.clone(),
-            slots,
-        ));
+        let flares = Arc::new(
+            crate::flares::FlareTool::new(Arc::clone(&delegate), store, cfg.flares.clone(), slots)
+                .with_workspace(workspace.to_path_buf(), cfg.tools.rewrite_guard_bytes),
+        );
         (delegate, flares)
     });
     let (delegate, flares) = match children {

@@ -699,6 +699,11 @@ impl ToolRegistry {
         self.tools.keys().cloned().collect()
     }
 
+    /// The configured policy and disabled flag for one registered tool, if present.
+    pub(crate) fn policy_and_disabled(&self, name: &str) -> Option<(Policy, bool)> {
+        self.tools.get(name).map(|e| (e.policy, e.disabled))
+    }
+
     /// A copy of this registry holding **only** `names`, for an agent whose capabilities are
     /// declared rather than subtracted (`#548`).
     ///
@@ -1032,6 +1037,12 @@ pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
 pub struct ReadFile {
     root: PathBuf,
     max_bytes: usize,
+}
+
+impl ReadFile {
+    pub(crate) fn new(root: PathBuf, max_bytes: usize) -> Self {
+        Self { root, max_bytes }
+    }
 }
 
 #[async_trait]

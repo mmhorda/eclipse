@@ -626,7 +626,7 @@ fn count_tokens(tokens: Option<u64>) -> String {
 
 #[derive(Subcommand)]
 enum FlaresCmd {
-    /// Split a task into N jobs and run them as read-only agents on their own routes
+    /// Split a task into N jobs and run them as sibling agents on their own routes
     Run {
         /// The task, in one sentence. It is split, then each part is handed to one agent
         task: Vec<String>,
@@ -636,6 +636,9 @@ enum FlaresCmd {
         /// Print the split and dispatch nothing
         #[arg(long)]
         dry_run: bool,
+        /// Allow each flare to use `write_file` and `patch` in its own isolated git worktree branch
+        #[arg(long)]
+        write: bool,
         /// How the answers come back: `concat` (default) or `lead` (the lead writes the merge)
         #[arg(long, value_name = "concat|lead")]
         merge: Option<String>,
@@ -4165,6 +4168,7 @@ async fn real_main() -> Result<()> {
                     task,
                     count,
                     dry_run,
+                    write,
                     merge,
                 } => {
                     let text = task.join(" ");
@@ -4185,22 +4189,38 @@ async fn real_main() -> Result<()> {
                     // The split is one ordinary turn on the main route. `--dry-run` asks for the
                     // split and nothing else, so the ledger gains no run: the run is what the
                     // model's `flares` call starts, and a dry run makes no call.
-                    let prompt = if *dry_run {
-                        format!(
+                    let prompt = match (*dry_run, *write) {
+                        (true, false) => format!(
                             "Split this task into exactly {n} disjoint jobs for independent \
                              read-only agents. Each job must stand alone: it is given to an agent \
                              that sees nothing else. Print the split as a numbered list of {} \
                              one-paragraph jobs and do not call any tool.\n\nTask: {text}",
                             n
-                        )
-                    } else {
-                        format!(
+                        ),
+                        (true, true) => format!(
+                            "Split this task into exactly {n} disjoint write-capable jobs for \
+                             independent agents, each in its own isolated git worktree branch. \
+                             Disjoint means no two agents edit the same file. Each job must stand \
+                             alone: it is given to an agent that sees nothing else. Print the \
+                             split as a numbered list of {} one-paragraph jobs and do not call \
+                             any tool.\n\nTask: {text}",
+                            n
+                        ),
+                        (false, false) => format!(
                             "This is a flare run. Split the task below into exactly {n} disjoint \
                              jobs that can be read in parallel — disjoint means no two agents read \
                              the same thing and no job depends on another's answer — then call the \
                              `flares` tool with them (merge = \"{merge}\") and report what came \
                              back. Name every job; never pass a count.\n\nTask: {text}"
-                        )
+                        ),
+                        (false, true) => format!(
+                            "This is a write-capable flare run. Split the task below into exactly \
+                             {n} disjoint jobs whose edits touch disjoint files — no two agents \
+                             may edit the same file — then call the `flares` tool with \
+                             write = true and merge = \"{merge}\" so each agent runs in its own \
+                             isolated git worktree branch and the disjoint branches merge back \
+                             once at the end. Name every job; never pass a count.\n\nTask: {text}"
+                        ),
                     };
                     let agent = Agent::from_config(&cfg)?;
                     if let Some(model) = cli.model.clone() {

@@ -8177,3 +8177,34 @@ fn flares_list_and_cancel_say_what_they_found() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("concat"), "{}", stderr(&out));
 }
+
+#[test]
+fn flares_run_write_flag_requests_isolated_worktree_writes() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), "[provider]\nbase_url = \"\"\nmodel = \"m\"\n");
+    let (base, server) = serve_one_reply("1. edit a\n2. edit b");
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args([
+            "flares",
+            "run",
+            "--write",
+            "--dry-run",
+            "-n",
+            "2",
+            "edit a and b",
+        ])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "flares run --write --dry-run failed: {}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("1. edit a"), "{}", stdout(&out));
+}

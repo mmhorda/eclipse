@@ -619,6 +619,68 @@ impl DelegateTool {
         self.tools.only(crate::flares::READ_TOOLS)
     }
 
+    /// The registry a write-capable flare runs with (`#171` slice 3): the read-only allowlist
+    /// ([`crate::flares::READ_TOOLS`]) plus worktree-confined `write_file` and `patch`, with
+    /// `read_file` and `search_files` re-rooted at `worktree_root`.
+    ///
+    /// Built from the same allowlist as [`Self::flare_registry`] — never a subtraction — so
+    /// `shell`, `execute_code`, `script`, `memory`, `cronjob_manage`, `skill_manage`, every
+    /// plugin tool, every MCP tool, and the `tool_call` bridge are absent from the registry.
+    ///
+    /// `write_file` and `patch` are registered with `scripts = None` (confined strictly to the
+    /// flare's own git worktree) and `Policy::Allow` unless the operator explicitly denied or
+    /// disabled them on the lead, so a write-capable flare never queues per-child approval prompts.
+    pub(crate) fn flare_write_registry(
+        &self,
+        worktree_root: &std::path::Path,
+        rewrite_guard_bytes: usize,
+    ) -> ToolRegistry {
+        let mut reg = self.tools.only(crate::flares::READ_TOOLS);
+        let canon =
+            std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+        let max_bytes = self.tools.max_output_bytes();
+        let allowed_for_worktree = |name: &str| {
+            !matches!(
+                self.tools.policy_and_disabled(name),
+                Some((crate::config::Policy::Deny, _)) | Some((_, true))
+            )
+        };
+        if reg.policy_and_disabled("read_file").is_some() && allowed_for_worktree("read_file") {
+            reg.register(
+                Arc::new(crate::tools::ReadFile::new(canon.clone(), max_bytes)),
+                crate::config::Policy::Allow,
+            );
+        }
+        if reg.policy_and_disabled("search_files").is_some() && allowed_for_worktree("search_files")
+        {
+            reg.register(
+                Arc::new(crate::tools_search::SearchFiles::new(
+                    canon.clone(),
+                    max_bytes,
+                )),
+                crate::config::Policy::Allow,
+            );
+        }
+        if allowed_for_worktree("write_file") {
+            reg.register(
+                Arc::new(
+                    crate::tools::WriteFile::new(canon.clone(), None)
+                        .guard_bytes(rewrite_guard_bytes),
+                ),
+                crate::config::Policy::Allow,
+            );
+        }
+        if allowed_for_worktree("patch") {
+            reg.register(
+                Arc::new(crate::tools_patch::Patch::new(
+                    crate::tools::WriteFile::new(canon, None),
+                )),
+                crate::config::Policy::Allow,
+            );
+        }
+        reg
+    }
+
     /// The route a child goes to when the call names none — a flare run needs the same answer a
     /// `delegate` call gets, so it asks here rather than resolving it a second way.
     pub(crate) fn default_route(&self) -> String {

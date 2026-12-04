@@ -69,6 +69,7 @@ pub mod tools_web_search;
 pub mod update;
 pub mod usage;
 pub mod vision;
+pub mod worktree;
 pub mod yolo;
 
 pub use error::{Error, Result};

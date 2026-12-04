@@ -2991,10 +2991,10 @@ exactly what this slice is.
 
 ## Flares: N agents on one task
 
-A **flare** is one worker agent: its own session, its own route, a small iteration budget, and a
-registry holding **only the readers**. A **flare run** is the set of them on one task, plus
-the merge. It is what `delegate` is, times N, plus a scheduler — the same child agent built by the
-same code, so nothing about a flare is a second runtime.
+A **flare** is one worker agent: its own session, its own route, a small iteration budget, and by
+default a registry holding **only the readers**. A **flare run** is the set of them on one task,
+plus the merge. It is what `delegate` is, times N, plus a scheduler — the same child agent built by
+the same code, so nothing about a flare is a second runtime.
 
 The model reaches it as the `flares` tool, and it names its jobs — never a count:
 
@@ -3006,10 +3006,12 @@ The model reaches it as the `flares` tool, and it names its jobs — never a cou
 
 `merge` is `concat` (default: the answers joined in the order asked for) or `lead` (the same, with
 a note that the lead writes the merge). A job with no `route` goes where `delegate` would send it.
+Pass `"write": true` only when you want write-capable flares behind git worktree isolation (below);
+leaving it unset keeps the run read-only.
 
-### Read-only, and why
+### Read-only by default, and why
 
-A flare's registry is the lead's **narrowed to six readers** — `read_file`, `search_files`,
+A flare's default registry is the lead's **narrowed to six readers** — `read_file`, `search_files`,
 `fetch`, `session_search`, `skill_view`, `skill_search` — and everything else is absent from it, not
 merely denied: a `tool_call` bridge cannot reach a tool the registry does not hold. It is an
 allowlist and not a list of subtractions, deliberately: `cronjob_manage`, `skill_manage` and every
@@ -3019,10 +3021,46 @@ and rewrite your skills directory.
 
 Two flares writing one file is the only unrecoverable damage a fan-out can do, and N shells is N
 builds; a read-only flare asks nothing at approval time, which is what makes a fan-out quiet.
-`write_file` is not in a flare's request at all, so a model cannot even be tempted.
+`write_file` and `patch` are not in a default flare's request at all, so a model cannot even be
+tempted.
 
-Worktree isolation is what write-capable flares would need, and that is a later slice — not a flag
-that switches this rule off.
+### Write-capable flares (worktree isolation)
+
+When a task splits across disjoint files to edit, pass `"write": true` to the `flares` tool (or
+`--write` on `eclipse flares run`):
+
+```json
+{"write": true,
+ "jobs": [{"prompt": "add tests for retry backoff in crates/x/src/retry.rs"},
+          {"prompt": "document the backoff rules in docs/retry.md"}],
+ "merge": "concat"}
+```
+
+Write capability is never a flag that switches the read-only rules off on the shared workspace — it
+runs strictly behind git worktree isolation:
+
+- **One worktree and branch per flare.** Before any child starts, Eclipse creates an isolated git
+  worktree and temporary branch (`eclipse/flare/<run>/<n>`) for each job from the base branch's
+  `HEAD`. If worktrees cannot be created — the workspace is not a git repository, has no commits
+  yet, or has a detached `HEAD` — the run refuses immediately with a named error before spending a
+  single turn.
+- **Scoped write tools only.** Each write-capable flare keeps the allowlisted readers and gains
+  only `write_file` and `patch`, with `read_file`, `search_files`, `write_file` and `patch` all
+  confined to that flare's own worktree (never the base repo and never `<config>/scripts/`). A
+  write-capable flare **still never holds** `shell`, `execute_code`, `script`, `memory`,
+  `cronjob_manage`, `skill_manage`, plugin tools, MCP tools, `tool_call`, `delegate` or `flares`.
+- **No per-child approval prompts.** The lead's approver approves the `flares` call once up front
+  (the prompt says how many write-capable agents will run in isolated worktrees). Child flares never
+  reach the lead's approval gate, so four write-capable flares never queue four prompts — `write_file`
+  and `patch` run directly inside each flare's worktree unless explicitly set to `deny` or listed in
+  `[tools] disabled`.
+- **One merge back, refusing collisions.** When all flares finish, Eclipse commits each completed
+  flare's worktree changes onto its branch and performs one merge back into the base branch. Two
+  flares editing different files both land cleanly in a single merge commit. Two flares touching the
+  same file are detected before git merges: the second flare is marked failed with a sentence naming
+  the collision and the merge back is refused cleanly — never silent last-writer-wins. A conflict
+  against the base branch is aborted so the repository is never left half-merged, and every
+  temporary worktree and branch is removed when the run finishes or is cancelled.
 
 ### The caps
 
@@ -3085,13 +3123,16 @@ started: a cancelled run stops its children at their next boundary.
 ```sh
 eclipse flares run "audit the retry paths across crates/" -n 4
 eclipse flares run "audit the retry paths across crates/" -n 4 --dry-run   # the split, printed
+eclipse flares run "add unit tests to crates/a and crates/b" -n 2 --write  # isolated worktrees
 eclipse flares list                       # runs: state, age, routes, jobs, tokens
 eclipse flares show <run>                 # the run, one line per child, and how to open one
 eclipse flares cancel <run>               # drop the queued children, stop the running ones
 ```
 
 `-n` is one planning turn on the run's own route: the model splits the task into N **disjoint** jobs
-and then calls the `flares` tool with them — the CLI never invents a split of its own. `--dry-run`
+and then calls the `flares` tool with them — the CLI never invents a split of its own. `--write`
+asks the lead to split into file-disjoint write jobs and call `flares` with `write = true` behind
+worktree isolation; leaving `--write` off keeps the run read-only. `--dry-run`
 asks for the split and prints it, and dispatches nothing, so the ledger gains no run: it is the
 tool call that starts a run, and a dry run makes no call. `--merge lead` returns the children's
 answers labelled instead of concatenated, for a lead that writes the merge itself.
