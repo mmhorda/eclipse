@@ -73,7 +73,9 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `context_files` | The layered context: discovery of `AGENT.md` (workspace up to the repository root, never above `$HOME`), reading `USER.md` / `MEMORY.md`, per-file truncation and the total budget's drop order, and assembly into the labelled system prompt. Pure apart from reading. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `allow` by default because it writes the agent's own file. |
-| `tools_delegate` | The `delegate` tool: a child `Agent` on a named route, its `ChildLedger` (the per-run cap), `ConfigRoutes` (the production route lookup), `ChildApprover`, and `describe_children` for the readout. |
+| `tools_delegate` | The `delegate` tool: a child `Agent` on a named route, its `ChildLedger` (the per-run cap), `ConfigRoutes` (the production route lookup), `ChildApprover`, `flare_registry` / `flare_write_registry`, and `describe_children` for the readout. |
+| `flares` | `#171`: `FlareTool`, the per-group/per-route slot scheduler (`slots`, `RouteSlot`), the allowlists (`READ_TOOLS`, `WRITE_TOOLS`), `NoChildApprovals` (keeps child flares off the lead's approval gate), `CloseOnDrop` ledger guard, and the write-capable worktree orchestration + merge reporting. |
+| `worktree` | `#171` slice 3: `WorktreeRun`, `FlareWorktree`, `FlareChanges`, `MergeSummary`, `FileCollision` and `WorktreeError`. Creates one git worktree + branch per flare against an explicit repo path, detects cross-flare file collisions, merges disjoint branches back in one `--no-ff` git merge operation, and cleans up on finish or `Drop`. |
 | `tools_script` | The `script` tool: `list` (no approval) and run-by-name over `<config dir>/scripts/`, with the refusal table, the process environment and `run_to_completion` shared with `shell`. The description is built once, when the registry is, from the names it could see. |
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
 | `tools_web_search` | `web_search` (`ask`): one `GET <url>/search?format=json` to the SearXNG in `[search]`, rows out (title, URL, snippet, published when given). Registered only when `[search] url` is non-empty; `probe` is the same request `setup` and `doctor` make. See *`web_search`*. |
@@ -986,6 +988,81 @@ child was built with none, which would have made delegation a way round the filt
 `[agent] system_prompt`, the router (no fallback hops), and the parent's cancel token.
 The route's `/model` override is shared through one `Arc<Mutex<Option<String>>>` cell, but only
 for a child on the *selected* route.
+
+## Flares and worktree isolation (`#171`)
+
+`flares.rs` and `worktree.rs` implement flare runs over `DelegateTool::run_child` — the same child
+`Agent` engine `delegate` uses, with a per-server slot scheduler (`slots`), a SQLite run ledger
+(`flare_runs`, `flare_jobs`), and optional per-flare git worktree isolation.
+
+**Registries are allowlists, never subtractions.**
+- Default (read-only) runs use `DelegateTool::flare_registry` (`self.tools.only(READ_TOOLS)`):
+  `read_file`, `search_files`, `fetch`, `session_search`, `skill_view`, `skill_search`.
+- Write-capable runs (`write: true`) build one registry per flare via
+  `DelegateTool::flare_write_registry(&wt.workspace, rewrite_guard_bytes)`. It starts from
+  `self.tools.only(READ_TOOLS)`, re-roots `read_file` and `search_files` to that flare's canonical
+  worktree path, and registers worktree-confined `write_file` and `patch` with `scripts = None` (so
+  a flare can never write into `<config>/scripts/` or the base repository). `shell`, `execute_code`,
+  `script`, `memory`, `cronjob_manage`, `skill_manage`, skill-provided tools, plugin tools, MCP
+  tools, `tool_call`, `delegate` and `flares` are never present in the registry at all.
+- Operator `Policy::Deny` and `[tools] disabled` on `write_file`/`patch`/`read_file`/`search_files`
+  are still honoured; `Policy::Ask` on those worktree-confined file tools is promoted to
+  `Policy::Allow` inside the isolated worktree because the `flares` call itself was already gated
+  once at the lead's approval prompt.
+
+**Approvals never reach a child flare.** `FlareTool::execute` does not accept the lead's
+`scope.approver` at all; every child runs with `NoChildApprovals`, which declines any tool that
+still asks (such as `fetch` under its default `Policy::Ask`) without ever invoking the lead's
+approver. Four write-capable flares therefore never queue four prompts behind `runtime.rs`'s
+one-at-a-time approval gate.
+
+**The worktree helper (`worktree.rs`).** `WorktreeRun::create(repo, run_id, count)` takes an
+explicit repository path (never process CWD) and strips `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES` and `GIT_COMMON_DIR`
+from every `git` subprocess so outer hooks cannot redirect operations to another repository.
+1. Pre-flight validates that `repo` exists inside a git working tree (`rev-parse --show-toplevel`),
+   has at least one commit (`rev-parse --verify HEAD`), and is on a named branch rather than a
+   detached `HEAD` (`symbolic-ref --short HEAD`). If the workspace is a subdirectory of the repo
+   root, `rel_workspace` is preserved inside each worktree.
+2. Creates a unique staging directory under `std::env::temp_dir()` (`eclipse-flare-<safe_run>-<hex>`)
+   and adds `count` worktrees (`git worktree add -b eclipse/flare/<safe_run>/<n> <path> <base_commit>`).
+   `WorktreeRun` is constructed before the loop so a failure partway through rolls back earlier
+   worktrees and branches via `Drop`.
+3. `FlareTool::call_scoped` runs `WorktreeRun::create` *before* `begin_flare_run`: a refusal spends
+   zero model calls and leaves no ledger row.
+
+**The single merge-back path.** After `execute` returns, `FlareTool::call_scoped` commits only
+flares that finished in `State::Done` (failed or dropped flares are discarded):
+1. `WorktreeRun::commit_flare(n)` checks `git status --porcelain=v1 -z --untracked-files=all`; clean
+   worktrees produce `commit: None`. Dirty worktrees run `git add -A`, collect exact repo-relative
+   paths via `git diff --cached --name-only -z`, and commit with `--no-verify`,
+   `-c commit.gpgsign=false`, and fallback `user.name`/`user.email` only when unset in git config.
+2. `WorktreeRun::merge_back(&committed)` sorts entries by flare index `n` and checks every touched
+   path against a `BTreeMap<&str, usize>` of earlier owners. Any duplicate path immediately returns
+   `Err(WorktreeError::Collisions(Vec<FileCollision>))` **before** mutating the base branch —
+   catching both conflicting overwrites and same-file edits on different lines so silent
+   last-writer-wins or silent auto-merge never happens.
+3. For non-empty disjoint branches, `merge_back` checks that `HEAD` is still on `base_branch` and
+   runs **one** `git merge --no-ff --no-edit` command across all active branches (`--no-ff` is
+   passed even for 2+ branches so git's octopus strategy creates one merge commit on first-parent
+   history instead of fast-forwarding to the first flare branch first).
+
+**Failure modes and cleanup.**
+- `WorktreeError::NoWorkspace` / `NotAGitRepo` / `NoCommits` / `DetachedHead` / `GitUnavailable` /
+  `CreateFailed`: returned directly as `ToolError::Failed` before the run starts.
+- `WorktreeError::Collisions(list)`: `FlareTool` marks each colliding later flare (`second_flare`)
+  `State::Failed` with a sentence naming the path and both flares, updates its `flare_jobs` row,
+  closes the run as `failed`, leaves the base branch untouched, and reports the refusal in the
+  readout.
+- `WorktreeError::MergeConflict` / `MergeFailed`: if `git merge` fails (for example, a concurrent
+  commit or untracked file on the base branch), `merge_back` collects unmerged paths
+  (`git diff --name-only --diff-filter=U -z`), runs `git merge --abort` whenever `MERGE_HEAD`
+  exists so the repository is never left mid-merge, marks active flares failed in the ledger, and
+  returns the named error.
+- **Cleanup**: `WorktreeRun::cleanup()` (idempotent and also called from `Drop`) runs
+  `git worktree remove --force`, `git branch -D`, `git worktree prune`, and removes the temporary
+  staging directory, so completed, failed, panicked or cancelled (`tokio::select!`-dropped) runs
+  leave no worktrees or `eclipse/flare/*` branches behind.
 
 ## One description per tool
 
