@@ -9558,7 +9558,7 @@ mod tests {
         );
         assert_eq!(
             agent.reasoning().configured(),
-            Some("low"),
+            Some("low".to_string()),
             "the agent still holds the file's level underneath"
         );
 

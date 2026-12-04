@@ -3733,7 +3733,7 @@ mod tests {
         .with_provider_config(cfg);
         assert_eq!(
             a.reasoning().configured(),
-            Some("low"),
+            Some("low".to_string()),
             "the file's level is the one this agent holds"
         );
         assert_eq!(
