@@ -341,6 +341,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     app.update = app.update_watch.as_ref().and_then(|w| w.read());
     app.session = session;
     app.status.session = app.session.clone();
+    // `#657`: a session named on the command line (`-s`, `-c`) arrives with its transcript
+    // already loaded, before the loop exists — the `Resumed` event that the `/resume` picker
+    // sends is never sent on this path, so the plan panel would be empty for the one way of
+    // opening a session that a reload is most likely to use.
+    if let Some(id) = app.session.as_deref() {
+        app.set_plan(agent.store().plan(id).ok().flatten());
+    }
     app.config_path = config_path;
     app.place = place;
     // The readout reads the switch, not a value copied from it: `/yolo` has to be able to change
