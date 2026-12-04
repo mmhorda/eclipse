@@ -505,7 +505,7 @@ mod tests {
             (describe, now)
         }
 
-        let policy = reasoning::Policy::llamacpp();
+        let policy = reasoning::Policy::custom();
         let mut clamped = Live::bare(std::sync::Arc::new(Dial::new(None)));
         let (describe, now) = say(Some(policy));
         let said = clamped.apply("xhigh", &describe, &now).unwrap();

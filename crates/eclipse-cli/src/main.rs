@@ -2131,7 +2131,7 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
         let text = sandbox.status();
         // A mode that promised containment and cannot deliver it is the one line worth
         // colouring: it is the difference between "protected" and "believed protected".
-        if sandbox.degraded() || sandbox.refuses() {
+        if sandbox.degraded() || sandbox.cgroup_degraded() || sandbox.refuses() {
             style.yellow(&text)
         } else {
             text
@@ -2695,6 +2695,33 @@ fn doctor_command(
                         .fix("correct `[search] url`, or empty it to remove `web_search`"),
                 });
             }
+            // `#648`: probe `[audio] transcribe` with a one-second silent clip so a down or
+            // mispointed transcription endpoint is reported here rather than mid-turn.
+            if let Some(route) = eclipse_core::audio::AudioRoute::transcribe_from(cfg) {
+                let asked = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(
+                        eclipse_core::audio::probe_transcribe(
+                            &route.base_url,
+                            &route.model,
+                            route.api_key.as_deref(),
+                            std::time::Duration::from_secs(5),
+                        ),
+                    )
+                });
+                findings.push(match asked {
+                    Ok(_) => Finding::ok(
+                        "audio",
+                        format!(
+                            "{} answers a 1s silent clip at /audio/transcriptions (route `{}`)",
+                            route.base_url, route.route_name
+                        ),
+                    ),
+                    Err(why) => Finding::new(Level::Warn, "audio", why).fix(
+                        "check `[audio] transcribe` and that the transcription server is up, or \
+                         empty it to disable audio input",
+                    ),
+                });
+            }
         }
     }
 
@@ -2928,9 +2955,35 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
     // Which profile is in force, first: the key walk below says whether the file is read, and this
     // says what it will do.
     let report = provider_report::report(cfg);
+    // A route whose key is not anywhere is a warning here and in `doctor` (#642): the same
+    // sentence, said before the first turn rather than as a 401 that reads as a wrong model.
+    let key_warnings = eclipse_core::doctor::key_warnings(cfg, &process_env);
     if !json {
         for line in report.lines(style) {
             println!("{line}");
+        }
+        for warning in &key_warnings {
+            println!("{} {}", style.yellow("warn:"), warning.detail);
+            if let Some(fix) = &warning.fix {
+                println!("  {} {fix}", style.dim("fix:"));
+            }
+        }
+        // `#641`: `llamacpp` is the old spelling of `custom`. Both load, so this is a note about
+        // the word — never a failure, because a rename that breaks every existing config is a
+        // rename nobody installs twice.
+        for (who, profile) in std::iter::once(("`[provider]`", cfg.provider.profile.clone())).chain(
+            cfg.provider
+                .route
+                .iter()
+                .map(|r| ("a route", r.config.profile.clone())),
+        ) {
+            if profile.as_deref() == Some("llamacpp") {
+                println!(
+                    "{} {who} names `llamacpp`, the pre-0.19.0 spelling of `custom`; both load the \
+                     same wire",
+                    style.dim("note:")
+                );
+            }
         }
         // `#244`: which standing blocks this model is actually sent, by name. A block that is not
         // in force is the one thing a reader cannot see anywhere else — the file says `auto`.
@@ -2939,7 +2992,49 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
             style.dim("prompt blocks:"),
             cfg.agent.prompt_blocks.summary(&cfg.provider.model)
         );
+        if !cfg.audio.transcribe.trim().is_empty() || !cfg.audio.speak.trim().is_empty() {
+            let t = if cfg.audio.transcribe.trim().is_empty() {
+                "(off)"
+            } else {
+                cfg.audio.transcribe.trim()
+            };
+            let s = if cfg.audio.speak.trim().is_empty() {
+                "(off)"
+            } else {
+                cfg.audio.speak.trim()
+            };
+            println!(
+                "{} transcribe={t}, speak={s}, max_seconds={}, allow_cloud={}",
+                style.dim("audio:"),
+                cfg.audio.max_seconds,
+                cfg.audio.allow_cloud
+            );
+        }
+        // `#242`: report the shell isolation mode, bubblewrap and cgroups v2 probe results out
+        // loud alongside the rest of the config summary.
+        let sandbox = eclipse_core::sandbox::Sandbox::new(
+            &cfg.tools,
+            &cfg.workspace_root(&process_env),
+            cfg.scripts_dir(&process_env).as_deref(),
+        );
+        let iso = sandbox.status();
+        println!(
+            "{} {}",
+            style.dim("shell isolation:"),
+            if sandbox.degraded() || sandbox.cgroup_degraded() || sandbox.refuses() {
+                style.yellow(&iso)
+            } else {
+                iso
+            }
+        );
         println!();
+    }
+    let audio_warnings = eclipse_core::audio::check_routes(cfg);
+    if !json {
+        for w in &audio_warnings {
+            println!("{} {}", style.yellow("warning:"), w.detail);
+            println!("  {} {}", style.dim("fix:"), w.fix);
+        }
     }
     let base = config_target(cli)?;
     // The default profile may have an overlay too: it is a name like any other for this.
@@ -3011,7 +3106,15 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
         );
     }
 
-    Ok(if strict && !found.is_empty() { 1 } else { 0 })
+    Ok(
+        // `config check --strict` fails on any of the three: a key nothing reads, a cloud route
+        // with no token (`#642`), or an audio route that cannot work (`#648`).
+        if strict && !(found.is_empty() && key_warnings.is_empty() && audio_warnings.is_empty()) {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 /// The session `--continue` should reopen: the most recently touched one for this profile.
@@ -3764,6 +3867,12 @@ async fn real_main() -> Result<()> {
                     };
                     println!("# aux: {}", effective(chain.aux.as_ref()));
                     println!("# delegate: {}", effective(chain.delegate.as_ref()));
+                    if !cfg.audio.transcribe.trim().is_empty() {
+                        println!("# audio.transcribe: {}", cfg.audio.transcribe.trim());
+                    }
+                    if !cfg.audio.speak.trim().is_empty() {
+                        println!("# audio.speak: {}", cfg.audio.speak.trim());
+                    }
                     println!("# roles:");
                     for role in chain.roles() {
                         println!("#   {role}");

@@ -592,6 +592,9 @@ fn base_registry(
     // is a build with no search, not a tool whose every call fails. A URL that does not parse is a
     // problem for `doctor` and the problems pane, and costs this run only the tool.
     crate::tools_web_search::register(&mut registry, cfg, problems);
+    // `transcribe` and `speak` exist only where `[audio] transcribe` / `[audio] speak` name a
+    // route (`#648`).
+    crate::tools_audio::register(&mut registry, cfg, workspace, problems);
     // Before the plugin tools are matched against the built-in names, so a plugin that
     // claims `delegate` is refused like one that claims `shell`.
     if let Some(delegate) = parts.delegate.clone() {

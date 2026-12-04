@@ -83,7 +83,7 @@ fn picture_name(raw: &str) -> String {
 /// Hand-rolled because this crate carries no decoder, and the check is worth more than the
 /// dependency: the point is to reject a payload that is not a picture *once*, before it is stored
 /// and re-sent on every turn, not to be fast. Padding is optional; `=` anywhere but the end is not.
-fn decode_base64(payload: &str) -> Option<Vec<u8>> {
+pub fn decode_base64(payload: &str) -> Option<Vec<u8>> {
     fn value(b: u8) -> Option<u32> {
         Some(match b {
             b'A'..=b'Z' => (b - b'A') as u32,

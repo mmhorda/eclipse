@@ -1986,12 +1986,27 @@ fn serve_models_and_replies(
 
 /// `eclipse` with something on stdin (the wizard, and the first-run question).
 fn run_with_stdin(home: &std::path::Path, args: &[&str], input: &str) -> Output {
+    run_with_env_stdin(home, &[], args, input)
+}
+
+/// The same, with a few extra variables — `ECLIPSE_BASE_URL` for a preset whose address a test has
+/// to point at a stub.
+fn run_with_env_stdin(
+    home: &std::path::Path,
+    extra: &[(&str, &str)],
+    args: &[&str],
+    input: &str,
+) -> Output {
     use std::process::Stdio;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    cmd.args(args)
         .env_clear()
         .env("HOME", home)
-        .env("NO_COLOR", "1")
+        .env("NO_COLOR", "1");
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2011,8 +2026,8 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small", "big"], "hello from the model", 2);
 
-    // url, key (none), model by its number, profile, tools, search (none), dashboard
-    let answers = format!("{base}\n\n2\n1\n1\n\ny\n");
+    // provider preset, url, key (none), model by its number, profile, tools, search (none), audio (none), dashboard
+    let answers = format!("1\n{base}\n\n2\n1\n1\n\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     assert!(out.status.success(), "{out:?}");
 
@@ -2051,6 +2066,162 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
     server.join().unwrap();
     assert!(run.status.success(), "{run:?}");
     assert!(stdout(&run).contains("hello from the model"), "{run:?}");
+}
+
+#[test]
+fn setup_offers_ollama_cloud_and_writes_only_the_token() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
+
+    // preset 3 (Ollama Cloud), the token, the model typed by hand, tools, search, dashboard.
+    // `ECLIPSE_BASE_URL` stands in for the cloud's address so the probe has somewhere to answer;
+    // the preset is what decides the profile and the key variable.
+    let answers = "3\ntok-cloud\ngpt-oss:120b\n\n\n\nn\n";
+    let out = run_with_env_stdin(
+        home.path(),
+        &[("ECLIPSE_BASE_URL", &base)],
+        &["setup"],
+        answers,
+    );
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let cfg = home.path().join(".eclipse/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("profile = \"ollama-cloud\""),
+        "the preset writes the profile: {text}"
+    );
+    assert!(
+        text.contains("api_key_env = \"OLLAMA_API_KEY\""),
+        "the variable is the cloud's own: {text}"
+    );
+    assert!(
+        !text.contains("tok-cloud"),
+        "the secret never lands in the config: {text}"
+    );
+
+    let dotenv = home.path().join(".eclipse/.env");
+    let secrets = std::fs::read_to_string(&dotenv).unwrap();
+    assert!(
+        secrets.contains("OLLAMA_API_KEY=tok-cloud"),
+        "the token is in .env under the variable the config names: {secrets}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&dotenv).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the secrets file stays private"
+        );
+    }
+}
+
+/// `#642`: a cloud that cannot be reached yet is still an install. The token is asked for before
+/// the probe, and a failed probe is reported and never blocks the write — the same rule M16 set
+/// for a local server that is not up.
+#[test]
+fn setup_writes_ollama_cloud_even_when_the_probe_cannot_answer() {
+    let home = tempfile::tempdir().unwrap();
+    // Nothing listens on port 9: the probe is refused at once rather than timing out.
+    let answers = "3\ntok-cloud\ntyped-by-hand\n\n\n\nn\n";
+    let out = run_with_env_stdin(
+        home.path(),
+        &[("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")],
+        &["setup"],
+        answers,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("could not list models"),
+        "the failure is said out loud: {out:?}"
+    );
+    let text = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+    assert!(text.contains("model = \"typed-by-hand\""), "{text}");
+    assert!(text.contains("profile = \"ollama-cloud\""), "{text}");
+}
+
+/// `#641`: a config that still says `profile = "llamacpp"` loads, and `config check` names the new
+/// word without failing — a rename that breaks every existing config is a rename nobody installs
+/// twice.
+#[test]
+fn config_check_names_the_llamacpp_alias_and_does_not_fail() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    std::fs::write(
+        home.path().join(".eclipse/config.toml"),
+        "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+         profile = \"llamacpp\"\n\n[tools]\nworkspace_root = \"/tmp\"\n",
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["config", "check"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("pre-0.19.0 spelling of `custom`"),
+        "the alias is named: {text}"
+    );
+
+    let strict = run(home.path(), &["config", "check", "--strict"]);
+    assert!(
+        strict.status.success(),
+        "the alias is not a failure: {strict:?} {}",
+        stdout(&strict)
+    );
+}
+
+/// `#641`: `setup` can add a second endpoint as a named route. It probes that endpoint for its
+/// models, writes the block at the end of the file (nothing above it moves), puts the key in
+/// `.env` under a variable derived from the route's name, and the route then answers a turn.
+#[test]
+fn setup_adds_a_second_endpoint_as_a_named_route() {
+    let home = tempfile::tempdir().unwrap();
+    let (main, main_server) = serve_models_and_replies(&["main-model"], "from the main", 1);
+    let (aux, aux_server) = serve_models_and_replies(&["aux-model"], "from the aux route", 2);
+
+    // preset 1, main url, no key, model 1, profile 1, tools, search, dashboard n,
+    // second endpoint y, name aux, aux url, key, model 1, profile 1.
+    let answers = format!("1\n{main}\n\n1\n1\n\n\n\nn\ny\naux\n{aux}\nsk-aux\n1\n1\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    main_server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let cfg = home.path().join(".eclipse/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("[[provider.route]]"),
+        "a route block, not a key: {text}"
+    );
+    let block = text.split("[[provider.route]]").nth(1).unwrap_or("");
+    assert!(block.contains("name = \"aux\""), "{text}");
+    assert!(block.contains(&format!("base_url = \"{aux}\"")), "{text}");
+    assert!(
+        block.contains("model = \"aux-model\""),
+        "picked by number: {text}"
+    );
+    assert!(block.contains("profile = \"custom\""), "{text}");
+    assert!(
+        block.contains("api_key_env = \"AUX_API_KEY\""),
+        "the key has its own variable: {text}"
+    );
+    assert!(
+        !text.contains("sk-aux"),
+        "the secret is not in the config: {text}"
+    );
+
+    let secrets = std::fs::read_to_string(home.path().join(".eclipse/.env")).unwrap();
+    assert!(secrets.contains("AUX_API_KEY=sk-aux"), "{secrets}");
+
+    // The second endpoint answers a turn, which is the only proof the block is a working route.
+    let run = run(
+        home.path(),
+        &["run", "--route", "aux", "--max-iterations", "1", "hi"],
+    );
+    aux_server.join().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert!(stdout(&run).contains("from the aux route"), "{run:?}");
 }
 
 /// A SearXNG that answers `accepts` requests with one canned JSON answer. Enough for `setup`'s
@@ -2100,8 +2271,8 @@ fn setup_writes_the_search_url_only_when_the_instance_answers() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
     let (search, searx) = serve_searxng("200 OK", ANSWER, 1);
-    // url, key, model, profile, tools, search, dashboard
-    let answers = format!("{base}\n\n1\n1\n1\n{search}\ny\n");
+    // provider preset, url, key, model, profile, tools, search, audio (none), dashboard
+    let answers = format!("1\n{base}\n\n1\n1\n1\n{search}\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
     searx.join().unwrap();
@@ -2119,7 +2290,7 @@ fn setup_writes_the_search_url_only_when_the_instance_answers() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
     let (dead, searx) = serve_searxng("403 Forbidden", "", 1);
-    let answers = format!("{base}\n\n1\n1\n1\n{dead}\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n{dead}\n\ny\n");
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     server.join().unwrap();
     searx.join().unwrap();
@@ -2141,13 +2312,103 @@ fn setup_writes_the_search_url_only_when_the_instance_answers() {
 }
 
 #[test]
+fn setup_writes_the_audio_section_only_when_the_silent_clip_probe_answers() {
+    fn serve_stt(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(idx + 4);
+                                let headers = String::from_utf8_lossy(&raw[..idx]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                            if raw.len() >= hend + clen {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            raw
+        });
+        (base, handle)
+    }
+
+    // 1. Answers the 1s silent clip: writes `[audio] transcribe = "aux-audio"` and the route.
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
+    let (stt, stt_handle) = serve_stt("200 OK", r#"{"text":""}"#);
+    // url, key, model, profile, tools, search (none), audio url, audio model, dashboard
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n{stt}\nwhisper-large-v3\ny\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    server.join().unwrap();
+    let raw_probe = stt_handle.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let head = String::from_utf8_lossy(&raw_probe[..raw_probe.len().min(512)]);
+    assert!(head.contains("POST /v1/audio/transcriptions"), "{head}");
+    assert!(head.contains("filename=\"probe.wav\""), "{head}");
+    let text = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+    assert!(text.contains("transcribe = \"aux-audio\""), "{text}");
+    assert!(text.contains("name = \"aux-audio\""), "{text}");
+    assert!(text.contains(&format!("base_url = \"{stt}\"")), "{text}");
+    assert!(text.contains("model = \"whisper-large-v3\""), "{text}");
+
+    // 2. Does not answer: says so plainly and leaves `[audio] transcribe = ""`.
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
+    let (dead_stt, stt_handle) = serve_stt("503 Service Unavailable", "");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n{dead_stt}\nwhisper-1\ny\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    server.join().unwrap();
+    let _ = stt_handle.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("did not answer the 1s silent clip"),
+        "setup must say plainly when it does not answer: {out:?}"
+    );
+    let text = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+    assert!(
+        text.contains("transcribe = \"\"") && !text.contains("name = \"aux-audio\""),
+        "a dead STT endpoint must not be written: {text}"
+    );
+}
+
+#[test]
 fn setup_with_a_profile_writes_its_overlay_and_leaves_the_base_alone() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["work-model"], "hello from the profile", 2);
 
-    // url, key (none), model by its number, wire profile, tools, search (none). No dashboard
-    // question: the dashboard reads the base config, so a profile has nothing to say about it.
-    let answers = format!("{base}\n\n1\n1\n1\n\n");
+    // provider preset, url, key (none), model by its number, wire profile, tools, search (none), audio (none).
+    // No dashboard question: the dashboard reads the base config, so a profile has nothing to say
+    // about it.
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\n");
     let out = run_with_stdin(home.path(), &["--profile", "work", "setup"], &answers);
     assert!(out.status.success(), "{out:?}");
 
@@ -2177,7 +2438,7 @@ fn setup_with_a_profile_writes_its_overlay_and_leaves_the_base_alone() {
 fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = format!("{base}\n\n1\n1\n1\n\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\ny\n");
     assert!(run_with_stdin(home.path(), &["setup"], &answers)
         .status
         .success());
@@ -2200,9 +2461,9 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
         .replace("timeout_secs = 120", "timeout_secs = 999");
     std::fs::write(&cfg, &edited).unwrap();
 
-    // Second run: keep the URL and the model, add a key, keep the rest.
+    // Second run: keep the preset, the URL and the model, add a key, keep the rest.
     let (base2, server2) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = "\nsk-typed\n\n\n\n\n\n";
+    let answers = "1\n\nsk-typed\n\n\n\n\n\n\n";
     let _ = base2;
     let out = run_with_stdin(home.path(), &["setup"], answers);
     assert!(out.status.success(), "{out:?}");
@@ -2229,7 +2490,7 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
 fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
-    let answers = format!("{base}\n\n1\n1\n1\n\ny\n");
+    let answers = format!("1\n{base}\n\n1\n1\n1\n\n\ny\n");
     assert!(run_with_stdin(home.path(), &["setup"], &answers)
         .status
         .success());
@@ -2251,7 +2512,7 @@ fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
     // Second run, and every answer is Enter: nothing was decided, so nothing may be rewritten.
     let (base2, _server2) = serve_models_and_replies(&["small"], "ok", 1);
     let _ = base2;
-    let out = run_with_stdin(home.path(), &["setup"], "\n\n\n\n\n\n\n");
+    let out = run_with_stdin(home.path(), &["setup"], "1\n\n\n\n\n\n\n\n\n");
     assert!(out.status.success(), "{out:?}");
 
     let text = std::fs::read_to_string(&cfg).unwrap();
@@ -2304,8 +2565,8 @@ fn bare_eclipse_with_nothing_configured_says_what_to_do_and_does_not_hang() {
 fn the_first_run_question_can_set_everything_up_in_one_go() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["only-model"], "hi", 1);
-    // "y" answers the first-run question, then the wizard's seven answers.
-    let answers = format!("y\n{base}\n\n1\n1\n1\n\nn\n");
+    // provider preset, "y" answers the first-run question, then the wizard's eight answers.
+    let answers = format!("y\n1\n{base}\n\n1\n1\n1\n\n\nn\n");
     let out = run_with_stdin(home.path(), &[], &answers);
     server.join().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -8207,4 +8468,57 @@ fn flares_run_write_flag_requests_isolated_worktree_writes() {
         stderr(&out)
     );
     assert!(stdout(&out).contains("1. edit a"), "{}", stdout(&out));
+    }
+
+#[test]
+fn config_show_and_check_cover_audio_routes_and_refuse_unapproved_cloud_routes() {
+    let home = tempfile::tempdir().unwrap();
+
+    // 1. Valid local STT route shows in `config show` and passes `config check --strict`.
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"qwen\"\n\n\
+         [[provider.route]]\nname = \"aux-audio\"\nbase_url = \"http://127.0.0.1:18001/v1\"\n\
+         model = \"whisper-large-v3\"\n\n[audio]\ntranscribe = \"aux-audio\"\n",
+    );
+    let shown = run(home.path(), &["config", "show"]);
+    assert!(shown.status.success(), "{shown:?}");
+    let out = stdout(&shown);
+    assert!(out.contains("[audio]"), "{out}");
+    assert!(out.contains("transcribe = \"aux-audio\""), "{out}");
+    assert!(out.contains("allow_cloud = false"), "{out}");
+    assert!(out.contains("max_seconds = 600"), "{out}");
+
+    let check = run(home.path(), &["config", "check", "--strict"]);
+    assert!(check.status.success(), "{check:?}");
+
+    // 2. Pointing `[audio] transcribe` at a chat endpoint warns in `config check` and fails --strict.
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"qwen\"\n\n\
+         [audio]\ntranscribe = \"default\"\n",
+    );
+    let check = run(home.path(), &["config", "check", "--strict"]);
+    assert!(
+        !check.status.success(),
+        "chat endpoint audio route must fail --strict"
+    );
+    let out = stdout(&check);
+    assert!(out.contains("audio.transcribe"), "{out}");
+    assert!(out.contains("/audio/transcriptions"), "{out}");
+
+    // 3. Cloud route without allow_cloud = true is refused at config load naming the key.
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"qwen\"\n\n\
+         [[provider.route]]\nname = \"cloud-stt\"\nbase_url = \"https://api.openai.com/v1\"\n\
+         model = \"whisper-1\"\n\n[audio]\ntranscribe = \"cloud-stt\"\n",
+    );
+    let check = run(home.path(), &["config", "check"]);
+    assert!(
+        !check.status.success(),
+        "cloud route must fail at config load"
+    );
+    let err = stderr(&check);
+    assert!(err.contains("allow_cloud = true"), "{err}");
 }

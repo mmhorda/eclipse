@@ -1,0 +1,831 @@
+//! Built-in audio tools: `transcribe` (speech-to-text) and `speak` (text-to-speech) (`#648`).
+//!
+//! Each tool is registered only when its `[audio]` key names a route:
+//! - `[audio] transcribe` -> registers `transcribe {path, language?}`
+//! - `[audio] speak` -> registers `speak {text, path?, voice?, format?}`
+//!
+//! Both confine file paths strictly inside the workspace (refusing escapes while naming both the
+//! requested path and the workspace root). `transcribe` checks byte and duration caps before
+//! upload and returns a labelled block (`transcript of <file>, written by <model>`) so the turn
+//! model and persisted session never pretend the model listened directly.
+
+use crate::audio::{
+    duration_seconds, speak_bytes, transcribe_bytes, transcript_block, AudioRoute, MAX_AUDIO_BYTES,
+};
+use crate::config::{Config, Policy};
+use crate::tools::{Tool, ToolError, ToolRegistry};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+/// Normalize a path lexically without hitting the filesystem (matches `tools::normalize`).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Resolve `requested` inside `root` (which must be canonical), refusing any escape (including
+/// symlinks pointing outside `root`) with a sentence naming **both** paths (`#648`).
+pub fn confine_workspace(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::InvalidArgs("`path` cannot be empty".into()));
+    }
+    let req_path = Path::new(trimmed);
+    let candidate = if req_path.is_absolute() {
+        normalize_lexical(req_path)
+    } else {
+        normalize_lexical(&root.join(req_path))
+    };
+
+    let mut existing = candidate.as_path();
+    while std::fs::symlink_metadata(existing).is_err() {
+        existing = existing.parent().ok_or_else(|| {
+            ToolError::Failed(format!(
+                "path `{trimmed}` has no existing ancestor inside workspace `{}`",
+                root.display()
+            ))
+        })?;
+    }
+    let canon = std::fs::canonicalize(existing).map_err(|e| {
+        ToolError::Failed(format!(
+            "cannot resolve path `{trimmed}` inside workspace `{}`: {e}",
+            root.display()
+        ))
+    })?;
+    if !canon.starts_with(root) {
+        return Err(ToolError::Failed(format!(
+            "path `{trimmed}` is outside workspace `{}`",
+            root.display()
+        )));
+    }
+    // Re-attach the non-existent tail onto the canonical ancestor so symlinks inside the
+    // workspace resolve cleanly to the real path inside `root`.
+    let tail = candidate.strip_prefix(existing).unwrap_or(Path::new(""));
+    let final_path = if tail.as_os_str().is_empty() {
+        canon
+    } else {
+        canon.join(tail)
+    };
+    if !final_path.starts_with(root) {
+        return Err(ToolError::Failed(format!(
+            "path `{trimmed}` is outside workspace `{}`",
+            root.display()
+        )));
+    }
+    Ok(final_path)
+}
+
+/// The `transcribe` tool: upload a workspace audio file to `<route>/audio/transcriptions`.
+pub struct TranscribeTool {
+    route: AudioRoute,
+    root: PathBuf,
+    max_bytes: usize,
+    max_seconds: u64,
+    max_output_bytes: usize,
+    description: String,
+}
+
+impl TranscribeTool {
+    pub fn new(
+        route: AudioRoute,
+        workspace: PathBuf,
+        max_seconds: u64,
+        max_output_bytes: usize,
+    ) -> Self {
+        let root = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+        let description = format!(
+            "Transcribe an audio file inside the workspace using route `{}` (model `{}`). \
+             Checks size (<= {} bytes) and duration (<= {max_seconds}s) before uploading and \
+             returns a labelled transcript block.",
+            route.route_name, route.model, MAX_AUDIO_BYTES
+        );
+        Self {
+            route,
+            root,
+            max_bytes: MAX_AUDIO_BYTES,
+            max_seconds,
+            max_output_bytes,
+            description,
+        }
+    }
+
+    /// Override the upload byte cap (for testing over-cap refusal without allocating 25 MiB).
+    #[cfg(test)]
+    pub(crate) fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+}
+
+#[async_trait]
+impl Tool for TranscribeTool {
+    fn name(&self) -> &str {
+        "transcribe"
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to an audio file inside the workspace (e.g. memo.m4a, clip.wav)."
+                },
+                "language": {
+                    "type": "string",
+                    "description": "Optional ISO-639-1 language code hint (e.g. \"en\")."
+                }
+            },
+            "required": ["path"]
+        })
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        let path = args["path"].as_str().unwrap_or("?");
+        format!("transcribe {path}")
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let requested = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArgs("`path` is required and cannot be empty".into())
+            })?;
+        let language = args
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let resolved = confine_workspace(&self.root, requested)?;
+        let meta = tokio::fs::metadata(&resolved)
+            .await
+            .map_err(|e| ToolError::Failed(format!("cannot read `{requested}`: {e}")))?;
+        if !meta.is_file() {
+            return Err(ToolError::Failed(format!(
+                "`{requested}` is not a regular file"
+            )));
+        }
+        if meta.len() == 0 {
+            return Err(ToolError::Failed(format!(
+                "`{requested}` is empty (0 bytes) — nothing to transcribe"
+            )));
+        }
+        if meta.len() > self.max_bytes as u64 {
+            return Err(ToolError::Failed(format!(
+                "`{requested}` is {} bytes, over the {}-byte upload limit — refused before upload",
+                meta.len(),
+                self.max_bytes
+            )));
+        }
+        let bytes = tokio::fs::read(&resolved)
+            .await
+            .map_err(|e| ToolError::Failed(format!("cannot read `{requested}`: {e}")))?;
+        let filename = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(requested);
+
+        let transcript = transcribe_bytes(
+            &self.route,
+            filename,
+            &bytes,
+            language,
+            self.max_bytes,
+            self.max_seconds,
+            self.max_output_bytes,
+        )
+        .await
+        .map_err(ToolError::Failed)?;
+
+        Ok(transcript_block(
+            &transcript.filename,
+            &transcript.model,
+            &transcript.text,
+        ))
+    }
+}
+
+/// The `speak` tool: synthesise text via `<route>/audio/speech` and write a playable file inside
+/// the workspace.
+pub struct SpeakTool {
+    route: AudioRoute,
+    root: PathBuf,
+    description: String,
+}
+
+impl SpeakTool {
+    pub fn new(route: AudioRoute, workspace: PathBuf) -> Self {
+        let root = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+        let description = format!(
+            "Synthesise speech via route `{}` (model `{}`) and write a playable audio file inside \
+             the workspace. Returns the written path, byte size and duration.",
+            route.route_name, route.model
+        );
+        Self {
+            route,
+            root,
+            description,
+        }
+    }
+}
+
+fn infer_format(requested_format: Option<&str>, path: Option<&str>) -> Result<String, ToolError> {
+    const ALLOWED: &[&str] = &["mp3", "wav", "opus", "flac", "aac", "pcm"];
+    if let Some(fmt) = requested_format.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = fmt.to_ascii_lowercase();
+        if ALLOWED.contains(&lower.as_str()) {
+            return Ok(lower);
+        }
+        return Err(ToolError::InvalidArgs(format!(
+            "`format` must be one of {}, not `{fmt}`",
+            ALLOWED.join(", ")
+        )));
+    }
+    if let Some(p) = path {
+        let ext = Path::new(p)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("wav") => return Ok("wav".into()),
+            Some("mp3") => return Ok("mp3".into()),
+            Some("opus" | "ogg") => return Ok("opus".into()),
+            Some("flac") => return Ok("flac".into()),
+            Some("aac" | "m4a") => return Ok("aac".into()),
+            Some("pcm") => return Ok("pcm".into()),
+            _ => {}
+        }
+    }
+    Ok("mp3".into())
+}
+
+#[async_trait]
+impl Tool for SpeakTool {
+    fn name(&self) -> &str {
+        "speak"
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "The text to synthesise into speech."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Optional output file path inside the workspace (e.g. out/reply.wav). Defaults to a new file in the workspace root."
+                },
+                "voice": {
+                    "type": "string",
+                    "description": "Optional voice name (default \"alloy\")."
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["mp3", "wav", "opus", "flac", "aac", "pcm"],
+                    "description": "Optional audio format; inferred from `path` extension when omitted, else `mp3`."
+                }
+            },
+            "required": ["text"]
+        })
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        match args.get("path").and_then(Value::as_str).map(str::trim) {
+            Some(p) if !p.is_empty() => format!("speak -> {p}"),
+            _ => {
+                let len = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0);
+                format!("speak ({len} chars)")
+            }
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolError::InvalidArgs("`text` is required and cannot be empty".into())
+            })?;
+        let requested_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let voice = args
+            .get("voice")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let format = infer_format(args.get("format").and_then(Value::as_str), requested_path)?;
+
+        // Check workspace confinement BEFORE calling the TTS endpoint so out-of-workspace writes
+        // fail immediately without sending text over the network.
+        let (dest, display_path) = match requested_path {
+            Some(p) => {
+                let confined = confine_workspace(&self.root, p)?;
+                if confined.is_dir() {
+                    return Err(ToolError::Failed(format!(
+                        "`{p}` is a directory inside workspace `{}`; pass a file path",
+                        self.root.display()
+                    )));
+                }
+                let rel = confined
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&confined)
+                    .display()
+                    .to_string();
+                (confined, rel)
+            }
+            None => {
+                let suffix = crate::token::random_hex(4).unwrap_or_else(|_| "0001".into());
+                let name = format!("speech-{suffix}.{format}");
+                (self.root.join(&name), name)
+            }
+        };
+
+        let audio_bytes = speak_bytes(&self.route, text, voice, &format)
+            .await
+            .map_err(ToolError::Failed)?;
+
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                ToolError::Failed(format!(
+                    "cannot create parent directory for `{display_path}`: {e}"
+                ))
+            })?;
+        }
+        tokio::fs::write(&dest, &audio_bytes)
+            .await
+            .map_err(|e| ToolError::Failed(format!("cannot write `{display_path}`: {e}")))?;
+
+        let duration_label = match duration_seconds(&audio_bytes) {
+            Some(secs) => format!("{secs:.1}s"),
+            None => "duration unknown".to_string(),
+        };
+        Ok(format!(
+            "wrote `{display_path}` ({} bytes, {duration_label})",
+            audio_bytes.len()
+        ))
+    }
+}
+
+/// Register `transcribe` and/or `speak` when their `[audio]` keys name routes.
+/// Empty keys leave the corresponding tool unregistered rather than advertising a broken tool.
+pub fn register(
+    registry: &mut ToolRegistry,
+    cfg: &Config,
+    workspace: &Path,
+    problems: &mut Vec<String>,
+) {
+    if !cfg.audio.transcribe.trim().is_empty() {
+        match AudioRoute::transcribe_from(cfg) {
+            Some(route) => registry.register(
+                Arc::new(TranscribeTool::new(
+                    route,
+                    workspace.to_path_buf(),
+                    cfg.audio.max_seconds,
+                    cfg.tools.max_output_bytes,
+                )),
+                Policy::Allow,
+            ),
+            None => problems.push(format!(
+                "`[audio] transcribe` names `{}`, which is not a declared route",
+                cfg.audio.transcribe.trim()
+            )),
+        }
+    }
+    if !cfg.audio.speak.trim().is_empty() {
+        match AudioRoute::speak_from(cfg) {
+            Some(route) => registry.register(
+                Arc::new(SpeakTool::new(route, workspace.to_path_buf())),
+                Policy::Allow,
+            ),
+            None => problems.push(format!(
+                "`[audio] speak` names `{}`, which is not a declared route",
+                cfg.audio.speak.trim()
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{silent_wav_one_second, silent_wav_seconds, test_m4a_bytes};
+    use crate::config::{ProviderConfig, RouteConfig};
+    use crate::tools::{DenyAll, ToolOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn mock_http(
+        status: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(idx + 4);
+                        let headers = String::from_utf8_lossy(&raw[..idx]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                    if raw.len() >= hend + clen {
+                        break;
+                    }
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&body).await;
+            let _ = tx.send(raw);
+        });
+        (base, rx)
+    }
+
+    async fn dispatch(tool: Arc<dyn Tool>, name: &str, args: Value) -> ToolOutcome {
+        let mut r = ToolRegistry::new(64 * 1024);
+        r.register(tool, Policy::Allow);
+        r.dispatch(name, &args.to_string(), &DenyAll).await
+    }
+
+    #[tokio::test]
+    async fn transcribe_uploads_real_wav_and_m4a_multipart_and_labels_file_and_model() {
+        let ws = tempfile::tempdir().unwrap();
+        let wav_bytes = silent_wav_one_second();
+        let m4a_bytes = test_m4a_bytes(3);
+        std::fs::write(ws.path().join("note.wav"), &wav_bytes).unwrap();
+        std::fs::write(ws.path().join("memo.m4a"), &m4a_bytes).unwrap();
+
+        // 1. WAV
+        let (base, req_rx) = mock_http(
+            "200 OK",
+            "application/json",
+            br#"{"text":"meet at three"}"#.to_vec(),
+        )
+        .await;
+        let route = AudioRoute {
+            route_name: "aux-audio".into(),
+            base_url: base,
+            model: "whisper-large-v3".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let tool = Arc::new(TranscribeTool::new(
+            route,
+            ws.path().to_path_buf(),
+            600,
+            32 * 1024,
+        ));
+        let out = dispatch(tool, "transcribe", json!({"path": "note.wav"})).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output
+                .contains("transcript of note.wav, written by whisper-large-v3"),
+            "{}",
+            out.output
+        );
+        assert!(out.output.contains("meet at three"), "{}", out.output);
+        assert!(!out.output.to_ascii_lowercase().contains("i heard"));
+        let raw = req_rx.await.unwrap();
+        let raw_str = String::from_utf8_lossy(&raw);
+        assert!(raw_str.contains("filename=\"note.wav\""), "{raw_str}");
+        assert!(raw_str.contains("Content-Type: audio/wav"), "{raw_str}");
+        assert!(raw
+            .windows(wav_bytes.len())
+            .any(|w| w == wav_bytes.as_slice()));
+
+        // 2. M4A
+        let (base, req_rx) = mock_http(
+            "200 OK",
+            "application/json",
+            br#"{"text":"buy oat milk"}"#.to_vec(),
+        )
+        .await;
+        let route = AudioRoute {
+            route_name: "aux-audio".into(),
+            base_url: base,
+            model: "whisper-large-v3".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let tool = Arc::new(TranscribeTool::new(
+            route,
+            ws.path().to_path_buf(),
+            600,
+            32 * 1024,
+        ));
+        let out = dispatch(tool, "transcribe", json!({"path": "memo.m4a"})).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output
+                .contains("transcript of memo.m4a, written by whisper-large-v3"),
+            "{}",
+            out.output
+        );
+        assert!(out.output.contains("buy oat milk"), "{}", out.output);
+        let raw = req_rx.await.unwrap();
+        let raw_str = String::from_utf8_lossy(&raw);
+        assert!(raw_str.contains("filename=\"memo.m4a\""), "{raw_str}");
+        assert!(raw_str.contains("Content-Type: audio/mp4"), "{raw_str}");
+        assert!(raw
+            .windows(m4a_bytes.len())
+            .any(|w| w == m4a_bytes.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn an_over_cap_file_is_refused_before_any_upload_reaches_the_endpoint() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("long.m4a"), test_m4a_bytes(900)).unwrap();
+        std::fs::write(ws.path().join("heavy.wav"), silent_wav_one_second()).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let route = AudioRoute {
+            route_name: "aux-audio".into(),
+            base_url: base,
+            model: "whisper-1".into(),
+            api_key: None,
+            timeout: Duration::from_secs(2),
+        };
+
+        // Duration over max_seconds refused before upload.
+        let tool = Arc::new(TranscribeTool::new(
+            route.clone(),
+            ws.path().to_path_buf(),
+            600,
+            32 * 1024,
+        ));
+        let out = dispatch(tool, "transcribe", json!({"path": "long.m4a"})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(out.output.contains("max_seconds"), "{}", out.output);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "must not upload over-duration file"
+        );
+
+        // Size over byte cap refused before upload.
+        let small_cap = Arc::new(
+            TranscribeTool::new(route, ws.path().to_path_buf(), 600, 32 * 1024)
+                .with_max_bytes(1024),
+        );
+        let out = dispatch(small_cap, "transcribe", json!({"path": "heavy.wav"})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(out.output.contains("1024-byte"), "{}", out.output);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "must not upload over-byte-cap file"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dead_or_hanging_endpoint_is_a_tool_error_naming_url_and_key_within_timeout() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("clip.wav"), silent_wav_one_second()).unwrap();
+
+        // Accept the TCP connection and never reply — verifies timeout fires with no retry storm.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/v1");
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                held.push(s);
+            }
+        });
+
+        let route = AudioRoute {
+            route_name: "aux-audio".into(),
+            base_url: base.clone(),
+            model: "whisper-1".into(),
+            api_key: None,
+            timeout: Duration::from_secs(1),
+        };
+        let tool = Arc::new(TranscribeTool::new(
+            route,
+            ws.path().to_path_buf(),
+            600,
+            32 * 1024,
+        ));
+        let started = Instant::now();
+        let out = dispatch(tool, "transcribe", json!({"path": "clip.wav"})).await;
+        let elapsed = started.elapsed();
+
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("[audio] transcribe"),
+            "must name the config key: {}",
+            out.output
+        );
+        assert!(
+            out.output.contains(&format!("{base}/audio/transcriptions")),
+            "must name the URL: {}",
+            out.output
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "must return promptly within timeout, took {elapsed:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "single attempt only — no retry storm"
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_writes_a_playable_file_inside_the_workspace_and_reports_bytes_and_duration() {
+        let ws = tempfile::tempdir().unwrap();
+        let wav = silent_wav_seconds(2);
+        let (base, req_rx) = mock_http("200 OK", "audio/wav", wav.clone()).await;
+
+        let route = AudioRoute {
+            route_name: "tts".into(),
+            base_url: base,
+            model: "kokoro".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let tool = Arc::new(SpeakTool::new(route, ws.path().to_path_buf()));
+        let out = dispatch(
+            tool,
+            "speak",
+            json!({"text": "hello world", "path": "out/reply.wav"}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("out/reply.wav"), "{}", out.output);
+        assert!(
+            out.output.contains(&format!("{} bytes", wav.len())),
+            "{}",
+            out.output
+        );
+        assert!(out.output.contains("2.0s"), "{}", out.output);
+
+        let written = std::fs::read(ws.path().join("out/reply.wav")).unwrap();
+        assert_eq!(written, wav);
+
+        let raw = req_rx.await.unwrap();
+        let req_str = String::from_utf8_lossy(&raw);
+        assert!(
+            req_str.starts_with("POST /v1/audio/speech HTTP/1.1"),
+            "{req_str}"
+        );
+        assert!(req_str.contains("\"model\":\"kokoro\""), "{req_str}");
+        assert!(req_str.contains("\"input\":\"hello world\""), "{req_str}");
+        assert!(req_str.contains("\"response_format\":\"wav\""), "{req_str}");
+    }
+
+    #[tokio::test]
+    async fn speak_refuses_a_path_outside_the_workspace_naming_both_paths() {
+        let ws = tempfile::tempdir().unwrap();
+        let canon_ws = std::fs::canonicalize(ws.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let escape_abs = outside.path().join("escape.wav");
+        let escape_str = escape_abs.display().to_string();
+
+        let route = AudioRoute {
+            route_name: "tts".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "kokoro".into(),
+            api_key: None,
+            timeout: Duration::from_secs(2),
+        };
+        let tool = Arc::new(SpeakTool::new(route, ws.path().to_path_buf()));
+
+        for bad in ["../escape.wav", escape_str.as_str()] {
+            let out = dispatch(
+                Arc::clone(&tool) as Arc<dyn Tool>,
+                "speak",
+                json!({"text": "nope", "path": bad}),
+            )
+            .await;
+            assert!(out.is_error, "{bad}: {}", out.output);
+            assert!(
+                out.output.contains(bad),
+                "must name requested path `{bad}`: {}",
+                out.output
+            );
+            assert!(
+                out.output.contains(&canon_ws.display().to_string()),
+                "must name workspace path `{}`: {}",
+                canon_ws.display(),
+                out.output
+            );
+        }
+        assert!(
+            !escape_abs.exists(),
+            "must not create file outside workspace"
+        );
+    }
+
+    #[test]
+    fn audio_tools_are_registered_only_when_their_routes_are_configured() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        let mut registry = ToolRegistry::from_config(&cfg.tools, ws.path().to_path_buf());
+        let mut problems = Vec::new();
+
+        register(&mut registry, &cfg, ws.path(), &mut problems);
+        assert!(!registry.names().iter().any(|n| n == "transcribe"));
+        assert!(!registry.names().iter().any(|n| n == "speak"));
+        assert!(problems.is_empty());
+
+        cfg.provider.route.push(RouteConfig {
+            name: "aux-audio".into(),
+            max_parallel: None,
+            group: None,
+            config: ProviderConfig {
+                base_url: "http://127.0.0.1:18001/v1".into(),
+                model: "whisper-1".into(),
+                ..Default::default()
+            },
+        });
+        cfg.provider.route.push(RouteConfig {
+            name: "tts".into(),
+            max_parallel: None,
+            group: None,
+            config: ProviderConfig {
+                base_url: "http://127.0.0.1:10203/v1".into(),
+                model: "kokoro".into(),
+                ..Default::default()
+            },
+        });
+        cfg.audio.transcribe = "aux-audio".into();
+        cfg.audio.speak = "tts".into();
+
+        register(&mut registry, &cfg, ws.path(), &mut problems);
+        assert!(registry.names().iter().any(|n| n == "transcribe"));
+        assert!(registry.names().iter().any(|n| n == "speak"));
+        assert!(problems.is_empty());
+    }
+}
