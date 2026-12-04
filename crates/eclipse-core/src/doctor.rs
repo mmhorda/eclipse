@@ -715,32 +715,53 @@ fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     // everything *else* adds: past twenty tools, or past four thousand characters contributed by a
     // plugin or an MCP server, the cost is somebody's choice and worth a warning. A stock install
     // is all built-ins and no warning — that is the price of the tools Eclipse is.
-    let builtin_chars = rows
+    let (builtin_count, builtin_chars) = rows
         .iter()
         .find(|(label, _, _)| label == "builtin")
-        .map(|(_, _, chars)| *chars)
-        .unwrap_or(0);
-    let heavy = offered.len() > 20 || total.saturating_sub(builtin_chars) > 4_000;
+        .map(|(_, n, c)| (*n, *c))
+        .unwrap_or((0, 0));
+    let non_builtin = offered.len().saturating_sub(builtin_count);
+    let heavy = non_builtin > 20 || total.saturating_sub(builtin_chars) > 4_000;
     // Name the source that costs the most, so the example is about *this* box rather than about
-    // MCP in general — the reader came here because something specific got expensive.
+    // MCP in general — the reader came here because something specific got expensive. A stock
+    // install has no non-builtin source at all: nothing to defer, and the line says so.
     let heaviest = rows
         .iter()
         .find(|(label, _, _)| label != "builtin")
-        .map(|(label, _, _)| label.clone())
-        .unwrap_or_else(|| "plugin:mcp:*".to_string());
-    let fix = format!(
-        "defer it with `[tools] deferred = [\"{heaviest}\"]` (now: {:?}); a deferred tool stays \
-         callable through `tool_search` then `tool_call`",
-        cfg.tools.deferred
-    );
-    // Under the ceilings the number is still worth printing — it is the answer to "what do my
-    // tools cost?" — but it is a confirmation, not a finding to fix. A `Note` counts as a problem
-    // in the tally, and a healthy install has none.
-    found.push(if heavy {
-        Finding::new(Level::Warn, "tools", line).fix(fix)
-    } else {
-        Finding::ok("tools", line)
+        .map(|(label, _, _)| label.clone());
+    if !heavy {
+        let line = match &heaviest {
+            None => format!("{line}; nothing there is deferrable — the built-ins are the baseline this build is designed around"),
+            Some(_) => line,
+        };
+        found.push(Finding::ok("tools", line));
+        return;
+    }
+    // A fix is attached only when there is something to defer. The fix is additive advice: the
+    // deferred list must grow, never shrink, and a pattern already in the list is not offered
+    // again. A source already covered produces a warning with no fix line.
+    let covered = heaviest.as_ref().is_some_and(|label| {
+        cfg.tools
+            .deferred
+            .iter()
+            .any(|p| crate::tools_defer::matches_pattern(p, label))
     });
+    let fix = heaviest.as_ref().filter(|_| !covered).map(|label| {
+        let mut next = cfg.tools.deferred.clone();
+        if !next.iter().any(|p| p == label) {
+            next.push(label.to_string());
+        }
+        format!(
+            "defer it with `[tools] deferred = {next:?}` (was: {:?}); a deferred tool stays \
+             callable through `tool_search` then `tool_call`",
+            cfg.tools.deferred
+        )
+    });
+    let mut finding = Finding::new(Level::Warn, "tools", line);
+    if let Some(f) = fix {
+        finding = finding.fix(f);
+    }
+    found.push(finding);
 }
 
 /// `[vision]`: whether the configured mode and routes can handle a picture (`#346`, `#491`).
@@ -2001,6 +2022,105 @@ mod tests {
         assert_eq!(tasks.len(), 1, "{tasks:#?}");
         assert_eq!(tasks[0].level, Level::Ok, "{tasks:#?}");
         assert!(tasks[0].detail.contains("1 background task(s) running"));
+    }
+
+    /// #727: a stock install is all built-ins — the line says the cost, and that nothing there is
+    /// deferrable, instead of naming `plugin:mcp:*` as the thing to do.
+    #[test]
+    fn the_stock_install_says_nothing_is_deferrable() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(dir.path().join("empty-plugins"));
+        let findings = check(&cfg, &env);
+        let tools = areas(&findings, "tools");
+        assert_eq!(tools.len(), 1, "{tools:#?}");
+        assert_eq!(tools[0].level, Level::Ok, "{tools:#?}");
+        assert!(tools[0].detail.contains("chars of schema"), "{tools:#?}");
+        assert!(
+            tools[0].detail.contains("nothing there is deferrable"),
+            "{tools:#?}"
+        );
+        assert!(tools[0].fix.is_none(), "{tools:#?}");
+    }
+
+    /// #727: a plugin source that adds tools produces the warn and names *that* source.
+    #[test]
+    fn a_plugin_source_that_costs_gets_named_as_the_warning() {
+        let (dir, env) = temp();
+        let plug = dir.path().join("plugins").join("heavyplug");
+        std::fs::create_dir_all(plug.join("tools")).unwrap();
+        let big_desc = "x".repeat(6_000);
+        std::fs::write(
+            plug.join("plugin.toml"),
+            format!(
+                "name = \"heavyplug\"\nversion = \"0.1.0\"\napi = 1\n\
+                 description = \"heavy plugin\"\n\n\
+                 [[tool]]\nname = \"heavy\"\ndescription = \"{big_desc}\"\n\
+                 parameters = \"tools/heavy.json\"\ncommand = [\"echo\", \"hi\"]\n\
+                 timeout_secs = 5\npolicy = \"allow\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join("tools").join("heavy.json"),
+            "{\"type\": \"object\", \"properties\": {}}",
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(dir.path().join("plugins"));
+        cfg.plugins.enabled = vec!["heavyplug".to_string()];
+        let findings = check(&cfg, &env);
+        let tools = areas(&findings, "tools");
+        assert_eq!(tools.len(), 1, "{tools:#?}");
+        assert_eq!(tools[0].level, Level::Warn, "{tools:#?}");
+        let fix = tools[0].fix.as_deref().expect("a fix");
+        assert!(tools[0].detail.contains("plugin:heavyplug"), "{tools:#?}");
+        assert!(fix.contains("plugin:heavyplug"), "{tools:#?}");
+        assert!(
+            fix.contains("was:"),
+            "{tools:#?} — the fix shows the list it adds to, not the one it replaces"
+        );
+    }
+
+    /// #727: a source already covered by the deferred list produces no fix, and the deferred list
+    /// is never rewritten by the check.
+    #[test]
+    fn a_source_already_deferred_is_not_offered_a_fix() {
+        let (dir, env) = temp();
+        let plug = dir.path().join("plugins").join("heavyplug");
+        std::fs::create_dir_all(plug.join("tools")).unwrap();
+        let big_desc = "x".repeat(6_000);
+        std::fs::write(
+            plug.join("plugin.toml"),
+            format!(
+                "name = \"heavyplug\"\nversion = \"0.1.0\"\napi = 1\n\
+                 description = \"heavy plugin\"\n\n\
+                 [[tool]]\nname = \"heavy\"\ndescription = \"{big_desc}\"\n\
+                 parameters = \"tools/heavy.json\"\ncommand = [\"echo\", \"hi\"]\n\
+                 timeout_secs = 5\npolicy = \"allow\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join("tools").join("heavy.json"),
+            "{\"type\": \"object\", \"properties\": {}}",
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(dir.path().join("plugins"));
+        cfg.plugins.enabled = vec!["heavyplug".to_string()];
+        cfg.tools.deferred = vec!["plugin:heavyplug".to_string()];
+        let findings = check(&cfg, &env);
+        let tools = areas(&findings, "tools");
+        assert_eq!(tools.len(), 1, "{tools:#?}");
+        assert!(
+            tools[0].fix.is_none(),
+            "nothing to defer: the tools are already behind the list {tools:#?}"
+        );
+        // The check never rewrites the list. One assertion: the source, and the finding, do not
+        // mention a fix.
+        assert!(cfg.tools.deferred.iter().any(|p| p == "plugin:heavyplug"));
     }
 
     #[test]
