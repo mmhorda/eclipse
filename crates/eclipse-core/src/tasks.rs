@@ -309,6 +309,16 @@ impl Registry {
         std::fs::rename(&tmp, &path)
     }
 
+    /// Register a task the child has not announced yet, and only then. The child writes `running`
+    /// the moment it starts, which can be before this process gets its entry on disk; a plain
+    /// `write` would put `starting` back over a live task (`#585`).
+    pub fn write_new(&self, task: &Task) -> std::io::Result<()> {
+        if self.load(&task.session).is_some() {
+            return Ok(());
+        }
+        self.write(task)
+    }
+
     /// One entry, as stored.
     pub fn load(&self, id: &str) -> Option<Task> {
         validate_id(id).ok()?;
