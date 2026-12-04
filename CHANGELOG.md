@@ -6,6 +6,63 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-04
+
+The rest of the same audit, again in batches: twenty-five findings, and every one of them a place
+where Eclipse reported something other than what happened. Two of the batches were about a run
+that is stopped rather than a run that finishes, which is where most of the damage was.
+
+### Fixed
+
+- **the gateway trusted the body before the token, and probed the wrong model** (`#574`, `#575`).
+  The bearer was read by the extractor, so a request with a large body and no token was parsed
+  before it was refused; it is a middleware now, in front of the body limit. `/v1/chat/completions`
+  also took the default 2 MB while the web app took its own limit, and the model probe used the
+  first route's endpoint and key instead of the selected one's, so a probe could pass for a route
+  that would fail.
+- **the dashboard wrote its own state wrongly in four places** (`#572`, `#579`, `#580`, `#581`).
+  `fill` substituted templates into substituted text, so a session title containing `{{` could
+  reach the page as markup; a search hit from the archive lost its session name; the sign-in hint
+  checked for the literal word `Origin` instead of its value; and the `/api/chat` verb branch
+  passed an unvalidated id where the session routes validate.
+- **a flare's concurrency was decorative and a cancel could not reach a child** (`#554`, `#555`).
+  `max_concurrent` was read and never spent, so ten flares ran ten at once; each child now holds
+  one permit of `slots.total`. A cancelled flare left a row in `flares.json` that nothing could
+  cancel, because the running process held its own token until exit — the token is armed by a
+  store poll now and the child stops on it.
+- **a second rename was dropped and the migration could half-apply** (`#563`, `#570`). The user's
+  rename wrote the model's title over itself, and `rename` blamed the id; the schema migration ran
+  as separate statements, so an interrupted upgrade left a schema that reported success and a
+  `schema_version` that said otherwise. It is one `IMMEDIATE` transaction.
+- **a stopped `!` command and a `/bg` child outlived their stop** (`#583`, `#585`). `!` ran in the
+  caller's process group, so the ceiling killed the shell and left the pipeline; it now runs in its
+  own group and the ceiling kills the group before draining. `/bg` never reaped its child, and a
+  write starting while the row still said `starting` clobbered it.
+- **a run stopped mid-thought said it was still thinking** (`#615`, `#590`). A cancel arrives as
+  `on_done`, which settled only the last reply: a `thinking` line and a running `⏺` stayed open
+  forever. And the cursor was hidden before the first read in the approval menu and restored only
+  on the normal path, so three unreadable events or a `?` on the way out left it hidden for the
+  rest of the session.
+- **a plugin that timed out kept its grandchildren** (`#569`). The group was set at the spawn and
+  `kill_on_drop` armed, but drop signals the direct child only, so a plugin that shelled out left
+  its grandchild running past the timeout. The timeout kills the group and reaps it.
+- **`setup --config` wrote a file it had not read** (`#587`). The wizard asked every question about
+  the file the process had loaded, which was not the one `--config` named, so a second run
+  overwrote the first run's answers with the defaults.
+- **the full-screen terminal's four blocks** (`#607`, `#608`, `#609`, `#610`). A goal that continued
+  into a second turn lost its cancel handle; the print boundary was the last block rather than the
+  first unfinished one, so a reprint could cut a block mid-line; the approval modal outgrew the
+  live region; and `j`/`k` were eaten by the command menu.
+
+### Changed
+
+- **five documented claims were false** (`#611`, `#613`, `#616`, `#617`, `#618`). The README's
+  install example used a prefix `--purge` then refuses; three files said the scripts directory is
+  first on `PATH` when the code puts it last on purpose; the named-profile state paths did not
+  exist; both slash-command tables were missing five commands and described `esc` as stopping a
+  run when it denies one call; and the web's own account of `/healthz`, the CSP, the login throttle
+  and the session routes was wrong on all four counts.
+
 ## [0.13.4] — 2026-12-03
 
 The same audit, worked in batches instead of one issue per pull request: twenty findings, and
