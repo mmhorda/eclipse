@@ -1091,7 +1091,11 @@ fn check_superseded_profiles(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Findi
 
 fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     use crate::config::ShellIsolate;
-    let sandbox = crate::sandbox::Sandbox::new(&cfg.tools, &cfg.workspace_root(env), None);
+    // Resolve `~` against the home the config was loaded with, not the shell's: the check is
+    // of the config against the env it will run under.
+    let home = env("HOME").map(std::path::PathBuf::from);
+    let sandbox =
+        crate::sandbox::Sandbox::with_home(&cfg.tools, &cfg.workspace_root(env), None, home);
     match cfg.tools.shell_isolate {
         ShellIsolate::Off => found.push(Finding::ok(
             "shell",
