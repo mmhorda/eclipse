@@ -831,14 +831,13 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     // line per row when the frame cannot give it — better a short list than a list whose rows
     // are indistinguishable.
     let count = picker.items.len() as u16;
-    // A row is one line, or more when it can afford its detail: a stored session adds its facts
-    // line, a route adds `current` and its endpoint. Seven lines are the frame itself — two
-    // borders, the title, the filter line, a blank, a blank and the keys — so the box asks for
+    // A row is one line, plus at most one detail line when it has a genuine second fact: a
+    // route's endpoint, a task's id and last line, a session's age and message count. `current`
+    // rides beside the name instead of spending a line of its own, so every kind is two lines at
+    // its tallest and the height maths and the drawing agree. Seven lines are the frame itself —
+    // two borders, the title, the filter line, a blank, a blank and the keys — so the box asks for
     // exactly what it will draw. Under-counting it clipped the key line off a two-route list.
-    let per_row = match picker.kind {
-        crate::tui::app::PickerKind::Provider => 3,
-        _ => 2,
-    };
+    let per_row: u16 = 2;
     let want = count.saturating_mul(per_row).saturating_add(7);
     let h = want.min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
@@ -921,65 +920,51 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
                 Style::default().fg(DIM),
             ));
         }
-        // The one fact a model list needs beyond names — `current` beside the model in use,
-        // on the same line, not a line below it.
-        if !item.note.is_empty() && picker.kind == crate::tui::app::PickerKind::Model {
+        // `current`, `pinned`: the one fact a row has beyond its name, on the same line, because a
+        // line of its own is one the height maths never charged for.
+        if !item.note.is_empty() {
             spans.push(Span::styled(
                 format!("  {}", item.note),
                 Style::default().fg(FAINT),
             ));
         }
         lines.push(Line::from(spans));
-        if !item.note.is_empty() && picker.kind != crate::tui::app::PickerKind::Model {
-            // `current` beside the model in use: the one fact a model list needs beyond names.
-            lines.push(Line::from(Span::styled(
-                format!("     {}", item.note),
-                Style::default().fg(FAINT),
-            )));
-            // A route also says where it goes. Two routes called `cheap` and `fast` on the same
-            // box are told apart by nothing else, and `current` has no room for it.
-            if picker.kind == crate::tui::app::PickerKind::Provider && detail {
-                lines.push(Line::from(Span::styled(
-                    format!("     {}", item.preview),
-                    Style::default().fg(FAINT),
-                )));
+        // The line below is a genuine second fact, and it is drawn only when the frame can afford
+        // one per row. A route says where it goes (two routes called `cheap` and `fast` on the
+        // same box are told apart by nothing else), a task says which run it is and what it last
+        // did, a session says when and how much.
+        if detail {
+            match picker.kind {
+                crate::tui::app::PickerKind::Provider => {
+                    lines.push(Line::from(Span::styled(
+                        format!("     {}", item.preview),
+                        Style::default().fg(FAINT),
+                    )));
+                }
+                crate::tui::app::PickerKind::Tasks => {
+                    lines.push(Line::from(Span::styled(
+                        format!("     {} · {}", item.id, item.preview),
+                        Style::default().fg(FAINT),
+                    )));
+                }
+                crate::tui::app::PickerKind::Sessions => {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "     {} · {} {} · {}",
+                            item.ago,
+                            item.messages,
+                            if item.messages == 1 {
+                                "message"
+                            } else {
+                                "messages"
+                            },
+                            item.id
+                        ),
+                        Style::default().fg(FAINT),
+                    )));
+                }
+                crate::tui::app::PickerKind::Model => {}
             }
-            // A task's detail is where it lives and what it last did: the id is what
-            // `eclipse --plain -s <id>` needs, and the last line is why a row is worth opening.
-            if picker.kind == crate::tui::app::PickerKind::Tasks && detail {
-                lines.push(Line::from(Span::styled(
-                    format!("     {} · {}", item.id, item.preview),
-                    Style::default().fg(FAINT),
-                )));
-            }
-        } else if picker.kind == crate::tui::app::PickerKind::Provider && detail {
-            lines.push(Line::from(Span::styled(
-                format!("     {}", item.preview),
-                Style::default().fg(FAINT),
-            )));
-        } else if detail && picker.kind == crate::tui::app::PickerKind::Sessions {
-            // When and how much: how two similar previews are told apart. `pinned` explains why
-            // an old session is above a newer one.
-            let pinned = if item.note.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", item.note)
-            };
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "     {} · {} {}{} · {}",
-                    item.ago,
-                    item.messages,
-                    if item.messages == 1 {
-                        "message"
-                    } else {
-                        "messages"
-                    },
-                    pinned,
-                    item.id
-                ),
-                Style::default().fg(FAINT),
-            )));
         }
     }
     lines.push(Line::from(""));
@@ -2288,6 +2273,60 @@ mod tests {
         // It is not a model list or a session list.
         assert!(!screen.contains("served"), "{screen}");
         assert!(!screen.contains("stored"), "{screen}");
+
+        // `#689`: the same fact in the same shape as the model list — `current` two spaces after
+        // the name it describes, on that row, not the only thing on a line below it.
+        let route_line = rows_of(&term)
+            .into_iter()
+            .find(|l| l.contains("local"))
+            .expect("the current route's row is on screen");
+        assert!(
+            route_line.contains("local  current"),
+            "the current mark is on the route's own row: {route_line:?}"
+        );
+    }
+
+    /// `#689`: in a frame too short to afford a detail line per route, a route is one line — the
+    /// count of rows and the count of lines are the same number again, so the key line survives.
+    #[test]
+    fn a_short_provider_picker_draws_one_line_per_route_and_keeps_its_key_line() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("inkling-2-mini", "h:1", 1000, "/w".into()),
+            "inkling-2-mini",
+            "/w",
+            None,
+        );
+        let routes = vec![
+            eclipse_core::router::RouteInfo {
+                name: "local".into(),
+                model: "inkling-2-mini".into(),
+                endpoint: "http://127.0.0.1:18045/v1".into(),
+            },
+            eclipse_core::router::RouteInfo {
+                name: "cloud".into(),
+                model: "big".into(),
+                endpoint: "https://ollama.example/v1".into(),
+            },
+        ];
+        app.open_providers(&routes, Some("local"));
+        // Nine rows of frame: seven are the box itself, so the list gets two lines — one per
+        // route, not the two each would take with its endpoint below.
+        let mut term = ratatui::Terminal::new(TestBackend::new(80, 9)).expect("test terminal");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let rows = rows_of(&term);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("choose"),
+            "the key line is clipped: {screen}"
+        );
+        for want in ["local", "cloud", "current"] {
+            assert!(screen.contains(want), "{want:?} is missing: {screen}");
+        }
+        assert!(
+            !screen.contains("127.0.0.1:18045"),
+            "the endpoint needs a line the frame does not have: {screen}"
+        );
     }
 
     /// The `/model` menu: the endpoint's list, arrow keys, the model in use marked, and the
