@@ -2920,7 +2920,8 @@ group = "gpu0"         # routes that share a server share its bound
 Effective concurrency is `min(max_concurrent, the sum of the group bounds)`, where a route's bound
 is its `max_parallel` (unset: **1** for a local server, **4** for an OpenAI-compatible API). A
 `group` takes its **lowest** member's bound, so two routes pointed at one llama-swap are one slot
-rather than two — the server swaps by stopping one model to start another.
+rather than two — the server swaps by stopping one model to start another. Every flare holds one
+slot for its whole life, so `max_concurrent = 2` means two children reading, never eight.
 
 **A local run is serial and that is correct.** N flares on one local route are N sequential turns;
 what the run buys is isolation, not speed — each flare reads its own files and the lead's context
@@ -2992,9 +2993,11 @@ step in both places.
 
 `GET /api/flares` is the listing `flares list` prints, `GET /api/flares/<run>` is `flares show`,
 and `POST /api/flares/<run>/cancel` sets the same flag `flares cancel` sets. The answer to that
-POST says what the flag does — queued flares are dropped, a running one ends at its next boundary
-— rather than claiming the children have stopped. Nothing on the page starts a run: a fan-out is
-the model calling the `flares` tool, and a tab that could launch one would be a second scheduler.
+POST says what the flag does — queued flares are dropped, and a running one is stopped through a
+token every child polls, so a cancel from the dashboard or another terminal reaches a fan-out that
+is already using every slot — rather than claiming the children have stopped. Nothing on the page
+starts a run: a fan-out is the model calling the `flares` tool, and a tab that could launch one
+would be a second scheduler.
 
 ## Sessions
 
