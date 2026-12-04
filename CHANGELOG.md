@@ -8,6 +8,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **A plan lives in a list, and every surface draws it** (`#657`). The model could keep a goal but
+  not a plan: on a job with eight steps the steps existed only as sentences, compaction guessed at
+  them through `THREAD_WORDS`, and the order was rebuilt from the last few messages each turn. The
+  `plan` tool landed in the previous release with nothing reading it; this is the half that puts it
+  on screen and into the handoff. The plain REPL prints `plan 3/8 · next #550` on the line above the
+  prompt and `/plan` prints the steps (`--all` for what is finished); the full-screen interface
+  draws the same summary and the steps still to do as a panel above the prompt, hoisted out of the
+  transcript so the `plan` call stays the one line every tool call gets and its list never scrolls
+  away; the dashboard draws the same panel above the composer, fed by the live run and — on a
+  reload — by `GET /api/sessions/:id/plan`, both built by one function from the same rows, so the
+  two can only agree about which step is in progress. Compaction quotes the active steps into a
+  `## Plan` section beside `## Original Request`, still one line per step, ids and all, finished
+  steps left out; *Open Threads* stays because it catches what was never a plan. The handoff's
+  cache key now includes the plan revision, so a document compiled before a write cannot hand the
+  model a stale `in_progress`. Nothing new is gated: `plan` still has no `[tools]` key.
 - **A message typed during a run is read by that run** (`#646`). Both surfaces used to make a
   person choose between stopping the turn and losing its work, or waiting and saying it too late:
   the full-screen interface swallowed Enter while a turn ran, and the dashboard refused the press —

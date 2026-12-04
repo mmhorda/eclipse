@@ -2587,10 +2587,24 @@ Rules, and an answer that breaks them is thrown away whole:
         // The window, by the store's own message numbers: the counts beside them say how big the
         // drop was, not which drop it was.
         let span = span_of(history, &dropped);
+        // `#657`: the plan is store state, not transcript, so it is read here — once, before the
+        // cache is consulted — and handed to the compiler. Its revision is part of what a stored
+        // handoff was compiled for: a document compiled at revision 3 names one step as the one in
+        // progress, and after a write at revision 4 that sentence is stale.
+        let plan = session_id.and_then(|id| self.store.plan(id).ok().flatten());
+        let plan_revision = plan.as_ref().map(|p| p.revision);
         let stored = session_id
             .and_then(|id| self.store.readable_memory(id))
             .and_then(|m| m.usable_handoff().cloned())
-            .filter(|h| h.covers(trimmed.turns, trimmed.messages, span.0, span.1));
+            .filter(|h| {
+                h.covers(
+                    trimmed.turns,
+                    trimmed.messages,
+                    span.0,
+                    span.1,
+                    plan_revision,
+                )
+            });
         if let Some(h) = stored {
             let status = match &h.judgement {
                 Some(j) => JudgementStatus::Used {
@@ -2627,6 +2641,7 @@ Rules, and an answer that breaks them is thrown away whole:
         let options = crate::compact::Options {
             verbatim_users: None,
             judgement: judgement.as_deref(),
+            plan: plan.as_ref(),
             ..crate::compact::Options::new(session_id.unwrap_or_default(), self.handoff_budget())
         };
         let handoff = crate::compact::compile(turns, &options);
@@ -2658,7 +2673,10 @@ Rules, and an answer that breaks them is thrown away whole:
                 model: self.aux_name.clone().unwrap_or_else(|| "aux".to_string()),
                 generated_at_ms: crate::session::now_ms(),
             });
-            memory = match self.store.save_handoff(id, trimmed, span, &handoff, kept) {
+            memory = match self
+                .store
+                .save_handoff(id, trimmed, span, &handoff, kept, plan_revision)
+            {
                 Ok(()) => MemoryStatus::Saved,
                 Err(e) => MemoryStatus::SaveFailed(e.to_string()),
             };
@@ -5722,6 +5740,7 @@ mod tests {
                 covered_to: Some(3),
                 generated_at_ms: 7,
                 judgement: None,
+                plan_revision: None,
             }),
         };
         let (a, _) = run_growing(p.clone(), dir.path(), &|st| {
@@ -5782,6 +5801,7 @@ mod tests {
                     covered_to: None,
                     generated_at_ms: 1,
                     judgement: None,
+                    plan_revision: None,
                 }),
             },
             crate::session::Memory {
@@ -5795,6 +5815,7 @@ mod tests {
                     covered_to: None,
                     generated_at_ms: 1,
                     judgement: None,
+                    plan_revision: None,
                 }),
             },
         ];

@@ -185,6 +185,15 @@ pub const COMMANDS: &[Command] = &[
         // session can carry it — and the dashboard's gateway carries on with the tab closed.
         fronts: &[Tui, Repl, Web],
     },
+    // `#657`: the list of steps, read back. The same rows the panel above the prompt is drawn
+    // from and the same rows the handoff quotes; `--all` is the one thing the panel leaves out.
+    Command {
+        name: "/plan",
+        aliases: &[],
+        args: Args::Shown("[--all]"),
+        help: "the steps of the job in hand: what is left, in order, and which one is being done",
+        fronts: &[Tui, Repl],
+    },
     Command {
         name: "/loop",
         aliases: &[],
@@ -567,6 +576,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/goal",
+                "/plan",
                 "/loop",
                 "/cron",
                 "/reasoning",
@@ -601,6 +611,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/goal",
+                "/plan",
                 "/loop",
                 "/cron",
                 "/reasoning",
@@ -699,6 +710,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/goal",
+                "/plan",
                 "/loop",
                 "/cron",
                 "/reasoning",

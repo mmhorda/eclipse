@@ -94,6 +94,16 @@ impl Item {
             parent: None,
         }
     }
+
+    /// The id as a line reads it. An all-digit id is an issue number, so it is shown with the `#`
+    /// a person would type; anything else is shown as written.
+    pub fn label(&self) -> String {
+        if !self.id.is_empty() && self.id.chars().all(|c| c.is_ascii_digit()) {
+            format!("#{}", self.id)
+        } else {
+            self.id.clone()
+        }
+    }
 }
 
 /// A whole plan: the steps in priority order, and the revision the store is at.
@@ -150,6 +160,56 @@ impl Plan {
     pub fn progress(&self) -> (usize, usize) {
         let finished = self.items.iter().filter(|i| i.status.is_finished()).count();
         (finished, self.items.len())
+    }
+
+    /// The one line every surface shows: `plan 3/8 · next #550`.
+    ///
+    /// One function, three surfaces — the REPL's status line, the full-screen panel and the
+    /// dashboard's panel are all this string, so a step cannot be "in progress" on one screen and
+    /// "pending" on another. `next` is the step being done when one is, and the first step still
+    /// to do otherwise.
+    pub fn summary(&self) -> String {
+        let (finished, total) = self.progress();
+        let mut out = format!("plan {finished}/{total}");
+        if let Some(next) = self.current().or_else(|| self.active().next()) {
+            out.push_str(" · next ");
+            out.push_str(&next.label());
+        }
+        out
+    }
+
+    /// The list as `/plan` prints it: the summary, then one line per step.
+    ///
+    /// `all` includes the finished steps, which are otherwise left out with a count — the same
+    /// rule the handoff follows, for the same reason, and the count is what makes the omission
+    /// honest rather than silent.
+    pub fn render_text(&self, all: bool) -> String {
+        let mut out = self.summary();
+        out.push('\n');
+        let shown: Vec<&Item> = if all {
+            self.items.iter().collect()
+        } else {
+            self.active().collect()
+        };
+        if shown.is_empty() {
+            out.push_str("(no steps)\n");
+        }
+        for item in &shown {
+            out.push_str(&format!(
+                "{} {:<6} {}\n",
+                item.status.mark(),
+                item.label(),
+                item.content
+            ));
+        }
+        let hidden = self.items.len() - shown.len();
+        if hidden > 0 {
+            out.push_str(&format!(
+                "({hidden} finished step(s) left out; `/plan --all` shows them)\n"
+            ));
+        }
+        out.push_str(&format!("revision {}", self.revision));
+        out
     }
 }
 
@@ -376,5 +436,80 @@ mod tests {
             .collect();
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0].id, "s1");
+    }
+
+    /// The one line every surface shows. `next` is the step being done when one is, and the first
+    /// step still to do when none is — the two answers a person actually asks the line for.
+    #[test]
+    fn the_summary_names_the_progress_and_the_step_to_do_next() {
+        let plan = Plan {
+            revision: 3,
+            items: vec![
+                item("550", Status::Done),
+                Item::new("551", "#551 the writer", Status::InProgress),
+                item("552", Status::Pending),
+            ],
+        };
+        assert_eq!(plan.summary(), "plan 1/3 · next #551");
+
+        // Nothing in progress: the first step still to do is the next one.
+        let mut waiting = plan.clone();
+        waiting.items[1].status = Status::Pending;
+        assert_eq!(waiting.summary(), "plan 1/3 · next #551");
+
+        // Finished: the two numbers and nothing invented.
+        let done = Plan {
+            revision: 4,
+            items: vec![item("a", Status::Done)],
+        };
+        assert_eq!(done.summary(), "plan 1/1");
+        assert_eq!(Plan::default().summary(), "plan 0/0");
+    }
+
+    /// An all-digit id is an issue number, so it is shown with the `#` a person would type; an id
+    /// the model made up is shown as written.
+    #[test]
+    fn an_id_reads_as_itself_unless_it_is_a_number() {
+        assert_eq!(Item::new("550", "x", Status::Pending).label(), "#550");
+        assert_eq!(Item::new("tests", "x", Status::Pending).label(), "tests");
+        assert_eq!(Item::new("#550", "x", Status::Pending).label(), "#550");
+        assert_eq!(Item::new("", "x", Status::Pending).label(), "");
+    }
+
+    /// `/plan` prints the active steps and says how many it left out; `/plan --all` prints them
+    /// all. The omission is counted, never silent — the same rule the handoff follows.
+    #[test]
+    fn the_printed_list_leaves_finished_steps_out_until_asked() {
+        let plan = Plan {
+            revision: 7,
+            items: vec![
+                item("550", Status::Done),
+                Item::new("#551", "#551 the writer", Status::InProgress),
+                item("552", Status::Cancelled),
+                item("553", Status::Pending),
+            ],
+        };
+        let short = plan.render_text(false);
+        assert!(short.starts_with("plan 2/4 · next #551"), "{short}");
+        assert!(short.contains("[~] #551"), "{short}");
+        assert!(short.contains("#551 the writer"), "{short}");
+        assert!(short.contains("[ ] #553"), "{short}");
+        assert!(
+            !short.contains("#550"),
+            "a finished step is not listed: {short}"
+        );
+        assert!(
+            short.contains("(2 finished step(s) left out; `/plan --all` shows them)"),
+            "{short}"
+        );
+        assert!(short.ends_with("revision 7"), "{short}");
+
+        let all = plan.render_text(true);
+        assert!(all.contains("[x] #550"), "{all}");
+        assert!(all.contains("[-] #552"), "{all}");
+        assert!(!all.contains("left out"), "{all}");
+
+        // An empty plan is a sentence, not a blank screen.
+        assert!(Plan::default().render_text(false).contains("(no steps)"));
     }
 }

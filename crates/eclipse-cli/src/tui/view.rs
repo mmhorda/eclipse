@@ -49,9 +49,15 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     // the one region that is reliably on screen, and the readout below is already full at 80
     // columns with the context bar, the cache share and the keys.
     let badge_row = u16::from(app.update.is_some());
+    // `#657`: the plan owns a row above the prompt, and only while there is one. It is laid out
+    // here rather than drawn into the transcript because it is a read-out — the same list, at the
+    // same place, every frame — and a `plan` call that printed its list would scroll away and grow
+    // a second copy of itself on the next read.
+    let panel = plan_lines(app, area.width as usize);
     let rows = Layout::vertical([
         Constraint::Length(badge_row),
-        Constraint::Min(0),    // the running turn, as far as it fits
+        Constraint::Min(0), // the running turn, as far as it fits
+        Constraint::Length(panel.len() as u16), // the plan, when the session has one
         Constraint::Length(1), // rule
         Constraint::Length(1), // composer
         Constraint::Length(1), // readout
@@ -62,17 +68,71 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
         badge(f, app, rows[0]);
     }
     transcript(f, app, rows[1], committed, room);
-    rule(f, rows[2]);
-    composer(f, app, rows[3]);
-    readout(f, app, rows[4]);
+    if !panel.is_empty() {
+        f.render_widget(Paragraph::new(panel), rows[2]);
+    }
+    rule(f, rows[3]);
+    composer(f, app, rows[4]);
+    readout(f, app, rows[5]);
 
     if let Some(p) = &app.picker {
         picker(f, area, p);
     } else if let Some(a) = &app.approval {
         approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(m) = &app.menu {
-        menu(f, area, rows[3], m);
+        menu(f, area, rows[4], m);
     }
+}
+
+/// How many steps the panel lists before the count takes over. Two lines of list and the summary
+/// above them is a panel, not a second transcript: the full list is what `/plan` is for.
+const PLAN_STEPS_SHOWN: usize = 3;
+
+/// The plan, as the rows it occupies above the prompt: `plan 3/8 · next #550`, then the steps still
+/// to do.
+///
+/// The words are `Plan::summary`'s, the same string the REPL's status line prints and the dashboard
+/// draws, so no two surfaces can name a different step as the one in progress. Finished steps are
+/// left out and counted, exactly as the handoff leaves them out — with `PLAN_STEPS_SHOWN` deciding
+/// how many fit before `/plan` is the honest answer.
+fn plan_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let Some(plan) = &app.plan else {
+        return Vec::new();
+    };
+    if plan.items.is_empty() {
+        return Vec::new();
+    }
+    let room = width.saturating_sub(5);
+    let mut out = vec![Line::from(vec![
+        Span::styled(" ▸ ", Style::default().fg(ACCENT)),
+        Span::styled(truncate(&plan.summary(), room), Style::default().fg(DIM)),
+    ])];
+    for item in plan.active().take(PLAN_STEPS_SHOWN) {
+        // The one being done is the one the eye should land on; the rest are the list.
+        let colour = if item.status == eclipse_core::plans::Status::InProgress {
+            ACCENT
+        } else {
+            DIM
+        };
+        out.push(Line::from(vec![
+            Span::styled(
+                format!("   {} ", item.status.mark()),
+                Style::default().fg(FAINT),
+            ),
+            Span::styled(
+                truncate(&format!("{} {}", item.label(), item.content), room),
+                Style::default().fg(colour),
+            ),
+        ]));
+    }
+    let hidden = plan.active().count().saturating_sub(PLAN_STEPS_SHOWN);
+    if hidden > 0 {
+        out.push(Line::from(Span::styled(
+            format!("   +{hidden} more step(s) · /plan lists them"),
+            Style::default().fg(FAINT),
+        )));
+    }
+    out
 }
 
 /// The update badge: `↑ 0.6.1 available · eclipse upgrade`, right-aligned on its own row at the
@@ -2759,5 +2819,85 @@ mod tests {
             screen.contains("model-0"),
             "and the rows are still there: {screen}"
         );
+    }
+
+    /// `#657`: the plan is a panel above the prompt — the summary line every surface prints, then
+    /// the steps still to do — and the call that wrote it stays the one line every tool call gets.
+    /// The list is never drawn into the transcript: a `plan` call there would scroll away and grow
+    /// a second copy of itself on the next read.
+    #[test]
+    fn the_plan_panel_says_where_the_job_is_and_the_call_stays_one_line() {
+        use eclipse_core::plans::{Item, Plan, Status as Step};
+
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.clear();
+        assert!(plan_lines(&a, 80).is_empty(), "no plan, no panel");
+
+        // The call row: one line, and its prose output is kept for the log, not the pane.
+        a.blocks.push(Block::Tool {
+            call_id: "c1".into(),
+            name: "plan".into(),
+            args: r##"{"items":[{"id":"550","content":"#550 the header"}]}"##.into(),
+            state: ToolState::Ok,
+            output:
+                "plan 1/4 · next #551\n[~] 551 #551 the writer\n[ ] 552 #552 the panel\nrevision \
+                     4"
+                .into(),
+            diff: Vec::new(),
+        });
+        a.set_plan(Some(Plan {
+            revision: 4,
+            items: vec![
+                Item::new("550", "#550 the header", Step::Done),
+                Item::new("551", "#551 the writer", Step::InProgress),
+                Item::new("552", "#552 the panel", Step::Pending),
+                Item::new("553", "#553 the docs", Step::Pending),
+                Item::new("554", "#554 the release", Step::Pending),
+            ],
+        }));
+
+        let panel = text_of(&plan_lines(&a, 80));
+        assert!(
+            panel.contains("plan 1/5 \u{00b7} next #551"),
+            "the same words the status line prints: {panel}"
+        );
+        assert!(panel.contains("#551 the writer"), "{panel}");
+        assert!(panel.contains("#552 the panel"), "{panel}");
+        assert!(
+            !panel.contains("#550 the header"),
+            "a finished step is not in the panel: {panel}"
+        );
+        // Five steps with one finished: three of the four left are shown and the fourth is
+        // counted, so the panel cannot pretend the list is shorter than it is.
+        assert!(panel.contains("+1 more step(s)"), "{panel}");
+
+        let transcript = text_of(&transcript_lines(&a, 80, 24));
+        assert!(
+            transcript.contains("plan("),
+            "the call is one line: {transcript}"
+        );
+        assert!(
+            !transcript.contains("#551 the writer"),
+            "the output is not drawn into the transcript: {transcript}"
+        );
+    }
+
+    /// A cleared plan takes the panel away with it: the region above the prompt is the list, and an
+    /// empty region is what "no list" has to look like on a surface reprinted every frame.
+    #[test]
+    fn a_cleared_plan_draws_no_panel() {
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.set_plan(Some(eclipse_core::plans::Plan::default()));
+        assert!(plan_lines(&a, 80).is_empty(), "an empty plan is no panel");
     }
 }

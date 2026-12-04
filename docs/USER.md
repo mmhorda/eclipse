@@ -2054,6 +2054,7 @@ you> ...
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
+| `/plan` | the steps of the job in hand: what is left, in order, and which one is being done. `/plan --all` includes the finished steps |
 | `/loop` | a prompt that re-sends itself: `/loop <every> <prompt> [--times N]`, plus `/loop` for the status and `pause` · `resume` · `stop` |
 | `/settings` | every setting and the value in force, with the file it came from |
 | `/set <key> <value>` | change one of them (`/set` alone lists the keys) |
@@ -2529,9 +2530,55 @@ The model can call:
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
+| `plan` | always | The steps of the job in hand: what is left, in what order, and which one is being done. Omit `items` to read the list back. It writes one row in the session's own store — no file, no network, no process — so it has no key in `[tools]` and never asks (see [A plan the session keeps](#a-plan-the-session-keeps)). |
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
-only if the front-end approver says yes; `allow` runs it without asking.
+only if the front-end approver says yes; `allow` runs it without asking. `plan` is the one
+built-in with no key at all: it writes a row in the store the session already owns, so a gate
+would have nothing to refuse — and a preset that forgot to allow it would silently break the
+list the model keeps.
+
+### A plan the session keeps
+
+On a job with eight steps the steps used to exist only as sentences in the transcript, and the
+order had to be rebuilt from the last few messages every turn. Now the model keeps a list:
+
+```json
+{"items": [
+  {"id": "550", "content": "#550 the array header", "status": "done"},
+  {"id": "551", "content": "#551 the writer cluster", "status": "in_progress"},
+  {"id": "552", "content": "#552 the dashboard panel"}
+], "merge": false}
+```
+
+`id` is a short unique word for the step, and a merge patches by it; `content` is one line, and
+an empty one is refused with a sentence naming the item and the list left as it was. Statuses are
+`pending`, `in_progress`, `done` and `cancelled`, and **only one step may be `in_progress`**: a
+write that marks two keeps the first in list order and demotes the rest to `pending`, saying which
+it demoted. List order is priority. `parent` puts a step inside a phase, which is itself an item —
+so a nested list needs no second shape. `merge: true` patches the steps it names in place and
+appends the new ones; without it the whole list is replaced, and `items: []` clears it. Every call
+answers with the full list, a `revision` and the four counts, and every write bumps the revision —
+which is how two surfaces that are looking at the same list can tell whose copy is stale.
+
+The same list is drawn three ways, from one string (`plan 3/8 · next #550`):
+
+- **The plain REPL** prints it as a segment of the line above the prompt, and `/plan` prints the
+  steps themselves. The finished ones are left out until `/plan --all`, and the count says how
+  many were left out.
+- **The full-screen interface** draws a panel above the prompt: the summary line, then the steps
+  still to do, with the one in progress in the accent colour. Three fit; `/plan` has the rest. The
+  `plan` call itself is still one line in the transcript, and its output is never drawn there —
+  a list printed into the transcript scrolls away and then grows a second copy on the next read.
+- **The dashboard** draws the same panel above the composer, beside the effort and the model. It
+  is fed by the live run and, when a session is opened or a page reloaded, by the session's own
+  stored list — both are the same rows, so a reload shows exactly what the run painted, including
+  which single step is in progress.
+
+Compaction quotes the plan into the handoff as its own `## Plan` section: one line per step still
+to do, with its id, and the finished ones left out — a finished step in a handoff invites the model
+to do it again. *Open Threads* stays beside it, because it catches the things that were never a
+plan.
 
 ### An edit is drawn as a diff
 
@@ -4076,6 +4123,7 @@ different thing from being offered a list.
 | `/gateway`, `/platforms` | what the gateway is doing: state, age, port and whether it answers, job count and the newest run |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
+| `/plan` | the steps of the job in hand, in full: what is left, in order, and which one is being done (`/plan --all` includes the finished steps). The panel above the prompt carries the same list, three steps deep |
 | `/loop` | a prompt that re-sends itself: `/loop <every> <prompt> [--times N]`, plus `/loop` for the status and `pause` · `resume` · `stop` |
 | `/settings` | every setting and the value in force, with the file it came from |
 | `/set <key> <value>` | change one of them (`/set` alone lists the keys) |

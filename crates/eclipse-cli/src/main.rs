@@ -1239,6 +1239,39 @@ fn repl_command(
         // timer, and the line it answers with says so.
         "/loop" => ReplStep::Loop(arg.to_string()),
         "/goal" => ReplStep::Goal(arg.to_string()),
+        // `#657`: the list the model keeps, read back. A read of one row in the store this process
+        // already holds, so it needs no run and no model — and `--all` is the only argument, because
+        // everything else about a plan is the model's to write.
+        "/plan" => {
+            let Some(dir) = place.and_then(|p| p.sessions.clone()) else {
+                return Some(ReplStep::Refused(
+                    "this session has no state directory, so there is no plan to read".into(),
+                ));
+            };
+            let Some(id) = session.clone() else {
+                return Some(ReplStep::Refused(
+                    "no session is open yet: the next message opens one, and the model writes the plan"
+                        .into(),
+                ));
+            };
+            let all = match arg.trim() {
+                "" => false,
+                "--all" => true,
+                other => {
+                    return Some(ReplStep::Refused(format!(
+                        "/plan takes `--all` or nothing, not {other:?}"
+                    )))
+                }
+            };
+            match SessionStore::new(dir).plan(&id) {
+                Ok(Some(plan)) => ReplStep::Say(plan.render_text(all)),
+                Ok(None) => ReplStep::Say(
+                    "no plan in this session yet — the model writes one with the `plan` tool"
+                        .into(),
+                ),
+                Err(why) => ReplStep::Refused(format!("{why:#}")),
+            }
+        }
         "/set" => {
             let Some((at, Some(path))) = place.map(|p| (p, p.config.as_deref())) else {
                 return Some(ReplStep::Refused(
@@ -1542,6 +1575,12 @@ async fn repl(
         // The readout is the honest place for it: `/yolo on` is a mode this session is in, and a
         // mode the next turn acts on has to be visible above the prompt that starts it.
         status.approvals = yolo.on();
+        // `#657`: read once per turn, like `/yolo` and the effort — the model writes the plan
+        // between two prompts, so a copy taken at startup would say "2/8" forever. A read failure
+        // is not worth a line: the plan is a readout, and a missing one says nothing.
+        status.plan = session
+            .as_deref()
+            .and_then(|id| agent.store().plan(id).ok().flatten());
         // Read once per turn, like `/yolo`: the dial is shared with the agent and `/reasoning`
         // changes it between two prompts, so a copy taken at startup would be a lie by the second
         // turn (#264).
@@ -3883,7 +3922,12 @@ async fn real_main() -> Result<()> {
                 let budget = window.budget;
                 let handoff = eclipse_core::compact::compile(
                     dropped,
-                    &eclipse_core::compact::Options::new(session, budget),
+                    &eclipse_core::compact::Options {
+                        // `#657`: the plan block is part of the document, so the harness that
+                        // prints what a request would say has to render it too.
+                        plan: window.plan.as_ref(),
+                        ..eclipse_core::compact::Options::new(session, budget)
+                    },
                 );
                 if *json {
                     println!(
@@ -5555,6 +5599,99 @@ mod tests {
             panic!("nothing matched, nothing opened");
         };
         assert!(why.contains("no task matches"), "{why}");
+    }
+
+    /// `#657`: `/plan` in the plain REPL — the list the model wrote, read back from the store; the
+    /// finished steps left out until `--all`; and a session that has none saying so in a sentence
+    /// rather than printing an empty table.
+    #[test]
+    fn plan_reads_the_list_back_and_only_all_shows_the_finished_steps() {
+        use eclipse_core::plans::{Item, Status as Step};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let store = SessionStore::new(sessions.clone());
+        let id = store.new_id();
+        store
+            .set_plan(
+                &id,
+                &[
+                    Item::new("550", "#550 the header", Step::Done),
+                    Item::new("551", "#551 the writer", Step::InProgress),
+                    Item::new("552", "#552 the panel", Step::Pending),
+                ],
+            )
+            .unwrap();
+        let place = eclipse_core::config::Where {
+            profile: None,
+            config: None,
+            overlay: None,
+            home: None,
+            sessions: Some(sessions),
+        };
+        let status = repl_status();
+        let mut session: Option<String> = Some(id.clone());
+
+        let Some(ReplStep::Say(short)) = repl_command(
+            "/plan",
+            &mut session,
+            &status,
+            &Style::plain(),
+            &yolo::Yolo::new(false),
+            Some(&place),
+            None,
+            None,
+            &mut reasoning_for_tests(),
+            &no_backend,
+            &no_effort,
+        ) else {
+            panic!("/plan did not print");
+        };
+        assert!(
+            short.starts_with("plan 1/3 \u{00b7} next #551"),
+            "the same words the status line prints: {short}"
+        );
+        assert!(short.contains("#552 the panel"), "{short}");
+        assert!(
+            !short.contains("#550 the header"),
+            "the finished step waits for `--all`: {short}"
+        );
+
+        let Some(ReplStep::Say(all)) = repl_command(
+            "/plan --all",
+            &mut session,
+            &status,
+            &Style::plain(),
+            &yolo::Yolo::new(false),
+            Some(&place),
+            None,
+            None,
+            &mut reasoning_for_tests(),
+            &no_backend,
+            &no_effort,
+        ) else {
+            panic!("/plan --all did not print");
+        };
+        assert!(all.contains("[x] #550"), "{all}");
+
+        // A session that has no plan yet is a sentence, not an empty table.
+        let mut fresh: Option<String> = Some(store.new_id());
+        let Some(ReplStep::Say(none)) = repl_command(
+            "/plan",
+            &mut fresh,
+            &status,
+            &Style::plain(),
+            &yolo::Yolo::new(false),
+            Some(&place),
+            None,
+            None,
+            &mut reasoning_for_tests(),
+            &no_backend,
+            &no_effort,
+        ) else {
+            panic!("/plan did not answer");
+        };
+        assert!(none.contains("no plan in this session yet"), "{none}");
     }
 
     #[test]
