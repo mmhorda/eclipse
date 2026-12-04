@@ -358,20 +358,32 @@ pub fn replace_markers(text: &str) -> String {
                 }
             }
         }
-        // <<SYS>> and <</SYS>>
+        // <<SYS>> and <</SYS>>. `break` then a single `continue` — a `continue` inside this loop
+        // targets the loop itself, so the marker was emitted and the character after it was still
+        // consumed as ordinary text (#745).
+        let mut tag_hit = false;
         for tag in ["<<SYS>>", "<</SYS>>", "</s>", "<s>"] {
             if rest.starts_with(tag) {
                 out.push_str("[marker]");
                 i += tag.len();
-                continue;
+                tag_hit = true;
+                break;
             }
+        }
+        if tag_hit {
+            continue;
         }
         // <name ...> and </name ...>, case-insensitively, with at most 40 chars of attributes.
         if let Some(body) = rest.strip_prefix('<') {
             let body = body.strip_prefix('/').unwrap_or(body);
             let mut matched = None;
             for name in NAMES {
-                if body.len() >= name.len() && body[..name.len()].eq_ignore_ascii_case(name) {
+                // `get(..len)` rather than `body[..len]`: the text after `<` is arbitrary UTF-8, and
+                // slicing at a byte offset that lands inside a character panics (#745).
+                if body
+                    .get(..name.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                {
                     let after = &body[name.len()..];
                     if after.starts_with('>') {
                         matched = Some(name.len() + 1);
