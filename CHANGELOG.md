@@ -6,8 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-04
+
 ### Added
 
+- **The dashboard remembers which session you were reading** (`#643`). The address in the bar is
+  now the session on screen, so a reload — or a bookmark — opens that transcript instead of a blank
+  pane, and `/new` clears it again. A link whose session was deleted opens the newest one and says
+  so once rather than drawing an empty conversation under an id that no longer exists; the page
+  asks one small endpoint (`GET /api/boot`) for that order instead of deciding it itself, and the
+  order is the store's own, the same one the sidebar draws.
 - **A plan lives in a list, and every surface draws it** (`#657`). The model could keep a goal but
   not a plan: on a job with eight steps the steps existed only as sentences, compaction guessed at
   them through `THREAD_WORDS`, and the order was rebuilt from the last few messages each turn. The
