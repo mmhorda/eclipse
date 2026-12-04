@@ -2044,6 +2044,7 @@ you> ...
 | `/help` | list the commands |
 | `/new` | start a new session on the next message |
 | `/retry` | send the last question again — one question, another answer, nothing stored twice |
+| `/stop` | stop the run in flight — the turn ends where it is, and the transcript says `[cancelled]` |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
@@ -4080,6 +4081,7 @@ different thing from being offered a list.
 | `/status` | tokens, cache, timings for this process |
 | `/archive` | file this session away: out of the list, still in `sessions search` (`/archive list` shows what is filed away, `/archive off` puts this one back) |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |
+| `/stop` | stop the run in flight (`esc` and `⌃C` do the same in the full-screen interface) |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
 | `/tasks` | the background runs: state, age and what each last did (↑↓, enter opens one) |
 | `/clear` | clear the transcript |
