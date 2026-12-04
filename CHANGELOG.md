@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-04
+
+Two commits: a display choice the file can own, and the config stamp 0.16.0 left behind.
+`[cli] reasoning_display` — and the dashboard's, read through the same catalogue `/settings`
+writes — lets the config file decide how much reasoning a surface draws, with `/reasoning` still
+a process-local override that never writes the file. And 0.16.0 added `[search]` without moving
+`CONFIG_VERSION`, so an upgraded file claimed a shape it no longer had and `doctor`'s "written
+for shape vN" warning — the one finding that tells an install its file predates a setting —
+could not fire. The stamp is 2 now, and `tests/config_shape.rs` freezes the shipped key list per
+version, so the next key added without a bump fails the suite instead of shipping silently.
+
 ### Added
 
 - **`[cli]` and `[web]` `reasoning_display`: the file's own default for what a surface draws** (`#647`).
