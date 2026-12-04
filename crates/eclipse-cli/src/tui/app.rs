@@ -873,29 +873,52 @@ impl App {
         self.picker = Some(Picker::of(PickerKind::Model, "model", items, cursor, route));
     }
 
-    /// `/model`'s first step: which route to ask. Only shown when there is more than one, because
-    /// a menu with a single row is a question with one answer.
+    /// Whether `/model` opens with the provider step, and opens it when it does.
     ///
-    /// The row's detail line is the endpoint, which is the thing that actually differs between
-    /// two routes called `cheap` and `fast` when both point at the same box.
+    /// `false` means the caller asks the endpoint already in force and the model list is the whole
+    /// of `/model` — which is every install with one `base_url`, however many lanes it carries
+    /// (`#718`). Returns `true` when a step was shown.
+    pub fn open_provider_step(
+        &mut self,
+        providers: &[eclipse_core::router::ProviderInfo],
+        current: Option<&str>,
+    ) -> bool {
+        if providers.len() < 2 {
+            return false;
+        }
+        self.open_providers(providers, current);
+        true
+    }
+
+    /// `/model`'s first step: which endpoint to ask. Only shown when there is more than one,
+    /// because a menu with a single row is a question with one answer.
+    ///
+    /// One row per *endpoint* (`#718`): two routes on the same `base_url` are one provider, and a
+    /// chain member offered as a provider asks which of two identical answers to use. The detail
+    /// line says which lanes share the box when there is more than one, so the row is still the
+    /// place the difference shows.
     pub fn open_providers(
         &mut self,
-        routes: &[eclipse_core::router::RouteInfo],
+        providers: &[eclipse_core::router::ProviderInfo],
         current: Option<&str>,
     ) {
-        let items: Vec<Picked> = routes
+        let items: Vec<Picked> = providers
             .iter()
-            .map(|r| Picked {
-                id: r.name.clone(),
-                note: if Some(r.name.as_str()) == current {
+            .map(|p| Picked {
+                id: p.name.clone(),
+                note: if Some(p.name.as_str()) == current {
                     "current".to_string()
                 } else {
                     String::new()
                 },
-                title: Some(r.name.clone()),
+                title: Some(p.name.clone()),
                 ago: String::new(),
                 messages: 0,
-                preview: r.endpoint.clone(),
+                preview: if p.lanes.len() > 1 {
+                    p.lanes_line()
+                } else {
+                    p.endpoint.clone()
+                },
             })
             .collect();
         let cursor = current

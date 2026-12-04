@@ -2248,11 +2248,16 @@
       modelRow('provider', 'head');
       for (const p of providers) {
         const dead = p.reachable === false;
-        modelRow(p.name + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
+        // One row per endpoint. The lanes that share it are the detail, so `default · aux, pc1`
+        // never becomes two rows with the same model list (#718).
+        const lanes = (p.lanes || []).filter((n) => n !== p.name);
+        const detail = lanes.length ? ' · ' + lanes.join(', ') : '';
+        modelRow(p.name + detail + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
           (p.name === current ? 'current' : '') + (dead ? ' dim' : ''),
           dead ? null : () => loadModels(p.name, current));
       }
-      modelNote.textContent = providers.length + ' providers · pick where to look, then the model';
+      modelNote.textContent = providers.length + (providers.length === 1 ? ' provider' : ' providers')
+        + ' · pick where to look, then the model';
       const first = modelRows()[0];
       if (first) first.focus();
       return;

@@ -1054,25 +1054,50 @@ and, after a run, what hopped; a pinned run shows `routes: local (pinned, no fal
 REPL and the full-screen interface print the same `route:` line when a turn hopped.
 `eclipse config show` prints the route table, with keys masked exactly as `[provider]`'s are.
 
-`/model` with more than one route configured asks **which provider first**: `/model` puts up the
-routes, each with the endpoint it points at, and the one you pick is the one the rest of the
-session starts from. The model list that follows belongs to that endpoint, and choosing a model
-sets both — the route and the model — so a model name that only one of your servers serves cannot
-land on the other. Clearing the choice (`/model` → the first route) is not needed: the first route
-is where a session starts.
+`/model` asks **which provider first** only when the configuration has more than one *endpoint*.
+A provider is a `base_url`, not a route: this file declares one server with a lane beside it, and
+`/model` goes straight to the model list, because there is one place the list could come from.
+
+```toml
+[provider]
+base_url = "https://llama.mhnets.com/v1"
+model = "mmnuc/inkling-2-mini"
+delegate = "pc1"
+fallback = ["default", "pc1"]
+
+[[provider.route]]
+name = "pc1"
+base_url = "https://llama.mhnets.com/v1"
+model = "pc1/qwen-3.8-125b"
+```
+
+Two routes, one box: `fallback` has a second hop to walk when a turn fails transiently, and
+`delegate` sends child runs to a bigger model on the same gateway. Neither is a second machine, so
+neither is offered as one. With two addresses, the step shows a row per address, and a row for a
+box that carries more than one route says so underneath — `default · aux, pc1` — with the count
+of addresses, not of routes, in its title.
+
+Choosing a model from another address takes that address with it, because the model can only be
+served there. Choosing one from the address already in force moves the model and leaves the route
+alone: `/model` never pins a lane as a side effect. `current` in the step marks the lane the next
+turn starts on, so it follows a pin rather than a model name two lanes could both serve.
+
+**Pinning a lane: `/route`.** `/route` with no argument answers with the lane in force, its
+endpoint and model, and what depends on it (`used by: delegate`, or `pinned: every role and the
+next turn go through it`). `/route pc1` pins the session to that lane; the model chosen for the
+previous endpoint is dropped with it, because a model name is a fact about one address. It lasts
+for the session and the file is not touched. `--route pc1` (`ECLIPSE_ROUTE` does the same from the
+environment) is the same pin for a run that never opens an interface.
 
 `--model` changes the model of the route the run starts from — the pinned route, or the first one
-— and nothing else. `/model` in the full-screen interface goes further: it can move the session
-onto another route, then pick a model from that route's list. The choice lasts for the session;
-the configuration file is not touched. The context budget and the judgement setting come from the first route; a hop to a
-route with a smaller context window will be refused by that server with a 400, which fails
+— and nothing else. The context budget and the judgement setting come from the first route; a hop
+to a route with a smaller context window will be refused by that server with a 400, which fails
 the run and names the route.
 
-The dashboard's model menu puts up the same provider step before the model list — the same
-names, in the same order, from the same `GET /api/providers` read the terminal uses — and the
-stats row under a turn names the route in force, so a session moved onto `local` says `local`
-and not the endpoint in the file. The dashboard still does not print hops; that is deliberately
-left for later.
+The dashboard's model menu lists the same endpoints from the same `GET /api/providers` the
+terminal reads — one row per `base_url`, with `lanes` under it — and the stats row under a turn
+names the route in force, so a session moved onto `local` says `local` and not the endpoint in the
+file. The dashboard still does not print hops; that is deliberately left for later.
 
 **Adding a second machine without editing the file.** `eclipse setup` ends with one optional
 question: *add another machine as a named provider?* Answer `y` and it asks for a name, a URL and

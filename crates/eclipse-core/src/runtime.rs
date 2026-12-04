@@ -1181,6 +1181,23 @@ impl Agent {
             .collect()
     }
 
+    /// The endpoints this chain can reach, each with the lanes that answer on it (`#718`).
+    ///
+    /// This is what `/model`'s first step and the dashboard's provider menu list: a server per
+    /// row. `route_infos` is the chain — the same box twice, when `fallback` names a second lane
+    /// on the endpoint that already serves the first — and a step built on it asks which of two
+    /// identical answers to use.
+    pub fn providers(&self) -> Vec<crate::router::ProviderInfo> {
+        crate::router::providers(&self.route_infos())
+    }
+
+    /// The lane `/route` pinned this run to, or `None` while the next turn starts where the
+    /// configuration says. The provider step marks its `current` row from this, not from a model
+    /// name two lanes can serve.
+    pub fn pinned_route(&self) -> Option<String> {
+        self.route_override.lock().ok().and_then(|r| r.clone())
+    }
+
     /// Send the agent's own auxiliary requests (the trimmed-turn summary) to a different
     /// provider. The agent does the rest of the work with the main one.
     pub fn with_aux_provider(mut self, aux: Arc<dyn ChatProvider>) -> Self {

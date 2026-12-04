@@ -697,6 +697,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         });
                     }
                     Action::PickModel(name, route) => {
+                        let route = route_to_pin(&l.agent.route_infos(), route);
                         // The old name, so "did it change" is a real question: `apply_model`
                         // updates both copies on success.
                         let before = app.model.clone();
@@ -729,6 +730,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             Command::Ask(arg) => {
                                 ask_models(&l, &mut app, &arg, &mut model);
                             }
+                            Command::Route(arg) => pin_route(&l, &mut app, &arg, &mut model),
                             Command::Sessions => ask_sessions(&l, &mut app),
                             Command::Retry => {
                                 match crate::retry::target(l.agent.store(), app.session.as_deref())
@@ -1017,18 +1019,106 @@ fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model
     }
 }
 
+/// The route that has to travel with a model picked from the list of `route`, or `None` when the
+/// address already in force serves it (`#718`).
+///
+/// A row in the provider step names an *endpoint*; the model list behind it is that endpoint's. If
+/// that address is the one the next turn already goes to, the model moves and the route does not —
+/// `/model` must not pin a lane as a side effect of choosing a name. A different address is a real
+/// move, and the model can only be served there, so the route comes with it.
+fn route_to_pin(
+    infos: &[eclipse_core::router::RouteInfo],
+    route: Option<String>,
+) -> Option<String> {
+    let route = route?;
+    let endpoint = |name: &str| {
+        infos
+            .iter()
+            .find(|i| i.name == name)
+            .map(|i| i.endpoint.trim_end_matches('/').to_string())
+    };
+    let first = infos.first()?;
+    match endpoint(&route) {
+        Some(want) if want != first.endpoint.trim_end_matches('/') => Some(route),
+        _ => None,
+    }
+}
+
+/// `/route [name]` (`#718`): pin this session to a lane, or say which lane it is on.
+///
+/// The verb that owns the decision `/model` used to make by accident. With no argument it answers
+/// with the lane in force and what depends on it; with one it moves there, drops the model
+/// override that belonged to the old endpoint, and says the same thing about the new one.
+fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
+    let arg = arg.trim();
+    if !arg.is_empty() {
+        if let Err(e) = l.agent.set_route(Some(arg)) {
+            app.note(NoteKind::Warn, format!("{e:#}"));
+            return;
+        }
+        // The model chosen for the old endpoint went with the route: say which one answers now.
+        if let Some(now) = l.agent.model() {
+            *model = now.clone();
+            app.set_model_name(&now);
+        }
+    }
+    let Some(line) = route_line(&l.agent) else {
+        app.note(
+            NoteKind::Warn,
+            "this agent has no route chain: there is no lane to pin".to_string(),
+        );
+        return;
+    };
+    app.note(
+        NoteKind::Info,
+        if arg.is_empty() {
+            line
+        } else {
+            format!("{line} — this session only; the configuration file is unchanged")
+        },
+    );
+}
+
+/// One readout for `/route`, built from the same role table `/status` and `config show` print, so
+/// the three cannot disagree about which lane a job goes to.
+fn route_line(agent: &eclipse_core::runtime::Agent) -> Option<String> {
+    let infos = agent.route_infos();
+    let first = infos.first()?;
+    let mut line = format!(
+        "route: {} — {} · model {}",
+        first.name, first.endpoint, first.model
+    );
+    let roles = agent.roles();
+    let users: Vec<&str> = roles
+        .iter()
+        .filter(|r| r.route == first.name)
+        .map(|r| r.role)
+        .collect();
+    match (agent.pinned_route().is_some(), users.is_empty()) {
+        (true, _) => line.push_str(" · pinned: every role and the next turn go through it"),
+        (false, false) => line.push_str(&format!(" · used by: {}", users.join(", "))),
+        (false, true) => line.push_str(" · the first hop of the chain; no role of its own"),
+    }
+    Some(line)
+}
+
 /// `/model` and `/model <n|name>`: ask the endpoint, or switch to what it already told us.
+///
+/// The first step counts *endpoints*, not chain members (`#718`). A `fallback` hop and a
+/// `delegate` lane are routes on a box a person already named; offering each of them as a
+/// provider is a question with one answer, and choosing one of them silently pinned the session
+/// to that lane. One endpoint, or one endpoint with two lanes on it, goes straight to the list.
 fn ask_models(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
     if arg.is_empty() {
-        // Which endpoint to ask is only a question when the configuration has more than one. With
-        // one, the old single-step `/model` is the whole answer.
-        let routes = l.agent.route_infos();
-        if routes.len() > 1 {
-            let current = routes
-                .iter()
-                .find(|r| r.model == *model)
-                .map(|r| r.name.clone());
-            app.open_providers(&routes, current.as_deref());
+        let infos = l.agent.route_infos();
+        let providers = eclipse_core::router::providers(&infos);
+        // `current` follows the pin, not a model name: with two lanes on one endpoint and the same
+        // model on both, whichever row came first would wear the word.
+        let current = l
+            .agent
+            .pinned_route()
+            .or_else(|| infos.first().map(|r| r.name.clone()));
+        if app.open_provider_step(&providers, current.as_deref()) {
             return;
         }
         ask_models_from(l, app, None);
@@ -1719,6 +1809,10 @@ enum Command {
     Quit,
     /// `/model` with an optional argument: empty means "ask the endpoint".
     Ask(String),
+    /// `/route [name]` (`#718`): pin this session to a lane, or say which lane it is on. `/model`
+    /// never pins one as a side effect — choosing a model and choosing where the next turn goes
+    /// are two decisions.
+    Route(String),
     /// `/resume`: list the stored sessions.
     Sessions,
     /// `/new`: start a session that does not exist yet.
@@ -2024,6 +2118,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
         },
         "/resume" => return Command::Sessions,
         "/model" => return Command::Ask(arg.to_string()),
+        "/route" => return Command::Route(arg.to_string()),
         other => {
             app.note(
                 NoteKind::Warn,
@@ -2652,6 +2747,7 @@ mod tests {
                 "/bg",
                 "/tasks",
                 "/model",
+                "/route",
                 "/id",
                 "/profile",
                 "/gateway",
@@ -2779,10 +2875,10 @@ mod tests {
             ["/resume", "/stop", "/settings", "/set", "/status"]
         );
         act(&mut a, key(KeyCode::Backspace));
-        // 24 now: `/stop` joined the table (`#645`) and `/plan` after it (`#657`), and this
-        // asserts the menu shows every command the interface has rather than a number that happens
-        // to be right.
-        assert_eq!(menu_names(&a).len(), 24, "back to the bare slash");
+        // 25 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`) and `/route`
+        // beside `/model` (`#718`), and this asserts the menu shows every command the interface
+        // has rather than a number that happens to be right.
+        assert_eq!(menu_names(&a).len(), 25, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -2809,7 +2905,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            24,
+            25,
             "and all the way back to everything"
         );
 
@@ -2825,8 +2921,9 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        // 24: `/stop` is in the table now (`#645`), and `/plan` with it (`#657`).
-        assert_eq!(menu_names(&a).len(), 24);
+        // 25: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), and `/route`
+        // beside `/model` (`#718`).
+        assert_eq!(menu_names(&a).len(), 25);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }
@@ -3165,6 +3262,84 @@ mod tests {
         assert_eq!(a.blocks.len(), before);
     }
 
+    fn info(name: &str, endpoint: &str) -> eclipse_core::router::RouteInfo {
+        eclipse_core::router::RouteInfo {
+            name: name.into(),
+            model: format!("{name}-model"),
+            endpoint: endpoint.into(),
+        }
+    }
+
+    /// `#718`: `/route` is the verb that owns the choice `/model` used to make by accident.
+    #[test]
+    fn the_route_verb_parses_with_and_without_a_name() {
+        let mut a = app();
+        assert_eq!(command(&mut a, "/route"), Command::Route(String::new()));
+        assert_eq!(command(&mut a, "/route pc1"), Command::Route("pc1".into()));
+    }
+
+    /// `#718`: one endpoint with a `fallback` lane on it is one provider, so `/model` opens on the
+    /// model list and the step is never drawn.
+    #[test]
+    fn a_lane_on_the_endpoint_in_force_is_not_a_second_provider() {
+        let infos = vec![
+            info("default", "https://llama.mhnets.com/v1"),
+            info("pc1", "https://llama.mhnets.com/v1"),
+        ];
+        let providers = eclipse_core::router::providers(&infos);
+        let mut a = app();
+        assert!(
+            !a.open_provider_step(&providers, Some("default")),
+            "two lanes on one box must not be a question"
+        );
+        assert!(a.picker.is_none(), "nothing was drawn: {:?}", a.picker);
+
+        // Two addresses are two rows, and a third lane on the first adds neither a row nor a count.
+        let infos = vec![
+            info("default", "https://llama.mhnets.com/v1"),
+            info("aux", "https://llama.mhnets.com/v1"),
+            info("cloud", "https://ollama.example/v1"),
+        ];
+        let mut a = app();
+        assert!(a.open_provider_step(&eclipse_core::router::providers(&infos), Some("default")));
+        let picker = a.picker.as_ref().expect("a menu");
+        assert_eq!(picker.kind, app::PickerKind::Provider);
+        assert_eq!(picker.all.len(), 2, "one row per address");
+        assert_eq!(
+            picker.count_label(),
+            "2 configured",
+            "the count is endpoints, and the file declares two"
+        );
+        assert_eq!(
+            picker.items[0].preview, "default · aux",
+            "the lanes of the box are the detail line, not a second row"
+        );
+    }
+
+    /// `#718`: choosing a model from the list of the endpoint already in force moves the model and
+    /// leaves the route alone; a model that lives on another address takes that address with it.
+    #[test]
+    fn a_model_does_not_pin_a_lane_unless_it_has_to() {
+        let infos = vec![
+            info("default", "https://llama.mhnets.com/v1"),
+            info("pc1", "https://llama.mhnets.com/v1"),
+            info("cloud", "https://ollama.example/v1"),
+        ];
+        assert_eq!(route_to_pin(&infos, Some("pc1".into())), None, "same box");
+        assert_eq!(
+            route_to_pin(&infos, Some("cloud".into())),
+            Some("cloud".to_string()),
+            "another box is a real move"
+        );
+        assert_eq!(route_to_pin(&infos, None), None, "the single-step list");
+        // A trailing slash is the same address: the config is not a spelling test.
+        let infos = vec![
+            info("default", "https://x/v1"),
+            info("pc1", "https://x/v1/"),
+        ];
+        assert_eq!(route_to_pin(&infos, Some("pc1".into())), None);
+    }
+
     #[test]
     fn the_provider_step_comes_first_and_the_route_travels_with_the_model() {
         let routes = vec![
@@ -3180,7 +3355,7 @@ mod tests {
             },
         ];
         let mut a = app();
-        a.open_providers(&routes, Some("local"));
+        a.open_providers(&eclipse_core::router::providers(&routes), Some("local"));
         let picker = a.picker.as_ref().expect("a menu, not a printed list");
         assert_eq!(picker.kind, app::PickerKind::Provider);
         assert_eq!(
@@ -3190,7 +3365,7 @@ mod tests {
         );
         assert_eq!(
             picker.items[1].preview, "ollama.example:443/v1",
-            "the endpoint is the detail line: two routes can be the same box"
+            "the endpoint is the detail line: it is what differs between two providers"
         );
 
         // Down, Enter: that is a request for the second endpoint's models, not a choice yet.

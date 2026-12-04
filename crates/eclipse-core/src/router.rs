@@ -82,6 +82,72 @@ pub struct RouteInfo {
     pub endpoint: String,
 }
 
+/// One endpoint a person wrote down, and every lane that answers on it.
+///
+/// A `fallback` hop and a `delegate` lane are routes *on* a server, not servers of their own: two
+/// routes with the same `base_url` are one provider, and a step that lists them as two asks which
+/// of two identical answers to use (`#718`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderInfo {
+    /// The route that names the endpoint: `default` when the chain has one on that address,
+    /// otherwise the first route declared on it.
+    pub name: String,
+    /// The address itself, as the configuration spells it.
+    pub endpoint: String,
+    /// Every route on that address, in configured order.
+    pub lanes: Vec<String>,
+}
+
+impl ProviderInfo {
+    /// `default · aux, pc1` — the name, then the other lanes on the same box. Just the name when
+    /// the endpoint carries one route, because there is nothing to add.
+    pub fn lanes_line(&self) -> String {
+        if self.lanes.len() < 2 {
+            return self.name.clone();
+        }
+        let others: Vec<&str> = self
+            .lanes
+            .iter()
+            .filter(|n| **n != self.name)
+            .map(String::as_str)
+            .collect();
+        format!("{} · {}", self.name, others.join(", "))
+    }
+}
+
+/// Group `routes` by endpoint, first appearance first, so the list is stable under a `fallback`
+/// that reorders the chain. The name is the one a person would call the server: `default` when
+/// that route sits on the address, else the first route declared there.
+pub fn providers(routes: &[RouteInfo]) -> Vec<ProviderInfo> {
+    fn key(e: &str) -> &str {
+        e.trim_end_matches('/')
+    }
+    let mut out: Vec<ProviderInfo> = Vec::new();
+    for r in routes {
+        match out
+            .iter_mut()
+            .find(|p| key(&p.endpoint) == key(&r.endpoint))
+        {
+            Some(p) => p.lanes.push(r.name.clone()),
+            None => out.push(ProviderInfo {
+                name: r.name.clone(),
+                endpoint: r.endpoint.clone(),
+                lanes: vec![r.name.clone()],
+            }),
+        }
+    }
+    for p in &mut out {
+        if let Some(default) = p
+            .lanes
+            .iter()
+            .find(|n| n.as_str() == crate::config::DEFAULT_ROUTE)
+        {
+            p.name = default.clone();
+        }
+    }
+    out
+}
+
 /// The jobs the agent does on its own behalf that can be sent to a route of their own.
 ///
 /// Only roles with a consumer are listed. `summary` is the summary of trimmed turns
