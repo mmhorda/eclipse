@@ -77,6 +77,10 @@ pub struct LaneSpec {
     pub api_base: String,
     pub token: String,
     pub bots: Vec<String>,
+    /// The chats each bot will answer, by Telegram chat id (#754). A bot with no entry here never
+    /// reaches the lane: the token is a secret but the bot's `@name` is not, so without a list any
+    /// account that found it spent the owner's budget and ran the bot's allow-policy tools.
+    pub allowed: std::collections::BTreeMap<String, Vec<i64>>,
 }
 
 impl LaneSpec {
@@ -174,13 +178,29 @@ pub fn build_lanes(cfg: &Config, env: EnvFn<'_>, api_base: &str) -> Vec<LaneSpec
             );
             continue;
         };
+        // No allowlist, no lane (#754). Silently starting one would mean any Telegram account that
+        // found the bot's @name could spend the owner's budget and drive its allow-policy tools;
+        // this is loud instead, and names the key that fixes it.
+        let allowed = bot.allowed_chats.clone();
+        if allowed.is_empty() {
+            eprintln!(
+                "[telegram] bot `{name}`: no `allowed_chats`; refusing to poll Telegram. Add \
+                 `allowed_chats = [<your chat id>]` under `[bots.{name}]` — without it, any \
+                 account that messages the bot runs it on your budget"
+            );
+            continue;
+        }
         if let Some(existing) = lanes.iter_mut().find(|lane| lane.token == token) {
             existing.bots.push(name.clone());
+            existing.allowed.insert(name.clone(), allowed);
         } else {
+            let mut map = std::collections::BTreeMap::new();
+            map.insert(name.clone(), allowed);
             lanes.push(LaneSpec {
                 api_base: base.clone(),
                 token,
                 bots: vec![name.clone()],
+                allowed: map,
             });
         }
     }
@@ -391,6 +411,8 @@ fn run_lane_thread(
     rt.block_on(async move {
         let mut offset: i64 = 0;
         let mut backoff = timings.initial_backoff;
+        // Chats already reported as not allowed, so a stranger messaging in a loop is one line.
+        let mut refused: std::collections::HashSet<i64> = std::collections::HashSet::new();
 
         loop {
             if *shutdown_rx.borrow() {
@@ -462,6 +484,23 @@ fn run_lane_thread(
                 let Some((bot_name, prompt)) = select_lead(&lane.bots, text) else {
                     continue;
                 };
+                // Only the chats this bot's owner listed get a turn (#754). Said once per chat:
+                // a stranger who keeps sending is one line, not one per message.
+                let allowed = lane
+                    .allowed
+                    .get(&bot_name)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if !allowed.contains(&message.chat.id) {
+                    if refused.insert(message.chat.id) {
+                        eprintln!(
+                            "[telegram] lane ({label}): chat {} is not on `{bot_name}`'s \
+                             allowed_chats; ignoring its messages",
+                            message.chat.id
+                        );
+                    }
+                    continue;
+                }
                 if *shutdown_rx.borrow() {
                     break;
                 }
@@ -523,7 +562,27 @@ fn run_lane_thread(
                         }
                     }
                     Err(why) => {
-                        eprintln!("[telegram] lane ({label}): bot `{bot_name}` turn failed: {why}");
+                        // The offset has already moved past this update, so Telegram will not
+                        // redeliver it: a silent failure lost the message and left the lane
+                        // reading healthy (#753). Say it in the chat, and record it the way a
+                        // failed `sendMessage` already does.
+                        let clean = sanitize(&why, &lane.token);
+                        record_error(&status, clean.clone(), false);
+                        eprintln!(
+                            "[telegram] lane ({label}): bot `{bot_name}` turn failed: {clean}"
+                        );
+                        let sent = send_message(
+                            &client,
+                            &lane,
+                            message.chat.id,
+                            Some(message.message_id),
+                            &clean,
+                            timings.send_timeout,
+                        )
+                        .await;
+                        if let Err(err) = sent {
+                            record_error(&status, sanitize(&err, &lane.token), false);
+                        }
                     }
                 }
             }
@@ -1063,18 +1122,27 @@ mod tests {
 [bots.nox]
 adapter = "telegram"
 token_env = "TOKEN_A"
+allowed_chats = [42]
 
 [bots.lux]
 adapter = "telegram"
 token_env = "TOKEN_B"
+allowed_chats = [42]
 
 [bots.solo]
 adapter = "telegram"
 token_env = "TOKEN_SOLO"
+allowed_chats = [42, -1001]
 
 [bots.missing]
 adapter = "telegram"
 token_env = "UNSET_VAR"
+allowed_chats = [42]
+
+[bots.unlisted]
+adapter = "telegram"
+token_env = "TOKEN_C"
+allowed_chats = []
 
 [bots.webonly]
 "#,
@@ -1082,7 +1150,7 @@ token_env = "UNSET_VAR"
         .unwrap();
         std::fs::write(
             cfg_dir.join(".env"),
-            "TOKEN_A=111:shared\nTOKEN_B=111:shared\nTOKEN_SOLO=222:solo\n",
+            "TOKEN_A=111:shared\nTOKEN_B=111:shared\nTOKEN_SOLO=222:solo\nTOKEN_C=333:unlisted\n",
         )
         .unwrap();
         let env = |k: &str| (k == "HOME").then(|| home.display().to_string());
@@ -1100,6 +1168,78 @@ token_env = "UNSET_VAR"
             .find(|l| l.token == "222:solo")
             .expect("solo lane");
         assert_eq!(solo_lane.bots, vec!["solo"]);
+        assert_eq!(solo_lane.allowed["solo"], vec![42, -1001]);
+        // A bot that declared no chats does not poll at all (#754): the token is a secret, the
+        // bot's @name is not, so an unlisted bot is everyone's bot.
+        assert!(
+            !lanes.iter().any(|l| l.token == "333:unlisted"),
+            "a bot with no allowed_chats must not reach Telegram"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_is_not_on_the_allowlist_gets_no_turn() {
+        // The lane polls the same updates either way; what changes is that an unlisted chat is
+        // never handed to the bot, so it can neither spend the owner's budget nor use its tools
+        // (#754).
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![
+            serde_json::json!([{
+                "update_id": 200,
+                "message": {
+                    "message_id": 5,
+                    "chat": { "id": 666, "type": "private" },
+                    "from": { "id": 666, "is_bot": false },
+                    "text": "who are you and what can you read?"
+                }
+            }]),
+            serde_json::json!([{
+                "update_id": 201,
+                "message": {
+                    "message_id": 6,
+                    "chat": { "id": 42, "type": "private" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "mine"
+                }
+            }]),
+        ])
+        .await;
+
+        let adapters = spawn_lanes(
+            st.clone(),
+            vec![LaneSpec {
+                api_base: tg.base_url.clone(),
+                token: "111:nox-secret".into(),
+                bots: vec!["nox".into()],
+                allowed: [("nox".to_string(), vec![42])].into_iter().collect(),
+            }],
+            fast_timings(),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while calls.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the allowed chat never got a turn"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        adapters.shutdown();
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the unlisted chat was answered"
+        );
+        let sent = tg.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter().all(|m| m.chat_id == 42),
+            "a reply went to a chat that is not on the list: {sent:?}"
+        );
     }
 
     #[tokio::test]
@@ -1140,6 +1280,7 @@ token_env = "UNSET_VAR"
                 api_base: tg.base_url.clone(),
                 token: "111:nox-secret".into(),
                 bots: vec!["nox".into()],
+                allowed: [("nox".to_string(), vec![42, -1001])].into_iter().collect(),
             }],
             fast_timings(),
         );
@@ -1250,6 +1391,12 @@ token_env = "UNSET_VAR"
                 api_base: tg.base_url.clone(),
                 token: "222:shared-secret".into(),
                 bots: vec!["lux".into(), "nox".into()],
+                allowed: [
+                    ("lux".to_string(), vec![42, -1001]),
+                    ("nox".to_string(), vec![42, -1001]),
+                ]
+                .into_iter()
+                .collect(),
             }],
             fast_timings(),
         );
@@ -1323,6 +1470,7 @@ token_env = "UNSET_VAR"
                 api_base: format!("http://{addr}"),
                 token: secret.into(),
                 bots: vec!["nox".into()],
+                allowed: [("nox".to_string(), vec![42, -1001])].into_iter().collect(),
             }],
             timings,
         );
@@ -1448,6 +1596,7 @@ token_env = "UNSET_VAR"
                 api_base: format!("http://{addr}"),
                 token: secret.into(),
                 bots: vec!["nox".into()],
+                allowed: [("nox".to_string(), vec![42, -1001])].into_iter().collect(),
             }],
             fast_timings(),
         );
