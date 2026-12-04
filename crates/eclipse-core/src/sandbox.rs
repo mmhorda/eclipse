@@ -29,8 +29,22 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use crate::config::{ShellIsolate, ToolsConfig};
+use crate::cgroup::{CgroupLimits, CgroupProbe};
+use crate::config::{
+    ShellIsolate, ToolsConfig, DEFAULT_SHELL_MEMORY_MAX_MB, DEFAULT_SHELL_PIDS_MAX,
+};
 use crate::tools::ToolError;
+
+/// Result of attempting to place a command invocation into a per-call cgroup v2.
+pub enum CgroupAttachment {
+    /// `shell_isolate = "off"`: cgroups are disabled by request.
+    Disabled,
+    /// The command will run inside this fresh per-call leaf cgroup.
+    Active(crate::cgroup::CallCgroup),
+    /// Isolation is enabled, but no writable cgroup v2 hierarchy was usable; the call runs as
+    /// before and appends one sentence naming the missing mechanism.
+    Unavailable(String),
+}
 
 /// The program and arguments a run should actually invoke: the intended command, wrapped in
 /// bubblewrap when isolation is on.
@@ -59,11 +73,42 @@ pub struct Sandbox {
     /// Where `bwrap` was found, if it was. `None` in a mode that needs it is a refusal, not a
     /// fallback.
     bwrap: Option<PathBuf>,
+    /// Resource ceilings applied to each per-call cgroup when cgroups v2 is writable.
+    limits: CgroupLimits,
+    /// Result of probing cgroups v2 once at startup (`None` when `mode == ShellIsolate::Off`).
+    cgroup: Option<CgroupProbe>,
 }
 
 impl Sandbox {
     pub fn new(cfg: &ToolsConfig, workspace: &Path, scripts_dir: Option<&Path>) -> Self {
         let mode = cfg.shell_isolate;
+        let limits = CgroupLimits {
+            memory_max_mb: cfg.shell_memory_max_mb,
+            pids_max: cfg.shell_pids_max,
+        };
+        let bwrap = need_bwrap(mode).then(find_bwrap).flatten();
+        let cgroup = (mode != ShellIsolate::Off).then(crate::cgroup::probe);
+        if mode != ShellIsolate::Off {
+            match &cgroup {
+                Some(CgroupProbe::Available(root)) => {
+                    tracing::info!(
+                        mode = %mode,
+                        cgroup = %root.parent().display(),
+                        memory_max_mb = limits.memory_max_mb,
+                        pids_max = limits.pids_max,
+                        "shell isolation cgroups v2 available"
+                    );
+                }
+                Some(CgroupProbe::Unavailable(why)) => {
+                    tracing::warn!(
+                        mode = %mode,
+                        reason = %why,
+                        "shell isolation cgroups v2 unavailable; commands run without memory/pids limits"
+                    );
+                }
+                None => {}
+            }
+        }
         Self {
             mode,
             workspace: workspace.to_path_buf(),
@@ -79,7 +124,9 @@ impl Sandbox {
                 .map(|p| expand(p))
                 .collect(),
             network: cfg.shell_isolate_network,
-            bwrap: need_bwrap(mode).then(find_bwrap).flatten(),
+            bwrap,
+            limits,
+            cgroup,
         }
     }
 
@@ -95,6 +142,11 @@ impl Sandbox {
             suggested_hides: Vec::new(),
             network: true,
             bwrap: None,
+            limits: CgroupLimits {
+                memory_max_mb: DEFAULT_SHELL_MEMORY_MAX_MB,
+                pids_max: DEFAULT_SHELL_PIDS_MAX,
+            },
+            cgroup: None,
         }
     }
 
@@ -104,11 +156,139 @@ impl Sandbox {
     pub fn without_bwrap(mode: ShellIsolate) -> Self {
         let mut sb = Self::off();
         sb.mode = mode;
+        sb.cgroup = (mode != ShellIsolate::Off)
+            .then(|| CgroupProbe::Unavailable("no writable cgroup v2 hierarchy".into()));
+        sb
+    }
+
+    /// A sandbox in `mode` with `bwrap` absent but cgroups v2 probed for real, so tests can prove
+    /// `cgroup.kill` stops double-forked daemons even without a private PID namespace.
+    #[cfg(test)]
+    pub fn without_bwrap_with_probed_cgroup(mode: ShellIsolate, cfg: &ToolsConfig) -> Self {
+        let mut sb = Self::new(cfg, Path::new("/"), None);
+        sb.mode = mode;
+        sb.bwrap = None;
+        sb.cgroup = (mode != ShellIsolate::Off).then(crate::cgroup::probe);
+        sb
+    }
+
+    /// A sandbox in `mode` whose cgroup v2 probe reported unavailable, so the degraded tool
+    /// result can be tested on a machine that does have writable cgroups.
+    #[cfg(test)]
+    pub fn without_cgroup(cfg: &ToolsConfig, workspace: &Path, reason: impl Into<String>) -> Self {
+        let mut sb = Self::new(cfg, workspace, None);
+        if sb.is_on() {
+            sb.cgroup = Some(CgroupProbe::Unavailable(reason.into()));
+        }
         sb
     }
 
     pub fn mode(&self) -> ShellIsolate {
         self.mode
+    }
+
+    /// Configured resource ceilings for per-call cgroups.
+    pub fn cgroup_limits(&self) -> CgroupLimits {
+        self.limits
+    }
+
+    /// Result of the startup cgroup v2 probe (`None` when `shell_isolate = "off"`).
+    pub fn cgroup_probe(&self) -> Option<&CgroupProbe> {
+        self.cgroup.as_ref()
+    }
+
+    /// Whether cgroups v2 is writable and active for this sandbox.
+    pub fn cgroup_available(&self) -> bool {
+        matches!(self.cgroup, Some(CgroupProbe::Available(_)))
+    }
+
+    /// Whether isolation is on but no writable cgroup v2 hierarchy was found.
+    pub fn cgroup_degraded(&self) -> bool {
+        matches!(self.cgroup, Some(CgroupProbe::Unavailable(_)))
+    }
+
+    /// Create a fresh per-call cgroup for a command run when isolation is on and cgroups v2 is
+    /// available.
+    pub fn enter_cgroup(&self) -> CgroupAttachment {
+        if !self.is_on() {
+            return CgroupAttachment::Disabled;
+        }
+        match &self.cgroup {
+            Some(CgroupProbe::Available(root)) => match root.enter(self.limits) {
+                Ok(cg) => CgroupAttachment::Active(cg),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to create per-call cgroup; falling back to plain execution"
+                    );
+                    CgroupAttachment::Unavailable(format!("cannot create cgroup ({err})"))
+                }
+            },
+            Some(CgroupProbe::Unavailable(why)) => CgroupAttachment::Unavailable(why.clone()),
+            None => CgroupAttachment::Disabled,
+        }
+    }
+
+    /// The bracketed sentence appended to a command result when isolation degraded or when a
+    /// backgrounded command was stopped on return.
+    pub fn afterwards_note(
+        &self,
+        looks_backgrounded: bool,
+        cgroup_unavailable: Option<&str>,
+    ) -> Option<String> {
+        if !self.is_on() {
+            return None;
+        }
+        let bwrap_missing = self.degraded();
+        let cg_missing = cgroup_unavailable.or_else(|| {
+            self.cgroup
+                .as_ref()
+                .and_then(CgroupProbe::unavailable_reason)
+        });
+        match (bwrap_missing, cg_missing) {
+            (true, Some(why)) => Some(format!(
+                "[shell_isolate = \"process\": bubblewrap (`bwrap`) is not on PATH and no \
+                 writable cgroup v2 hierarchy is available ({why}), so this command ran \
+                 uncontained and without memory ({} MiB) or process-count ({}) ceilings — with \
+                 your files, your network, and anything it started still running after it \
+                 returned. Installing bubblewrap contains it.]",
+                self.limits.memory_max_mb, self.limits.pids_max
+            )),
+            (true, None) => Some(
+                "[shell_isolate = \"process\": bubblewrap (`bwrap`) is not on PATH, so this \
+                 command ran without a private PID namespace — cgroups v2 still bounded memory \
+                 and process count and stopped child processes on exit. Installing bubblewrap \
+                 adds the namespace.]"
+                    .to_string(),
+            ),
+            (false, Some(why)) => {
+                let mut note = format!(
+                    "[shell_isolate = \"{}\": no writable cgroup v2 hierarchy is available \
+                     ({why}), so this command ran without memory ({} MiB) or process-count ({}) \
+                     ceilings.]",
+                    self.mode, self.limits.memory_max_mb, self.limits.pids_max
+                );
+                if looks_backgrounded {
+                    note.push_str(&format!(
+                        "\n\n[shell_isolate = \"{}\": anything this command started in the \
+                         background was stopped when it returned, because the run's PID namespace \
+                         dies with it. Set [tools] shell_isolate = \"off\" for this profile if a \
+                         process has to outlive the call.]",
+                        self.mode
+                    ));
+                }
+                Some(note)
+            }
+            (false, None) => looks_backgrounded.then(|| {
+                format!(
+                    "[shell_isolate = \"{}\": anything this command started in the background was \
+                     stopped when it returned, because the run's PID namespace and cgroup end \
+                     with it. Set [tools] shell_isolate = \"off\" for this profile if a process \
+                     has to outlive the call.]",
+                    self.mode
+                )
+            }),
+        }
     }
 
     /// Whether a command runs inside a namespace at all.
@@ -173,15 +353,31 @@ impl Sandbox {
                     .join(", ")
             )
         };
+        let cgroup_note = match &self.cgroup {
+            Some(CgroupProbe::Available(root)) => format!(
+                "; cgroups v2 at {} (memory.max {} MiB, pids.max {})",
+                root.parent().display(),
+                self.limits.memory_max_mb,
+                self.limits.pids_max
+            ),
+            Some(CgroupProbe::Unavailable(why)) => format!(
+                "; cgroups v2 NOT available ({why}) — commands run without memory/pids limits"
+            ),
+            None => String::new(),
+        };
         match (&self.bwrap, self.mode) {
-            (Some(path), _) => format!("{} — bubblewrap at {}{note}", self.mode, path.display()),
+            (Some(path), _) => format!(
+                "{} — bubblewrap at {}{cgroup_note}{note}",
+                self.mode,
+                path.display()
+            ),
             (None, ShellIsolate::Process) => format!(
                 "process — bubblewrap is NOT on PATH, so commands run uncontained and say so: \
-                 install bubblewrap to contain them{note}"
+                 install bubblewrap to contain them{cgroup_note}{note}"
             ),
             (None, _) => format!(
                 "{} — bubblewrap is NOT on PATH, so `shell` will refuse to run: install \
-                 bubblewrap, or set [tools] shell_isolate = \"off\"{note}",
+                 bubblewrap, or set [tools] shell_isolate = \"off\"{cgroup_note}{note}",
                 self.mode
             ),
         }
@@ -706,5 +902,25 @@ mod tests {
         let text = on.status();
         assert!(text.starts_with("process"));
         assert!(text.contains("bubblewrap"), "{text}");
+        assert!(text.contains("cgroups v2"), "{text}");
+    }
+
+    #[test]
+    fn sandbox_status_names_cgroup_availability_and_limits() {
+        let mut c = cfg(ShellIsolate::Process);
+        c.shell_memory_max_mb = 256;
+        c.shell_pids_max = 64;
+        let degraded = Sandbox::without_cgroup(&c, Path::new("/w"), "read-only /sys/fs/cgroup");
+        assert!(degraded.cgroup_degraded());
+        assert!(!degraded.cgroup_available());
+        let text = degraded.status();
+        assert!(text.contains("cgroups v2 NOT available"), "{text}");
+        assert!(text.contains("read-only /sys/fs/cgroup"), "{text}");
+        let note = degraded
+            .afterwards_note(false, None)
+            .expect("missing cgroups produces a note");
+        assert!(note.contains("cgroup v2"), "{note}");
+        assert!(note.contains("256 MiB"), "{note}");
+        assert!(note.contains("64"), "{note}");
     }
 }

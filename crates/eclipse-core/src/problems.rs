@@ -191,6 +191,46 @@ pub fn collect(cfg: &Config, env: EnvFn) -> Report {
             .push(format!("context:{}", layer.path.display()));
     }
 
+    // `#509`: declared bots with an unknown adapter, or a Telegram adapter whose token variable is
+    // absent/unset, are reported here rather than crashing startup — the web tab still opens.
+    for (name, bot) in &cfg.bots {
+        report.checked.push(format!("bot:{name}"));
+        let Some(adapter) = bot.adapter.as_deref() else {
+            continue;
+        };
+        if !crate::config::BOT_ADAPTERS.contains(&adapter) {
+            report.problems.push(Problem::new(
+                Kind::Config,
+                format!(
+                    "bots.{name}: unknown adapter {adapter:?} (supported: {})",
+                    crate::config::BOT_ADAPTERS.join(", ")
+                ),
+            ));
+            continue;
+        }
+        if adapter == "telegram" {
+            match bot.token_env.as_deref() {
+                None => report.problems.push(Problem::new(
+                    Kind::Config,
+                    format!(
+                        "bots.{name}: adapter = \"telegram\" has no `token_env` — put the bot \
+                         token in `.env` and name the variable in `token_env`"
+                    ),
+                )),
+                Some(var) if cfg.bot_token(env, bot).is_none() => {
+                    report.problems.push(Problem::new(
+                        Kind::Config,
+                        format!(
+                            "bots.{name}: `token_env = \"{var}\"` is not set in `.env` or the \
+                             environment — the Telegram adapter will not start"
+                        ),
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
     report
 }
 
@@ -291,5 +331,65 @@ mod tests {
         assert_eq!(Kind::Skill.as_str(), "skill");
         assert_eq!(Kind::Context.as_str(), "context");
         assert_eq!(Kind::Config.as_str(), "config");
+    }
+
+    #[test]
+    fn a_telegram_bot_without_a_resolved_token_variable_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let env = [("HOME".to_string(), home.display().to_string())];
+        let lookup = move |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+
+        // Unknown adapter and Telegram bot missing token_env are both reported.
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[bots.nox]\nadapter = \"telegram\"\n\n[bots.ghost]\nadapter = \"carrier-pigeon\"\n",
+        )
+        .unwrap();
+        let cfg = config_with(&home);
+        let report = collect(&cfg, &lookup);
+        assert!(
+            report.problems.iter().any(|p| p.kind == Kind::Config
+                && p.text.contains("nox")
+                && p.text.contains("token_env")),
+            "telegram bot without token_env must be reported: {:?}",
+            report.problems
+        );
+        assert!(
+            report.problems.iter().any(|p| p.kind == Kind::Config
+                && p.text.contains("ghost")
+                && p.text.contains("carrier-pigeon")),
+            "unknown adapter must be reported: {:?}",
+            report.problems
+        );
+
+        // With token_env set to an unset variable, the missing variable is named.
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\n",
+        )
+        .unwrap();
+        let cfg = config_with(&home);
+        let report = collect(&cfg, &lookup);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.kind == Kind::Config && p.text.contains("NOX_TG_TOKEN")),
+            "unset token_env variable must be reported: {:?}",
+            report.problems
+        );
+
+        // Once the variable is set in .env, the problem disappears.
+        std::fs::write(config_dir.join(".env"), "NOX_TG_TOKEN=12345:abc\n").unwrap();
+        let cfg = config_with(&home);
+        let report = collect(&cfg, &lookup);
+        assert!(
+            report.is_empty(),
+            "resolved token_env clears the problem: {:?}",
+            report.problems
+        );
     }
 }
