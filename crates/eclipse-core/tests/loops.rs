@@ -168,6 +168,81 @@ fn start(root: &std::path::Path, session: &str, line: &str, now: i64) -> loops::
 }
 
 #[tokio::test]
+async fn a_failed_tick_never_asks_the_until_judge_and_three_in_a_row_end_the_loop() {
+    // A tick that never ran used to be handed to the `--until` judge as "(the turn produced no
+    // text)" — one aux call per failed tick, and a "yes" ended the loop as "its condition was met"
+    // after a tick that failed to happen. Nothing else counted either, so the loop retried every
+    // interval for ever (#742).
+    let fx = fixture(true).await;
+    let mut state = start(
+        &fx.root,
+        "s1",
+        "2m check the build --until \"the build is green\"",
+        0,
+    );
+    let before = fx.seen.lock().unwrap().len();
+
+    fx.agent
+        .loop_tick_end(
+            &fx.root,
+            &mut state,
+            120_000,
+            Err("provider said no".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.seen.lock().unwrap().len(),
+        before,
+        "a tick that never ran still spent an aux call judging it"
+    );
+    assert_eq!(state.status, Status::Running, "one failure is not the end");
+    assert!(state
+        .note
+        .as_deref()
+        .unwrap_or("")
+        .contains("provider said no"));
+    assert_eq!(state.failures, 1);
+
+    fx.agent
+        .loop_tick_end(&fx.root, &mut state, 240_000, Err("still no".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(state.status, Status::Running);
+
+    fx.agent
+        .loop_tick_end(&fx.root, &mut state, 360_000, Err("nope".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        state.status,
+        Status::Ended,
+        "a loop that can never run retried for ever"
+    );
+    assert_eq!(state.ended, Some(Ended::Failed));
+    assert_eq!(
+        fx.seen.lock().unwrap().len(),
+        before,
+        "not one judge call across three failed ticks"
+    );
+}
+
+#[tokio::test]
+async fn a_tick_that_runs_again_clears_the_failure_count() {
+    let fx = fixture(false).await;
+    let mut state = start(&fx.root, "s2", "2m check the build", 0);
+    state.record(120_000, loops::Outcome::Failed("a blip".into()));
+    state.record(240_000, loops::Outcome::Failed("another".into()));
+    assert_eq!(state.failures, 2);
+    state.record(360_000, loops::Outcome::Ran);
+    assert_eq!(
+        state.failures, 0,
+        "a tick that ran is not a failure in a row"
+    );
+    assert_eq!(state.status, Status::Running);
+}
+
+#[tokio::test]
 async fn the_second_tick_carries_the_first_ticks_history_in_its_request() {
     let fx = fixture(false).await;
     let mut state = start(&fx.root, "s1", "2m check the build --times 2", 0);
