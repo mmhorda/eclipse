@@ -6,6 +6,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-04
+
+Two things the loop was missing: an edit is shown as the diff it always was, and the agent
+can look for a page instead of needing its URL first.
+
 ### Added
 
 - **an edit is drawn as a diff** (`#656`). `patch` has always returned a unified diff and every
