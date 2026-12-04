@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -399,6 +399,16 @@ where
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
+    /// What this route is called on screen. `[provider]` is the one route with no header of its
+    /// own, so its id is the constant [`DEFAULT_ROUTE`] and this is how it gets a name a person
+    /// chose (`#735`): the interface's provider step, the page's model menu and `doctor` draw
+    /// this, while `--route`, `[vision] route` and a pinned session keep accepting the id.
+    ///
+    /// Only meaningful under `[provider]`: a `[[provider.route]]` carries its own `name`, which is
+    /// the route's id, and the route parser takes that key before this struct sees it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "empty_is_none")]
+    pub name: Option<String>,
     /// Base URL of an OpenAI-compatible API, e.g. a local server. No default.
     pub base_url: String,
     /// Prefer `api_key_env` or `ECLIPSE_API_KEY` over storing a key here.
@@ -588,6 +598,19 @@ impl ProviderConfig {
             || self.api_key.is_some()
             || self.api_key_env.is_some()
     }
+
+    /// What to call this route on screen: the `name` this config chose, else [`DEFAULT_ROUTE`].
+    ///
+    /// A label, never an identity. The id stays [`DEFAULT_ROUTE`] so `--route default`, a
+    /// `[vision] route` written before this key existed and a session pinned to `default` keep
+    /// resolving; the label is an *extra* spelling that also resolves (`#735`).
+    pub fn label(&self) -> &str {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DEFAULT_ROUTE)
+    }
 }
 
 /// A route with its name attached and the route table itself stripped off, so what is left
@@ -595,6 +618,10 @@ impl ProviderConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NamedRoute {
     pub name: String,
+    /// What this route is called on screen (`#735`). The `[provider]` route's `name` key, or the
+    /// route's own name for a `[[provider.route]]` — never empty, never an identity: `name` is
+    /// what a request and a pin use, `label` is what a person reads.
+    pub label: String,
     /// `[[provider.route]] max_parallel` (`#171`); `None` takes the profile's default.
     pub max_parallel: Option<usize>,
     /// `[[provider.route]] group` (`#171`): routes that are one server's worth of slots.
@@ -632,6 +659,13 @@ impl NamedRoute {
     }
 
     fn new(name: &str, config: &ProviderConfig) -> Self {
+        // The label is read before the route table is stripped off, because `[provider] name` is
+        // exactly the field this constructor is asked about (`#735`).
+        let label = if name == DEFAULT_ROUTE {
+            config.label().to_string()
+        } else {
+            name.to_string()
+        };
         let mut config = config.clone();
         config.route.clear();
         config.fallback = None;
@@ -639,6 +673,7 @@ impl NamedRoute {
         config.delegate = None;
         Self {
             name: name.to_string(),
+            label,
             max_parallel: None,
             group: None,
             config,
@@ -666,6 +701,19 @@ impl NamedRoute {
         }
         Ok(())
     }
+}
+
+/// The route a person's word names: its `name` first, then its label.
+///
+/// Ids before labels, always: a label that happens to equal another route's id must not shadow
+/// it. [`Config::validate_routes`] refuses that collision anyway, and this order is why the
+/// refusal can be a plain error instead of a "which one did you mean" prompt (`#735`).
+pub fn find_route<'a>(routes: &'a [NamedRoute], wanted: &str) -> Option<&'a NamedRoute> {
+    let wanted = wanted.trim();
+    routes
+        .iter()
+        .find(|route| route.name == wanted)
+        .or_else(|| routes.iter().find(|route| route.label == wanted))
 }
 
 /// Where a run's chain of routes came from.
@@ -717,6 +765,7 @@ fn apply_key_env(cfg: &mut ProviderConfig, env: EnvFn, explicit: Option<String>)
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
+            name: None,
             base_url: String::new(),
             api_key: None,
             api_key_env: None,
@@ -2073,13 +2122,32 @@ impl Config {
     }
 
     /// The routes that exist, for a sentence that has to name them.
+    ///
+    /// A route whose label is not its id is written `default (mmnuc)`: the id is what a command
+    /// takes, the label is what the person typed into the file, and an error that showed only one
+    /// of them would leave the reader unable to find the other (`#735`).
     pub fn route_names(&self) -> String {
-        let names: Vec<String> = self.declared_routes().into_iter().map(|r| r.name).collect();
+        let names: Vec<String> = self
+            .declared_routes()
+            .into_iter()
+            .map(|r| {
+                if r.label == r.name {
+                    r.name
+                } else {
+                    format!("{} ({})", r.name, r.label)
+                }
+            })
+            .collect();
         if names.is_empty() {
             "none".to_string()
         } else {
             names.join(", ")
         }
+    }
+
+    /// One declared route by the word a person uses for it — its id, or the `name` it was given.
+    pub fn route_named(&self, wanted: &str) -> Option<NamedRoute> {
+        find_route(&self.declared_routes(), wanted).cloned()
     }
 
     /// Check the route table: every rule is something a run would otherwise find out halfway
@@ -2090,6 +2158,23 @@ impl Config {
     /// `config init` work on a half-written file.
     pub fn validate_routes(&self) -> Result<()> {
         let p = &self.provider;
+        // `[provider] name` is a label, so its job is to be readable and unambiguous (`#735`).
+        // The id stays `default`; a label repeated by a route would make `--route` depend on which
+        // half of the pair the reader meant, so it is refused here rather than resolved by order.
+        if let Some(label) = p.name.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+            if label.chars().count() > 32 || label.chars().any(char::is_control) {
+                return Err(Error::Config(format!(
+                    "provider.name is a label of at most 32 printable characters, got `{label}`"
+                )));
+            }
+            if let Some(clash) = p.route.iter().find(|r| r.name.trim() == label) {
+                return Err(Error::Config(format!(
+                    "`[provider] name = \"{label}\"` and route `{}` are called the same thing; a \
+                     route's name is its id, so the label needs another word",
+                    clash.name
+                )));
+            }
+        }
         let mut seen: Vec<&str> = Vec::new();
         for (i, r) in p.route.iter().enumerate() {
             let name = r.name.trim();
@@ -2142,29 +2227,37 @@ impl Config {
                         .into(),
                 ));
             }
-            let known: Vec<String> = self.declared_routes().into_iter().map(|r| r.name).collect();
+            let declared = self.declared_routes();
             let mut listed: Vec<&str> = Vec::new();
             for name in fallback {
-                if !known.contains(name) {
+                // A hop may be written by id or by label (`#735`); both must name a route, and
+                // two spellings of one route count as listing it twice.
+                let Some(route) = find_route(&declared, name) else {
                     return Err(Error::Config(format!(
                         "provider.fallback names `{name}`, which is not a route. Routes that \
                          exist: {}",
                         self.route_names()
                     )));
-                }
-                if listed.contains(&name.as_str()) {
+                };
+                if listed.contains(&route.name.as_str()) {
                     return Err(Error::Config(format!(
                         "provider.fallback lists `{name}` twice; each route is tried at most \
                          once per run"
                     )));
                 }
-                listed.push(name);
+                listed.push(route.name.as_str());
             }
             // `[provider]` set a connection key, so it *is* the route `default` — and `fallback`
             // is the whole chain, without it. The endpoint the user wrote down would never be
             // called. Refused rather than run: both ways out are one word, and a chain that
             // quietly omits the primary is the kind of thing found months later from a bill.
-            if p.declares_connection() && !listed.contains(&DEFAULT_ROUTE) {
+            // A hop written as the label counts as listing `default`: the file says `mmnuc`, and
+            // refusing that would be asking for the id of the route the same file just named.
+            if p.declares_connection()
+                && !listed
+                    .iter()
+                    .any(|name| *name == DEFAULT_ROUTE || *name == p.label())
+            {
                 return Err(Error::Config(
                     "`[provider]` sets a connection, but provider.fallback is the whole chain \
                      and does not list `default`, so that endpoint would never be called. Put \
@@ -2182,7 +2275,7 @@ impl Config {
                         .into(),
                 ));
             }
-            if !self.declared_routes().iter().any(|r| &r.name == aux) {
+            if self.route_named(aux).is_none() {
                 return Err(Error::Config(format!(
                     "provider.aux names `{aux}`, which is not a route. Routes that exist: {}",
                     self.route_names()
@@ -2197,7 +2290,7 @@ impl Config {
                         .into(),
                 ));
             }
-            if !self.declared_routes().iter().any(|r| &r.name == delegate) {
+            if self.route_named(delegate).is_none() {
                 return Err(Error::Config(format!(
                     "provider.delegate names `{delegate}`, which is not a route. Routes that \
                      exist: {}",
@@ -2209,12 +2302,7 @@ impl Config {
         // route would otherwise be a picture described by the fallback route the run happens to be
         // on, which is a picture sent somewhere nobody chose (`#346`).
         let vision_route = self.vision.route.trim();
-        if !vision_route.is_empty()
-            && !self
-                .declared_routes()
-                .iter()
-                .any(|r| r.name == vision_route)
-        {
+        if !vision_route.is_empty() && self.route_named(vision_route).is_none() {
             return Err(Error::Config(format!(
                 "vision.route names `{vision_route}`, which is not a route. Routes that exist: {}",
                 self.route_names()
@@ -2231,7 +2319,7 @@ impl Config {
             if raw_name.is_empty() {
                 continue;
             }
-            let Some(route) = declared.iter().find(|r| r.name == raw_name) else {
+            let Some(route) = crate::config::find_route(&declared, raw_name) else {
                 return Err(Error::Config(format!(
                     "audio.{role} names `{raw_name}`, which is not a route. Routes that exist: {}",
                     self.route_names()
@@ -2273,7 +2361,7 @@ impl Config {
                 .filter(|v| !v.is_empty()),
         };
         if let Some(name) = &wanted {
-            if !self.declared_routes().iter().any(|r| &r.name == name) {
+            if self.route_named(name).is_none() {
                 return Err(self.unknown_route(name));
             }
         }
@@ -2296,7 +2384,7 @@ impl Config {
     pub fn chain(&self) -> Result<Chain> {
         self.validate_routes()?;
         let all = self.declared_routes();
-        let find = |name: &str| all.iter().find(|r| r.name == name).cloned();
+        let find = |name: &str| find_route(&all, name).cloned();
         let (routes, source) = if let Some(pin) = &self.route_pin {
             let route = find(pin).ok_or_else(|| self.unknown_route(pin))?;
             (vec![route], ChainSource::Pinned)
@@ -6061,6 +6149,66 @@ model = \"large\"
         );
         let e = refusal("[[provider.route]]\nbase_url=\"u\"\nmodel=\"m\"\n");
         assert!(e.contains("provider.route #1"), "{e}");
+    }
+
+    #[test]
+    fn a_named_provider_keeps_its_id_and_answers_to_both_words() {
+        let c = parse("[provider]\nname = \"mmnuc\"\nbase_url=\"u\"\nmodel=\"m\"\n");
+        let routes = c.declared_routes();
+        assert_eq!(routes[0].name, DEFAULT_ROUTE, "the id does not move");
+        assert_eq!(routes[0].label, "mmnuc");
+        assert_eq!(c.route_named("mmnuc").unwrap().name, DEFAULT_ROUTE);
+        assert_eq!(c.route_named("default").unwrap().label, "mmnuc");
+        // Both words in one sentence: the id is what a command takes, the label is what the file
+        // says, and an error that printed only one would send the reader after the other.
+        assert_eq!(c.route_names(), "default (mmnuc)");
+    }
+
+    #[test]
+    fn an_empty_name_is_no_name() {
+        let c = parse("[provider]\nname = \"\"\nbase_url=\"u\"\nmodel=\"m\"\n");
+        assert_eq!(c.declared_routes()[0].label, DEFAULT_ROUTE);
+        assert_eq!(c.route_names(), "default");
+    }
+
+    #[test]
+    fn a_pin_and_a_fallback_hop_may_be_written_as_the_label() {
+        let toml = "[provider]\nname = \"mmnuc\"\nbase_url=\"u\"\nmodel=\"m\"\n\
+                    fallback = [\"mmnuc\", \"cloud\"]\n\
+                    [[provider.route]]\nname = \"cloud\"\nbase_url=\"v\"\nmodel=\"m\"\n";
+        let mut c = parse(toml);
+        let chain = c.chain().expect("a label is a route");
+        assert_eq!(chain.routes.len(), 2, "two hops, not three");
+        assert_eq!(
+            chain.routes[0].name, DEFAULT_ROUTE,
+            "the label is `default`"
+        );
+        assert_eq!(chain.routes[0].label, "mmnuc");
+        assert_eq!(chain.routes[1].name, "cloud");
+        c.pin_route(Some("mmnuc"), &|_| None)
+            .expect("`--route mmnuc` lands on [provider]");
+        let pinned = c.chain().unwrap();
+        assert_eq!(pinned.routes[0].name, DEFAULT_ROUTE);
+        assert_eq!(pinned.routes[0].label, "mmnuc");
+        assert_eq!(pinned.routes.len(), 1, "a pin is pinned");
+    }
+
+    #[test]
+    fn a_label_that_repeats_a_route_name_is_refused() {
+        let e = refusal(
+            "[provider]\nname = \"cloud\"\nbase_url=\"u\"\nmodel=\"m\"\n\
+             [[provider.route]]\nname = \"cloud\"\nbase_url=\"v\"\nmodel=\"m\"\n",
+        );
+        assert!(e.contains("`cloud`") && e.contains("label"), "{e}");
+    }
+
+    #[test]
+    fn a_label_is_a_word_on_screen_and_not_a_paragraph() {
+        let long = "x".repeat(33);
+        let e = refusal(&format!(
+            "[provider]\nname = \"{long}\"\nbase_url=\"u\"\nmodel=\"m\"\n"
+        ));
+        assert!(e.contains("at most 32"), "{e}");
     }
 
     #[test]

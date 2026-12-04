@@ -1071,11 +1071,33 @@ server you configured is not a chain worth having.
 
 Without `fallback` and without `--route`, nothing changes: the run uses `[provider]` alone.
 
+**Naming the first route.** `[provider]` is the route called `default`, which is what the
+picker, the dashboard and `/status` would otherwise show you — the parser's word for "the
+block with no header". Give it a name of your own with `name = "mmnuc"`:
+
+```toml
+[provider]
+name = "mmnuc"                  # what the interface and the page call this provider
+base_url = "https://llama.example/v1"
+model = "some-model"
+```
+
+The name is a **label**, not a new identity: the route is still `default` underneath, so
+`--route default`, a `[vision] route` or `[audio] speak` written before this key existed, and
+a session pinned to `default` all keep working. The label is a second spelling that also
+resolves — `--route mmnuc`, `fallback = ["mmnuc", "cloud"]` and `vision.route = "mmnuc"` land on
+the same route — and where both words could mean different routes, the id wins and the config
+is refused: a `[[provider.route]]` named `mmnuc` beside `[provider] name = "mmnuc"` is an
+error. A label is at most 32 printable characters, and an empty one is the same as none, which
+is why a fresh file carries `# name =` commented out. `eclipse config set provider.name mmnuc`
+writes it; `eclipse config unset provider.name` puts `default` back.
+
 **Choosing a route.** `eclipse run --route NAME` (or `ECLIPSE_ROUTE=NAME` when the flag is
 absent; the flag wins) uses that route only. **A pinned run never falls back**: if the route
-fails, the run fails and says which route did. An unknown name lists the routes that exist.
-`eclipse models` and the `--route` flag go to the same route, so the list is always the one
-the run would talk to.
+fails, the run fails and says which route did. An unknown name lists the routes that exist,
+written `default (mmnuc)` when the route was given a name, so the word in the file and the word
+in the command are both on screen. `eclipse models` and the `--route` flag go to the same
+route, so the list is always the one the run would talk to.
 
 **What a hop is, and what it is not.** A run moves on to the next route only for a failure
 that says the *server* was the problem and the request was fine: no answer at all

@@ -2683,11 +2683,13 @@ mod tests {
         let routes = vec![
             eclipse_core::router::RouteInfo {
                 name: "local".into(),
+                label: "local".into(),
                 model: "inkling-2-mini".into(),
                 endpoint: "http://127.0.0.1:18045/v1".into(),
             },
             eclipse_core::router::RouteInfo {
                 name: "cloud".into(),
+                label: "cloud".into(),
                 model: "big".into(),
                 endpoint: "https://ollama.example/v1".into(),
             },
@@ -2842,6 +2844,7 @@ mod tests {
         let routes: Vec<eclipse_core::router::RouteInfo> = (0..7)
             .map(|i| eclipse_core::router::RouteInfo {
                 name: format!("route-{i}"),
+                label: format!("route-{i}"),
                 model: "m".into(),
                 endpoint: format!("http://box{i}/v1"),
             })
@@ -2992,11 +2995,13 @@ mod tests {
         let routes = vec![
             eclipse_core::router::RouteInfo {
                 name: "local".into(),
+                label: "local".into(),
                 model: "inkling-2-mini".into(),
                 endpoint: "http://127.0.0.1:18045/v1".into(),
             },
             eclipse_core::router::RouteInfo {
                 name: "cloud".into(),
+                label: "cloud".into(),
                 model: "big".into(),
                 endpoint: "https://ollama.example/v1".into(),
             },

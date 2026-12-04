@@ -68,7 +68,7 @@ fn resolve_route(cfg: &Config, name: &str) -> Option<AudioRoute> {
     if name.is_empty() {
         return None;
     }
-    let found = cfg.declared_routes().into_iter().find(|r| r.name == name)?;
+    let found = cfg.route_named(name)?;
     Some(AudioRoute {
         route_name: found.name,
         base_url: found

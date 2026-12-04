@@ -1143,7 +1143,9 @@ fn route_line(agent: &eclipse_core::runtime::Agent) -> Option<String> {
     let first = infos.first()?;
     let mut line = format!(
         "route: {} — {} · model {}",
-        first.name, first.endpoint, first.model
+        first.label_line(),
+        first.endpoint,
+        first.model
     );
     let roles = agent.roles();
     let users: Vec<&str> = roles
@@ -3602,6 +3604,7 @@ mod tests {
     fn info(name: &str, endpoint: &str) -> eclipse_core::router::RouteInfo {
         eclipse_core::router::RouteInfo {
             name: name.into(),
+            label: name.into(),
             model: format!("{name}-model"),
             endpoint: endpoint.into(),
         }
@@ -3653,6 +3656,32 @@ mod tests {
         );
     }
 
+    /// `#735`: a named `[provider]` is the word on the row, while the row's id is still
+    /// `default` — so the cursor, the `current` mark and the request all keep working.
+    #[test]
+    fn a_named_provider_shows_its_label_and_carries_its_id() {
+        let infos = vec![
+            eclipse_core::router::RouteInfo {
+                name: "default".into(),
+                label: "mmnuc".into(),
+                model: "inkling-2-mini".into(),
+                endpoint: "https://llama.mhnets.com/v1".into(),
+            },
+            info("cloud", "https://ollama.example/v1"),
+        ];
+        let providers = eclipse_core::router::providers(&infos);
+        let mut a = app();
+        assert!(a.open_provider_step(&providers, Some("default")));
+        let picker = a.picker.as_ref().expect("a menu");
+        assert_eq!(
+            picker.items[0].title.as_deref(),
+            Some("mmnuc"),
+            "what it says"
+        );
+        assert_eq!(picker.items[0].id, "default", "what it sends");
+        assert_eq!(picker.items[0].note, "current", "the pin is an id");
+    }
+
     /// `#718`: choosing a model from the list of the endpoint already in force moves the model and
     /// leaves the route alone; a model that lives on another address takes that address with it.
     #[test]
@@ -3682,11 +3711,13 @@ mod tests {
         let routes = vec![
             eclipse_core::router::RouteInfo {
                 name: "local".into(),
+                label: "local".into(),
                 model: "inkling-2-mini".into(),
                 endpoint: "127.0.0.1:18045/v1".into(),
             },
             eclipse_core::router::RouteInfo {
                 name: "cloud".into(),
+                label: "cloud".into(),
                 model: "big".into(),
                 endpoint: "ollama.example:443/v1".into(),
             },

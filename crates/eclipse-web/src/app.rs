@@ -2404,7 +2404,10 @@ async fn list_providers(State(st): State<Shared>) -> Response {
     let mut rows = Vec::with_capacity(listed.len());
     for p in &listed {
         rows.push(json!({
+            // `name` is what a click sends; `label` is what the row says (`#735`). They are the
+            // same word until `[provider] name` gives the first route another one.
             "name": p.name,
+            "label": p.label,
             "base_url": p.endpoint,
             "lanes": p.lanes,
             "reachable": reachable(&p.endpoint).await,
@@ -9898,6 +9901,7 @@ mod tests {
             };
             eclipse_core::runtime::AgentRoute {
                 name: name.to_string(),
+                label: name.to_string(),
                 config: cfg.clone(),
                 provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
             }
@@ -9926,12 +9930,63 @@ mod tests {
         let rows = v["providers"].as_array().expect("a list");
         assert_eq!(rows.len(), 1, "one address, three lanes: {v}");
         assert_eq!(rows[0]["name"], json!("default"), "{v}");
+        assert_eq!(
+            rows[0]["label"],
+            json!("default"),
+            "unnamed: the id is the label"
+        );
         assert_eq!(rows[0]["lanes"], json!(["default", "pc1", "aux"]), "{v}");
         assert_eq!(
             v["current"],
             json!("default"),
             "unpinned: the row the next turn goes to"
         );
+    }
+
+    /// `#735`: `[provider] name` is published beside the id, and the page sends the id — a click
+    /// on the row that says `mmnuc` must reach the route called `default`.
+    #[tokio::test]
+    async fn a_named_provider_publishes_its_label_beside_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", None)]).await;
+        let route = |id: &str, label: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.clone(),
+                model: "small".into(),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: id.to_string(),
+                label: label.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default", "mmnuc")],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let app = router(Arc::new(authed(Some(agent), store, "small", None)));
+        let r = app
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = v["providers"].as_array().expect("a list");
+        assert_eq!(rows[0]["name"], json!("default"), "what a click sends: {v}");
+        assert_eq!(rows[0]["label"], json!("mmnuc"), "what the row says: {v}");
+        assert_eq!(v["current"], json!("default"), "the pin is an id: {v}");
     }
 
     #[tokio::test]
@@ -9994,6 +10049,7 @@ mod tests {
             let provider = Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap());
             eclipse_core::runtime::AgentRoute {
                 name: name.to_string(),
+                label: name.to_string(),
                 config: cfg,
                 provider,
             }
