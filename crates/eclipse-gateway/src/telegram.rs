@@ -1,0 +1,1475 @@
+//! `#509` slice 3: the Telegram bot adapter.
+//!
+//! A long-running gateway adapter driven by `[bots.<name>]` (`adapter = "telegram"`,
+//! `token_env = "..."`). Bot tokens live in `.env` (or the process environment), never in
+//! `config.toml`.
+//!
+//! Two invariants shape this module:
+//!
+//! 1. **The single-lead rule belongs to the lane.** Bots whose `token_env` resolves to the same
+//!    Telegram token share one lane — one poller thread, one `getUpdates` offset. When a lane has
+//!    two or more bots, only the single addressed bot answers; an unaddressed message is silent.
+//! 2. **A wedged long-poll cannot take the dashboard down.** Each lane runs on its own dedicated
+//!    OS thread with a private single-threaded Tokio runtime, bounded HTTP/connect timeouts,
+//!    `catch_unwind` isolation, and holds no `AppState` lock or chat slot while polling.
+
+use eclipse_core::approvals::{Decision, Pending};
+use eclipse_core::cancel::Cancel;
+use eclipse_core::config::{Config, EnvFn};
+use eclipse_core::runtime::{AgentEvent, RunOptions};
+use eclipse_core::tools::Approver;
+use eclipse_web::app::Shared;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use tokio::sync::watch;
+
+/// Production Telegram Bot API root. Tests pass a loopback `http://127.0.0.1:<port>` base URL.
+pub const DEFAULT_API_BASE: &str = "https://api.telegram.org";
+
+/// Telegram's own maximum long-poll timeout, in seconds.
+const MAX_POLL_TIMEOUT_SECS: u64 = 50;
+const MIN_POLL_TIMEOUT_SECS: u64 = 1;
+/// Hard client-side HTTP grace added on top of `poll_timeout_secs` for `getUpdates`.
+const HTTP_GRACE_SECS: u64 = 10;
+/// Telegram's `sendMessage` character ceiling.
+const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
+
+/// Bounded timeouts and backoff parameters for one Telegram polling lane.
+#[derive(Debug, Clone, Copy)]
+pub struct PollTimings {
+    /// Long-poll `timeout` query parameter sent to Telegram's `getUpdates` (seconds).
+    pub poll_timeout_secs: u64,
+    /// Hard client-side HTTP ceiling for one `getUpdates` request.
+    pub http_timeout: Duration,
+    /// Hard TCP connect ceiling.
+    pub connect_timeout: Duration,
+    /// Hard client-side HTTP ceiling for one `sendMessage` request.
+    pub send_timeout: Duration,
+    /// First retry delay after a failed or wedged poll.
+    pub initial_backoff: Duration,
+    /// Ceiling for exponential retry backoff.
+    pub max_backoff: Duration,
+}
+
+impl PollTimings {
+    pub fn from_config(cfg: &Config) -> Self {
+        let poll_timeout_secs = cfg
+            .gateway
+            .telegram_poll_timeout_secs
+            .clamp(MIN_POLL_TIMEOUT_SECS, MAX_POLL_TIMEOUT_SECS);
+        Self {
+            poll_timeout_secs,
+            http_timeout: Duration::from_secs(poll_timeout_secs + HTTP_GRACE_SECS),
+            connect_timeout: Duration::from_secs(10),
+            send_timeout: Duration::from_secs(15),
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+/// One Telegram polling lane: a single bot token plus every declared bot that shares it.
+#[derive(Clone)]
+pub struct LaneSpec {
+    pub api_base: String,
+    pub token: String,
+    pub bots: Vec<String>,
+}
+
+impl LaneSpec {
+    fn label(&self) -> String {
+        self.bots.join(",")
+    }
+}
+
+impl fmt::Debug for LaneSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaneSpec")
+            .field("api_base", &self.api_base)
+            .field("token", &"<redacted>")
+            .field("bots", &self.bots)
+            .finish()
+    }
+}
+
+/// Observable health for one running Telegram lane (the bot token is never stored here).
+#[derive(Debug, Clone, Default)]
+pub struct LaneStatus {
+    pub wedged_polls: u64,
+    pub consecutive_errors: u64,
+    pub last_error: Option<String>,
+}
+
+/// Handle to every spawned Telegram lane thread. Shutting down cancels in-flight polls and joins
+/// each thread cleanly.
+pub struct TelegramAdapters {
+    shutdown: watch::Sender<bool>,
+    threads: Vec<JoinHandle<()>>,
+    #[cfg(test)]
+    statuses: Vec<Arc<Mutex<LaneStatus>>>,
+}
+
+impl TelegramAdapters {
+    pub fn empty() -> Self {
+        let (shutdown, _) = watch::channel(false);
+        Self {
+            shutdown,
+            threads: Vec::new(),
+            #[cfg(test)]
+            statuses: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn statuses(&self) -> Vec<LaneStatus> {
+        self.statuses
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .collect()
+    }
+
+    pub fn shutdown(mut self) {
+        let _ = self.shutdown.send(true);
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TelegramAdapters {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Group declared `adapter = "telegram"` bots into lanes by resolved token.
+///
+/// Bots whose `token_env` resolves to the same Telegram token share one lane — one poller thread,
+/// one `getUpdates` offset, and the lane's single-lead rule. A bot missing its token variable is
+/// logged and skipped rather than failing startup, so the web dashboard stays reachable.
+pub fn build_lanes(cfg: &Config, env: EnvFn<'_>, api_base: &str) -> Vec<LaneSpec> {
+    let base = api_base.trim_end_matches('/').to_string();
+    let mut lanes: Vec<LaneSpec> = Vec::new();
+    for (name, bot) in &cfg.bots {
+        if bot.adapter.as_deref() != Some("telegram") {
+            continue;
+        }
+        let Some(var) = bot.token_env.as_deref() else {
+            eprintln!(
+                "[telegram] bot `{name}` declares adapter = \"telegram\" without `token_env`; \
+                 skipping Telegram lane"
+            );
+            continue;
+        };
+        let Some(token) = cfg.bot_token(env, bot) else {
+            eprintln!(
+                "[telegram] bot `{name}`: `token_env = \"{var}\"` is not set in `.env` or the \
+                 environment; skipping Telegram lane"
+            );
+            continue;
+        };
+        if let Some(existing) = lanes.iter_mut().find(|lane| lane.token == token) {
+            existing.bots.push(name.clone());
+        } else {
+            lanes.push(LaneSpec {
+                api_base: base.clone(),
+                token,
+                bots: vec![name.clone()],
+            });
+        }
+    }
+    lanes
+}
+
+/// Single-lead router owned by the lane (`#509`).
+///
+/// - When one bot owns the lane, every non-empty message goes to it; a leading address prefix
+///   (`@nox`, `nox:`, `nox,`, `/nox`) is stripped cleanly.
+/// - When two or more bots share a lane, **only** the single addressed bot answers: a leading
+///   address wins first, otherwise the earliest `@<name>` mention on a word boundary wins, and an
+///   unaddressed message returns `None` (silence).
+pub fn select_lead(bots: &[String], text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || bots.is_empty() {
+        return None;
+    }
+    if bots.len() == 1 {
+        if let Some((bot, rest)) = match_leading_address(bots, trimmed) {
+            return (!rest.is_empty()).then_some((bot, rest));
+        }
+        return Some((bots[0].clone(), trimmed.to_string()));
+    }
+    if let Some((bot, rest)) = match_leading_address(bots, trimmed) {
+        return (!rest.is_empty()).then_some((bot, rest));
+    }
+    match_inline_mention(bots, trimmed).map(|bot| (bot, trimmed.to_string()))
+}
+
+fn is_bot_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+fn find_bot(bots: &[String], candidate: &str) -> Option<String> {
+    bots.iter()
+        .find(|name| name.eq_ignore_ascii_case(candidate))
+        .cloned()
+}
+
+/// Match a leading `/name`, `/name@bot_username`, `@name`, `name:`, or `name,` address.
+fn match_leading_address(bots: &[String], text: &str) -> Option<(String, String)> {
+    if let Some(after_slash) = text.strip_prefix('/') {
+        let token_end = after_slash
+            .find(char::is_whitespace)
+            .unwrap_or(after_slash.len());
+        let token = &after_slash[..token_end];
+        let name_part = token.split('@').next().unwrap_or(token);
+        let bot = find_bot(bots, name_part)?;
+        let rest = after_slash[token_end..].trim().to_string();
+        return Some((bot, rest));
+    }
+    if let Some(after_at) = text.strip_prefix('@') {
+        let ident_end = after_at
+            .find(|c: char| !is_bot_ident(c))
+            .unwrap_or(after_at.len());
+        let candidate = &after_at[..ident_end];
+        let bot = find_bot(bots, candidate)?;
+        let rest = after_at[ident_end..].trim_start();
+        let rest = rest
+            .strip_prefix(':')
+            .or_else(|| rest.strip_prefix(','))
+            .unwrap_or(rest)
+            .trim()
+            .to_string();
+        return Some((bot, rest));
+    }
+    let ident_end = text.find(|c: char| !is_bot_ident(c)).unwrap_or(text.len());
+    if ident_end == 0 || ident_end == text.len() {
+        return None;
+    }
+    let tail = &text[ident_end..];
+    let after_punct = tail.strip_prefix(':').or_else(|| tail.strip_prefix(','))?;
+    // Require whitespace or end-of-string after `:` / `,` so URLs (`http:...`) never match.
+    if !after_punct.is_empty() && !after_punct.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let bot = find_bot(bots, &text[..ident_end])?;
+    Some((bot, after_punct.trim().to_string()))
+}
+
+/// Match the earliest `@<name>` mention on a left/right identifier boundary (so `foo@nox.com` and
+/// `@nox_2` do not match `nox`).
+fn match_inline_mention(bots: &[String], text: &str) -> Option<String> {
+    let mut prev: Option<char> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch == '@' && prev.is_none_or(|p| !is_bot_ident(p)) {
+            let after = &text[idx + 1..];
+            let ident_end = after
+                .find(|c: char| !is_bot_ident(c))
+                .unwrap_or(after.len());
+            if ident_end > 0 {
+                let candidate = &after[..ident_end];
+                if let Some(bot) = find_bot(bots, candidate) {
+                    return Some(bot);
+                }
+            }
+        }
+        prev = Some(ch);
+    }
+    None
+}
+
+/// Spawn one dedicated OS thread per Telegram lane.
+///
+/// Each thread builds its own private `current_thread` Tokio runtime for Telegram HTTP I/O, wraps
+/// the loop in `catch_unwind`, and dispatches matched bot turns onto the gateway's Tokio runtime
+/// handle without holding any lock or chat slot while polling.
+pub fn spawn_lanes(state: Shared, lanes: Vec<LaneSpec>, timings: PollTimings) -> TelegramAdapters {
+    if lanes.is_empty() {
+        return TelegramAdapters::empty();
+    }
+    let main_handle = tokio::runtime::Handle::current();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut threads = Vec::with_capacity(lanes.len());
+    #[cfg(test)]
+    let mut statuses = Vec::with_capacity(lanes.len());
+
+    for (idx, lane) in lanes.into_iter().enumerate() {
+        let status = Arc::new(Mutex::new(LaneStatus::default()));
+        #[cfg(test)]
+        statuses.push(Arc::clone(&status));
+        let st = state.clone();
+        let handle = main_handle.clone();
+        let rx = shutdown_rx.clone();
+        let label = lane.label();
+        let thread_label = label.clone();
+        let thread_name = format!("tg-lane-{}", idx + 1);
+        match std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_lane_thread(st, handle, lane, timings, rx, Arc::clone(&status));
+                }));
+                if outcome.is_err() {
+                    let msg = "telegram lane thread panicked; exited without affecting the gateway";
+                    eprintln!("[telegram] lane ({thread_label}): {msg}");
+                    let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.consecutive_errors = guard.consecutive_errors.saturating_add(1);
+                    guard.last_error = Some(msg.to_string());
+                }
+            }) {
+            Ok(join) => threads.push(join),
+            Err(e) => {
+                eprintln!("[telegram] could not spawn thread for lane ({label}): {e}");
+            }
+        }
+    }
+
+    TelegramAdapters {
+        shutdown: shutdown_tx,
+        threads,
+        #[cfg(test)]
+        statuses,
+    }
+}
+
+/// Convenience entry point used by `eclipse-gateway`'s `main`.
+pub fn spawn_from_config(state: Shared, cfg: &Config) -> TelegramAdapters {
+    let lanes = build_lanes(cfg, &eclipse_core::config::process_env, DEFAULT_API_BASE);
+    if lanes.is_empty() {
+        return TelegramAdapters::empty();
+    }
+    spawn_lanes(state, lanes, PollTimings::from_config(cfg))
+}
+
+fn run_lane_thread(
+    state: Shared,
+    main_handle: tokio::runtime::Handle,
+    lane: LaneSpec,
+    timings: PollTimings,
+    mut shutdown_rx: watch::Receiver<bool>,
+    status: Arc<Mutex<LaneStatus>>,
+) {
+    let label = lane.label();
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let msg = format!("could not build private runtime: {e}");
+            eprintln!("[telegram] lane ({label}): {msg}");
+            record_error(&status, msg, false);
+            return;
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .connect_timeout(timings.connect_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = sanitize(&e.without_url().to_string(), &lane.token);
+            eprintln!("[telegram] lane ({label}): could not build HTTP client: {msg}");
+            record_error(&status, msg, false);
+            return;
+        }
+    };
+
+    eprintln!(
+        "[telegram] lane ({label}) started (poll timeout {}s, hard HTTP ceiling {}s)",
+        timings.poll_timeout_secs,
+        timings.http_timeout.as_secs()
+    );
+
+    rt.block_on(async move {
+        let mut offset: i64 = 0;
+        let mut backoff = timings.initial_backoff;
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let poll_future = poll_updates(&client, &lane, offset, timings);
+            let outer_ceiling = timings.http_timeout + Duration::from_millis(250);
+            let polled = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout(outer_ceiling, poll_future) => res,
+            };
+
+            let updates = match polled {
+                Ok(Ok(updates)) => {
+                    backoff = timings.initial_backoff;
+                    reset_errors(&status);
+                    updates
+                }
+                Ok(Err(PollError::TimedOut)) | Err(_) => {
+                    let msg = format!(
+                        "getUpdates timed out after {:?} (wedged poll); retrying",
+                        timings.http_timeout
+                    );
+                    let snap = record_error(&status, msg, true);
+                    eprintln!(
+                        "[telegram] lane ({label}): {} (wedged #{}, consecutive #{})",
+                        snap.last_error.as_deref().unwrap_or(""),
+                        snap.wedged_polls,
+                        snap.consecutive_errors
+                    );
+                    if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                        break;
+                    }
+                    backoff = (backoff.saturating_mul(2)).min(timings.max_backoff);
+                    continue;
+                }
+                Ok(Err(PollError::Other(msg))) => {
+                    let clean = sanitize(&msg, &lane.token);
+                    let snap = record_error(&status, clean, false);
+                    eprintln!(
+                        "[telegram] lane ({label}): {} (consecutive #{})",
+                        snap.last_error.as_deref().unwrap_or(""),
+                        snap.consecutive_errors
+                    );
+                    if sleep_or_shutdown(backoff, &mut shutdown_rx).await {
+                        break;
+                    }
+                    backoff = (backoff.saturating_mul(2)).min(timings.max_backoff);
+                    continue;
+                }
+            };
+
+            for update in updates {
+                offset = offset.max(update.update_id.saturating_add(1));
+                let Some(message) = update.message else {
+                    continue;
+                };
+                if message.from.as_ref().is_some_and(|u| u.is_bot) {
+                    continue;
+                }
+                let Some(text) = message.text.as_deref() else {
+                    continue;
+                };
+                let Some((bot_name, prompt)) = select_lead(&lane.bots, text) else {
+                    continue;
+                };
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let turn_rx = shutdown_rx.clone();
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                main_handle.spawn({
+                    let state = state.clone();
+                    let bot_name = bot_name.clone();
+                    async move {
+                        let outcome = run_bot_turn(state, bot_name, prompt, turn_rx).await;
+                        let _ = reply_tx.send(outcome);
+                    }
+                });
+                let reply = tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    res = reply_rx => match res {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err("bot turn task ended before answering".to_string()),
+                    },
+                };
+                match reply {
+                    Ok(reply_text) => {
+                        if reply_text.trim().is_empty() {
+                            continue;
+                        }
+                        for chunk in split_telegram_chunks(&reply_text, TELEGRAM_MAX_MESSAGE_CHARS)
+                        {
+                            let send_fut = send_message(
+                                &client,
+                                &lane,
+                                message.chat.id,
+                                Some(message.message_id),
+                                chunk,
+                                timings.send_timeout,
+                            );
+                            let sent = tokio::select! {
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                                res = send_fut => res,
+                            };
+                            if let Err(err) = sent {
+                                let clean = sanitize(&err, &lane.token);
+                                eprintln!(
+                                    "[telegram] lane ({label}): sendMessage for `{bot_name}` \
+                                     failed: {clean}"
+                                );
+                                record_error(&status, clean, false);
+                                break;
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        eprintln!("[telegram] lane ({label}): bot `{bot_name}` turn failed: {why}");
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn sleep_or_shutdown(delay: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
+    }
+}
+
+fn record_error(status: &Arc<Mutex<LaneStatus>>, msg: String, wedged: bool) -> LaneStatus {
+    let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
+    if wedged {
+        guard.wedged_polls = guard.wedged_polls.saturating_add(1);
+    }
+    guard.consecutive_errors = guard.consecutive_errors.saturating_add(1);
+    guard.last_error = Some(msg);
+    guard.clone()
+}
+
+fn reset_errors(status: &Arc<Mutex<LaneStatus>>) {
+    let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
+    guard.consecutive_errors = 0;
+}
+
+/// Scrub the bot token from any diagnostic string before it touches stderr or status.
+fn sanitize(text: &str, token: &str) -> String {
+    if token.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(token, "<redacted>")
+    }
+}
+
+enum PollError {
+    TimedOut,
+    Other(String),
+}
+
+#[derive(Deserialize)]
+struct ApiResponse<T> {
+    ok: bool,
+    result: Option<T>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Update {
+    update_id: i64,
+    message: Option<TelegramMessage>,
+}
+
+#[derive(Deserialize)]
+struct TelegramMessage {
+    message_id: i64,
+    chat: TelegramChat,
+    from: Option<TelegramUser>,
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TelegramChat {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct TelegramUser {
+    #[serde(default)]
+    is_bot: bool,
+}
+
+#[derive(Serialize)]
+struct SendMessagePayload<'a> {
+    chat_id: i64,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to_message_id: Option<i64>,
+}
+
+async fn poll_updates(
+    client: &reqwest::Client,
+    lane: &LaneSpec,
+    offset: i64,
+    timings: PollTimings,
+) -> Result<Vec<Update>, PollError> {
+    let mut url = format!(
+        "{}/bot{}/getUpdates?timeout={}&allowed_updates=%5B%22message%22%5D",
+        lane.api_base, lane.token, timings.poll_timeout_secs
+    );
+    if offset > 0 {
+        url.push_str(&format!("&offset={offset}"));
+    }
+    let resp = client
+        .get(&url)
+        .timeout(timings.http_timeout)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                PollError::TimedOut
+            } else {
+                PollError::Other(sanitize(&e.without_url().to_string(), &lane.token))
+            }
+        })?;
+    let status = resp.status();
+    let bytes = resp.bytes().await.map_err(|e| {
+        if e.is_timeout() {
+            PollError::TimedOut
+        } else {
+            PollError::Other(sanitize(&e.without_url().to_string(), &lane.token))
+        }
+    })?;
+    if !status.is_success() {
+        let detail = serde_json::from_slice::<ApiResponse<serde_json::Value>>(&bytes)
+            .ok()
+            .and_then(|r| r.description)
+            .unwrap_or_default();
+        let msg = if detail.is_empty() {
+            format!("getUpdates answered HTTP {}", status.as_u16())
+        } else {
+            format!("getUpdates answered HTTP {}: {detail}", status.as_u16())
+        };
+        return Err(PollError::Other(sanitize(&msg, &lane.token)));
+    }
+    let parsed: ApiResponse<Vec<Update>> = serde_json::from_slice(&bytes)
+        .map_err(|e| PollError::Other(format!("getUpdates returned invalid JSON: {e}")))?;
+    if !parsed.ok {
+        let desc = parsed
+            .description
+            .unwrap_or_else(|| "Telegram API returned ok = false".to_string());
+        return Err(PollError::Other(sanitize(&desc, &lane.token)));
+    }
+    Ok(parsed.result.unwrap_or_default())
+}
+
+async fn send_message(
+    client: &reqwest::Client,
+    lane: &LaneSpec,
+    chat_id: i64,
+    reply_to_message_id: Option<i64>,
+    text: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let url = format!("{}/bot{}/sendMessage", lane.api_base, lane.token);
+    let payload = SendMessagePayload {
+        chat_id,
+        text,
+        reply_to_message_id,
+    };
+    let resp = client
+        .post(&url)
+        .timeout(timeout)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), &lane.token))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("sendMessage answered HTTP {}", status.as_u16()));
+    }
+    Ok(())
+}
+
+/// Split a reply into Telegram-sized chunks (<= `max_chars` Unicode scalar values), preferring
+/// newline boundaries when available.
+fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<&str> {
+    if max_chars == 0 || text.chars().count() <= max_chars {
+        return vec![text];
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.chars().count() <= max_chars {
+            chunks.push(rest);
+            break;
+        }
+        let hard_byte = rest
+            .char_indices()
+            .nth(max_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let split_at = rest[..hard_byte]
+            .rfind('\n')
+            .filter(|pos| *pos > 0)
+            .unwrap_or(hard_byte);
+        let (head, tail) = rest.split_at(split_at);
+        if !head.is_empty() {
+            chunks.push(head);
+        }
+        rest = tail.strip_prefix('\n').unwrap_or(tail);
+    }
+    chunks
+}
+
+/// Run one Telegram message on the addressed bot's agent, reusing its `origin = "bot:<name>"`
+/// session and sharing the gateway's chat concurrency semaphore.
+async fn run_bot_turn(
+    state: Shared,
+    bot_name: String,
+    prompt: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<String, String> {
+    let agent = match state.bots.agent(&bot_name) {
+        Some(Ok(agent)) => Arc::clone(agent),
+        Some(Err(why)) => return Err(format!("bot `{bot_name}` cannot run: {why}")),
+        None => return Err(format!("bot `{bot_name}` is not declared")),
+    };
+    let Some(_slot) = state.try_chat_slot() else {
+        return Err("all chat slots are busy; try again shortly".to_string());
+    };
+    let session_id = state
+        .store
+        .bot_session(&bot_name)
+        .map_err(|e| format!("could not open bot session: {e}"))?;
+    let cancel = Cancel::new();
+    let cancel_watch = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        if *shutdown_rx.borrow() {
+            cancel_watch.cancel();
+            return;
+        }
+        while shutdown_rx.changed().await.is_ok() {
+            if *shutdown_rx.borrow() {
+                cancel_watch.cancel();
+                break;
+            }
+        }
+    });
+    let opts = RunOptions {
+        resume: false,
+        title: false,
+        ..RunOptions::default()
+    };
+    let result = agent
+        .run_cancellable_with(
+            Some(&session_id),
+            &prompt,
+            &TelegramApprover,
+            &|_event: AgentEvent| {},
+            &cancel,
+            &opts,
+        )
+        .await;
+    watcher.abort();
+    result.map(|run| run.reply).map_err(|e| format!("{e:#}"))
+}
+
+/// Unattended approver for Telegram turns: a tool call that needs human approval is refused cleanly
+/// rather than parking forever without a browser card or terminal prompt.
+struct TelegramApprover;
+
+#[async_trait::async_trait]
+impl Approver for TelegramApprover {
+    async fn decide(&self, _call: &Pending) -> Decision {
+        Decision::Deny(
+            "this turn arrived from Telegram, where there is no approval prompt; calls whose \
+             policy is `ask` are refused on unattended lanes"
+                .to_string(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use eclipse_core::config::BotConfig;
+    use eclipse_core::error::Result as CoreResult;
+    use eclipse_core::message::Message;
+    use eclipse_core::provider::ChatProvider;
+    use eclipse_core::runtime::Agent;
+    use eclipse_core::session::SessionStore;
+    use eclipse_core::tools::{ToolRegistry, ToolSpec};
+    use eclipse_web::app::AppState;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tower::ServiceExt;
+
+    const WEB_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    /// A provider that echoes a bot's name and the last user message, counting calls.
+    struct NamedEcho {
+        name: String,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ChatProvider for NamedEcho {
+        async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == eclipse_core::message::Role::User)
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or("");
+            Ok(Message::assistant(format!("{}: {last_user}", self.name)))
+        }
+    }
+
+    struct Canned;
+
+    #[async_trait]
+    impl ChatProvider for Canned {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            Ok(Message::assistant("dashboard reply"))
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedSend {
+        chat_id: i64,
+        text: String,
+    }
+
+    /// Minimal loopback Telegram Bot API stub: serves queued `getUpdates` batches and records
+    /// every `sendMessage` payload.
+    struct FakeTelegram {
+        base_url: String,
+        sent: Arc<Mutex<Vec<RecordedSend>>>,
+        offsets: Arc<Mutex<Vec<Option<i64>>>>,
+    }
+
+    impl FakeTelegram {
+        async fn start(batches: Vec<serde_json::Value>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let queue = Arc::new(Mutex::new(VecDeque::from(batches)));
+            let sent = Arc::new(Mutex::new(Vec::<RecordedSend>::new()));
+            let offsets = Arc::new(Mutex::new(Vec::<Option<i64>>::new()));
+
+            let q = Arc::clone(&queue);
+            let s = Arc::clone(&sent);
+            let o = Arc::clone(&offsets);
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let q = Arc::clone(&q);
+                    let s = Arc::clone(&s);
+                    let o = Arc::clone(&o);
+                    tokio::spawn(async move {
+                        let req = read_http_request(&mut sock).await;
+                        let first_line = req.lines().next().unwrap_or("");
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        let body = if path.contains("/getUpdates") {
+                            let offset = path.split_once('?').and_then(|(_, qs)| {
+                                qs.split('&').find_map(|pair| {
+                                    pair.strip_prefix("offset=")
+                                        .and_then(|v| v.parse::<i64>().ok())
+                                })
+                            });
+                            o.lock().unwrap().push(offset);
+                            let batch = q
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or_else(|| serde_json::json!([]));
+                            serde_json::json!({ "ok": true, "result": batch }).to_string()
+                        } else if path.contains("/sendMessage") {
+                            let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
+                                s.lock().unwrap().push(RecordedSend {
+                                    chat_id: v["chat_id"].as_i64().unwrap_or(0),
+                                    text: v["text"].as_str().unwrap_or("").to_string(),
+                                });
+                            }
+                            r#"{"ok":true,"result":{"message_id":99}}"#.to_string()
+                        } else {
+                            r#"{"ok":false,"description":"unknown method"}"#.to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                sent,
+                offsets,
+            }
+        }
+    }
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tmp)).await {
+                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    for line in head.lines() {
+                        if let Some(rest) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            content_len = rest.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn fast_timings() -> PollTimings {
+        PollTimings {
+            poll_timeout_secs: 1,
+            http_timeout: Duration::from_millis(250),
+            connect_timeout: Duration::from_millis(250),
+            send_timeout: Duration::from_secs(2),
+            initial_backoff: Duration::from_millis(30),
+            max_backoff: Duration::from_millis(100),
+        }
+    }
+
+    fn test_state_with_bots(dir: &std::path::Path, bots: Vec<(&str, Arc<AtomicUsize>)>) -> Shared {
+        let store = SessionStore::new(dir.join("sessions"));
+        let main_agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        let mut st = AppState::new(
+            Some(main_agent),
+            store.clone(),
+            "test-model".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        );
+        for (name, counter) in bots {
+            let bot_agent = Arc::new(Agent::new(
+                Arc::new(NamedEcho {
+                    name: name.to_string(),
+                    calls: counter,
+                }),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                format!("you are {name}"),
+                3,
+            ));
+            let mut bot_cfg = BotConfig::default();
+            bot_cfg.adapter = Some("telegram".into());
+            bot_cfg.token_env = Some("TG_TOKEN".into());
+            st.bots.insert(name, bot_cfg, Ok(bot_agent));
+        }
+        Arc::new(st)
+    }
+
+    #[test]
+    fn the_single_lead_rule_parses_mentions_prefixes_and_ignores_false_matches() {
+        let solo = vec!["nox".to_string()];
+        assert_eq!(
+            select_lead(&solo, "hello world"),
+            Some(("nox".into(), "hello world".into()))
+        );
+        assert_eq!(
+            select_lead(&solo, "check @mmhorda's PR"),
+            Some(("nox".into(), "check @mmhorda's PR".into()))
+        );
+        assert_eq!(
+            select_lead(&solo, "@nox status"),
+            Some(("nox".into(), "status".into()))
+        );
+        assert_eq!(
+            select_lead(&solo, "nox: status"),
+            Some(("nox".into(), "status".into()))
+        );
+        assert_eq!(
+            select_lead(&solo, "/nox@my_bot status"),
+            Some(("nox".into(), "status".into()))
+        );
+        assert_eq!(select_lead(&solo, "@nox"), None);
+
+        let shared = vec!["nox".to_string(), "lux".to_string()];
+        assert_eq!(select_lead(&shared, "hello everyone"), None);
+        assert_eq!(select_lead(&shared, "email foo@nox.com"), None);
+        assert_eq!(select_lead(&shared, "@nox_2 hi"), None);
+        assert_eq!(
+            select_lead(&shared, "@nox check logs"),
+            Some(("nox".into(), "check logs".into()))
+        );
+        assert_eq!(
+            select_lead(&shared, "LUX: deploy now"),
+            Some(("lux".into(), "deploy now".into()))
+        );
+        assert_eq!(
+            select_lead(&shared, "hey @lux, status?"),
+            Some(("lux".into(), "hey @lux, status?".into()))
+        );
+        assert_eq!(
+            select_lead(&shared, "nox: ask @lux about it"),
+            Some(("nox".into(), "ask @lux about it".into()))
+        );
+        assert_eq!(
+            select_lead(&shared, "hey @lux and @nox"),
+            Some(("lux".into(), "hey @lux and @nox".into()))
+        );
+    }
+
+    #[test]
+    fn bots_with_the_same_resolved_token_share_one_lane_and_missing_tokens_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[bots.nox]
+adapter = "telegram"
+token_env = "TOKEN_A"
+
+[bots.lux]
+adapter = "telegram"
+token_env = "TOKEN_B"
+
+[bots.solo]
+adapter = "telegram"
+token_env = "TOKEN_SOLO"
+
+[bots.missing]
+adapter = "telegram"
+token_env = "UNSET_VAR"
+
+[bots.webonly]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.join(".env"),
+            "TOKEN_A=111:shared\nTOKEN_B=111:shared\nTOKEN_SOLO=222:solo\n",
+        )
+        .unwrap();
+        let env = |k: &str| (k == "HOME").then(|| home.display().to_string());
+        let cfg = Config::load_with_profile(Some(&cfg_path), None, &env).unwrap();
+
+        let lanes = build_lanes(&cfg, &env, "http://127.0.0.1:9");
+        assert_eq!(lanes.len(), 2, "two distinct tokens produce two lanes");
+        let shared_lane = lanes
+            .iter()
+            .find(|l| l.token == "111:shared")
+            .expect("shared lane");
+        assert_eq!(shared_lane.bots, vec!["lux", "nox"]);
+        let solo_lane = lanes
+            .iter()
+            .find(|l| l.token == "222:solo")
+            .expect("solo lane");
+        assert_eq!(solo_lane.bots, vec!["solo"]);
+    }
+
+    #[tokio::test]
+    async fn a_stubbed_telegram_update_reaches_the_right_bot_and_reuses_its_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![
+            serde_json::json!([
+                {
+                    "update_id": 100,
+                    "message": {
+                        "message_id": 1,
+                        "chat": { "id": 42, "type": "private" },
+                        "from": { "id": 7, "is_bot": false },
+                        "text": "first question"
+                    }
+                }
+            ]),
+            serde_json::json!([
+                {
+                    "update_id": 101,
+                    "message": {
+                        "message_id": 2,
+                        "chat": { "id": 42, "type": "private" },
+                        "from": { "id": 7, "is_bot": false },
+                        "text": "second question"
+                    }
+                }
+            ]),
+        ])
+        .await;
+
+        let adapters = spawn_lanes(
+            st.clone(),
+            vec![LaneSpec {
+                api_base: tg.base_url.clone(),
+                token: "111:nox-secret".into(),
+                bots: vec!["nox".into()],
+            }],
+            fast_timings(),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tg.sent.lock().unwrap().len() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for two Telegram replies; got {:?}",
+                tg.sent.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        adapters.shutdown();
+
+        let sent = tg.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].chat_id, 42);
+        assert_eq!(sent[0].text, "nox: first question");
+        assert_eq!(sent[1].chat_id, 42);
+        assert_eq!(sent[1].text, "nox: second question");
+
+        // Offset advanced to update_id + 1 between polls.
+        let offsets = tg.offsets.lock().unwrap().clone();
+        assert!(
+            offsets.contains(&Some(101)),
+            "second poll must advance offset past update 100: {offsets:?}"
+        );
+
+        // One single session with `origin = "bot:nox"`, reused across both messages.
+        let bot_rows = st.store.list_bots().unwrap();
+        assert_eq!(bot_rows.len(), 1);
+        assert_eq!(bot_rows[0].name, "nox");
+        assert_eq!(
+            bot_rows[0].sessions, 1,
+            "second message must reuse the bot's single session"
+        );
+        let session_id = &bot_rows[0].last_session;
+        assert_eq!(
+            st.store.origin(session_id).unwrap().as_deref(),
+            Some("bot:nox")
+        );
+        let records = st.store.load_records(session_id).unwrap();
+        let user_texts: Vec<_> = records
+            .iter()
+            .filter(|r| r.message.role == eclipse_core::message::Role::User)
+            .filter_map(|r| r.message.content.as_deref())
+            .collect();
+        assert_eq!(user_texts, vec!["first question", "second question"]);
+    }
+
+    #[tokio::test]
+    async fn two_bots_sharing_a_lane_answer_only_when_addressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let nox_calls = Arc::new(AtomicUsize::new(0));
+        let lux_calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(
+            dir.path(),
+            vec![
+                ("nox", Arc::clone(&nox_calls)),
+                ("lux", Arc::clone(&lux_calls)),
+            ],
+        );
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([
+            {
+                "update_id": 200,
+                "message": {
+                    "message_id": 10,
+                    "chat": { "id": -1001, "type": "group" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "hello everyone, nobody addressed"
+                }
+            },
+            {
+                "update_id": 201,
+                "message": {
+                    "message_id": 11,
+                    "chat": { "id": -1001, "type": "group" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "@nox check build"
+                }
+            },
+            {
+                "update_id": 202,
+                "message": {
+                    "message_id": 12,
+                    "chat": { "id": -1001, "type": "group" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "lux: check deploy"
+                }
+            },
+            {
+                "update_id": 203,
+                "message": {
+                    "message_id": 13,
+                    "chat": { "id": -1001, "type": "group" },
+                    "from": { "id": 7, "is_bot": false },
+                    "text": "@nox ask @lux about metrics"
+                }
+            }
+        ])])
+        .await;
+
+        let adapters = spawn_lanes(
+            st.clone(),
+            vec![LaneSpec {
+                api_base: tg.base_url.clone(),
+                token: "222:shared-secret".into(),
+                bots: vec!["lux".into(), "nox".into()],
+            }],
+            fast_timings(),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tg.sent.lock().unwrap().len() < 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for three addressed replies; got {:?}",
+                tg.sent.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Give one more poll tick to confirm no stray reply is sent for the unaddressed update.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        adapters.shutdown();
+
+        let sent = tg.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent.len(),
+            3,
+            "only the 3 addressed messages get replies: {sent:?}"
+        );
+        assert_eq!(sent[0].text, "nox: check build");
+        assert_eq!(sent[1].text, "lux: check deploy");
+        assert_eq!(sent[2].text, "nox: ask @lux about metrics");
+        assert_eq!(nox_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(lux_calls.load(Ordering::SeqCst), 1);
+
+        // Each bot kept its own single session under `origin = "bot:<name>"`.
+        let bots = st.store.list_bots().unwrap();
+        let nox_row = bots.iter().find(|b| b.name == "nox").expect("nox row");
+        let lux_row = bots.iter().find(|b| b.name == "lux").expect("lux row");
+        assert_eq!(nox_row.sessions, 1);
+        assert_eq!(lux_row.sessions, 1);
+        assert_ne!(nox_row.last_session, lux_row.last_session);
+    }
+
+    #[tokio::test]
+    async fn a_hanging_telegram_poll_does_not_block_api_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        // Listener accepts every TCP connection and NEVER writes a single byte.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let hold_sockets = Arc::new(Mutex::new(Vec::new()));
+        let hold_bg = Arc::clone(&hold_sockets);
+        let server = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+                hold_bg.lock().unwrap().push(sock);
+            }
+        });
+
+        let timings = PollTimings {
+            poll_timeout_secs: 1,
+            http_timeout: Duration::from_millis(250),
+            connect_timeout: Duration::from_millis(250),
+            send_timeout: Duration::from_millis(250),
+            initial_backoff: Duration::from_millis(40),
+            max_backoff: Duration::from_millis(100),
+        };
+        let secret = "999:must-never-leak-token";
+        let adapters = spawn_lanes(
+            st.clone(),
+            vec![LaneSpec {
+                api_base: format!("http://{addr}"),
+                token: secret.into(),
+                bots: vec!["nox".into()],
+            }],
+            timings,
+        );
+
+        // Wait until the Telegram poller is actively wedged on the hanging TCP connection.
+        let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while accepted.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < connect_deadline,
+                "poller never connected to the hanging listener"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Sign in and hit `POST /api/chat` WHILE the Telegram poll is hanging: must answer fast!
+        let router = crate::gateway_router(st.clone());
+        let start = tokio::time::Instant::now();
+        let login_resp = router
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header("host", "127.0.0.1:8787")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("token={WEB_TOKEN}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cookie = login_resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .expect("login sets a session cookie")
+            .to_string();
+
+        let chat_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            router.oneshot(
+                Request::post("/api/chat")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"message": "still alive?"}).to_string(),
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("/api/chat must answer within a bounded time despite a hanging poll")
+        .unwrap();
+        assert_eq!(chat_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(chat_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("dashboard reply"),
+            "/api/chat returned the full SSE reply while poll hung: {text}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "/api/chat took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Wait for the wedged poll to hit its bounded timeout and record it without panicking or
+        // leaking the bot token.
+        let timeout_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let statuses = adapters.statuses();
+            if statuses.first().is_some_and(|s| s.wedged_polls >= 1) {
+                let last = statuses[0].last_error.as_deref().unwrap_or("");
+                assert!(
+                    !last.contains(secret),
+                    "wedged poll error must never leak the bot token: {last}"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < timeout_deadline,
+                "wedged poll never timed out; statuses={statuses:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Shutdown finishes promptly even while a second hanging poll may be in flight.
+        let stop_start = tokio::time::Instant::now();
+        adapters.shutdown();
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(2),
+            "shutdown stalled on wedged poll: {:?}",
+            stop_start.elapsed()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_never_leaks_the_bot_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::new(AtomicUsize::new(0)))]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = read_http_request(&mut sock).await;
+                let body = r#"{"ok":false,"description":"Unauthorized"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let secret = "777:super-secret-tg-token";
+        let adapters = spawn_lanes(
+            st,
+            vec![LaneSpec {
+                api_base: format!("http://{addr}"),
+                token: secret.into(),
+                bots: vec!["nox".into()],
+            }],
+            fast_timings(),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let statuses = adapters.statuses();
+            if let Some(err) = statuses.first().and_then(|s| s.last_error.as_deref()) {
+                assert!(
+                    !err.contains(secret),
+                    "error message leaked the bot token: {err}"
+                );
+                assert!(err.contains("401"), "expected status in error: {err}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed poll never recorded an error"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        adapters.shutdown();
+        server.abort();
+    }
+}
