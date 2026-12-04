@@ -1046,6 +1046,14 @@ impl Agent {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether `/compress` has armed this agent, so the next request compacts first. Read where
+    /// the answer has to be told apart per agent rather than assumed (the `/compress` row in a
+    /// `bot:<name>` conversation is the bot's agent, #573).
+    pub fn compaction_armed(&self) -> bool {
+        self.compact_forced
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Ask one model one bounded question about the dropped turns, and let its answer into the
     /// handoff when it survives the validator. On by default: this pass *is* compaction's model
     /// half — the document is compiled deterministically, and this is the part that explains why

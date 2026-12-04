@@ -79,9 +79,21 @@ async fn sweep_goals(st: &Shared) {
 
 /// One goal turn: the run, and nothing else — the judge happens inside the runtime, at the end of
 /// the run, so a goal's next turn is decided by the same code whichever front started it.
+///
+/// `#573`: the agent comes from the session's origin, not from the dashboard. A `/goal` in a
+/// `bot:<name>` conversation is that bot's continuation, and running it on the human's agent handed
+/// it the human's instructions, memory and skills — the isolation `#509` exists to provide.
 async fn goal_turn(st: Shared, session: &str, prompt: &str) {
-    let Some(agent) = st.agent.clone() else {
-        return;
+    let agent = match st.agent_for(session) {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return,
+        Err(why) => {
+            // No `tracing` in this crate: the server's own voice is stderr, as in startup.rs. This
+            // is the case an operator has to see — a bot that is no longer declared cannot run
+            // the goal it left behind, and a silent return would look like a working timer.
+            eprintln!("goal turn not run: {why}");
+            return;
+        }
     };
     let _ = run_turn(&st, &agent, session, prompt).await;
 }
@@ -117,10 +129,18 @@ async fn sweep_loops(st: &Shared) {
 
 /// One tick: probe, run, record.
 async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
-    let Some(agent) = st.agent.clone() else {
-        return;
-    };
     let session = state.session.clone();
+    // `#573`: a loop's turns belong to the session's own agent. A loop started in a
+    // `bot:<name>` conversation used to tick on the human's agent, which is the isolation hole
+    // `#509` closes everywhere else.
+    let agent = match st.agent_for(&session) {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return,
+        Err(why) => {
+            eprintln!("loop tick not run for {session}: {why}");
+            return;
+        }
+    };
     match agent.loop_tick_begin(&root, &mut state, now) {
         Ok(true) => {}
         Ok(false) => {
