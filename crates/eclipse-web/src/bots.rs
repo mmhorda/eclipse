@@ -82,4 +82,12 @@ impl Bots {
     pub fn declares(&self, name: &str) -> bool {
         self.declared.contains_key(name)
     }
+
+    /// Register one bot directly with a prebuilt agent (or failure sentence). Used by tests that
+    /// drive a declared bot against a stub provider instead of a live endpoint.
+    pub fn insert(&mut self, name: impl Into<String>, config: BotConfig, agent: BotAgent) {
+        let name = name.into();
+        self.agents.insert(name.clone(), agent);
+        self.declared.insert(name, config);
+    }
 }

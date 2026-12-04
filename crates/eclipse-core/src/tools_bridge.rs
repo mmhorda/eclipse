@@ -239,6 +239,7 @@ pub async fn run_with_bridge(
     max_bytes: usize,
     timeout: Duration,
     kill_grace: Duration,
+    sandbox: &crate::sandbox::Sandbox,
     scope: &CallScope<'_>,
 ) -> Result<String, ToolError> {
     let mut once = Some(cmd);
@@ -248,6 +249,7 @@ pub async fn run_with_bridge(
         max_bytes,
         timeout,
         kill_grace,
+        sandbox,
         scope,
     )
     .await
@@ -262,18 +264,20 @@ pub async fn run_with_bridge_built<F>(
     max_bytes: usize,
     timeout: Duration,
     kill_grace: Duration,
+    sandbox: &crate::sandbox::Sandbox,
     scope: &CallScope<'_>,
 ) -> Result<String, ToolError>
 where
     F: FnMut() -> tokio::process::Command,
 {
-    let mut running = crate::tools::start_retrying(
+    let (mut running, cgroup_unavailable) = crate::tools::start_retrying(
         || {
             let mut cmd = build();
             cmd.env(ENV_TOOL_SOCKET, bridge.path());
             cmd
         },
         max_bytes,
+        sandbox,
     )
     .await?;
     let status = match tokio::time::timeout(timeout, bridge.wait_serving(&mut running, scope)).await
@@ -281,7 +285,13 @@ where
         Ok(done) => done?,
         Err(_) => return Err(running.timed_out(timeout, kill_grace).await),
     };
-    Ok(running.finish(status).await)
+    let out = running.finish(status).await;
+    Ok(
+        match sandbox.afterwards_note(false, cgroup_unavailable.as_deref()) {
+            Some(note) => format!("{out}\n\n{note}"),
+            None => out,
+        },
+    )
 }
 
 /// What a child reports when it asks the bridge for a tool.
@@ -421,7 +431,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg("sleep 0.6");
         cmd.env(ENV_TOOL_SOCKET, bridge.path());
-        let mut running = spawn(cmd, 4096).unwrap();
+        let mut running = spawn(cmd, 4096, None).unwrap();
         let path = bridge.path().to_path_buf();
         let client = tokio::spawn(async move { ask(&path, body).await });
         let _ = bridge.wait_serving(&mut running, &scope).await.unwrap();
