@@ -388,10 +388,53 @@ pub fn set_in_text(
     let Some(setting) = schema.setting(path) else {
         return Err(unknown_setting(&schema, path));
     };
+    // `#545`: three spellings the catalogue documents and this function used to refuse, because it
+    // compared the typed value against the type of the *stored* one. A whole number for a float key
+    // is the same number (`context.compact_at 0` turns compaction off); `0` and `-1` for a turn
+    // budget are how a person writes "no limit", which the file spells `unlimited`; and a list key
+    // typed as `a,b` is a list. Normalise to the spelling the file will hold before the kind check
+    // and before the readback, so both compare like with like.
+    let normalised;
+    let value = match (&setting.kind, value) {
+        (Kind::Float, toml::Value::Integer(n)) => {
+            normalised = toml::Value::Float(*n as f64);
+            &normalised
+        }
+        (_, toml::Value::Integer(n)) if *n <= 0 && word_default(&setting.path()).is_some() => {
+            normalised = toml::Value::String("unlimited".to_string());
+            &normalised
+        }
+        (Kind::List, toml::Value::String(raw)) => {
+            normalised = toml::Value::Array(
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| toml::Value::String(s.to_string()))
+                    .collect(),
+            );
+            &normalised
+        }
+        // `agent.prompt_blocks` is `auto`, `off` or a list, so its catalogue value is a word and a
+        // list never matched it: `a,b` was written as a string the loader then refused.
+        (_, toml::Value::String(raw)) if takes_a_list(&setting.path()) && raw.contains(',') => {
+            normalised = toml::Value::Array(
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| toml::Value::String(s.to_string()))
+                    .collect(),
+            );
+            &normalised
+        }
+        _ => value,
+    };
     let typed = Kind::of(value);
     // A number-spelled-as-a-word key takes either spelling: `40` and `unlimited` are the two things
     // a person types for a turn budget, and neither is a mistake.
-    if typed != setting.kind && !(setting.kind == Kind::Integer && is_unlimited(value)) {
+    if typed != setting.kind
+        && !(setting.kind == Kind::Integer && is_unlimited(value))
+        && !(takes_a_list(&setting.path()) && typed == Kind::List)
+    {
         return Err(format!(
             "`{}` holds {} — {} is {}",
             setting.path(),
@@ -650,6 +693,15 @@ fn is_unlimited(value: &toml::Value) -> bool {
         .is_some_and(|w| UNLIMITED.contains(&w.trim().to_ascii_lowercase().as_str()))
 }
 
+/// Keys that are a word *or* a list.
+///
+/// `agent.prompt_blocks` defaults to `auto` and also takes `["task-completion", …]`, so the kind
+/// the catalogue reads — from the default — is a string, and a list typed for it compared unequal
+/// and was refused (`#545`). The list is written as one; the two words stay legal.
+fn takes_a_list(path: &str) -> bool {
+    matches!(path, "agent.prompt_blocks")
+}
+
 pub fn choices(path: &str) -> &'static [&'static str] {
     const ANY: &[&str] = &["deny", "ask", "allow"];
     match path {
@@ -786,6 +838,48 @@ mod tests {
             .into_iter()
             .map(|s| s.path())
             .collect()
+    }
+
+    /// `#545`: three spellings the catalogue documents that `set_in_text` refused with a message
+    /// about kinds, because it compared the typed value against the type of the stored one.
+    #[test]
+    fn the_three_spellings_the_catalogue_documents_are_written() {
+        let text = crate::config::starter_config().unwrap();
+
+        // `context.compact_at 0` turns compaction off. The key is a float and TOML has no way to
+        // spell "zero, as a float" without a decimal point.
+        let edited = set_in_text(&text, "context.compact_at", &parse_value("0"))
+            .expect("a whole number is a number");
+        assert!(
+            crate::config::parse_text(&edited)
+                .unwrap()
+                .context
+                .compact_at
+                == 0.0,
+            "the threshold reads back as off: {edited}"
+        );
+
+        // `0` and `-1` are how a person writes "no cap"; the file spells it `unlimited`.
+        for raw in ["0", "-1"] {
+            let edited = set_in_text(&text, "agent.max_iterations", &parse_value(raw))
+                .unwrap_or_else(|e| panic!("`{raw}` is a turn budget: {e}"));
+            assert!(
+                edited.contains("max_iterations = \"unlimited\""),
+                "`{raw}` should be stored as the word: {edited}"
+            );
+        }
+
+        // A list key typed as `a,b` is a list, not a string that the loader then refuses.
+        let edited = set_in_text(
+            &text,
+            "agent.prompt_blocks",
+            &parse_value("task-completion,parallel-tool-calls"),
+        )
+        .expect("a comma list is a list");
+        assert!(
+            edited.contains("prompt_blocks = [\"task-completion\", \"parallel-tool-calls\"]"),
+            "the list is written as one: {edited}"
+        );
     }
 
     #[test]
