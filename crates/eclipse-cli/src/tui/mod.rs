@@ -148,8 +148,12 @@ struct Terminal;
 
 /// The live region at the bottom of the screen. The transcript is not drawn in it: the transcript
 /// is printed above it, into the terminal's own scrollback, the way a command's output is. So this
-/// is only as tall as the turn still being written plus the two lines that belong to the reader.
-pub const LIVE_HEIGHT: u16 = 10;
+/// is only as tall as the turn still being written plus the lines that belong to the reader.
+///
+/// Thirteen, and the arithmetic is the whole reason (`#726`): a list box spends three lines on its
+/// borders and its keys line, so a region of `13 - 3` leaves the non-modal menu seven command rows
+/// above the rule, the composer and the readout — the floor both lists keep. Ten left it three.
+pub const LIVE_HEIGHT: u16 = 13;
 
 impl Terminal {
     fn enter() -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
