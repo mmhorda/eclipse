@@ -4984,6 +4984,18 @@ fn compact_verify_and_compare_measure_a_stored_session() {
     );
     assert!(value["log_lines"].as_u64().unwrap() > 0);
     assert_eq!(value["violations"].as_array().unwrap().len(), 0);
+    // `#606`: this session is under the rail, so nothing would be dropped — and without these two
+    // fields the JSON said `messages: 17` and left a script to guess whether that was the session
+    // or a middle of it.
+    assert_eq!(value["drops"], false, "{value}");
+    assert_eq!(
+        value["total_messages"], value["messages"],
+        "a middle that is the whole transcript is what \'nothing dropped\' means: {value}"
+    );
+    assert!(
+        text.contains("nothing is over the rail"),
+        "compare reported a session that would not be compacted as if it had been: {text}"
+    );
 
     // An unknown session is an error here too, not a measurement of nothing.
     let missing = run(home.path(), &["compact", "verify", "-s", "nope"]);

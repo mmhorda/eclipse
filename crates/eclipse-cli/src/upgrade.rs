@@ -606,7 +606,7 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         )?;
     }
     migrate_config(term, &marker.prefix)?;
-    refresh_manual(term)?;
+    refresh_manual(term, &marker.prefix)?;
     Ok(Verdict::Upgraded)
 }
 
@@ -665,22 +665,39 @@ pub(crate) fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Resul
 ///
 /// Best effort by design — an upgrade that swapped the binaries must not report a failure because
 /// a documentation page could not be written.
-fn refresh_manual(term: &mut Term) -> Result<()> {
+pub(crate) fn refresh_manual(term: &mut Term, prefix: &std::path::Path) -> Result<()> {
+    let binary = prefix.join("bin").join("eclipse");
+    if !binary.is_file() {
+        return Ok(());
+    }
+    // `#602`: through the subprocess, exactly like `config migrate`. Run in-process this wrote the
+    // manual with the **old** build's `CARGO_PKG_VERSION` and the old build's catalogue, so the page
+    // describing the new binary was written by the one it replaced — and the release channel, which
+    // never called this at all, left the page the tarball shipped with.
     let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
-    let Some(config_path) = eclipse_core::config::config_path(&env) else {
-        return Ok(());
-    };
-    let page = crate::docs_cli::page_path(&config_path);
-    let Ok(cfg) = eclipse_core::config::Config::load_with(Some(&config_path), &env) else {
-        return Ok(());
-    };
-    match crate::docs_cli::write_page(&config_path, &cfg, env!("CARGO_PKG_VERSION")) {
-        Ok(_) => writeln!(term.out, "{} {}", term.style.dim("manual:"), page.display())?,
+    let page =
+        eclipse_core::config::config_path(&env).map(|config| crate::docs_cli::page_path(&config));
+    match std::process::Command::new(&binary)
+        .args(["config", "docs"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            if let Some(page) = page {
+                writeln!(term.out, "{} {}", term.style.dim("manual:"), page.display())?;
+            }
+        }
+        Ok(out) => writeln!(
+            term.out,
+            "{} `config docs` failed ({}); the manual is the one the last install wrote: {}",
+            term.style.yellow("warning:"),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )?,
         Err(e) => writeln!(
             term.out,
-            "{} could not rewrite {}: {e}",
+            "{} could not run {} config docs: {e}",
             term.style.yellow("warning:"),
-            page.display()
+            binary.display()
         )?,
     }
     Ok(())
@@ -756,6 +773,52 @@ pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Op
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// `#602`: the manual is rewritten by the binary that was just installed, not by the process
+    /// doing the installing. Run in-process it carried the old build's version and catalogue, and
+    /// the release channel never rewrote it at all.
+    #[test]
+    fn the_manual_is_written_by_the_binary_that_was_just_installed() {
+        let dir = std::env::temp_dir().join(format!("eclipse-manual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let said = dir.join("args.txt");
+        let script = dir.join("bin").join("eclipse");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {}\necho \"wrote the page\"\n",
+                said.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut term = Term {
+            out: &mut out,
+            err: &mut err,
+            style: Style::plain(),
+            err_style: Style::plain(),
+        };
+        refresh_manual(&mut term, &dir).expect("best effort");
+
+        assert_eq!(
+            std::fs::read_to_string(&said).unwrap().trim(),
+            "config docs",
+            "the new binary is the one that writes the page"
+        );
+        assert!(
+            String::from_utf8_lossy(&out).contains("manual:"),
+            "and the page it wrote is named: {}",
+            String::from_utf8_lossy(&out)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Runs everything for real and remembers what it ran, in order.
     struct Recording {

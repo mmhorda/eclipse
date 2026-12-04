@@ -174,6 +174,11 @@ pub fn plan_with(
 
     let mut text = ours.to_string();
     let mut changes: Vec<Change> = Vec::new();
+    // `#536`: the paths step 5 moved a value *to*. The settings loop below reads values out of
+    // `our_doc`, which still describes the file as it was — the new name is not in it — so without
+    // this it found nothing under the new key and wrote the shipped default over the value the
+    // rename had just carried across.
+    let mut renamed_to: Vec<&str> = Vec::new();
 
     // 5. renames first, so a moved key is not also "added" under its new name.
     for (old, new) in renames {
@@ -181,6 +186,7 @@ pub fn plan_with(
             continue;
         };
         text = settings::set_in_text(&text, new, &value)?;
+        renamed_to.push(new);
         if let Some((section, key)) = old.split_once('.') {
             text = super::toml_comment_out(&text, section, key);
         }
@@ -193,7 +199,8 @@ pub fn plan_with(
 
     for setting in Config::default().settings() {
         let path = setting.path();
-        if renames.iter().any(|(old, _)| *old == path) {
+        if renames.iter().any(|(old, _)| *old == path) || renamed_to.iter().any(|new| *new == path)
+        {
             continue;
         }
         let ours_value = lookup(&our_doc, &path);
@@ -460,6 +467,41 @@ mod tests {
         assert!(
             plan.text.contains("# max_output_bytes = 4096"),
             "the old line is kept as a record, not deleted: {}",
+            plan.text
+        );
+    }
+
+    #[test]
+    fn a_renamed_key_that_the_old_file_never_had_keeps_its_value() {
+        // `#536`: the file predates the new name entirely — which is the ordinary case for a
+        // rename, since the key was added under its old name before it moved. Step 5 wrote the old
+        // value under the new name; the settings loop then looked that name up in the parsed *old*
+        // file, found nothing, and treated it as a key this build ships with a value it is missing,
+        // writing the shipped default straight over it.
+        let base = shipped();
+        let ours = with(&base, "max_output_bytes = 32768", "max_output_bytes = 999")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("rewrite_guard_bytes ="))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert!(
+            !ours.contains("rewrite_guard_bytes ="),
+            "the fixture must not hold the new name: {}",
+            ours
+        );
+
+        let plan = plan_with(
+            &ours,
+            Some(&base),
+            &base,
+            &[("tools.max_output_bytes", "tools.rewrite_guard_bytes")],
+        )
+        .unwrap();
+        let after = super::super::Config::from_toml_str(&plan.text).unwrap();
+        assert_eq!(
+            after.tools.rewrite_guard_bytes, 999,
+            "the value the rename carried across was replaced by the shipped default: {}",
             plan.text
         );
     }

@@ -156,6 +156,24 @@ fn an_upgrade_writes_the_manual_an_older_install_never_had() {
         "version = 1\n[provider]\nmodel = \"stub\"\n",
     )
     .unwrap();
+    // `#602`: the manual is written by the binary in the prefix, so the fixture has to have one that
+    // runs — a real install always does, and the placeholder `Install::new` leaves there is a file
+    // with no execute bit, which is why this test used to pass on an in-process write.
+    let script = i.prefix.join("bin/eclipse");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec \"{}\" \"$@\"\n",
+            env!("CARGO_BIN_EXE_eclipse")
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(&script)
+        .status()
+        .unwrap();
+
     let page = config_dir.join("docs/configuration.html");
     let twin = config_dir.join("docs/configuration.txt");
     assert!(
@@ -991,8 +1009,8 @@ fn an_upgrade_runs_the_migration_through_the_binary_it_just_installed() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap_or_default().trim(),
-        "config migrate",
-        "the prefix binary is called with `config migrate`"
+        "config migrate\nconfig docs",
+        "the prefix binary catches the file up and writes the manual (`#602`)"
     );
     // And what it reported reaches the person running the upgrade.
     let shown = text(&out.stdout);
