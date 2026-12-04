@@ -1908,6 +1908,7 @@ fn build_panel(agent: &Agent, cfg: &Config, budget: usize, approvals: bool) -> s
             .selected_config()
             .map_or(cfg.provider.stream, |c| c.stream),
         approvals,
+        judged: agent.approval_judge(),
         tools: agent.tool_names(),
         plugins: plugins
             .plugins
