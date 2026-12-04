@@ -14006,7 +14006,6 @@ adapter = "telegram"
                     .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
                     .header("content-type", "application/json")
                     .body(Body::from("{}"))
-
                     .unwrap(),
             )
             .await
