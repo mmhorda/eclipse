@@ -1,0 +1,771 @@
+//! The region above the composer: one stack of four sections (`#723`).
+//!
+//! `#657` put the plan there and gave it the rule that makes it a read-out rather than a second
+//! transcript. Everything else a run is doing — the background runs, the words typed while it
+//! works, the children it delegated — lived in places a person had to go and look. This module is
+//! the one place that says what those four sections are, in what order they appear, what a header
+//! says, and how much of the stack a frame can hold; both fronts draw from it, so the terminal and
+//! the page cannot disagree about a count or invent a second spelling for a state.
+//!
+//! Three rules hold the shape together:
+//!
+//! - **The order is fixed** — plan, background, queued, delegates. Not by recency: a panel that
+//!   reorders itself is a panel nobody learns to read, and the plan is already laid out absolutely.
+//! - **An empty section draws nothing.** A session with no plan, an install that has never used
+//!   `/bg`, a run that delegated nothing: none of them gains a line.
+//! - **One budget for the stack, never one per section.** A section gives up its rows before it
+//!   gives up its header, and a stack that still does not fit says `+N more in /activity`.
+
+use crate::plans::Plan;
+use crate::tasks::Row as Task;
+use crate::tools_delegate::ChildRun;
+
+/// How many plan steps a section lists before the count takes over. The full list is what `/plan`
+/// is for; two or three lines of list is a panel, not a second transcript.
+pub const PLAN_ROWS: usize = 3;
+
+/// The four sections, in the one order they are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Plan,
+    Background,
+    Queued,
+    Delegates,
+}
+
+/// The stack, in order. Every front iterates this and nothing else, so a fifth section would be a
+/// change here rather than in two drawing routines that could disagree.
+pub const ORDER: [Kind; 4] = [Kind::Plan, Kind::Background, Kind::Queued, Kind::Delegates];
+
+impl Kind {
+    /// The word the header carries and that `/activity` accepts. Lower case, one word, the same
+    /// word in the interface and in the page.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Plan => "plan",
+            Kind::Background => "background",
+            Kind::Queued => "queued",
+            Kind::Delegates => "delegates",
+        }
+    }
+
+    /// The section a word names, for `/activity <section>`.
+    pub fn parse(word: &str) -> Option<Kind> {
+        ORDER.into_iter().find(|k| k.word() == word.trim())
+    }
+
+    /// Where the section sits in [`ORDER`],which is also where a front keeps its collapse state.
+    pub fn index(self) -> usize {
+        match self {
+            Kind::Plan => 0,
+            Kind::Background => 1,
+            Kind::Queued => 2,
+            Kind::Delegates => 3,
+        }
+    }
+}
+
+/// One row of a section, as columns rather than a formatted line: a terminal pads them and the
+/// page joins them with a separator, and neither has to re-parse a string to find out which cell
+/// is which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelRow {
+    pub cells: Vec<String>,
+    /// The session this row opens, when it names one — a background run's session, a child's.
+    /// `None` for a row that is only text.
+    pub session: Option<String>,
+    /// Whether this row is the reason its section opened itself: a task that `died` or `failed`,
+    /// a child that `failed`.
+    pub bad: bool,
+    /// The one row the eye should land on — the step being done. A hint for the front's colour,
+    /// not a second state.
+    pub current: bool,
+}
+
+impl PanelRow {
+    fn text(cells: Vec<String>) -> Self {
+        Self {
+            cells,
+            session: None,
+            bad: false,
+            current: false,
+        }
+    }
+
+    /// The row as one line, for surfaces with no columns of their own: the page's rows and the
+    /// tests that read a frame.
+    pub fn line(&self) -> String {
+        self.cells.join("  ")
+    }
+}
+
+/// One section, built from what already exists. `rows` is the whole section — how many of them
+/// fit is [`stack`]'s decision, not this one's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub kind: Kind,
+    /// The one line the section costs when it is collapsed: the count and the worst state, in the
+    /// words the surfaces already use.
+    pub header: String,
+    pub rows: Vec<PanelRow>,
+    /// Whether the section has news that opens it without a keystroke: a task that died, a child
+    /// that failed, a message still waiting to be read. The plan never has news — it is open at
+    /// rest, which is what `#657` built it for.
+    pub news: bool,
+}
+
+impl Section {
+    pub fn has_news(&self) -> bool {
+        self.news
+    }
+}
+
+/// The four counts a session's panel carries, computed once for both fronts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counts {
+    /// `(finished, total)` — the plan's own two numbers, which its header prints as `3/8`.
+    pub plan: (usize, usize),
+    pub background: usize,
+    pub queued: usize,
+    pub delegates: usize,
+}
+
+/// The plan, as a section: its summary, then the steps still to do.
+///
+/// The words are `Plan::summary`'s and `Item`'s, the same strings `/plan` and the dashboard already
+/// print, so no surface can name a different step as the one in progress.
+pub fn plan_section(plan: Option<&Plan>, limit: Option<usize>) -> Option<Section> {
+    let plan = plan?;
+    if plan.items.is_empty() {
+        return None;
+    }
+    let shown = limit.unwrap_or(usize::MAX);
+    let mut rows: Vec<PanelRow> = plan
+        .active()
+        .take(shown)
+        .map(|item| {
+            let mut row = PanelRow::text(vec![
+                item.status.mark().to_string(),
+                format!("{} {}", item.label(), item.content),
+            ]);
+            row.current = item.status == crate::plans::Status::InProgress;
+            row
+        })
+        .collect();
+    let hidden = plan.active().count().saturating_sub(shown);
+    if hidden > 0 {
+        rows.push(PanelRow::text(vec![format!(
+            "+{hidden} more step(s) · /plan lists them"
+        )]));
+    }
+    Some(Section {
+        kind: Kind::Plan,
+        header: plan.summary(),
+        rows,
+        news: false,
+    })
+}
+
+/// The background runs, as a section: what the registry says, in `tasks::State`'s own words.
+///
+/// The header counts by state rather than listing a total, because "3 running · 1 died" is the
+/// question a background run makes a person ask. `died` is derived by the registry (a file that
+/// says it is running whose process is gone), so it is the one state a read-out is the only place
+/// to see.
+pub fn background_section(tasks: &[Task]) -> Option<Section> {
+    if tasks.is_empty() {
+        return None;
+    }
+    let mut header = format!("background · {}", tasks.len());
+    for state in [
+        "starting", "running", "waiting", "done", "failed", "stopped", "died",
+    ] {
+        let n = tasks.iter().filter(|t| t.state == state).count();
+        if n > 0 {
+            header.push_str(&format!(" · {n} {state}"));
+        }
+    }
+    let rows: Vec<PanelRow> = tasks
+        .iter()
+        .map(|t| {
+            let mut row = PanelRow {
+                cells: vec![
+                    t.session.clone(),
+                    t.state.to_string(),
+                    t.age.clone(),
+                    t.last.clone(),
+                ],
+                session: Some(t.session.clone()),
+                bad: t.state == "died" || t.state == "failed",
+                current: t.alive,
+            };
+            if row.bad {
+                // The one row the section opened itself for has to be nameable: its last words
+                // are often why it ended, and the row is the line a person reads.
+                if !t.detail.is_empty() {
+                    row.cells.push(t.detail.clone());
+                }
+            }
+            row
+        })
+        .collect();
+    let news = rows.iter().any(|r| r.bad);
+    Some(Section {
+        kind: Kind::Background,
+        header,
+        rows,
+        news,
+    })
+}
+
+/// The words typed while the run works that it has not read yet, as a section — the text of each
+/// one, not a count (`#723`). A message leaves this list exactly when the run drains the queue it
+/// came from; nothing here keeps a second copy of the list.
+pub fn queued_section(queued: &[String]) -> Option<Section> {
+    if queued.is_empty() {
+        return None;
+    }
+    Some(Section {
+        kind: Kind::Queued,
+        header: format!("queued · {}", queued.len()),
+        // A message the run has not read is news in the plainest sense: somebody typed it and is
+        // waiting to see that it was taken.
+        news: true,
+        rows: queued
+            .iter()
+            .map(|text| {
+                // A steer is a paragraph; the row is the first line of it. The whole message is in
+                // the transcript above, which is where it was typed.
+                let first = text.lines().next().unwrap_or("").trim().to_string();
+                PanelRow::text(vec![first])
+            })
+            .collect(),
+    })
+}
+
+/// The children a run delegated, as a section: route, session and tokens, in `ChildRun`'s own
+/// words, with `failed` on the row that failed.
+///
+/// A row names its session, which is what `enter` in the children list opens and what
+/// `eclipse sessions` already lists — a child is a session, not a footnote.
+pub fn delegates_section(children: &[ChildRun]) -> Option<Section> {
+    if children.is_empty() {
+        return None;
+    }
+    let failed = children.iter().filter(|c| c.failed).count();
+    let mut header = format!("delegates · {}", children.len());
+    if failed > 0 {
+        header.push_str(&format!(" · {failed} failed"));
+    }
+    let rows: Vec<PanelRow> = children
+        .iter()
+        .map(|c| {
+            let tokens = match (c.prompt_tokens, c.completion_tokens) {
+                (None, None) => "tokens ?".to_string(),
+                (p, q) => format!("{} tok", p.unwrap_or(0) + q.unwrap_or(0)),
+            };
+            let mut cells = vec![c.route.clone(), c.session_id.clone(), tokens];
+            if c.failed {
+                cells.push("failed".to_string());
+            }
+            PanelRow {
+                cells,
+                session: Some(c.session_id.clone()),
+                bad: c.failed,
+                current: false,
+            }
+        })
+        .collect();
+    let news = rows.iter().any(|r| r.bad);
+    Some(Section {
+        kind: Kind::Delegates,
+        header,
+        rows,
+        news,
+    })
+}
+
+/// Every section with content, in [`ORDER`]. Empty ones are simply absent — that is the rule an
+/// empty plan and an empty registry already followed.
+pub fn sections(
+    plan: Option<&Plan>,
+    tasks: &[Task],
+    queued: &[String],
+    children: &[ChildRun],
+) -> Vec<Section> {
+    build(plan, tasks, queued, children, Some(PLAN_ROWS))
+}
+
+/// The same stack with the plan whole.
+///
+/// The terminal's region has thirteen rows for four sections, so it lists three steps and counts
+/// the rest. A page section is bounded by CSS instead, and `/activity` promises every row — so both
+/// of those ask for this, and the count of steps is the same either way because it is `Plan`'s.
+pub fn sections_whole(
+    plan: Option<&Plan>,
+    tasks: &[Task],
+    queued: &[String],
+    children: &[ChildRun],
+) -> Vec<Section> {
+    build(plan, tasks, queued, children, None)
+}
+
+fn build(
+    plan: Option<&Plan>,
+    tasks: &[Task],
+    queued: &[String],
+    children: &[ChildRun],
+    plan_rows: Option<usize>,
+) -> Vec<Section> {
+    [
+        plan_section(plan, plan_rows),
+        background_section(tasks),
+        queued_section(queued),
+        delegates_section(children),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The four counts, from the same four sources and the same functions the sections are built
+/// from. Both fronts show these numbers; neither computes its own.
+pub fn counts(
+    plan: Option<&Plan>,
+    tasks: &[Task],
+    queued: &[String],
+    children: &[ChildRun],
+) -> Counts {
+    Counts {
+        plan: plan.map(Plan::progress).unwrap_or((0, 0)),
+        background: tasks.len(),
+        queued: queued.len(),
+        delegates: children.len(),
+    }
+}
+
+/// One section after the height budget: which of its rows are drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drawn {
+    pub kind: Kind,
+    pub header: String,
+    pub rows: Vec<PanelRow>,
+    /// Whether the section is drawn with its rows. A closed section is its header and nothing
+    /// else — one line at rest.
+    pub open: bool,
+}
+
+/// What fits, and what a front should say about the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Stack {
+    pub drawn: Vec<Drawn>,
+    /// Sections that did not fit at all, or — when every header fitted — rows that did not.
+    /// Either way the line is `+N more in /activity`, which is the list of everything.
+    pub hidden: usize,
+    /// Whether the `+N more` line is drawn. A frame with one line to spare spends it on the row
+    /// that has news rather than on a count: the headers already carry the counts, and a section
+    /// that opened for a `died` task has to name it.
+    pub more: bool,
+}
+
+impl Stack {
+    /// The rows the stack occupies, the `+N more` line included.
+    pub fn lines(&self) -> usize {
+        let mut n = self.drawn.iter().map(|d| 1 + d.rows.len()).sum::<usize>();
+        if self.more {
+            n += 1;
+        }
+        n
+    }
+
+    /// The line under the stack, when something did not fit.
+    pub fn more_line(&self) -> Option<String> {
+        self.more
+            .then(|| format!("+{} more in /activity", self.hidden))
+    }
+}
+
+/// The whole stack as text: every section, every row — what `+N more in /activity` promises, and
+/// what the plain REPL's `/activity` prints. One renderer, so the list the panel truncates and the
+/// list a person reads are the same list.
+pub fn render_text(sections: &[Section]) -> String {
+    if sections.is_empty() {
+        return "nothing is running, queued or delegated: no plan, no background runs, no waiting \
+                messages"
+            .to_string();
+    }
+    let mut out = String::new();
+    for s in sections {
+        out.push_str(&s.header);
+        out.push('\n');
+        for row in &s.rows {
+            out.push_str("  ");
+            out.push_str(&row.line());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Lay the stack out in `budget` lines.
+///
+/// `open` is the front's own collapse state, one answer per section — the region is a read-out and
+/// owns no keys, so this is the only way a front tells it what the reader asked for. A section with
+/// news opens itself regardless.
+///
+/// The order of giving way is the point: every section keeps its header while any header is still
+/// being drawn, so the stack at rest costs one line per section; rows are then handed out one at a
+/// time, news first and then in fixed order, so no section can starve another. Only when the
+/// headers themselves do not fit are whole sections dropped, and the stack says how many.
+pub fn stack(sections: Vec<Section>, open: impl Fn(Kind) -> bool, budget: usize) -> Stack {
+    let n = sections.len();
+    if n == 0 || budget == 0 {
+        return Stack {
+            drawn: Vec::new(),
+            hidden: n,
+            more: n > 0,
+        };
+    }
+    if budget < n {
+        // Not even the headers fit: keep whole sections (they are already the smallest unit) and
+        // spend the last line saying how many are not drawn.
+        let keep = budget.saturating_sub(1);
+        let drawn = sections
+            .iter()
+            .take(keep)
+            .map(|s| Drawn {
+                kind: s.kind,
+                header: s.header.clone(),
+                rows: Vec::new(),
+                open: false,
+            })
+            .collect();
+        return Stack {
+            drawn,
+            hidden: n - keep,
+            more: n > keep,
+        };
+    }
+
+    let is_open: Vec<bool> = sections
+        .iter()
+        .map(|s| open(s.kind) || s.has_news())
+        .collect();
+    let mut left = budget - n;
+    // When the rows cannot all fit, one of the remaining lines belongs to `+N more in /activity`:
+    // a stack that drew rows to the last line and said nothing would be lying about the rest.
+    let wanted: usize = sections
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| is_open[*i])
+        .map(|(_, s)| s.rows.len())
+        .sum();
+    let reserve = wanted > left && left > 1;
+    if reserve {
+        left -= 1;
+    }
+    // One row each first, news sections ahead of the rest; then the rest of the rows in fixed
+    // order. A section that is closed gets none of either.
+    let mut alloc = vec![0usize; n];
+    let mut first_pass: Vec<usize> = (0..n).collect();
+    first_pass.sort_by_key(|&i| (!sections[i].has_news(), i));
+    for i in first_pass {
+        if left == 0 {
+            break;
+        }
+        if is_open[i] && !sections[i].rows.is_empty() {
+            alloc[i] = 1;
+            left -= 1;
+        }
+    }
+    while left > 0 {
+        let mut moved = false;
+        for i in 0..n {
+            if left == 0 {
+                break;
+            }
+            if is_open[i] && alloc[i] < sections[i].rows.len() {
+                alloc[i] += 1;
+                left -= 1;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    let mut hidden = 0;
+    let drawn = sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let rows = rows_drawn(&s.rows, alloc[i]);
+            hidden += s.rows.len() - rows.len();
+            Drawn {
+                kind: s.kind,
+                header: s.header.clone(),
+                rows,
+                open: is_open[i],
+            }
+        })
+        .collect();
+    Stack {
+        drawn,
+        hidden,
+        more: reserve,
+    }
+}
+
+/// The rows a section draws when only `k` of them fit: the ones that opened it first, then the
+/// rest in the section's own order.
+///
+/// A section that opened itself for a `died` task or a `failed` child has to *name* that row — a
+/// panel that opened on news and then drew the three rows above it would be worse than one that
+/// stayed shut. So the news rows are kept first and the rest fill what is left; what is not drawn
+/// is counted in `+N more in /activity` either way.
+fn rows_drawn(rows: &[PanelRow], k: usize) -> Vec<PanelRow> {
+    if k >= rows.len() {
+        return rows.to_vec();
+    }
+    let mut chosen: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.bad)
+        .map(|(i, _)| i)
+        .take(k)
+        .collect();
+    for i in 0..rows.len() {
+        if chosen.len() >= k {
+            break;
+        }
+        if !chosen.contains(&i) {
+            chosen.push(i);
+        }
+    }
+    chosen.sort_unstable();
+    chosen.into_iter().map(|i| rows[i].clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plans::{Item, Status};
+    use crate::tasks::Row as Task;
+
+    fn step(id: &str, status: Status) -> Item {
+        Item {
+            id: id.to_string(),
+            content: format!("step {id}"),
+            status,
+            parent: None,
+        }
+    }
+
+    fn plan_with(n: usize, done: usize) -> Plan {
+        Plan {
+            revision: 1,
+            items: (0..n)
+                .map(|i| {
+                    step(
+                        &format!("#{}", 550 + i),
+                        if i < done {
+                            Status::Done
+                        } else {
+                            Status::Pending
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn task(session: &str, state: &'static str) -> Task {
+        Task {
+            session: session.to_string(),
+            state,
+            alive: state == "running",
+            pid: 1,
+            age: "2m".into(),
+            last: "tool shell".into(),
+            prompt: "watch the build".into(),
+            detail: String::new(),
+        }
+    }
+
+    fn child(route: &str, session: &str, failed: bool) -> ChildRun {
+        ChildRun {
+            route: route.to_string(),
+            session_id: session.to_string(),
+            prompt_tokens: Some(100),
+            completion_tokens: Some(10),
+            iterations: 2,
+            failed,
+        }
+    }
+
+    /// The order is the stack's, not the caller's: whatever order the four sources are handed in,
+    /// the sections come out plan, background, queued, delegates, and an empty one is absent.
+    #[test]
+    fn the_sections_come_in_the_fixed_order_and_an_empty_one_draws_nothing() {
+        let plan = plan_with(3, 1);
+        let tasks = vec![task("111-1-0", "running")];
+        let queued = vec!["check the tests first".to_string()];
+        let children = vec![child("fast", "222-2-0", false)];
+        let all = sections(Some(&plan), &tasks, &queued, &children);
+        let kinds: Vec<Kind> = all.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, ORDER.to_vec());
+
+        // A session with nothing but a plan draws one section, and the other three are not empty
+        // lines with nothing in them.
+        let only_plan = sections(Some(&plan), &[], &[], &[]);
+        assert_eq!(only_plan.len(), 1);
+        assert_eq!(only_plan[0].kind, Kind::Plan);
+        assert!(sections(None, &[], &[], &[]).is_empty());
+    }
+
+    /// The headers are the existing words: `Plan::summary`'s `3/8`, `tasks::State`'s own state
+    /// words, the count of what is queued, and `describe_children`'s `failed`.
+    #[test]
+    fn a_header_says_the_count_and_the_worst_state_in_the_words_the_surfaces_already_use() {
+        let plan = plan_with(8, 3);
+        let tasks = vec![
+            task("a", "running"),
+            task("b", "running"),
+            task("c", "died"),
+        ];
+        let queued = vec!["one".to_string(), "two".to_string()];
+        let children = vec![child("fast", "s-1", false), child("fast", "s-2", true)];
+        let all = sections(Some(&plan), &tasks, &queued, &children);
+        assert_eq!(all[0].header, plan.summary());
+        assert_eq!(all[0].header, "plan 3/8 · next #553");
+        assert_eq!(all[1].header, "background · 3 · 2 running · 1 died");
+        assert_eq!(all[2].header, "queued · 2");
+        assert_eq!(all[3].header, "delegates · 2 · 1 failed");
+    }
+
+    /// The rows carry the facts each section is for: a queued row is the message's own text (not
+    /// a count), and a child row names route, session and tokens and marks the failure.
+    #[test]
+    fn a_queued_row_is_the_message_and_a_child_row_names_route_session_and_tokens() {
+        let queued = vec!["check the tests first\nand then the changelog".to_string()];
+        let section = queued_section(&queued).expect("one message is a section");
+        assert_eq!(section.rows.len(), 1);
+        assert_eq!(
+            section.rows[0].line(),
+            "check the tests first",
+            "the row is the text, and the first line of it"
+        );
+
+        let kids = vec![child("fast", "222-2-0", true)];
+        let section = delegates_section(&kids).expect("one child is a section");
+        let row = &section.rows[0];
+        assert_eq!(row.session.as_deref(), Some("222-2-0"));
+        let line = row.line();
+        for want in ["fast", "222-2-0", "110 tok", "failed"] {
+            assert!(line.contains(want), "{want:?} is not on {line:?}");
+        }
+        assert!(
+            row.bad,
+            "a failed child is the reason the section opens itself"
+        );
+    }
+
+    /// The plan lists at most `PLAN_ROWS` steps and counts the rest, the rule `#657` set.
+    #[test]
+    fn the_plan_lists_three_steps_and_counts_the_rest() {
+        let plan = plan_with(8, 0);
+        let section = plan_section(Some(&plan), Some(PLAN_ROWS)).expect("a plan");
+        assert_eq!(
+            section.rows.len(),
+            PLAN_ROWS + 1,
+            "three steps and the count"
+        );
+        assert!(
+            section
+                .rows
+                .last()
+                .unwrap()
+                .line()
+                .contains("+5 more step(s)"),
+            "{}",
+            section.rows.last().unwrap().line()
+        );
+    }
+
+    /// One budget for the stack: every section keeps its header while any header is drawn, then
+    /// the rows come one at a time — the news section first, so a `died` task is named even when
+    /// the frame is tight.
+    #[test]
+    fn the_budget_is_one_stack_and_a_died_task_gets_the_first_row() {
+        let plan = plan_with(8, 0);
+        let tasks = vec![task("a", "running"), task("b", "died")];
+        let queued = vec!["hello".to_string()];
+        let children = vec![child("fast", "s", false)];
+        let all = sections(Some(&plan), &tasks, &queued, &children);
+
+        // Four headers, one row and the count of the rest: the row belongs to the section with
+        // news, not to the plan.
+        let tight = stack(all.clone(), |_| false, 6);
+        assert_eq!(tight.drawn.len(), 4, "all four headers fit");
+        assert_eq!(tight.lines(), 6, "and it spends exactly its budget");
+        let with_rows: Vec<Kind> = tight
+            .drawn
+            .iter()
+            .filter(|d| !d.rows.is_empty())
+            .map(|d| d.kind)
+            .collect();
+        assert_eq!(
+            with_rows,
+            vec![Kind::Background],
+            "the died task is the row that got the line"
+        );
+        assert!(
+            tight.drawn[1].rows[0].bad,
+            "and it is the bad row, so the front can colour it"
+        );
+
+        // Headers only: one line per section, nothing dropped — and no `+N more` line, because
+        // every header is already on screen and each carries its own count.
+        let headers = stack(all.clone(), |_| false, 4);
+        assert!(headers.drawn.iter().all(|d| d.rows.is_empty()));
+        assert!(!headers.more, "the headers themselves fit");
+        assert_eq!(headers.lines(), 4, "four sections, four lines");
+
+        // Fewer lines than sections: whole sections are dropped and counted.
+        let tiny = stack(all, |_| false, 3);
+        assert_eq!(tiny.drawn.len(), 2);
+        assert_eq!(tiny.more_line().as_deref(), Some("+2 more in /activity"));
+
+        // A closed section is its header and no rows, even with budget to spare.
+        let closed = stack(
+            sections(Some(&plan_with(8, 0)), &[], &[], &[]),
+            |_| false,
+            8,
+        );
+        assert!(closed.drawn[0].rows.is_empty());
+        assert_eq!(closed.hidden, 4, "three steps and their count are counted");
+    }
+
+    /// The counts are one function's answer, and they are the numbers the headers print.
+    #[test]
+    fn the_counts_are_the_same_numbers_the_headers_print() {
+        let plan = plan_with(8, 3);
+        let tasks = vec![task("a", "running"), task("b", "died")];
+        let queued = vec!["one".to_string()];
+        let children = vec![child("fast", "s", false)];
+        let c = counts(Some(&plan), &tasks, &queued, &children);
+        assert_eq!(c.plan, (3, 8));
+        assert_eq!(c.background, 2);
+        assert_eq!(c.queued, 1);
+        assert_eq!(c.delegates, 1);
+        let headers: Vec<String> = sections(Some(&plan), &tasks, &queued, &children)
+            .into_iter()
+            .map(|s| s.header)
+            .collect();
+        assert!(headers[0].contains("3/8"));
+        assert!(headers[1].contains(&c.background.to_string()));
+        assert!(headers[2].contains(&c.queued.to_string()));
+        assert!(headers[3].contains(&c.delegates.to_string()));
+    }
+}

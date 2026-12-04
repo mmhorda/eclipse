@@ -148,6 +148,15 @@ pub const COMMANDS: &[Command] = &[
         help: "the background runs: what each is doing, and how it ended",
         fronts: &[Tui, Repl],
     },
+    // `#723`: the region above the composer is the read-out; this is the word that expands one of
+    // its sections, and, for the one section whose rows are sessions, the list `enter` acts in.
+    Command {
+        name: "/activity",
+        aliases: &[],
+        args: Args::Unshown,
+        help: "everything the run is doing: plan, background, queued, delegates",
+        fronts: &[Tui],
+    },
     Command {
         name: "/model",
         aliases: &[],
@@ -578,6 +587,7 @@ mod tests {
                 "/stop",
                 "/bg",
                 "/tasks",
+                "/activity",
                 "/model",
                 "/route",
                 "/id",
@@ -700,7 +710,8 @@ mod tests {
         let col = |l: &str, needle: &str| l.find(needle);
         assert_eq!(
             col(tui.lines().nth(1).unwrap_or(""), "open a stored"),
-            col(tui.lines().nth(6).unwrap_or(""), "pick a model")
+            // `/model` sits one line further down since `/activity` joined the table.
+            col(tui.lines().nth(7).unwrap_or(""), "pick a model")
         );
         assert!(tui.lines().all(|l| l == l.trim_end()));
 

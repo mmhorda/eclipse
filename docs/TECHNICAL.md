@@ -2504,11 +2504,71 @@ calls are recorded and the run parks, and the entry says `waiting` with the comm
 picker `/resume` uses, with `Open ` as the verb and the state where a `pinned` would be; `enter`
 resumes that session (reading a transcript is safe while a run is writing it). The REPL prints
 `Registry::report()` and takes `/tasks <n|id-prefix>`, refusing a task that is still running because
-continuing it would wait on the session lock the task holds. A live row prints the pid (`pid 4242`)
+continuing it would wait on the session lock the task holds. Since `#723` the rows `/tasks` lists are
+also the panel's **second section** — `background`, above the composer, in both fronts — so there is
+one row shape and one set of state words, not a panel and then a table that says the same thing. A live row prints the pid (`pid 4242`)
 because that is the handle for stopping a run; a settled one does not, since the number may belong
 to anything by then. `/bg` is refused by `eclipse run`,
 `eclipse cron add`, the gateway's `/v1` and the dashboard's `/api/chat` — all four through
 `tasks::bg_prompt` + `tasks::bg_refusal`, so the sentence cannot drift.
+
+## The panel above the composer: four sections, one budget (#723)
+
+`#657` built the region above the prompt for the plan and gave it the rule that makes it a read-out
+rather than a second transcript. `#723` made it the one home for everything else a run is doing:
+background runs, the words waiting for the run, and the children it delegated.
+
+**One module builds it, both fronts draw it.** `eclipse-core/src/panel.rs` is the single definition:
+
+- `Kind` is `Plan | Background | Queued | Delegates`, and `ORDER` is that list — the order is fixed,
+  not by recency, because a panel that reorders itself is a panel nobody learns to read.
+- `sections(plan, tasks, queued, children)` returns the sections with content, in `ORDER`, and
+  nothing for an empty one. `sections_whole` is the same stack with the plan whole: the terminal's
+  region lists three steps and counts the rest (thirteen rows, four sections), the page's section is
+  bounded by CSS and lists them all, and `/activity` promises every row.
+- A `Section` is `{ kind, header, rows, news }`. **The header is the existing words and nothing
+  invented**: `Plan::summary` (`plan 3/8 · next #550`), `tasks::State::word` counted by state
+  (`background · 2 running · 1 died`), the queued count, and `describe_children`'s `failed`
+  (`delegates · 3 · 1 failed`). `news` is what opens a section without a keystroke: a `died` or
+  `failed` task, a failed child, a message still waiting.
+- A `PanelRow` is **cells, not a formatted line** — `[session, state, age, last]`,
+  `[route, session, tokens]`, `[mark, step]`, `[text]` — plus the `session` it opens (`background`,
+  `delegates`), `bad` for the news row, and `current` for the step being done. The terminal pads the
+  columns; the page joins them; neither re-parses a string to find out which cell is which.
+- `counts(...)` answers the four numbers (`plan` as `(finished, total)`) from the same four sources,
+  and both fronts show *these* — the page computes none of its own, which is what makes "the same
+  four counts in the interface and in the page" a fact rather than a hope.
+- `stack(sections, open, budget)` is the one height budget. Every section keeps its header while any
+  header is drawn; rows are then handed out one at a time — **news first**, then fixed order, so no
+  section starves another and a `died` task is named on a tight frame; whole sections are dropped
+  only when the headers themselves do not fit, and `hidden` becomes `+N more in /activity`.
+
+**The terminal's share** is `panel_budget`: a third of the live region with a floor of six lines.
+At `LIVE_HEIGHT` (13) that is six rows for the stack; at the thirty rows the geometry is specified
+at, ten — which leaves the transcript seventeen, more than the third it must keep, with the rule,
+the composer and the readout still on screen.
+
+**Nothing in the region takes a key.** `Stack` is drawn from state and the only way a section opens
+is a command (`/activity <section>`, and `/tasks` for `background`) or news of its own. `/activity`
+alone prints `panel::render_text` — every section, every row — and is what the `+N` line names. The
+sections whose rows are sessions (`background`, `delegates`) open a picker (`PickerKind::Tasks`,
+`PickerKind::Children`) and `enter` resumes that session, which is why a child is reachable: it is a
+session `sessions list` already shows, written by `begin_subagent` before the child runs.
+
+**The rows are stored, so a reload and a reopened session agree.** `delegate` writes each finished
+child to `child_runs` (`parent, n, route, session_id, prompt_tokens, completion_tokens, iterations,
+failed, at_ms`) at the same point it fills the run's in-memory ledger — `Store::children(parent)`
+reads them, `GET /api/sessions/:id/children` serves them, and the panel's fourth section draws them.
+A child that is still in flight has a session row but no row here: this is the record of how it
+*ended*.
+
+**The page** is served with the panel already in the document (`{{PANEL}}`, from the same functions,
+for the `?session=` the URL names) and repaints it from `GET /api/sessions/:id/activity`
+(`{counts, sections}`) when a session opens, after a `plan` result, after a run reads a queued
+message (`steered`), when a turn ends, and on a three-second clock while a run is in flight — a
+background run's state changes with no event to carry it. The queued section reads the live run's
+own `Steer` queue (`waiting()`), so the words leave the list at the moment the run drains it; the
+terminal does the same on every repaint. Neither front keeps a copy of the count.
 
 ## A job the agent schedules goes through `Draft` (#370)
 
@@ -3767,6 +3827,8 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
 | `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one statement per tool call, by index; absent when the message made none) — the messages themselves are unchanged; 400 invalid id, 404 missing |
 | `GET /api/sessions/:id/plan` | login | `#657`: `{revision, summary, done, total, counts, items:[{id, label, content, status, parent, current}]}`, or `null` for a session with no plan. `plan_json` is the one function that builds it, and the live `tool_result` event carries the same object under `plan` — which is what makes a reloaded panel equal the one a run painted |
+| `GET /api/sessions/:id/activity` | login | `#723`: the whole panel — `{counts:{plan, plan_total, background, queued, delegates}, sections:[{kind, header, news, rows:[{cells, text, session, bad}]}]}`. Built by `eclipse_core::panel`, the same functions the terminal's region draws from; the queued rows come from the live run's own `Steer` queue, so they disappear when it is drained. An empty session is `sections: []`, not an error |
+| `GET /api/sessions/:id/children` | login | `#723`: the children one chat run delegated, from `Store::children` — `{children:[{route, session_id, prompt_tokens, completion_tokens, iterations, failed}]}`. A session that delegated nothing is an empty list |
 | `GET /api/boot?session=<id>` | login | the boot order for the page (`#643`): `session_id` (a stored id, or `null` when the store is empty and a blank page would open) and `stale` — a URL id that no longer resolves opens the newest row and says so, so the page can say it once instead of opening a blank pane at a session the reader cannot see. A URL id that resolves is returned as-is (even an archived one — a bookmark is not a filter); an empty value is the blank one, not a stale one; an absent `session` is the newest. The order is the store's own (`store.list()`, pinned-first), the same order the sidebar draws |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
 | `GET /api/providers` | login | `{providers: [{name, base_url, lanes, reachable}], current}` — `Agent::providers()`, i.e. `router::providers()` over `route_infos()`: one row per distinct `base_url`, named for the route a person wrote down (`default` when it is there), with every route on that address under `lanes`; `current` is `Agent::pinned_route()`, or the first route while nothing is pinned — the lane the next turn starts on, never a model name two lanes could serve; `reachable` is a 400 ms TCP connect, `false` for no route at all; the dashboard's provider step renders exactly this and its pick posts `{model, route}` to `POST /api/model` (#718) |

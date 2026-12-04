@@ -346,8 +346,10 @@ pub struct App {
     pub asking: Option<Asking>,
     pub running: bool,
     /// `#646`: messages typed into the composer while this run is working and not yet read by it.
-    /// Painted in the readout, so words the model has not seen yet never wait invisibly.
-    pub queued: usize,
+    /// The words themselves, not a count: the panel above the composer lists what is waiting
+    /// (`#723`), and a message leaves this list at the moment the run reads it. Painted in the
+    /// readout too, so words the model has not seen yet never wait invisibly.
+    pub queued: Vec<String>,
     pub session: Option<String>,
     pub profile: Option<String>,
     pub model: String,
@@ -401,10 +403,16 @@ pub struct App {
     /// asked" is the question a background run makes people ask, and a read-out that only moves
     /// when you poke it is not an answer.
     pub tasks: Vec<eclipse_core::tasks::Row>,
-    /// Whether that panel is expanded to one row per run. It starts collapsed, and `/tasks` opens
-    /// it — the same word that lists them, because a second verb for the same list is a verb
-    /// somebody has to learn.
-    pub tasks_open: bool,
+    /// `#723`: the children the last run delegated, as the panel's fourth section draws them. Read
+    /// from the store rather than from a field on the run, so a session reopened tomorrow lists
+    /// the children it started yesterday — and so the page's children route answers with the same
+    /// rows.
+    pub children: Vec<eclipse_core::tools_delegate::ChildRun>,
+    /// Which sections of the panel above the composer are drawn with their rows, indexed by
+    /// `eclipse_core::panel::Kind::index`. The plan opens at rest — it is the section `#657`
+    /// built — and the other three cost one line until something opens them, or until they have
+    /// news of their own.
+    pub panel_open: [bool; 4],
 }
 
 /// A paste held aside. `chip` is what the composer shows, and is what the line is searched for
@@ -629,6 +637,8 @@ pub enum PickerKind {
     Model,
     /// `/tasks`: a background run. Enter opens its session, which is what a task is.
     Tasks,
+    /// `#723`: a child the run delegated. Enter opens its session, which is what a child is too.
+    Children,
 }
 
 /// The list `/resume` and `/model` put up. Owns the keyboard while it is up, exactly like an
@@ -766,6 +776,7 @@ impl Picker {
             PickerKind::Provider => "configured",
             PickerKind::Model => "served",
             PickerKind::Tasks => "tasks",
+            PickerKind::Children => "children",
         };
         if self.query.trim().is_empty() {
             format!("{} {}", self.all.len(), what)
@@ -831,7 +842,7 @@ impl App {
             approval: None,
             asking: None,
             running: false,
-            queued: 0,
+            queued: Vec::new(),
             profile,
             model: model.to_string(),
             models: Vec::new(),
@@ -851,7 +862,8 @@ impl App {
             update_watch: None,
             plan: None,
             tasks: Vec::new(),
-            tasks_open: false,
+            children: Vec::new(),
+            panel_open: [true, false, false, false],
         }
     }
 
@@ -1108,10 +1120,76 @@ impl App {
     /// updates on its own, while the picker is something a person asked for. Nothing here touches
     /// the note line, so a run that starts while you are typing does not interrupt you.
     pub fn set_task_rows(&mut self, rows: Vec<eclipse_core::tasks::Row>) {
-        if self.tasks_open && rows.is_empty() {
-            self.tasks_open = false;
+        if rows.is_empty() {
+            self.set_section_open(eclipse_core::panel::Kind::Background, false);
         }
         self.tasks = rows;
+    }
+
+    /// Whether a section of the panel is drawn with its rows.
+    pub fn section_open(&self, kind: eclipse_core::panel::Kind) -> bool {
+        self.panel_open[kind.index()]
+    }
+
+    pub fn set_section_open(&mut self, kind: eclipse_core::panel::Kind, open: bool) {
+        self.panel_open[kind.index()] = open;
+    }
+
+    /// Flip a section between its one-line header and its rows, answering the new state — what
+    /// `/activity <section>` does. Never called from a key handler: the region is a read-out and
+    /// owns no keys (`#723`).
+    pub fn toggle_section(&mut self, kind: eclipse_core::panel::Kind) -> bool {
+        let at = kind.index();
+        self.panel_open[at] = !self.panel_open[at];
+        self.panel_open[at]
+    }
+
+    /// `#723`: the children, as a list `enter` can open, one row per child.
+    ///
+    /// The same shape `/tasks` puts up, because a row that opens a session is the same promise
+    /// whether the session is a background run or a child: `enter` reads its transcript, and both
+    /// are sessions `eclipse sessions` already lists.
+    pub fn set_children(&mut self, children: Vec<eclipse_core::tools_delegate::ChildRun>) {
+        self.children = children;
+        if self.children.is_empty() {
+            self.note(
+                NoteKind::Info,
+                "this run has delegated nothing: the `delegate` tool is what starts a child",
+            );
+            return;
+        }
+        let items: Vec<Picked> = self
+            .children
+            .iter()
+            .map(|c| Picked {
+                id: c.session_id.clone(),
+                title: Some(format!("{} · {}", c.route, c.session_id)),
+                note: if c.failed {
+                    "failed".to_string()
+                } else {
+                    String::new()
+                },
+                ago: String::new(),
+                messages: c.iterations,
+                preview: match (c.prompt_tokens, c.completion_tokens) {
+                    (None, None) => "tokens not reported".to_string(),
+                    (p, q) => format!(
+                        "{} prompt / {} completion tokens",
+                        p.unwrap_or(0),
+                        q.unwrap_or(0)
+                    ),
+                },
+            })
+            .collect();
+        // The cursor rests on the child that failed: it is the row someone opened this list for.
+        let cursor = items.iter().position(|p| p.note == "failed").unwrap_or(0);
+        self.picker = Some(Picker::of(
+            PickerKind::Children,
+            "child",
+            items,
+            cursor,
+            None,
+        ));
     }
 
     pub fn set_plan(&mut self, plan: Option<eclipse_core::plans::Plan>) {
@@ -1356,8 +1434,16 @@ impl App {
             // `#646`: the run read the words at its iteration boundary. They are already in the
             // transcript as the `User` block they were echoed as, so nothing is drawn here — only
             // the count of what is still waiting moves.
-            AgentEvent::Steered { pending, .. } => {
-                self.queued = pending;
+            AgentEvent::Steered { text, .. } => {
+                // `#723`: the message the run just read leaves the panel's list, and it leaves it
+                // here as well as in the queue the frame reads — a front that only learns a count
+                // cannot say *which* words are still waiting, and that was the whole complaint.
+                if let Some(at) = self.queued.iter().position(|q| q == &text) {
+                    self.queued.remove(at);
+                }
+                // The run emits one event per message it read, and `pending` is the queue after the
+                // whole drain — so two messages can arrive carrying the same zero. The list is
+                // emptied by the words, not by the count, which is why the words are what it keeps.
                 self.activity = Activity::Requesting;
             }
             AgentEvent::SchemaRejected { error, retrying } => {
@@ -1410,6 +1496,7 @@ impl App {
         if let Some(line) = eclipse_core::tools_delegate::describe_children(children) {
             self.note(NoteKind::Info, line);
         }
+        self.children = children.to_vec();
     }
 
     pub fn on_done(&mut self, outcome: Result<String, String>) {
@@ -1417,7 +1504,7 @@ impl App {
         self.activity = Activity::Idle;
         // Whatever was still queued is no longer this run's: the loop either read it, or hands it
         // to the next turn. Either way the readout stops counting it here.
-        self.queued = 0;
+        self.queued.clear();
         // `#615`: a cancel lands here too, and this used to settle only the last reply. A run
         // stopped mid-thought then committed a `thinking` line that never ended, and one stopped
         // mid-tool a running `⏺` that never resolved — the transcript went on saying that work was
