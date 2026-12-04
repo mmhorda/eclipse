@@ -2334,9 +2334,22 @@ impl SessionStore {
         })
     }
 
-    /// Remove a session's transcript, title and memory. Errors if it does not exist.
+    /// Remove a session's transcript, title and memory. Errors if it does not exist, or if a run
+    /// is holding it.
     pub fn delete(&self, id: &str) -> Result<()> {
         validate_id(id)?;
+        if !self.exists(id) {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        // Held for the whole delete, not probed. `is_busy` releases the lock before it answers, so
+        // the run it just said was absent could take it — and unlinking the `<id>.lock` inode a
+        // live run is flocked on let a second run start on the same id, whose next `append_seq`
+        // then re-created the session it had just deleted, truncated (#748).
+        let _held = self.try_lock(id)?.ok_or_else(|| {
+            Error::Session(format!(
+                "session {id} is in use; stop the run before deleting it"
+            ))
+        })?;
         self.with_db(|db| {
             // One transaction, because the two statements are one decision. `messages` rows go with
             // the session by `ON DELETE CASCADE`, but `messages_fts` is a separate virtual table
@@ -4435,6 +4448,36 @@ mod tests {
         assert_eq!(store.memory(&a).unwrap(), None);
         assert!(!lock.exists(), "the lock file does not outlive the session");
         assert!(store.delete(&a).is_err(), "deleting twice is an error");
+    }
+
+    #[test]
+    fn a_session_a_live_run_holds_is_not_deletable() {
+        // Deleting used to unlink the `.lock` inode the run was flocked on, which let a second run
+        // start on the same id; the first run's next `append_seq` then re-created the session as
+        // `native` with `seq` back at 0, holding only the rest of the turn (#748).
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        seed(&store, "busy", 1_700_000_000_000);
+        transcript(&store, "busy");
+
+        let held = store
+            .try_lock("busy")
+            .unwrap()
+            .expect("a fresh session is free");
+        let err = store.delete("busy").unwrap_err();
+        assert!(err.to_string().contains("in use"), "{err}");
+        assert!(store.exists("busy"), "a refused delete removed the session");
+        assert_eq!(
+            store.load("busy").unwrap().len(),
+            4,
+            "the transcript survived intact"
+        );
+
+        drop(held);
+        // Free again: the delete goes through, and the lock file goes with it.
+        store.delete("busy").unwrap();
+        assert!(!store.exists("busy"));
+        assert!(!dir.path().join("sessions").join("busy.lock").exists());
     }
 
     #[test]

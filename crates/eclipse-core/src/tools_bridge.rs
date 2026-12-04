@@ -191,20 +191,29 @@ impl Bridge {
     }
 
     /// Wait for the child, answering tool calls while it runs.
+    ///
+    /// Connections are served concurrently: `serve` awaits the tool call to finish, and answering it
+    /// inline meant a second `eclipse tool` call (or the same script calling two tools at once)
+    /// waited behind the first until its own 60 s client budget ran out. The child then saw "the
+    /// bridge closed the connection" for a call the server was about to run anyway.
     pub(crate) async fn wait_serving(
         &self,
         running: &mut crate::tools::Running,
         scope: &CallScope<'_>,
     ) -> Result<std::process::ExitStatus, ToolError> {
+        type Serve<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+        let mut serving: futures_util::stream::FuturesUnordered<Serve<'_>> =
+            futures_util::stream::FuturesUnordered::new();
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => {
                     // A refused connection is the child's problem to report; a run must not die
                     // because one connect failed.
                     if let Ok((conn, _)) = accepted {
-                        self.serve(conn, scope).await;
+                        serving.push(Box::pin(self.serve(conn, scope)));
                     }
                 }
+                _ = futures_util::StreamExt::next(&mut serving), if !serving.is_empty() => {}
                 status = running.wait() => return status,
             }
         }
@@ -228,29 +237,29 @@ fn nonce() -> u64 {
         .unwrap_or(0)
 }
 
-/// Run `cmd` with a bridge: bounded by `timeout`, killed as a group, output capped, and its tool
+/// Run a child with a bridge: bounded by `timeout`, killed as a group, output capped, and its tool
 /// calls answered until it exits.
 ///
 /// Same guarantees as [`crate::tools::run_to_completion`], because it starts the process the same
 /// way; the difference is only in what the parent is doing while it waits.
-pub async fn run_with_bridge(
-    cmd: tokio::process::Command,
+///
+/// `build` is a builder, not a built command: the start can be refused with `ETXTBSY` when another
+/// thread still holds the script open, and the retry has to construct a fresh `Command`. Taking a
+/// command once and `expect`ing on the second call turned that retry into a panic.
+pub async fn run_with_bridge<F>(
+    build: F,
     bridge: &Bridge,
     max_bytes: usize,
     timeout: Duration,
     kill_grace: Duration,
     sandbox: &crate::sandbox::Sandbox,
     scope: &CallScope<'_>,
-) -> Result<String, ToolError> {
-    let mut once = Some(cmd);
+) -> Result<String, ToolError>
+where
+    F: FnMut() -> tokio::process::Command,
+{
     run_with_bridge_built(
-        || once.take().expect("built once"),
-        bridge,
-        max_bytes,
-        timeout,
-        kill_grace,
-        sandbox,
-        scope,
+        build, bridge, max_bytes, timeout, kill_grace, sandbox, scope,
     )
     .await
 }
