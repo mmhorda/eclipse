@@ -2039,10 +2039,15 @@ you> ...
 |---------|--------|
 | `/help` | list the commands |
 | `/new` | start a new session on the next message |
+| `/retry` | send the last question again — one question, another answer, nothing stored twice |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
+| `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
+| `/loop` | a prompt that re-sends itself: `/loop <every> <prompt> [--times N]`, plus `/loop` for the status and `pause` · `resume` · `stop` |
+| `/settings` | every setting and the value in force, with the file it came from |
+| `/set <key> <value>` | change one of them (`/set` alone lists the keys) |
 | `/reasoning` | how much the model thinks (`low` · `medium` · `high` · `none` …) and how much of it is drawn (`show` · `hide` · `clamp <n>`) |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache and timings for this process |
@@ -2501,7 +2506,7 @@ The model can call:
 | `search_files` | `allow` | Find where something is, without reading files one at a time: a regex over the lines of every file under a path, or a glob over their names (see [Finding things](#finding-things)). |
 | `write_file` | `allow` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
 | `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
-| `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is first on `PATH`. |
+| `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is last on `PATH`, so a real command wins over a script of the same name. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
@@ -3958,7 +3963,7 @@ stops the run.
 |---|---|
 | `Enter` | send; `/` at the start of a line makes it a command |
 | `/`, `Tab` | open the command menu / complete a command (see below) |
-| `esc`, `⌃C` | stop the run in flight; on an empty line, clear what you typed |
+| `esc`, `⌃C` | stop the run in flight; while an approval is on screen, `esc` denies that one call instead (the run goes on); on an empty line, clear what you typed |
 | `⌃D` | quit (deletes forward if the line is not empty) |
 | `↑` `↓` | previous/next prompt from history |
 | the wheel, `⇧PageUp` `⇧PageDown` | scroll the transcript — it is the terminal's own scrollback, not a viewport this program draws |
@@ -3997,6 +4002,11 @@ different thing from being offered a list.
 | `/profile` | which profile, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: state, age, port and whether it answers, job count and the newest run |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
+| `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
+| `/loop` | a prompt that re-sends itself: `/loop <every> <prompt> [--times N]`, plus `/loop` for the status and `pause` · `resume` · `stop` |
+| `/settings` | every setting and the value in force, with the file it came from |
+| `/set <key> <value>` | change one of them (`/set` alone lists the keys) |
+| `/compact` (also `/compress`) | compact this session now: the first turn and the newest turns stay verbatim, the middle becomes the compiled handoff |
 | `/reasoning` | how much it thinks (`low` · `medium` · `high` · `none` …) and how much is drawn (`show` · `hide` · `clamp <n>`) |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache, timings for this process |
@@ -4670,9 +4680,10 @@ the top of this file).
   (`too many chats in progress; try again shortly`). Runs on the *same* session are
   serialised within the process.
 - **Bad input.** An empty message or an invalid `session_id` gets HTTP 400.
-- **`GET /healthz`** needs no login and returns
-  `{"status":"ok","version":"...","configured":true|false}`. It is still subject to the
-  Host check below.
+- **`GET /healthz`** needs no login and returns `{"status":"ok"}` and nothing else — a probe
+  has no cookie and needs one word. Signed in, the same route answers the full report
+  (`version`, `configured`, `model_reachable`, `cron`). It is still subject to the Host check
+  below.
 
 ### Browser-facing protections
 
@@ -4686,7 +4697,8 @@ the top of this file).
   from here can read.
 - Every response (including 401/403) carries a `Content-Security-Policy`
   (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';
-  connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`),
+  img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self';
+  frame-ancestors 'none'`),
   `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and
   `Referrer-Policy: no-referrer`. The CSP permits inline script and style because the
   page is a single self-contained file, so it limits where data can go but does not

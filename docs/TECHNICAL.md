@@ -1812,9 +1812,9 @@ Paths:
 
 | | default profile | named profile |
 |---|---|---|
-| state dir | `<state>` | `<state>/profiles/<name>` |
-| sessions | `<state>/sessions` | `<state>/profiles/<name>/sessions` |
-| REPL history | `<state>/history` | `<state>/profiles/<name>/history` |
+| state dir | `<state>` | `<home>/profiles/<name>/state` |
+| sessions | `<state>/sessions` | `<home>/profiles/<name>/state/sessions` |
+| REPL history | `<state>/history` | `<home>/profiles/<name>/state/history` |
 | plugin dirs | shared | profile's own, then shared |
 | scripts | `<config>/scripts` | `<config>/profiles/<name>/scripts` (no fallback) |
 | config | base file | base file + overlay |
@@ -2879,7 +2879,7 @@ mitigated and not tested.
 
 - Runs in the workspace root with stdin closed (null). The child inherits the
   environment of the eclipse process (no `env_clear`), plus `ECLIPSE_SCRIPTS_DIR` and the
-  scripts directory first on `PATH` (see below for the allowlist exception).
+  scripts directory last on `PATH` (see below for the allowlist exception).
 - **`cwd`** (optional): the directory to run in. It is resolved (relative to the workspace
   root, symlinks followed) and accepted only if it is a directory inside the canonical
   workspace root, inside the canonical scripts directory, or inside the canonical directory of
@@ -2888,8 +2888,9 @@ mitigated and not tested.
   resolved to, and why. This exists so a skill's own `bash scripts/backup.sh` runs as written;
   it is **not** a sandbox, because the command itself can `cd` anywhere the user can, which is
   what `ask` and the allowlist are for.
-- **Scripts on `PATH`**: the scripts directory is put first on `PATH` and named in
-  `ECLIPSE_SCRIPTS_DIR`, so a script the agent wrote is a bare command. When
+- **Scripts on `PATH`**: the scripts directory is put last on `PATH` and named in
+  `ECLIPSE_SCRIPTS_DIR`, so a script the agent wrote is a bare command *unless* a real command
+  has the same name (`#427`). When
   `shell_allowlist` is set the directory is **not** put on `PATH`, only in the variable: the
   allowlist resolves its program through `PATH`, and a script named `git` would otherwise run
   in place of the allowed one. The allowlist constrains `shell` only; `script` has its own
@@ -3775,8 +3776,8 @@ re-sorted — a page that sorted by its own key would be a second ordering rule 
      `x-eclipse-csrf` token (`logins.csrf_ok`), which only a page served from here can read;
    - everything else is 403;
    - it adds `Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline';
-     style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self';
-     frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
+     style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none';
+     form-action 'self'; frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
      `Cache-Control: no-store`, `Referrer-Policy: no-referrer` to **all** responses
      including 401/403.
 2. `require_login`: `/healthz`, `/login` and `/logout` are exempt; everything else
@@ -3791,8 +3792,10 @@ server-rendered with escaping.
 login creates a random 256-bit id (OS CSPRNG), stored in memory with a 12-hour TTL (at
 most 32 at a time; inserting beyond that evicts the oldest). The cookie is
 `eclipse_session=<id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`. There is no
-`Secure` attribute (plain HTTP), and **no login rate limiting or lockout** in the code.
-A restart invalidates all logins.
+`Secure` attribute (plain HTTP). **Wrong tokens get slower**: `LoginThrottle` lets two
+attempts through, then makes each further one wait 1 s, doubling to a 60 s cap, and the wait
+is asked for *before* the token is compared, so a locked-out guess costs nothing to refuse.
+A restart clears the counter and invalidates all logins.
 
 **Chat (`POST /api/chat`)**: body `{"message": ..., "session_id": ...?}`. An empty
 message or invalid `session_id` → 400; a missing/empty `session_id` creates a new id.
@@ -3885,7 +3888,8 @@ Other honest limits found while documenting:
   anything that does not take the lock (e.g. `sessions show`/`export`), two processes can
   still read the same transcript. The lock also does not protect against `sessions
   delete`/`prune` run against a session that is mid-run.
-- The web dashboard cannot rename/delete/export sessions and renders plain text.
+- The web dashboard can rename, pin, archive and delete a session (`POST /api/sessions/:id/…`),
+  but not export one, and it renders plain text.
 - A cancelled run keeps the prompt but the turn is unfinished: the next run continues the
   conversation and answers the interrupted tool call with a placeholder, but the model
   never sees how that call would have ended.

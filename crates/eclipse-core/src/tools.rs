@@ -1262,7 +1262,7 @@ pub struct Shell {
     /// Where skills are looked for when a `cwd` points outside the workspace.
     skill_roots: Vec<crate::skills::Root>,
     /// The scripts directory: a `cwd` may point into it, and the commands see it in
-    /// `ECLIPSE_SCRIPTS_DIR` (and first on `PATH` unless an allowlist is set).
+    /// `ECLIPSE_SCRIPTS_DIR` (and last on `PATH` unless an allowlist is set).
     scripts_dir: Option<PathBuf>,
     timeout: Duration,
     allowlist: Vec<String>,
@@ -1727,8 +1727,9 @@ impl Tool for Shell {
         "Run a command in the workspace directory and return its exit code, stdout and stderr. \
 Pass `cwd` to run it somewhere else inside the workspace, inside the scripts directory, or \
 inside a skill's own directory (to run that skill's `bash scripts/x.sh` as written); any other \
-directory is refused. The scripts directory is first on `PATH` (unless a shell allowlist is set) \
-and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command."
+directory is refused. The scripts directory is last on `PATH` (unless a shell allowlist is set) \
+and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command unless a real \
+command has that name."
     }
     fn parameters(&self) -> Value {
         json!({
