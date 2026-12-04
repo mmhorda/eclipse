@@ -3460,6 +3460,16 @@ and says so. `App::frozen_display` freezes the mode per printed block exactly as
 open state — a terminal only appends, so `/reasoning hide` must not retract lines already in the
 scrollback. `view::clamp_chars` turns a character budget into whole wrapped lines plus one ellipsis.
 
+The display is also the file's answer, at the per-surface default the process starts with: `[cli]
+reasoning_display` for the terminal and `[web] reasoning_display` for the page, folded by default
+(byte-for-byte what every build drew before the key existed), with `full` drawing every block open
+and `hidden` drawing none. The key is read once at startup and lives in the front end; a
+`/reasoning` display change is a session override that never writes the file — a keypress is still
+not a write, and the file is edited by `eclipse config set` or by hand. The report names the file as
+its source while no session override is in force, and names the session's override and the file's
+value when one is. The dashboard reads the same key through the same catalogue `/settings` writes,
+so the page and the file cannot disagree about the words.
+
 **The profile sees the model and the endpoint** (#245). `ProviderProfile` carries a
 `RequestPolicy` alongside the reasoning control: `num_ctx` (and `num_ctx_field`, because
 `options.num_ctx` and `n_ctx` are different servers), a `max_output` ceiling (per model, and a

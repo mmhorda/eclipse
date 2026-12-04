@@ -6,13 +6,35 @@
 //! policy a manifest declares — because the provider is what puts the number on the wire.
 //!
 //! **Display** is a screen: whether a reasoning block appears at all, whether it is folded, and how
-//! much of it a folded block previews. Nothing here is written to `config.toml`, because a display
-//! flag is not behaviour and must not outlive the interface that chose it.
+//! much of it a folded block previews. The file's own default (`[cli] reasoning_display`,
+//! `[web] reasoning_display`) is what a process starts with; `/reasoning hide|full|fold` overrides
+//! it for the process and is never written back — a keypress is still not a write, and the file is
+//! edited by `eclipse config set` or by hand.
 //!
 //! The words are one table for both fronts, so `/help`, Tab completion and the two `match` arms
 //! cannot drift.
 
+use eclipse_core::config::ReasoningDisplay;
 use eclipse_core::reasoning::{self, InForce};
+
+/// Map the config's `reasoning_display` word to this interface's dial. The words are the same in
+/// both places on purpose (`[cli] reasoning_display` and `/reasoning`), so the two can never drift.
+pub fn mode_from_display(display: ReasoningDisplay) -> Mode {
+    match display {
+        ReasoningDisplay::Folded => Mode::Folded,
+        ReasoningDisplay::Full => Mode::Full,
+        ReasoningDisplay::Hidden => Mode::Hidden,
+    }
+}
+
+/// Where the display in force comes from: the file, or this process's own override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplaySource {
+    /// `[cli] reasoning_display` (`[web] reasoning_display`, on the page) — the file speaks.
+    File,
+    /// A `/reasoning` display change made this process.
+    Session,
+}
 
 /// What a `/reasoning <word>` changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +150,15 @@ fn checked_level(word: &str) -> Result<String, String> {
 /// backend's answer are one report (`#264`, `#276`), and `/reasoning` is the third surface that
 /// describes the same dial — a second formatter here is how the terminal and the read-out start
 /// disagreeing about one session.
-pub fn report(in_force: &InForce, display: Mode) -> String {
+/// The report, with the file's own value beside the source: the file is the standing answer, and
+/// a session override is a one-process correction to it. The effort report already separates the
+/// file's level from the session override; the display report does the same.
+pub fn report_with_default(
+    in_force: &InForce,
+    display: Mode,
+    source: DisplaySource,
+    default: Mode,
+) -> String {
     let mut out = String::new();
     out.push_str(&format!("effort: {}\n", in_force.in_force));
     out.push_str(&format!(
@@ -139,7 +169,19 @@ pub fn report(in_force: &InForce, display: Mode) -> String {
             &in_force.resolved
         }
     ));
-    out.push_str(&format!("  display          {}\n", display.word()));
+    let origin = match source {
+        DisplaySource::File => format!(" (from [cli] reasoning_display: {})", default.word()),
+        DisplaySource::Session if display != default => format!(
+            " (this session; [cli] reasoning_display: {})",
+            default.word()
+        ),
+        DisplaySource::Session => " (this session)".to_string(),
+    };
+    out.push_str(&format!(
+        "  display          {}{}\n",
+        display.word(),
+        origin
+    ));
     out.push('\n');
     out.push_str("levels: ");
     out.push_str(&reasoning::LADDER.join(" · "));
@@ -168,6 +210,12 @@ pub struct Live {
     pub profile: Option<String>,
     /// What this process draws. The plain REPL has no block to fold, and says so.
     pub display: Mode,
+    /// The display `[cli] reasoning_display` names — what the file says, and what this session
+    /// would fall back to without a session override.
+    pub default_display: Mode,
+    /// Whether the session has set a display of its own for this process. A session that has not
+    /// is the file's: the report says so, and `/reasoning` may still change it in place.
+    pub display_overridden: bool,
 }
 
 impl Live {
@@ -175,12 +223,15 @@ impl Live {
         dial: eclipse_core::reasoning::Shared,
         config: Option<std::path::PathBuf>,
         profile: Option<String>,
+        default_display: Mode,
     ) -> Self {
         Self {
             dial,
             config,
             profile,
-            display: Mode::Folded,
+            display: default_display,
+            default_display,
+            display_overridden: false,
         }
     }
 
@@ -188,7 +239,16 @@ impl Live {
     /// config file has.
     #[cfg(test)]
     pub fn bare(dial: eclipse_core::reasoning::Shared) -> Self {
-        Self::new(dial, None, None)
+        Self::new(dial, None, None, Mode::Folded)
+    }
+
+    /// Where the display in force comes from.
+    pub fn source(&self) -> DisplaySource {
+        if self.display_overridden {
+            DisplaySource::Session
+        } else {
+            DisplaySource::File
+        }
     }
 
     /// Run one `/reasoning ...` and return what to print.
@@ -204,7 +264,12 @@ impl Live {
         now: &dyn Fn() -> InForce,
     ) -> Result<String, String> {
         match parse(arg)? {
-            Change::Report => Ok(report(&now(), self.display)),
+            Change::Report => Ok(report_with_default(
+                &now(),
+                self.display,
+                self.source(),
+                self.default_display,
+            )),
             Change::Effort(level) => {
                 self.dial.set_session(Some(level.clone()));
                 Ok(format!(
@@ -257,6 +322,7 @@ impl Live {
             }
             Change::Display(mode) => {
                 self.display = mode;
+                self.display_overridden = true;
                 Ok(match mode {
                     Mode::Hidden => {
                         "reasoning: hidden — no block is drawn; it is still stored in the session"
@@ -290,7 +356,7 @@ mod tests {
         std::fs::write(&path, eclipse_core::config::starter_config().unwrap()).unwrap();
 
         let dial = std::sync::Arc::new(Dial::new(Some("low".into())));
-        let mut live = Live::new(dial.clone(), Some(path.clone()), None);
+        let mut live = Live::new(dial.clone(), Some(path.clone()), None, Mode::Folded);
         live.apply("--global high", &|l| l.unwrap_or("-").to_string(), &|| {
             unreachable!("a global change reads no report")
         })
@@ -343,7 +409,7 @@ mod tests {
         assert_eq!(parse("omit"), Ok(Change::Effort("omit".into())));
         assert_eq!(parse("  OMIT "), Ok(Change::Effort("omit".into())));
         assert_eq!(parse("--global omit"), Ok(Change::Global("omit".into())));
-        let shown = report(
+        let shown = report_with_default(
             &InForce {
                 label: "not sent".into(),
                 in_force: "not sent (this session; config.toml says medium)".into(),
@@ -351,6 +417,8 @@ mod tests {
                 by_default: false,
                 resolved: "not sent: asked for no field on this route".into(),
             },
+            Mode::Folded,
+            DisplaySource::File,
             Mode::Folded,
         );
         assert!(shown.contains("omit"), "{shown}");
@@ -388,7 +456,7 @@ mod tests {
         let dial = Dial::new(Some("low".into()));
         let mut quiet = report_of(&dial, None);
         quiet.resolved = "sends low".into();
-        let quiet = report(&quiet, Mode::Folded);
+        let quiet = report_with_default(&quiet, Mode::Folded, DisplaySource::File, Mode::Folded);
         assert!(quiet.contains("effort: low\n"), "{quiet}");
         assert!(
             !quiet.contains("(this session"),
@@ -396,7 +464,12 @@ mod tests {
              {quiet}"
         );
         dial.set_session(Some("high".into()));
-        let loud = report(&report_of(&dial, None), Mode::Folded);
+        let loud = report_with_default(
+            &report_of(&dial, None),
+            Mode::Folded,
+            DisplaySource::File,
+            Mode::Folded,
+        );
         assert!(
             loud.contains("effort: high (this session; config.toml says low)"),
             "{loud}"
@@ -465,7 +538,8 @@ mod tests {
         let dial = Dial::new(None);
         let mut report = dial.in_force_report(None);
         report.resolved = "not sent: nothing asked and this backend declares no default".into();
-        let said = super::report(&report, Mode::Hidden);
+        let said =
+            super::report_with_default(&report, Mode::Hidden, DisplaySource::File, Mode::Folded);
         assert!(said.contains("effort: not sent\n"), "{said}");
         assert!(
             said.contains("not sent: nothing asked and this backend declares no default"),
@@ -475,7 +549,8 @@ mod tests {
 
         // The shipped case: the file says nothing and the backend declares medium.
         let shipped = dial.in_force_report(Some(reasoning::SHIPPED_DEFAULT));
-        let said = super::report(&shipped, Mode::Hidden);
+        let said =
+            super::report_with_default(&shipped, Mode::Hidden, DisplaySource::File, Mode::Folded);
         assert!(
             said.contains("effort: medium (this backend's default; config.toml sets nothing)"),
             "{said}"

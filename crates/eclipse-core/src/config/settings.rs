@@ -536,6 +536,7 @@ pub fn about(path: &str) -> &'static str {
         ("cli.color", "Colour on a terminal; unset means decide from the stream, and from `NO_COLOR`"),
         ("cli.history_size", "How many commands the REPL remembers for arrow-up"),
         ("cli.markdown", "Markdown in replies; unset means on when colour is on"),
+        ("cli.reasoning_display", "How reasoning is drawn in the terminal: `folded` (default), `full` or `hidden`; `/reasoning` still overrides it for the process"),
         // [context]
         ("context.compact_at", "Share of the model's window at which a request is compacted, e.g. 0.85; 0 turns the threshold off"),
         ("context.handoff_chars", "Hard cap, in characters, on the compiled handoff that stands in for the dropped middle"),
@@ -658,6 +659,7 @@ pub fn about(path: &str) -> &'static str {
         ("web.default_profile", "The profile the dashboard serves when neither `--profile` nor `ECLIPSE_PROFILE` names one"),
         ("web.host", "The address the dashboard binds; loopback only"),
         ("web.port", "The port the dashboard listens on"),
+        ("web.reasoning_display", "How reasoning is drawn in the page: `folded` (default), `full` or `hidden`"),
         ("web.session_ttl_hours", "How long a browser stays signed in"),
     ];
     ABOUT
@@ -744,6 +746,8 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         // the mode the build supports (#546).
         "cli.approval" => &["ask", "auto", "smart"],
         "cli.clear_on_exit" => &["screen", "all", "off"],
+        "cli.reasoning_display" => &["folded", "full", "hidden"],
+        "web.reasoning_display" => &["folded", "full", "hidden"],
         "tools.fetch_html" => &["text", "raw"],
         "tools.shell_ask" => &["dangerous", "always"],
         "tools.shell_isolate" => &["off", "process", "fs"],
@@ -1307,6 +1311,37 @@ mod tests {
                 "{word} is a value the config accepts"
             );
         }
+    }
+
+    /// `#647`: both `reasoning_display` keys carry the same closed set, and the config accepts
+    /// every word the form offers.
+    #[test]
+    fn reasoning_display_offers_its_three_words_on_both_keys() {
+        for path in ["cli.reasoning_display", "web.reasoning_display"] {
+            assert_eq!(choices(path), &["folded", "full", "hidden"]);
+            for word in choices(path) {
+                assert!(Config::default().setting(path).is_some(), "the key exists");
+                assert!(
+                    crate::config::Config::from_toml_str(&format!(
+                        "[cli]\nreasoning_display = \"{word}\"\n"
+                    ))
+                    .is_ok(),
+                    "{word} is a value the config accepts"
+                );
+            }
+        }
+        // …and a key that names the same words for a different surface parses it too.
+        assert!(
+            crate::config::Config::from_toml_str("[web]\nreasoning_display = \"hidden\"\n").is_ok()
+        );
+        // One word outside the three is refused by the command that writes it.
+        let err = set_in_text(
+            "",
+            "cli.reasoning_display",
+            &toml::Value::String("hide".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("reasoning_display"), "{err}");
     }
 
     /// `#385`: a key that names a route is checked by the command that writes it. It used to be

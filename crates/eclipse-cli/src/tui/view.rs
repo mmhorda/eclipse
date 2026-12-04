@@ -2258,6 +2258,94 @@ mod tests {
         );
     }
 
+    /// `#647`: the file's own `[cli] reasoning_display` is the default a process starts with. A
+    /// session that never touched the display draws what the file says, and `/reasoning` is what
+    /// moves it — the keypress is never what the file says, and the report says which is in force.
+    #[test]
+    fn the_file_default_is_what_a_fresh_session_draws() {
+        use crate::reasoning_cli::{Live, Mode};
+        let long: String = (0..6).map(|i| format!("thought line {i}\n")).collect();
+        let dial: eclipse_core::reasoning::Shared =
+            std::sync::Arc::new(eclipse_core::reasoning::Dial::new(None));
+
+        // Folded (the default): a preview, and the same lines every build drew before the key.
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.push(app::Block::Reasoning {
+            text: long.clone(),
+            done: true,
+        });
+        app.reasoning = Some(Live::new(dial.clone(), None, None, Mode::Folded));
+        let folded = text_of(&transcript_lines(&app, 80, 24));
+        assert!(folded.contains("thought line 0"), "{folded}");
+
+        // Hidden: no block at all, and nothing the transcript holds changes.
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.push(app::Block::Reasoning {
+            text: long.clone(),
+            done: true,
+        });
+        app.reasoning = Some(Live::new(dial.clone(), None, None, Mode::Hidden));
+        let hidden = text_of(&transcript_lines(&app, 80, 24));
+        assert!(!hidden.contains("thought line"), "{hidden}");
+
+        // Full: every line, no preview.
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.push(app::Block::Reasoning {
+            text: long.clone(),
+            done: true,
+        });
+        app.reasoning = Some(Live::new(dial.clone(), None, None, Mode::Full));
+        let full = text_of(&transcript_lines(&app, 80, 24));
+        assert!(full.contains("thought line 5"), "{full}");
+    }
+
+    /// `#647`: the report separates the file's value from the session's override, the way the
+    /// effort report separates the file's level from the session's. The file is what is in force
+    /// until a keypress moves it.
+    #[test]
+    fn the_report_names_the_file_as_the_source_until_the_session_moves_it() {
+        use crate::reasoning_cli::{Live, Mode};
+        let dial: eclipse_core::reasoning::Shared =
+            std::sync::Arc::new(eclipse_core::reasoning::Dial::new(None));
+        let mut live = Live::new(dial.clone(), None, None, Mode::Hidden);
+        let in_force = eclipse_core::reasoning::InForce::default();
+        let said = live
+            .apply("", &|_| "sends medium".to_string(), &|| in_force.clone())
+            .unwrap();
+        assert!(
+            said.contains("display          hidden (from [cli] reasoning_display: hidden)"),
+            "{said}"
+        );
+
+        // A keypress overrides for the session, and the report says so and what the file says.
+        live.apply("show", &|_| "sends medium".to_string(), &|| {
+            in_force.clone()
+        })
+        .unwrap();
+        let said = live
+            .apply("", &|_| "sends medium".to_string(), &|| in_force.clone())
+            .unwrap();
+        assert!(
+            said.contains("display          full (this session; [cli] reasoning_display: hidden)"),
+            "{said}"
+        );
+    }
+
     /// `#253`: a command word with nothing matching keeps the box, and the box says why. An empty
     /// menu would have drawn a bare border with no explanation, which is why the row exists.
     #[test]

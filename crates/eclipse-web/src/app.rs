@@ -5428,6 +5428,17 @@ mod tests {
         );
         assert_eq!(row("provider.model")["choices"], json!([]));
 
+        // `#647`: the two `reasoning_display` keys carry their closed set, so the settings
+        // window offers exactly the three words the config refuses to load anything else with.
+        assert_eq!(
+            row("cli.reasoning_display")["choices"],
+            json!(["folded", "full", "hidden"])
+        );
+        assert_eq!(
+            row("web.reasoning_display")["choices"],
+            json!(["folded", "full", "hidden"])
+        );
+
         // Every key says what it does — the invariant a new key has to keep.
         for r in rows {
             let about = r["about"].as_str().unwrap_or("");
@@ -6768,6 +6779,32 @@ mod tests {
                 .match_indices(":#")
                 .map(|(i, _)| &styles[i..(i + 8).min(styles.len())])
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// `#647`: the page's three ways of drawing reasoning — folded (the default), every block
+    /// open, and no block at all. The file is the default; the page reads the same catalogue the
+    /// settings window writes and applies it in exactly one place (`addThinking`), so the live
+    /// and the replay can never disagree about what a session shows.
+    #[test]
+    fn the_page_draws_what_the_file_says_about_reasoning() {
+        assert!(
+            INDEX_HTML.contains("web.reasoning_display"),
+            "the page reads the key from the same catalogue `/api/settings` writes"
+        );
+        assert!(
+            INDEX_HTML.contains("if (displayMode === 'hidden') return null;"),
+            "hidden draws no block at all"
+        );
+        assert!(
+            INDEX_HTML.contains("if (displayMode === 'full') el.open = true;"),
+            "full draws every block open"
+        );
+        // Folded is the default and the only branch with no check — the same lines every build
+        // drew before the key existed.
+        assert!(
+            INDEX_HTML.contains("let displayMode = 'folded';"),
+            "folded is the default"
         );
     }
 

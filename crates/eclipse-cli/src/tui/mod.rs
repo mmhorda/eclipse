@@ -163,13 +163,14 @@ impl Drop for Terminal {
     }
 }
 
-/// `(dial, what the route offers, the config file, the profile)` — one tuple because the four are
-/// always set together by the caller that read the config, and never apart.
+/// `(dial, what the route offers, the config file, the profile, the file's display default)` — one
+/// tuple because the five are always set together by the caller that read the config, and never apart.
 pub type ReasoningSetup = (
     eclipse_core::reasoning::Shared,
     Option<eclipse_core::provider::Reasoning>,
     Option<std::path::PathBuf>,
     Option<String>,
+    crate::reasoning_cli::Mode,
 );
 
 /// What the interface needs to open, gathered by the caller that read the config.
@@ -297,12 +298,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     spawn_input(tx.clone());
 
     let mut app = App::new(status, &model, &workspace, profile);
-    if let Some((dial, control, config, at)) = &reasoning {
+    if let Some((dial, control, config, at, display)) = &reasoning {
         app.reasoning_control = control.clone();
         app.reasoning = Some(crate::reasoning_cli::Live::new(
             std::sync::Arc::clone(dial),
             config.clone(),
             at.clone(),
+            *display,
         ));
     }
     match history {

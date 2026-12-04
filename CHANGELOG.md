@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **`[cli]` and `[web]` `reasoning_display`: the file's own default for what a surface draws** (`#647`).
+  `folded` (the default), `full` and `hidden`, read once at startup, with `/reasoning` still a
+  process-local override that never writes the file. The terminal's report names the file as its
+  source until a keypress moves it, and the dashboard reads the same key through the same catalogue
+  `/settings` writes — the page and the file cannot disagree about the words. Hiding a display stays
+  a display choice, not a behaviour change: the text stays in the session either way.
+
 ## [0.16.0] — 2026-12-04
 
 Two things the loop was missing: an edit is shown as the diff it always was, and the agent
