@@ -4359,6 +4359,11 @@ door this install has: `sign in with web.auth_token from your config` until you 
 `sign in with the user and password from .env` afterwards. Open that address in a browser on the
 same machine. Ctrl-C shuts it down gracefully.
 
+The address in the bar is the session on screen (`?session=<id>`), so a reload — or a bookmark — lands
+in the transcript you were reading rather than on a blank pane. A link whose session has since been
+deleted opens the newest one and says so once, instead of drawing an empty conversation under an id
+that no longer exists.
+
 ### Typing while a run is in progress
 
 The composer does not lock while a turn runs. Type, press **Send**, and the message joins the run
