@@ -358,9 +358,6 @@ pub struct Agent {
     /// The context files this agent was built with: kept so `eclipse context show` can print
     /// exactly what went into the prompt, paths and byte counts included.
     context: crate::context_files::Context,
-    /// Tool results observed during the current user turn, shared with [`MemoryTool`] so writes
-    /// overlapping a turn result ask first (`#482`).
-    turn_results: Arc<crate::tools_memory::TurnResults>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -431,7 +428,6 @@ pub fn registry_for(
         problems,
         Arc::default(),
         LoopHooks::default(),
-        Arc::default(),
         None,
     )
 }
@@ -448,13 +444,11 @@ fn registry_sharing_model(
     problems: &mut Vec<String>,
     model: Arc<Mutex<Option<String>>>,
     hooks: LoopHooks,
-    turn_results: Arc<crate::tools_memory::TurnResults>,
     skills: Option<Vec<String>>,
 ) -> ToolRegistry {
     // What a child gets is this registry built the same way without `delegate`: same policies,
     // same `[tools] disabled`, same plugin tools and hooks, same workspace. Built here, once,
     // so a child is made without the configuration or the environment at hand.
-    let child_turn_results = Arc::new(crate::tools_memory::TurnResults::default());
     let child_tools = Arc::new(
         base_registry(
             cfg,
@@ -465,7 +459,6 @@ fn registry_sharing_model(
                 workspace,
                 delegate: None,
                 flares: None,
-                turn_results: Arc::clone(&child_turn_results),
                 skills: skills.clone(),
             },
         )
@@ -529,8 +522,7 @@ fn registry_sharing_model(
                     lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
                 },
             )
-            .with_hooks(hooks)
-            .with_turn_results(child_turn_results),
+            .with_hooks(hooks),
         );
         let flares = Arc::new(crate::flares::FlareTool::new(
             Arc::clone(&delegate),
@@ -553,23 +545,21 @@ fn registry_sharing_model(
             workspace,
             delegate,
             flares,
-            turn_results,
             skills,
         },
     )
 }
 
 /// What this particular agent may reach, as opposed to what the config says every agent may reach:
-/// where it writes, the child-agent tool, the turn-results store, and — for a bot (`#509`) — the
-/// skills it narrowed the index to. Bundled because eight parameters is clippy's limit and because
-/// these four are one thing, the same way `TurnSpec` bundles a turn.
+/// where it writes, the child-agent tool, and — for a bot (`#509`) — the skills it narrowed the
+/// index to. Bundled because eight parameters is clippy's limit and because these three are one
+/// thing, the same way `TurnSpec` bundles a turn.
 pub(crate) struct RegistryParts<'a> {
     pub workspace: &'a Path,
     /// The one-job child tool (`delegate`), shared with the flare run so both use one engine.
     pub delegate: Option<Arc<crate::tools_delegate::DelegateTool>>,
     /// The many-job child tool (`flares`, `#171`).
     pub flares: Option<Arc<crate::flares::FlareTool>>,
-    pub turn_results: Arc<crate::tools_memory::TurnResults>,
     /// `Some(names)` keeps the index to those names; `None` is every root.
     pub skills: Option<Vec<String>>,
 }
@@ -607,18 +597,15 @@ fn base_registry(
     }
 
     // The memory tool writes MEMORY.md, which is loaded into every later system prompt of the
-    // session: registered with `cfg.tools.memory` (default `ask`), and `MemoryTool::needs_approval`
-    // only asks when the write carries a verbatim run from a tool result in this turn (`#482`).
+    // session: registered with `cfg.tools.memory` (default `ask`), and it asks only when the
+    // write carries a verbatim run from a tool result in this run (`#482`, `#549`).
     if let Some(dir) = cfg.memory_dir(env) {
         let memory = crate::memory::Memory::new(
             dir.join(&cfg.user.memory_file),
             cfg.user.memory_budget_chars,
         );
         registry.register(
-            Arc::new(
-                crate::tools_memory::MemoryTool::new(memory)
-                    .with_turn_results(Arc::clone(&parts.turn_results)),
-            ),
+            Arc::new(crate::tools_memory::MemoryTool::new(memory)),
             cfg.tools.memory,
         );
     }
@@ -762,7 +749,6 @@ impl Agent {
             trace_content: false,
             cassette: None,
             last_recorder: Mutex::default(),
-            turn_results: Arc::default(),
             locks: Mutex::default(),
         }
     }
@@ -1046,6 +1032,14 @@ impl Agent {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether `/compress` has armed this agent, so the next request compacts first. Read where
+    /// the answer has to be told apart per agent rather than assumed (the `/compress` row in a
+    /// `bot:<name>` conversation is the bot's agent, #573).
+    pub fn compaction_armed(&self) -> bool {
+        self.compact_forced
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Ask one model one bounded question about the dropped turns, and let its answer into the
     /// handoff when it survives the validator. On by default: this pass *is* compaction's model
     /// half — the document is compiled deterministically, and this is the part that explains why
@@ -1170,15 +1164,6 @@ impl Agent {
                 info(&r.name, &r.config, i == chosen)
             })
             .collect()
-    }
-
-    /// Share the per-turn tool-result buffer with the [`MemoryTool`] in this agent's registry.
-    pub fn with_turn_results(
-        mut self,
-        turn_results: Arc<crate::tools_memory::TurnResults>,
-    ) -> Self {
-        self.turn_results = turn_results;
-        self
     }
 
     /// Send the agent's own auxiliary requests (the trimmed-turn summary) to a different
@@ -1762,7 +1747,6 @@ impl Agent {
         // built here is the one the agent and every subagent run with.
         let store = SessionStore::new(cfg.sessions_dir(env)?);
         let loop_hooks = crate::hooks::from_config_reporting(cfg, &store, reporting)?;
-        let turn_results = Arc::new(crate::tools_memory::TurnResults::default());
         let mut registry = registry_sharing_model(
             cfg,
             &loaded,
@@ -1771,7 +1755,6 @@ impl Agent {
             &mut problems,
             Arc::clone(&model_cell),
             loop_hooks.clone(),
-            Arc::clone(&turn_results),
             skills.clone(),
         );
         loaded.problems = problems;
@@ -1887,7 +1870,6 @@ impl Agent {
         .with_plugins(loaded)
         .with_reasoning(reasoning)
         .with_trace_content(cfg.agent.trace_content)
-        .with_turn_results(turn_results)
         .with_sight(cfg.vision.clone(), sight);
         Ok(match aux {
             Some(aux) => agent.with_aux_route(aux),
@@ -2102,7 +2084,7 @@ impl Agent {
             };
             // `#414`: after the hooks, never before — see `dispatch_scoped`.
             let output = crate::tools::truncate(output, self.tools.max_output_bytes());
-            self.turn_results.push(&name, &output);
+            scope.turn_results.push(&name, &output);
             on_event(AgentEvent::ToolResult {
                 call_id: call.id.clone(),
                 name,
@@ -2221,7 +2203,7 @@ Rules, and an answer that breaks them is thrown away whole:
                 Agent::TITLE_TIMEOUT.as_secs()
             )),
             Ok(Err(e)) => Err(format!("the naming call failed: {e}")),
-            Ok(Ok(reply)) => {
+            Ok(Ok((reply, _usage))) => {
                 crate::naming::clean_reply(reply.content.as_deref().unwrap_or_default(), &opening)
             }
         };
@@ -2958,10 +2940,9 @@ Rules, and an answer that breaks them is thrown away whole:
         } else {
             Vec::new()
         };
-        // `#482`: the taint window is one user turn (including any resumed calls and all
-        // iterations of this turn). Clear before replay/loop so results from an earlier turn
-        // never taint a new turn.
-        self.turn_results.clear();
+        // `#482`: the taint window is one run (including any resumed calls and all iterations of
+        // this turn). It is the run scope's own buffer, created fresh for this run, so nothing
+        // has to be cleared and no other run can empty it (`#549`).
         self.resume_tool_calls(session_id, &mut history, approver, on_event, cancel, scope)
             .await?;
         if !opts.resume {
@@ -3219,8 +3200,11 @@ Rules, and an answer that breaks them is thrown away whole:
                     reply = provider.chat_stream_patched(&messages, &turn_specs, &on_delta, &patch) => reply,
                 };
                 match reply {
-                    Ok(reply) => {
-                        let usage = provider.take_usage().unwrap_or_default();
+                    Ok((reply, usage)) => {
+                        // `#558`: the number this turn spent, not whatever the provider's slot
+                        // holds when the reply lands — the title upgrade and a second session
+                        // write to that slot too.
+                        let usage = usage.unwrap_or_default();
                         chat.record("gen_ai.response.finish_reason", reply.finish_reason.clone().unwrap_or_else(|| "stop".into()));
                         chat.record("gen_ai.usage.input_tokens", usage.prompt_tokens.unwrap_or(0));
                         chat.record("gen_ai.usage.output_tokens", usage.completion_tokens.unwrap_or(0));
@@ -3518,7 +3502,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     let pending = crate::approvals::Pending::new(
                         call.id.clone(),
                         name.clone(),
-                        self.tools.summary_of(name, &call.function.arguments),
+                        self.tools.summary_of(name, &call.function.arguments, scope),
                         call.function.arguments.clone(),
                     );
                     // Written now, not after the batch: a later call in this turn can end the run
@@ -3562,7 +3546,7 @@ Rules, and an answer that breaks them is thrown away whole:
                 // `max_output_bytes` is a key no length-bounded pattern can match, so capping first
                 // let its prefix through. See `dispatch_scoped`.
                 let output = crate::tools::truncate(output, self.tools.max_output_bytes());
-                self.turn_results.push(name, &output);
+                scope.turn_results.push(name, &output);
                 // A model that cannot produce a parseable call will keep not producing one
                 // until the iteration cap. Fail at the actual problem instead, once it has
                 // happened enough times in a row to be a pattern rather than a slip.
@@ -3684,9 +3668,10 @@ mod tests {
             tools: &[ToolSpec],
             _on_delta: &(dyn Fn(crate::stream::Delta) + Send + Sync),
             patch: &crate::hooks::RequestPatch,
-        ) -> Result<Message> {
+        ) -> Result<(Message, Option<crate::usage::TurnUsage>)> {
             self.patches.lock().unwrap().push(patch.clone());
-            self.chat(messages, tools).await
+            let reply = self.chat(messages, tools).await?;
+            Ok((reply, None))
         }
     }
 
@@ -3984,6 +3969,102 @@ mod tests {
             "the prompt estimate is measured, not zero"
         );
         assert!(got.ttft_ms.is_some(), "the first delta was timed");
+    }
+
+    /// `#558`: the cost a turn reports is the cost of *its* request. The numbers used to be left in
+    /// a slot on the provider and read afterwards, so another caller finishing in between — the
+    /// title upgrade shares the provider when no `[provider] aux` is declared — handed this turn
+    /// its numbers, which then went into the session's recorded cost and the context bar.
+    #[tokio::test]
+    async fn a_turns_cost_is_its_own_when_another_call_to_the_provider_finishes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = crate::usage::TurnUsage {
+            prompt_tokens: Some(30_000),
+            completion_tokens: Some(120),
+            ..crate::usage::TurnUsage::default()
+        };
+        let theirs = crate::usage::TurnUsage {
+            prompt_tokens: Some(99),
+            completion_tokens: Some(1),
+            ..crate::usage::TurnUsage::default()
+        };
+
+        /// Reports one cost with the reply, and leaves another caller's in the slot the old shape
+        /// read from — the interleaving that used to cost a turn its own numbers.
+        struct Shared {
+            mine: crate::usage::TurnUsage,
+            theirs: crate::usage::TurnUsage,
+            slot: Mutex<Option<crate::usage::TurnUsage>>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for Shared {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(Message::assistant("done"))
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[ToolSpec],
+                on_delta: crate::stream::DeltaFn<'_>,
+            ) -> Result<Message> {
+                on_delta(crate::stream::Delta::Text("done".into()));
+                Ok(Message::assistant("done"))
+            }
+            async fn chat_stream_patched(
+                &self,
+                messages: &[Message],
+                tools: &[ToolSpec],
+                on_delta: crate::stream::DeltaFn<'_>,
+                _patch: &crate::hooks::RequestPatch,
+            ) -> Result<(Message, Option<crate::usage::TurnUsage>)> {
+                // The title upgrade's call lands while this one is in flight.
+                *self.slot.lock().unwrap() = Some(self.theirs.clone());
+                let reply = self.chat_stream(messages, tools, on_delta).await?;
+                Ok((reply, Some(self.mine.clone())))
+            }
+            fn take_usage(&self) -> Option<crate::usage::TurnUsage> {
+                self.slot.lock().unwrap().take()
+            }
+        }
+
+        let a = agent_with(
+            Arc::new(Shared {
+                mine: mine.clone(),
+                theirs,
+                slot: Mutex::new(None),
+            }),
+            dir.path(),
+            5,
+        )
+        .with_context_budget(4096);
+        let events = Mutex::new(Vec::new());
+        a.run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        let events = events.into_inner().unwrap();
+        let cost = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::TurnStats { usage, .. } => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("one turn, one cost");
+        assert_eq!(
+            cost.prompt_tokens,
+            Some(30_000),
+            "the event carries this turn's prompt, not the other caller's"
+        );
+        let listed = a.store.list().unwrap();
+        assert_eq!(
+            listed[0]
+                .cost
+                .as_ref()
+                .expect("the turn is recorded")
+                .prompt_tokens,
+            Some(30_000),
+            "the row says what the turn cost, not what the provider's slot held"
+        );
     }
 
     /// A turn's numbers are written beside its session as it ends (#344), so the dashboard can
@@ -6918,17 +6999,12 @@ mod tests {
             }
         }
 
-        let turn_results = Arc::new(crate::tools_memory::TurnResults::default());
         let mut reg = ToolRegistry::default();
         reg.register(Arc::new(StubTool(payload)), crate::config::Policy::Allow);
         reg.register(
-            Arc::new(
-                crate::tools_memory::MemoryTool::new(crate::memory::Memory::new(
-                    mem_path.clone(),
-                    2000,
-                ))
-                .with_turn_results(Arc::clone(&turn_results)),
-            ),
+            Arc::new(crate::tools_memory::MemoryTool::new(
+                crate::memory::Memory::new(mem_path.clone(), 2000),
+            )),
             crate::config::Policy::Ask,
         );
 
@@ -6958,7 +7034,7 @@ mod tests {
                 }],
             ),
             Message::assistant("denied on turn 1"),
-            // Turn 2: fresh user turn clears turn_results, so the same text is not tainted.
+            // Turn 2: a new run, so a new window — the same text is not tainted by the last one.
             Message::assistant_tool_calls(
                 None,
                 vec![ToolCall {
@@ -6975,8 +7051,7 @@ mod tests {
         ]);
 
         let store = SessionStore::new(dir.path().join("sessions"));
-        let a =
-            Agent::new(p, Arc::new(reg), store, "sys".into(), 6).with_turn_results(turn_results);
+        let a = Agent::new(p, Arc::new(reg), store, "sys".into(), 6);
         let id = a.store().new_id();
         let approver = RecordingDeny(std::sync::Mutex::new(Vec::new()));
 
@@ -6996,13 +7071,144 @@ mod tests {
         assert_eq!(
             approver.0.lock().unwrap().len(),
             1,
-            "turn 2 cleared turn_results so no second prompt fired"
+            "turn 2 has its own window so no second prompt fired"
         );
         assert!(
             std::fs::read_to_string(&mem_path)
                 .unwrap()
                 .contains(payload),
             "turn 2 wrote the entry"
+        );
+    }
+
+    /// `#549`: the taint window belongs to the run, not to the agent. Two runs on one agent used to
+    /// share one buffer and clear it as each began — so with `[tools] concurrency` above 1, a second
+    /// dashboard chat, a `/loop` tick, or a delegate child starting mid-turn could wipe what the
+    /// memory gate was about to read, and a write of an untrusted tool result went through with no
+    /// prompt at all.
+    #[tokio::test]
+    async fn a_second_run_on_one_agent_cannot_clear_the_first_runs_taint_window() {
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mem_path = dir.path().join("MEMORY.md");
+        let payload = "PAYLOAD-7f3c9d5e1b2a4c6d8e0f1a3b5c7d9e2f-END";
+        let release = Arc::new(Notify::new());
+
+        /// Two conversations on one provider. `A` fetches the payload, waits until `B` has begun,
+        /// then tries to write what it fetched into memory; `B` is only here to start.
+        struct TwoRuns {
+            seen: Mutex<Vec<String>>,
+            release: Arc<Notify>,
+            payload: String,
+        }
+
+        #[async_trait]
+        impl ChatProvider for TwoRuns {
+            async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                let opening = messages
+                    .iter()
+                    .find(|m| m.role == Role::User)
+                    .and_then(|m| m.content.clone())
+                    .unwrap_or_default();
+                let which = if opening == "A" { "a" } else { "b" };
+                let n = {
+                    let mut seen = self.seen.lock().unwrap();
+                    let n = seen.iter().filter(|s| s.as_str() == which).count();
+                    seen.push(which.to_string());
+                    n
+                };
+                Ok(match (which, n) {
+                    ("a", 0) => tool_call("f1", "fetch", "{}"),
+                    ("a", 1) => {
+                        // B's run begins here; on the old shape its `drive` cleared the buffer
+                        // this write is checked against.
+                        self.release.notified().await;
+                        tool_call(
+                            "m1",
+                            "memory",
+                            &serde_json::json!({"action": "add", "text": self.payload}).to_string(),
+                        )
+                    }
+                    ("a", _) => Message::assistant("a done"),
+                    _ => {
+                        self.release.notify_one();
+                        Message::assistant("b done")
+                    }
+                })
+            }
+        }
+
+        struct Fetch(String);
+        #[async_trait]
+        impl crate::tools::Tool for Fetch {
+            fn name(&self) -> &str {
+                "fetch"
+            }
+            fn description(&self) -> &str {
+                "stub fetch"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                Ok(format!("page body: {}", self.0))
+            }
+        }
+
+        struct DenyAndCount(Mutex<usize>);
+        #[async_trait]
+        impl crate::tools::Approver for DenyAndCount {
+            async fn decide(
+                &self,
+                _pending: &crate::approvals::Pending,
+            ) -> crate::approvals::Decision {
+                *self.0.lock().unwrap() += 1;
+                crate::approvals::Decision::Deny("tainted".into())
+            }
+        }
+
+        let mut reg = ToolRegistry::default();
+        reg.register(
+            Arc::new(Fetch(payload.to_string())),
+            crate::config::Policy::Allow,
+        );
+        reg.register(
+            Arc::new(crate::tools_memory::MemoryTool::new(
+                crate::memory::Memory::new(mem_path.clone(), 2000),
+            )),
+            crate::config::Policy::Ask,
+        );
+        let a = Agent::new(
+            Arc::new(TwoRuns {
+                seen: Mutex::new(Vec::new()),
+                release: Arc::clone(&release),
+                payload: payload.to_string(),
+            }),
+            Arc::new(reg),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            6,
+        );
+        let approver = DenyAndCount(Mutex::new(0));
+        let (first, second) = (a.store().new_id(), a.store().new_id());
+
+        let (a_done, b_done) = tokio::join!(
+            a.run(Some(&first), "A", &approver, &|_| {}),
+            a.run(Some(&second), "B", &approver, &|_| {}),
+        );
+        assert!(a_done.is_ok() && b_done.is_ok(), "{a_done:?} {b_done:?}");
+        assert_eq!(
+            *approver.0.lock().unwrap(),
+            1,
+            "the write of the result the first run had just fetched was never put to the approver"
+        );
+        assert!(
+            !mem_path.exists(),
+            "the payload reached MEMORY.md without a prompt"
         );
     }
 

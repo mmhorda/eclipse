@@ -222,12 +222,17 @@ impl Router {
         self.entries.get(idx).map(|e| e.name.as_str()).unwrap_or("")
     }
 
+    /// One attempt down the chain, and what it cost.
+    ///
+    /// The measured call (`Patched`) brings its usage back with the reply (`#558`); the two
+    /// unmeasured ones are read off the answering provider's slot, which is where they always
+    /// came from and where nothing else reads them.
     async fn dispatch(
         &self,
         messages: &[Message],
         tools: &[ToolSpec],
         call: Call<'_>,
-    ) -> Result<Message> {
+    ) -> Result<(Message, Option<TurnUsage>)> {
         let mut idx = self.state().next;
         loop {
             let Some(entry) = self.entries.get(idx) else {
@@ -236,7 +241,11 @@ impl Router {
             // Counted per turn: a hop is only unsafe when the reader has already seen text.
             let shown = AtomicUsize::new(0);
             let result = match &call {
-                Call::Chat => entry.provider.chat(messages, tools).await,
+                Call::Chat => entry
+                    .provider
+                    .chat(messages, tools)
+                    .await
+                    .map(|reply| (reply, entry.provider.take_usage())),
                 Call::Stream(on_delta) => {
                     let counted = |d: crate::stream::Delta| {
                         if let crate::stream::Delta::Text(t) = &d {
@@ -244,7 +253,11 @@ impl Router {
                         }
                         on_delta(d);
                     };
-                    entry.provider.chat_stream(messages, tools, &counted).await
+                    entry
+                        .provider
+                        .chat_stream(messages, tools, &counted)
+                        .await
+                        .map(|reply| (reply, entry.provider.take_usage()))
                 }
                 Call::Patched(on_delta, patch) => {
                     let counted = |d: crate::stream::Delta| {
@@ -260,11 +273,11 @@ impl Router {
                 }
             };
             let err = match result {
-                Ok(reply) => {
+                Ok((reply, usage)) => {
                     let mut st = self.state();
                     st.next = idx;
-                    st.usage = entry.provider.take_usage();
-                    return Ok(reply);
+                    st.usage = usage.clone();
+                    return Ok((reply, usage));
                 }
                 Err(e) => e,
             };
@@ -310,7 +323,9 @@ impl Router {
 #[async_trait]
 impl ChatProvider for Router {
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
-        self.dispatch(messages, tools, Call::Chat).await
+        self.dispatch(messages, tools, Call::Chat)
+            .await
+            .map(|(reply, _usage)| reply)
     }
 
     async fn chat_stream(
@@ -319,7 +334,9 @@ impl ChatProvider for Router {
         tools: &[ToolSpec],
         on_delta: DeltaFn<'_>,
     ) -> Result<Message> {
-        self.dispatch(messages, tools, Call::Stream(on_delta)).await
+        self.dispatch(messages, tools, Call::Stream(on_delta))
+            .await
+            .map(|(reply, _usage)| reply)
     }
 
     async fn chat_stream_patched(
@@ -328,7 +345,7 @@ impl ChatProvider for Router {
         tools: &[ToolSpec],
         on_delta: DeltaFn<'_>,
         patch: &RequestPatch,
-    ) -> Result<Message> {
+    ) -> Result<(Message, Option<TurnUsage>)> {
         self.dispatch(messages, tools, Call::Patched(on_delta, patch))
             .await
     }
@@ -438,9 +455,10 @@ mod tests {
             t: &[ToolSpec],
             on_delta: DeltaFn<'_>,
             patch: &RequestPatch,
-        ) -> Result<Message> {
+        ) -> Result<(Message, Option<TurnUsage>)> {
             *self.patch_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(!patch.is_empty());
-            self.chat_stream(m, t, on_delta).await
+            let reply = self.chat_stream(m, t, on_delta).await?;
+            Ok((reply, self.usage.clone()))
         }
 
         fn take_usage(&self) -> Option<TurnUsage> {
