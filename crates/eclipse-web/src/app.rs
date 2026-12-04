@@ -6809,6 +6809,31 @@ mod tests {
         }
     }
 
+    /// `#582`: a pane that takes the column hides the stats *row*, not the badges inside it.
+    ///
+    /// `#statsrow` also holds `#yolo`, `#judge`, `#jump`, `#effort`, `#model` and `#models`, so
+    /// hiding `#stats` alone left the model picker and every badge sitting at the foot of the
+    /// Cron, MCP, Problems, Bots and Flares panes — and `#jump` scrolled a log that was not there.
+    #[test]
+    fn every_pane_that_takes_the_column_hides_the_stats_row() {
+        for pane in ["cron", "mcp", "problems", "bots", "flares"] {
+            let head = format!("main.{pane} #log,");
+            let at = INDEX_HTML
+                .find(&head)
+                .unwrap_or_else(|| panic!("no hide rule for main.{pane}"));
+            let rest = &INDEX_HTML[at..];
+            let rule = &rest[..rest.find('}').expect("the rule has a body")];
+            assert!(
+                rule.contains(&format!("main.{pane} #statsrow,")),
+                "main.{pane} hides {rule:?} — #statsrow is the row; #stats is one badge in it"
+            );
+            assert!(
+                !rule.contains(&format!("main.{pane} #stats,")),
+                "main.{pane} still names #stats, so the picker behind it stays on screen"
+            );
+        }
+    }
+
     /// `#265`: the sign-in page is this brand, not a second one.
     ///
     /// It carried a hand-copied `:root` — `--accent:#5aa2ff`, the old blue, one character from the
