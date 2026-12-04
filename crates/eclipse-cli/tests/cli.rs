@@ -8468,7 +8468,7 @@ fn flares_run_write_flag_requests_isolated_worktree_writes() {
         stderr(&out)
     );
     assert!(stdout(&out).contains("1. edit a"), "{}", stdout(&out));
-    }
+}
 
 #[test]
 fn config_show_and_check_cover_audio_routes_and_refuse_unapproved_cloud_routes() {
