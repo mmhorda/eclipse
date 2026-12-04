@@ -173,6 +173,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_skills(cfg, env, &mut found);
     check_tool_schemas(cfg, env, &mut found);
     check_vision(cfg, env, &mut found);
+    check_audio(cfg, &mut found);
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
@@ -875,6 +876,43 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     )),
                 );
             }
+        }
+    }
+}
+
+/// `[audio]`: offline checks on the configured transcription and speech routes (`#648`).
+///
+/// Silent when neither key is set so installs without audio see no noise.
+fn check_audio(cfg: &Config, found: &mut Vec<Finding>) {
+    let transcribe = cfg.audio.transcribe.trim();
+    let speak = cfg.audio.speak.trim();
+    if transcribe.is_empty() && speak.is_empty() {
+        return;
+    }
+    let warnings = crate::audio::check_routes(cfg);
+    for w in &warnings {
+        found.push(Finding::new(Level::Warn, "audio", w.detail.clone()).fix(w.fix.clone()));
+    }
+    if let Some(route) = crate::audio::AudioRoute::transcribe_from(cfg) {
+        if !warnings.iter().any(|w| w.key == "audio.transcribe") {
+            found.push(Finding::ok(
+                "audio",
+                format!(
+                    "transcribe via `{}` ({}, model {}, max {}s)",
+                    route.route_name, route.base_url, route.model, cfg.audio.max_seconds
+                ),
+            ));
+        }
+    }
+    if let Some(route) = crate::audio::AudioRoute::speak_from(cfg) {
+        if !warnings.iter().any(|w| w.key == "audio.speak") {
+            found.push(Finding::ok(
+                "audio",
+                format!(
+                    "speak via `{}` ({}, model {})",
+                    route.route_name, route.base_url, route.model
+                ),
+            ));
         }
     }
 }

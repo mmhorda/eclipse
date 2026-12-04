@@ -473,6 +473,20 @@ pub fn set_in_text(
             )
         })?;
     }
+    if setting.section == "audio" {
+        checked.audio.validate().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+        checked.validate_routes().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
         // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
@@ -609,6 +623,11 @@ pub fn about(path: &str) -> &'static str {
         ("vision.mode", "A picture goes to the turn's model (`native`), to a route that describes it (`text`), or wherever the model's declared vision allows (`auto`)"),
         ("vision.route", "The route that describes a picture, for `text` and for `auto`'s fallback; empty means there is none"),
         ("vision.allow_cloud", "Let a picture be described by a route that is not on this machine"),
+        // [audio]
+        ("audio.transcribe", "The route used for speech-to-text (`/audio/transcriptions`); empty means no audio input"),
+        ("audio.speak", "The route used for text-to-speech (`/audio/speech`); empty means no audio output"),
+        ("audio.allow_cloud", "Let audio leave this machine to a route that is not local; off by default"),
+        ("audio.max_seconds", "Maximum duration of one audio file accepted for transcription, in seconds"),
         // [flares]
         ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
         ("flares.max_concurrent", "The most flares one run may have in flight, whatever the routes allow"),
@@ -768,7 +787,12 @@ fn names_a_route_path(path: &str) -> bool {
     path.starts_with("provider.route")
         || matches!(
             path,
-            "provider.aux" | "provider.delegate" | "provider.fallback" | "vision.route"
+            "provider.aux"
+                | "provider.delegate"
+                | "provider.fallback"
+                | "vision.route"
+                | "audio.transcribe"
+                | "audio.speak"
         )
 }
 

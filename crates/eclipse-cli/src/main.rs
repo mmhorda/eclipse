@@ -2692,6 +2692,33 @@ fn doctor_command(
                         .fix("correct `[search] url`, or empty it to remove `web_search`"),
                 });
             }
+            // `#648`: probe `[audio] transcribe` with a one-second silent clip so a down or
+            // mispointed transcription endpoint is reported here rather than mid-turn.
+            if let Some(route) = eclipse_core::audio::AudioRoute::transcribe_from(cfg) {
+                let asked = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(
+                        eclipse_core::audio::probe_transcribe(
+                            &route.base_url,
+                            &route.model,
+                            route.api_key.as_deref(),
+                            std::time::Duration::from_secs(5),
+                        ),
+                    )
+                });
+                findings.push(match asked {
+                    Ok(_) => Finding::ok(
+                        "audio",
+                        format!(
+                            "{} answers a 1s silent clip at /audio/transcriptions (route `{}`)",
+                            route.base_url, route.route_name
+                        ),
+                    ),
+                    Err(why) => Finding::new(Level::Warn, "audio", why).fix(
+                        "check `[audio] transcribe` and that the transcription server is up, or \
+                         empty it to disable audio input",
+                    ),
+                });
+            }
         }
     }
 
@@ -2936,7 +2963,32 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
             style.dim("prompt blocks:"),
             cfg.agent.prompt_blocks.summary(&cfg.provider.model)
         );
+        if !cfg.audio.transcribe.trim().is_empty() || !cfg.audio.speak.trim().is_empty() {
+            let t = if cfg.audio.transcribe.trim().is_empty() {
+                "(off)"
+            } else {
+                cfg.audio.transcribe.trim()
+            };
+            let s = if cfg.audio.speak.trim().is_empty() {
+                "(off)"
+            } else {
+                cfg.audio.speak.trim()
+            };
+            println!(
+                "{} transcribe={t}, speak={s}, max_seconds={}, allow_cloud={}",
+                style.dim("audio:"),
+                cfg.audio.max_seconds,
+                cfg.audio.allow_cloud
+            );
+        }
         println!();
+    }
+    let audio_warnings = eclipse_core::audio::check_routes(cfg);
+    if !json {
+        for w in &audio_warnings {
+            println!("{} {}", style.yellow("warning:"), w.detail);
+            println!("  {} {}", style.dim("fix:"), w.fix);
+        }
     }
     let base = config_target(cli)?;
     // The default profile may have an overlay too: it is a name like any other for this.
@@ -3008,7 +3060,13 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
         );
     }
 
-    Ok(if strict && !found.is_empty() { 1 } else { 0 })
+    Ok(
+        if strict && (!found.is_empty() || !audio_warnings.is_empty()) {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 /// The session `--continue` should reopen: the most recently touched one for this profile.
@@ -3761,6 +3819,12 @@ async fn real_main() -> Result<()> {
                     };
                     println!("# aux: {}", effective(chain.aux.as_ref()));
                     println!("# delegate: {}", effective(chain.delegate.as_ref()));
+                    if !cfg.audio.transcribe.trim().is_empty() {
+                        println!("# audio.transcribe: {}", cfg.audio.transcribe.trim());
+                    }
+                    if !cfg.audio.speak.trim().is_empty() {
+                        println!("# audio.speak: {}", cfg.audio.speak.trim());
+                    }
                     println!("# roles:");
                     for role in chain.roles() {
                         println!("#   {role}");

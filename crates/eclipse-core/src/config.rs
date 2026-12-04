@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 3;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1481,6 +1481,7 @@ pub struct Config {
     pub user: UserConfig,
     pub skills: SkillsConfig,
     pub vision: VisionConfig,
+    pub audio: AudioConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
     /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
@@ -1725,6 +1726,48 @@ pub enum VisionMode {
     Auto,
 }
 
+/// Default ceiling on one audio file's duration, in seconds (`#648`).
+pub const DEFAULT_AUDIO_MAX_SECONDS: u64 = 600;
+
+/// `[audio]`: speech-to-text and text-to-speech (`#648`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// The route used for speech-to-text (`/audio/transcriptions`); empty = no audio input.
+    pub transcribe: String,
+    /// The route used for text-to-speech (`/audio/speech`); empty = no audio output.
+    pub speak: String,
+    /// Let audio leave this machine to a route that is not local. Off by default: a voice memo is
+    /// private, and "it went to an API once" cannot be undone by reading a log.
+    pub allow_cloud: bool,
+    /// Maximum duration of one audio file accepted for transcription, in seconds.
+    pub max_seconds: u64,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            transcribe: String::new(),
+            speak: String::new(),
+            allow_cloud: false,
+            max_seconds: DEFAULT_AUDIO_MAX_SECONDS,
+        }
+    }
+}
+
+impl AudioConfig {
+    /// `max_seconds` bounds one file before upload; `0` would refuse every clip or mean nothing.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_seconds == 0 {
+            return Err(Error::Config(
+                "audio.max_seconds: 0 leaves no room for any recording; use at least 1 (default 600)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkillsConfig {
@@ -1855,6 +1898,7 @@ impl Config {
         // run trips over once it has already started talking to a server.
         cfg.validate_routes()?;
         cfg.context.validate()?;
+        cfg.audio.validate()?;
         // `#509`: a bot name is parsed back out of `origin` and spelled into a URL, so a name
         // that cannot survive either is a startup error rather than a tab that never lists it.
         cfg.validate_bots()?;
@@ -2114,6 +2158,37 @@ impl Config {
                 "vision.route names `{vision_route}`, which is not a route. Routes that exist: {}",
                 self.route_names()
             )));
+        }
+        // `[audio] transcribe` and `[audio] speak`: checked at load rather than at request time so
+        // an unknown route or an unapproved cloud audio endpoint is refused before a voice memo
+        // can ever be sent off this machine (`#648`).
+        let declared = self.declared_routes();
+        for (role, raw_name) in [
+            ("transcribe", self.audio.transcribe.trim()),
+            ("speak", self.audio.speak.trim()),
+        ] {
+            if raw_name.is_empty() {
+                continue;
+            }
+            let Some(route) = declared.iter().find(|r| r.name == raw_name) else {
+                return Err(Error::Config(format!(
+                    "audio.{role} names `{raw_name}`, which is not a route. Routes that exist: {}",
+                    self.route_names()
+                )));
+            };
+            let url = route.config.base_url.trim();
+            if url.is_empty() {
+                return Err(Error::Config(format!(
+                    "`[audio] {role} = \"{raw_name}\"` points at a route with no `base_url`"
+                )));
+            }
+            if !crate::vision::is_local_url(url) && !self.audio.allow_cloud {
+                return Err(Error::Config(format!(
+                    "`[audio] {role} = \"{raw_name}\"` ({url}) is not on this machine, and sending \
+                     audio there would leave it — set `[audio] allow_cloud = true` if that is what \
+                     you want"
+                )));
+            }
         }
         Ok(())
     }
@@ -2628,6 +2703,7 @@ const SECTION_ORDER: &[&str] = &[
     "user",
     "skills",
     "vision",
+    "audio",
 ];
 
 /// The shipped `config.toml`: every setting this build reads, and no prose.
