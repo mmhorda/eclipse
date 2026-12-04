@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.15.1] — 2026-12-04
+
+0.15.0's changelog named three fixes that were not in it: `#683` was opened, reviewed and green, but
+its branch had fallen behind `develop` and the squash merge was refused — and the issues were
+closed by hand before anyone noticed the code had not landed. This is the same tree with those three
+in it, and it is also the first 0.15 release on crates.io.
+
+### Fixed
+
+- **`approval = "smart"` was invisible, the dial forgot what `--global` wrote, and `/retry` trusted
+  the last record** (`#593`, `#604`, `#605`). The one mode that settles calls without asking was the
+  one the panel called `ask`; a `/reasoning --global` write left the dial reporting the old level;
+  and a turn with two tool calls and one answer passed the parked-run guard and sent a history every
+  provider rejects.
+
 ## [0.15.0] — 2026-12-04
 
 The last twelve findings of the audit, and every one of them a place where the tool or its
