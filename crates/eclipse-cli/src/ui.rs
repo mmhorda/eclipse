@@ -264,20 +264,70 @@ impl EventPrinter {
             // The status line owns this: printing here would fight with the prompt.
             AgentEvent::TurnStats { .. } => {}
             AgentEvent::ToolResult {
-                output, is_error, ..
+                name,
+                output,
+                is_error,
+                ..
             } => {
-                let line = format!("  {}", clip(output, 100));
-                let _ = writeln!(
-                    err,
-                    "{}",
-                    if *is_error {
-                        style.red(&line)
-                    } else {
-                        style.dim(&line)
-                    }
-                );
+                // An edit is a document, not a line (`#656`). `clip` keeps its job for every other
+                // result; a diff printed through it arrives flattened, which is the one shape of
+                // output a person has to be able to read row by row.
+                let rows = eclipse_core::diff::of_tool(name, output);
+                if !rows.is_empty() {
+                    print_diff(err, &style, &rows);
+                } else {
+                    let line = format!("  {}", clip(output, 100));
+                    let _ = writeln!(
+                        err,
+                        "{}",
+                        if *is_error {
+                            style.red(&line)
+                        } else {
+                            style.dim(&line)
+                        }
+                    );
+                }
             }
         }
+    }
+}
+
+/// How many rows of an edit the REPL prints before folding the rest into a count.
+///
+/// A page, not a preview: the terminal is append-only and scrolling, so twenty-four rows is one
+/// glance at a three-hunk patch. The live frame's budget is smaller (`tui::app::DIFF_ROWS`)
+/// because there the diff shares the screen with the answer being waited for.
+const DIFF_ROWS: usize = 24;
+
+/// A diff on stderr, row by row.
+///
+/// With colour the tint carries the change and the `+`/`-` column is left out; without it — a
+/// pipe, `NO_COLOR`, `--plain`, `[cli] color = false` — the column is the only signal, so it is
+/// printed. That is the same split the markdown renderer makes, and it is why this takes a
+/// [`Style`] rather than deciding for itself.
+fn print_diff(err: &mut dyn Write, style: &Style, rows: &[eclipse_core::diff::Row]) {
+    use eclipse_core::diff::Kind;
+    let (shown, hidden) = eclipse_core::diff::preview(rows, DIFF_ROWS);
+    for row in shown {
+        let text = sanitize(&row.text, false);
+        let line = if style.color {
+            match row.kind {
+                Kind::Add => style.green(&format!("  {text}")),
+                Kind::Remove => style.red(&format!("  {text}")),
+                Kind::Context | Kind::Sep => style.dim(&format!("  {text}")),
+            }
+        } else {
+            let mark = match row.kind {
+                Kind::Add => '+',
+                Kind::Remove => '-',
+                Kind::Context | Kind::Sep => ' ',
+            };
+            format!("  {mark}{text}")
+        };
+        let _ = writeln!(err, "{line}");
+    }
+    if hidden > 0 {
+        let _ = writeln!(err, "{}", style.dim(&format!("  … {hidden} more line(s)")));
     }
 }
 
@@ -387,6 +437,64 @@ mod tests {
         ]);
         assert_eq!(out, "let me look\ndone\n");
         assert!(err.contains("→ read_file({})"));
+    }
+
+    /// An edit is a document, not a line (`#656`). `clip` keeps its job for every other result; a
+    /// diff goes to stderr whole, row by row.
+    const PATCH: &str = "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n";
+
+    fn patch_event(output: &str) -> AgentEvent {
+        AgentEvent::ToolResult {
+            call_id: "c1".into(),
+            name: "patch".into(),
+            output: output.into(),
+            is_error: false,
+        }
+    }
+
+    #[test]
+    fn a_diff_is_printed_whole_and_not_flattened() {
+        let (_, err) = render(&[patch_event(PATCH)]);
+        assert!(err.contains("@@ -1,3 +1,3 @@\n"), "{err}");
+        assert!(err.contains("  one\n"), "{err}");
+        assert!(
+            !err.contains("@@ -1,3 +1,3 @@ one"),
+            "whitespace was collapsed, which is what clip does: {err}"
+        );
+    }
+
+    #[test]
+    fn a_plain_diff_keeps_the_marker_column() {
+        // A pipe, `NO_COLOR` or `[cli] color = false`: the tint is gone, so `+`/`-` is the only
+        // signal left and it must be printed.
+        let (_, err) = render(&[patch_event(PATCH)]);
+        assert!(err.contains("  -two"), "{err}");
+        assert!(err.contains("  +2"), "{err}");
+        assert!(!err.contains('\u{1b}'), "no ANSI in a plain stream: {err}");
+    }
+
+    #[test]
+    fn a_coloured_diff_drops_the_marker_column() {
+        let printer = EventPrinter::new(Style::coloured());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        printer.handle_to(&patch_event(PATCH), &mut out, &mut err);
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("\x1b[32m  2\x1b[0m"), "{err}");
+        assert!(err.contains("\x1b[31m  two\x1b[0m"), "{err}");
+        assert!(!err.contains("  +2"), "the tint carries it: {err}");
+    }
+
+    #[test]
+    fn a_long_diff_is_capped_and_says_how_much_is_left() {
+        let mut output = String::from("@@ -1,40 +1,40 @@\n");
+        for n in 0..30 {
+            output.push_str(&format!(" line {n}\n"));
+        }
+        output.push_str("-old\n+new\n");
+        let (_, err) = render(&[patch_event(&output)]);
+        let rows: Vec<&str> = err.lines().collect();
+        assert_eq!(rows.len(), DIFF_ROWS + 1, "the cap and the count: {err}");
+        assert!(rows.last().unwrap().contains("more line(s)"), "{err}");
     }
 
     #[test]

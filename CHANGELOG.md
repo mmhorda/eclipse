@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **an edit is drawn as a diff** (`#656`). `patch` has always returned a unified diff and every
+  surface threw the shape away: the TUI drew one line per call, the REPL flattened the hunk with
+  `clip`, the dashboard put it in a `<pre>`. `eclipse_core::diff` is the one parse; the TUI draws
+  a capped run of tinted rows under the call, the REPL prints the hunk whole (with the `+`/`-`
+  column when colour is off), and the dashboard's row reads `patch <path> · +A −B` and opens to
+  the same rows live and after a reload.
+
 ## [0.15.2] — 2026-12-04
 
 Four findings from the audit's last pass, three of them places where two things that should have

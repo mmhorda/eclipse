@@ -355,6 +355,19 @@
   details.tool .cap { color:var(--dim); font-size:10px; letter-spacing:.1em; text-transform:uppercase; padding:0 12px 2px; }
   details.tool .args, details.tool .out { margin:0; padding:0 12px 8px; color:var(--fg); font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; }
   details.tool .out { color:var(--dim); }
+  /* An edit draws its rows (`#656`). The rows are parsed in Rust and arrive beside the result,
+     so this page only tints them: no `+`/`-` gutter, a 2px rule where the change begins, and the
+     count on the row above. The colour comes from the palette, never from a number here. */
+  details.tool .diff { margin:0; padding:2px 12px 8px; font-size:11px; overflow-x:auto; }
+  details.tool .diff .row { padding:0 8px; white-space:pre-wrap; overflow-wrap:anywhere;
+    border-left:2px solid transparent; color:var(--dim); }
+  details.tool .diff .add { background:color-mix(in srgb, var(--ok) 15%, transparent);
+    border-left-color:var(--ok); color:var(--fg); }
+  details.tool .diff .del { background:color-mix(in srgb, var(--bad) 15%, transparent);
+    border-left-color:var(--bad); color:var(--fg); }
+  details.tool .diff .ctx { color:var(--dim); }
+  details.tool .diff .sep { color:var(--faint); }
+  details.tool .change { color:var(--dim); }
   #thinkbar { padding:8px 20px 0; }
   #thinkbar[hidden] { display:none; }
   #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
@@ -1096,6 +1109,38 @@
     out.textContent = text;
   }
 
+  // An edit is the one call that draws more than its row (`#656`). The rows are parsed once in
+  // Rust (`eclipse_core::diff`) and travel beside the result, live and on reload, so this page
+  // paints them instead of re-reading the output — a rule in JavaScript would be a rule no test
+  // in this repository can check. The count is the server's `label`, never formatted here.
+  function applyChange(el, change) {
+    if (!el || !change) return;
+    const summary = el.querySelector('summary');
+    if (summary && change.label && !summary.querySelector('.change')) {
+      const count = document.createElement('span');
+      count.className = 'change';
+      count.textContent = ' · ' + change.label;
+      summary.appendChild(count);
+    }
+    const old = el.querySelector('.out');
+    if (old) old.remove();
+    let box = el.querySelector('.diff');
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'diff';
+      el.appendChild(box);
+    }
+    box.textContent = '';
+    for (const row of change.rows || []) {
+      const line = document.createElement('div');
+      line.className = 'row ' +
+        (row.kind === 'add' ? 'add' : row.kind === 'remove' ? 'del' :
+         row.kind === 'context' ? 'ctx' : 'sep');
+      line.textContent = row.text;
+      box.appendChild(line);
+    }
+  }
+
   // The result names the call it answers, so it goes on *that* row. Two `read_file` calls in one
   // turn used to pair by "the newest row with this name still running", which is the wrong row —
   // and replay pairs by id, so the same transcript changed shape after a reload.
@@ -1552,10 +1597,15 @@
       const calls = m.calls || [];
       (m.tool_calls || []).forEach((c, i) => {
         const info = calls[i] || {};
-        byCall.set(c.id, addCall(c.function.name, c.function.arguments, info.summary, info.state));
+        const row = addCall(c.function.name, c.function.arguments, info.summary, info.state);
+        // `#656`: an edit's rows come with the call's own record, so replay draws them before the
+        // tool message is reached and the result below does not have to re-read the text.
+        if (info.change) applyChange(row, info.change);
+        byCall.set(c.id, row);
       });
       if (m.role === 'tool') {
-        attachOutput(byCall.get(m.tool_call_id), m.content);
+        const row = byCall.get(m.tool_call_id);
+        if (row && !row.querySelector('.diff')) attachOutput(row, m.content);
         continue;
       }
       // `#346`: a picture the turn carried is shown with it, because the session has to be able to
@@ -2620,7 +2670,9 @@
         const row = callRow(data.call_id, data.name);
         if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
         callState(row, data.state);
-        attachOutput(row, data.output);
+        // `#656`: an edit arrives with its parsed rows; everything else is still its output.
+        if (data.change) applyChange(row, data.change);
+        else attachOutput(row, data.output);
         follow();
         break;
       }

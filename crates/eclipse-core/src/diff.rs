@@ -10,9 +10,9 @@
 //! weaker guarantee than three that each re-read the text, and it is the difference between a
 //! change that reads at a glance and one that has to be scanned for `+` and `-` by eye.
 //!
-//! Nothing in this module knows what a terminal, a browser or a prompt is. It has no caller until
-//! the renderers land (#656b), which is deliberate: a parse with tests and no consumer is inert,
-//! and it can land beside the audit batch without touching a line of it.
+//! Nothing in this module knows what a terminal, a browser or a prompt is. Its callers are the
+//! three renderers: the TUI's tool block, the REPL's stderr printer and the dashboard's call rows
+//! (`eclipse_web::calls`), each of which chooses colour and a cap from what this file returns.
 //!
 //! Two rules are worth stating because they are the ones a page gets wrong:
 //!
@@ -130,6 +130,48 @@ pub fn parse(text: &str) -> Vec<Row> {
 pub fn change(rows: &[Row]) -> (usize, usize) {
     let count = |kind| rows.iter().filter(|r| r.kind == kind).count();
     (count(Kind::Add), count(Kind::Remove))
+}
+
+/// The count a surface shows beside the row: `+5 −3`.
+///
+/// `−` is U+2212, the minus sign, not the hyphen a shell would use: this is a number a person
+/// reads beside a sentence, and the typographic minus is what every other count on both surfaces
+/// already uses.
+pub fn label(rows: &[Row]) -> String {
+    let (added, removed) = change(rows);
+    format!("+{added} \u{2212}{removed}")
+}
+
+/// The rows to draw and how many were left out, for a surface with a row budget.
+///
+/// The cap belongs to the surface, not to the parse: a live frame has two to eight rows to give
+/// and a page has a whole scroll region, and neither should be decided in core. What core can
+/// say is that cutting is a count, never a silent truncation.
+pub fn preview(rows: &[Row], cap: usize) -> (&[Row], usize) {
+    let shown = rows.len().min(cap);
+    (&rows[..shown], rows.len() - shown)
+}
+
+/// The rows a tool result should be drawn as, or nothing.
+///
+/// Only `patch` speaks this shape today. A tool that failed is not a change, and a result with no
+/// `+`/`-` row is not one either — drawing either as a diff would claim an edit that did not
+/// happen. `write_file` stays out (`#656`): it returns no diff, and a rewrite's diff is the whole
+/// file on both sides.
+///
+/// The rule lives here, not in each renderer, so the terminal, the page and the pipe cannot
+/// disagree about which results are edits.
+pub fn of_tool(tool: &str, result: &str) -> Vec<Row> {
+    if tool != "patch" {
+        return Vec::new();
+    }
+    let rows = parse(result);
+    let (added, removed) = change(&rows);
+    if added + removed == 0 {
+        Vec::new()
+    } else {
+        rows
+    }
 }
 
 fn sep(line: &str) -> Row {
@@ -324,5 +366,32 @@ mod tests {
         assert_eq!(rows[1].text, "žluťoučký");
         assert_eq!(rows[2].text, "žluťoučký kůň");
         assert_eq!(change(&rows), (1, 1));
+    }
+
+    #[test]
+    fn a_label_counts_the_change_and_not_the_context() {
+        // The words the row above the drawing carries. Context and the `@@` header are not
+        // changes, so a five-row hunk reads `+1 −1`, not `+2 −2`.
+        let rows = parse("@@ -1,3 +1,3 @@\n one\n-two\n+three\n four\n");
+        assert_eq!(label(&rows), "+1 \u{2212}1");
+        assert_eq!(label(&parse("@@ -0,0 +1,2 @@\n+a\n+b\n")), "+2 \u{2212}0");
+    }
+
+    #[test]
+    fn a_preview_says_how_many_rows_it_left_out() {
+        let rows = parse("@@ -1,4 +1,4 @@\n a\n-b\n+c\n d\n");
+        let (shown, hidden) = preview(&rows, 3);
+        assert_eq!(shown.len(), 3, "the cap is the cap");
+        assert_eq!(hidden, 2, "and the rest is a count, never silence");
+        assert_eq!(preview(&rows, 99).1, 0);
+        assert_eq!(preview(&rows, 0).0.len(), 0);
+    }
+
+    #[test]
+    fn only_a_patch_that_changed_something_is_an_edit() {
+        assert!(of_tool("shell", "@@ -1 +1 @@\n-a\n+b\n").is_empty());
+        assert!(of_tool("patch", "replaced 3 occurrence(s)").is_empty());
+        assert!(of_tool("patch", "").is_empty());
+        assert_eq!(of_tool("patch", "@@ -1 +1 @@\n-a\n+b\n").len(), 3);
     }
 }
