@@ -428,6 +428,7 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                 args,
                 state,
                 output,
+                diff,
                 ..
             } => {
                 // One line per call. What a call printed belongs in the log, not in the
@@ -460,6 +461,35 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                     Span::styled(format!("{indent}{glyph} "), Style::default().fg(colour)),
                     Span::styled(truncate(&call, room), Style::default().fg(body)),
                 ]));
+                // An edit is the one call that draws more than its row (`#656`): the diff is the
+                // deliverable of the turn, and a reader deciding whether to keep it should not
+                // have to open the log. The marker column is the fallback a page or a pipe needs;
+                // here the colour is the signal, so the `+`/`-` stays out of the drawing.
+                if !diff.is_empty() {
+                    let (shown, hidden) = eclipse_core::diff::preview(diff, app::DIFF_ROWS);
+                    let room = width.saturating_sub(indent.len() + 4);
+                    for row in shown {
+                        let colour = match row.kind {
+                            eclipse_core::diff::Kind::Add => OK,
+                            eclipse_core::diff::Kind::Remove => BAD,
+                            eclipse_core::diff::Kind::Context => DIM,
+                            eclipse_core::diff::Kind::Sep => FAINT,
+                        };
+                        out.push(Line::from(vec![
+                            Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
+                            Span::styled(
+                                truncate(&crate::ui::sanitize(&row.text, false), room),
+                                Style::default().fg(colour),
+                            ),
+                        ]));
+                    }
+                    if hidden > 0 {
+                        out.push(Line::from(Span::styled(
+                            format!("{indent}  ⋯ {hidden} more line(s)"),
+                            Style::default().fg(FAINT),
+                        )));
+                    }
+                }
                 on_rule = false;
             }
             Block::Note { kind, text } => {
@@ -2011,6 +2041,7 @@ mod tests {
                 args: r#"{"command":"date"}"#.into(),
                 state,
                 output: output.into(),
+                diff: Vec::new(),
             });
             let lines = rendered(&app);
             assert_eq!(
@@ -2036,6 +2067,60 @@ mod tests {
         }
     }
 
+    /// An edit is the one call that draws more than its row (`#656`). The diff is the deliverable
+    /// of the turn, so the live frame gives it a capped run of tinted rows and a count for the
+    /// rest; the glyph and the call line stay where every other tool puts them.
+    #[test]
+    fn an_edit_draws_its_rows_under_the_call_line() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        let output = "@@ -1,10 +1,10 @@\n one\n-two\n+2\n three\n four\n five\n six\n seven\n eight\n nine\n";
+        app.blocks.push(Block::Tool {
+            call_id: "c1".into(),
+            name: "patch".into(),
+            args: r#"{"path":"src/x.rs"}"#.into(),
+            state: ToolState::Ok,
+            output: output.into(),
+            diff: eclipse_core::diff::of_tool("patch", output),
+        });
+        let lines = lines_for_test(&app, 60, usize::MAX);
+        assert_eq!(
+            lines.len(),
+            1 + app::DIFF_ROWS + 1,
+            "the call, its capped rows and the count: {:#?}",
+            text_of(&lines)
+        );
+        assert!(
+            lines[0].spans[1].content.contains("patch"),
+            "the call is still one line"
+        );
+        // The row under the call is the hunk header, kept as it was written.
+        assert_eq!(lines[1].spans[1].content, "@@ -1,10 +1,10 @@");
+        assert_eq!(lines[1].spans[1].style.fg, Some(FAINT));
+        // Colour is the signal; the `+`/`-` column stays out of the drawing.
+        let added = lines
+            .iter()
+            .position(|l| l.spans[1].content == "2")
+            .expect("the added row is drawn");
+        assert_eq!(added, 4, "the row keeps its place in the hunk");
+        assert_eq!(lines[added].spans[1].style.fg, Some(OK), "green adds");
+        let removed = lines
+            .iter()
+            .position(|l| l.spans[1].content == "two")
+            .expect("the removed row is drawn");
+        assert_eq!(lines[removed].spans[1].style.fg, Some(BAD), "red removes");
+        assert!(
+            text_of(&lines).contains("⋯ 3 more line(s)"),
+            "the cap is said out loud: {:#?}",
+            text_of(&lines)
+        );
+    }
+
     /// A turn that only called tools has no answer of its own: it must not leave an empty card with
     /// a name on it, which is what the tool-calling message would otherwise render as.
     #[test]
@@ -2054,6 +2139,7 @@ mod tests {
             args: "{}".into(),
             state: ToolState::Ok,
             output: String::new(),
+            diff: Vec::new(),
         });
         app.blocks.push(Block::Reply {
             text: String::new(),
@@ -2488,6 +2574,7 @@ mod tests {
                 args: "{}".into(),
                 state,
                 output: String::new(),
+                diff: Vec::new(),
             }
         }
         app.blocks.push(Block::User("three reads".into()));

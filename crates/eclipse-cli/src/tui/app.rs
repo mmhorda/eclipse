@@ -41,6 +41,9 @@ pub enum Block {
         args: String,
         state: ToolState,
         output: String,
+        /// A `patch` result, parsed once in core (`#656`). Empty for every other tool, and for a
+        /// patch that changed nothing — a diff drawn as rows is a claim that something changed.
+        diff: Vec<eclipse_core::diff::Row>,
     },
     Note {
         kind: NoteKind,
@@ -324,6 +327,12 @@ pub fn ago(updated_ms: u64) -> String {
     }
 }
 
+/// How many rows of a `patch` result the live frame draws before the count takes over.
+///
+/// Eight is a hunk and its header: enough to see what the edit did, small enough that a batch of
+/// three edits does not push the answer being waited for off the bottom of the screen.
+pub const DIFF_ROWS: usize = 8;
+
 /// Rebuild the visible transcript from a stored session.
 ///
 /// The store keeps *messages*; the screen keeps *blocks*, and they are not the same shape. A
@@ -379,6 +388,7 @@ pub fn blocks_from(records: &[eclipse_core::session::Record]) -> (Vec<Block>, bo
                         args: call.function.arguments.clone(),
                         state: ToolState::Running,
                         output: String::new(),
+                        diff: Vec::new(),
                     });
                 }
             }
@@ -391,12 +401,20 @@ pub fn blocks_from(records: &[eclipse_core::session::Record]) -> (Vec<Block>, bo
                     .map(|i| waiting.remove(i).1);
                 match slot {
                     Some(index) => {
+                        let rows = match &blocks[index] {
+                            Block::Tool { name, .. } => eclipse_core::diff::of_tool(name, &output),
+                            _ => Vec::new(),
+                        };
                         if let Block::Tool {
-                            state, output: out, ..
+                            state,
+                            output: out,
+                            diff,
+                            ..
                         } = &mut blocks[index]
                         {
                             *out = output;
                             *state = ToolState::Ok;
+                            *diff = rows;
                         }
                     }
                     // A result with no call: the transcript was written by something that
@@ -1088,6 +1106,7 @@ impl App {
                     args: arguments,
                     state: ToolState::Running,
                     output: String::new(),
+                    diff: Vec::new(),
                 });
             }
             AgentEvent::ToolResult {
@@ -1112,10 +1131,12 @@ impl App {
                     });
                 let mut logged = None;
                 if let Some(i) = target {
+                    let rows = eclipse_core::diff::of_tool(&name, &output);
                     if let Block::Tool {
                         state,
                         output: o,
                         args,
+                        diff,
                         ..
                     } = &mut self.blocks[i]
                     {
@@ -1126,6 +1147,7 @@ impl App {
                         };
                         logged = Some(args.clone());
                         *o = output.clone();
+                        *diff = rows;
                     }
                 }
                 // The transcript prints one line per call, so this file is the only place the

@@ -588,6 +588,13 @@ pub fn about(path: &str) -> &'static str {
             "attachments.max_total_bytes",
             "Ceiling for every picture kept on disk, in bytes; the oldest are pruned when an attach would exceed it, and only then is an attach refused (0 = no ceiling)"
         ),
+        // [search]
+        ("search.url", "Base URL of the SearXNG `web_search` asks; empty means there is no search tool"),
+        ("search.results", "How many results `web_search` asks for when the model does not say"),
+        ("search.categories", "SearXNG categories to search, e.g. `[\"general\"]`; empty uses the instance's default"),
+        ("search.safesearch", "Safesearch: 0 off, 1 moderate, 2 strict"),
+        ("search.time_range", "Restrict results to `day`, `week`, `month` or `year`; empty = any time"),
+        ("search.timeout_secs", "Ceiling on one search; the error names `[search] url` when it fires"),
         // [sessions]
         ("sessions.auto_prune", "Apply the retention limits when the CLI starts, before the first prompt"),
         ("sessions.autotitle", "Name sessions: a name derived from the opening message, plus at most one small-model call"),
@@ -622,6 +629,7 @@ pub fn about(path: &str) -> &'static str {
         ("tools.read_file", "The `read_file` tool"),
         ("tools.rewrite_guard_bytes", "Above this size, `write_file` needs `force` to clobber an existing file"),
         ("tools.script", "The `script` tool's policy: run a file from the scripts directory"),
+        ("tools.search", "The `web_search` tool's policy: ask a SearXNG instance"),
         ("tools.search_files", "The `search_files` tool's policy: a read-only walk of the workspace"),
         ("tools.shell", "The `shell` tool: run a command on this machine"),
         ("tools.shell_allowlist", "If set, `shell` may only run these program names, without a shell"),

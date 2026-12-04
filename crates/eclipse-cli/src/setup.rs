@@ -359,7 +359,40 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // four, because that is what choosing a preset means.
     let rewrite_policies = pi != preset_default;
 
-    // 6. The dashboard is a second binary; this only decides whether it is set up. It reads
+    // 6. Search: a SearXNG the person already runs (`#644`). Offered, never assumed. The probe is
+    // the promise — a URL that does not answer is said plainly and not written, because a
+    // `[search] url` that points at nothing turns every search into an error the model has to
+    // explain.
+    let Some(answer) = ask(
+        "\nSearXNG URL for `web_search` (empty = no search)",
+        current("search", "url").as_deref(),
+    )?
+    else {
+        return Ok(Outcome::Cancelled);
+    };
+    let search_url = answer.trim().trim_end_matches('/').to_string();
+    let search_wanted = if search_url.is_empty() {
+        false
+    } else {
+        match eclipse_core::tools_web_search::probe(&search_url, std::time::Duration::from_secs(5))
+            .await
+        {
+            Ok(n) => {
+                println!("  {search_url} answers; `web_search` will be on ({n} result(s) for a test query).");
+                true
+            }
+            Err(why) => {
+                println!("  {search_url} did not answer: {why}");
+                println!(
+                    "  not writing `[search] url`; put it in {} when the instance is up.",
+                    config_path.display()
+                );
+                false
+            }
+        }
+    };
+
+    // 7. The dashboard is a second binary; this only decides whether it is set up. It reads
     // the base config, so a profile has nothing to say about it.
     let dashboard = if target.overlay() {
         false
@@ -375,6 +408,9 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     text = config::toml_set_string(&text, "provider", "base_url", &base_url);
     text = config::toml_set_string(&text, "provider", "model", &model);
     text = config::toml_set_string(&text, "provider", "profile", &profile);
+    if search_wanted {
+        text = config::toml_set_string(&text, "search", "url", &search_url);
+    }
     if key_to_use.is_some() {
         // The secret stays in .env; the config only names the variable, so the file remains
         // safe to paste into a bug report.

@@ -6,6 +6,27 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-04
+
+Two things the loop was missing: an edit is shown as the diff it always was, and the agent
+can look for a page instead of needing its URL first.
+
+### Added
+
+- **an edit is drawn as a diff** (`#656`). `patch` has always returned a unified diff and every
+  surface threw the shape away: the TUI drew one line per call, the REPL flattened the hunk with
+  `clip`, the dashboard put it in a `<pre>`. `eclipse_core::diff` is the one parse; the TUI draws
+  a capped run of tinted rows under the call, the REPL prints the hunk whole (with the `+`/`-`
+  column when colour is off), and the dashboard's row reads `patch <path> · +A −B` and opens to
+  the same rows live and after a reload.
+- **`web_search`: a client for a SearXNG you already run** (`#644`). `fetch` needed a URL you
+  already had; there was no way to find one. `[search] url` names the instance, and the tool is
+  registered only when it is set. One `GET <url>/search?format=json` (no key, no cloud fallback,
+  no new dependency), rows of title, URL and snippet, read with `fetch`. An instance that is down
+  is an error naming `[search] url` and the URL; a 403 says to enable `format=json`; zero results
+  quotes the query. `setup` offers the question with a real probe, `doctor` re-probes it, and
+  `web_extract` is deliberately not added — `fetch` already reads the page.
+
 ## [0.15.2] — 2026-12-04
 
 Four findings from the audit's last pass, three of them places where two things that should have

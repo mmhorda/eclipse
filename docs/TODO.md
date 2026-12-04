@@ -2694,23 +2694,22 @@ the legacy keyboard protocol encodes them identically.
 Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
 is a request rather than a plan: kept so it is not lost in a chat log.
 
-- **The auxiliaries: search, browser, audio — and a setup wizard that walks through them.**
-  (Sight is done: `[vision]`, `#346`. Search is `#644`; audio — transcribing a file and speaking
-  the answer — is `#648`; neither has been built yet.)
+- **The auxiliaries: browser, audio — and a setup wizard that walks through them.**
+  (Sight is done: `[vision]`, `#346`. Search is done: `[search]` plus `web_search` in `#644`,
+  offered by `eclipse setup` behind a real probe and re-probed by `doctor`. Audio — transcribing
+  a file and speaking the answer — is `#648`; the browser is still nothing.)
   After `eclipse` is installed it must be usable, which today still means things it cannot do:
-  find something out (`fetch` needs a URL you already have), drive a page (no clicking, no
-  logging in), and take a sound file as input or give one back. Each of those is a *client* for
-  something a self-hoster already runs — SearXNG, a vision model behind an OpenAI-compatible
-  endpoint, a browser container, a TTS/STT endpoint — so the shape is a tool plus a connection,
-  not a new dependency.
+  drive a page (no clicking, no logging in), and take a sound file as input or give one back.
+  Each of those is a *client* for something a self-hoster already runs — a browser container, a
+  TTS/STT endpoint — so the shape is a tool plus a connection, not a new dependency.
   **Max, 2026-11-29: the first-run setup — `config init` — must become a wizard that walks
   through every piece that is supposed to be connected or configured, and offers the local one
   first**, not a file with commented keys and a hope. So the milestone has two halves that ship
   together: the connections (search, vision, browser), and the walk-through that finds, tests
   and records each one, with the probe result written down so `config check` can report drift
   later. A connection that cannot be reached is said out loud at setup time, not discovered
-  mid-task. Order: search first (cheapest, biggest unlock), then vision, then the browser
-  (heaviest, and the one that needs a container). Not scheduled.
+  mid-task. Order: search first (shipped), then vision, then the browser (heaviest, and the one
+  that needs a container). Not scheduled.
 
 - **The rest of `session_search`, Hermes-shaped.** M26 closed the two halves that mattered —
   the injected recall and archive-wide discovery. What remains of Hermes' shape set is lineage
