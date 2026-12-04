@@ -181,15 +181,26 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
         "/cron" => Answer::said(cron_readout(st)),
         // The dashboard has no `/bg`, no registry of its own and no composer to return to: the
         // table refuses it before this module is asked. This arm is what `/compress` is for.
-        "/compress" => match st.agent.clone() {
-            Some(agent) => {
-                agent.compress_now();
-                Answer::said(
-                    "compacting: the older turns are replaced with the handoff on the next request",
-                )
+        // `#573`: the session's own agent, so `/compress` in a `bot:<name>` conversation compacts
+        // that bot's context rather than setting a flag on the human's agent that never runs it.
+        "/compress" => {
+            let agent = match session {
+                Some(id) => st.agent_for(id),
+                // No session yet: nothing to compact, and the dashboard's agent is what the next
+                // turn will run on.
+                None => Ok(st.agent.clone()),
+            };
+            match agent {
+                Ok(Some(agent)) => {
+                    agent.compress_now();
+                    Answer::said(
+                        "compacting: the older turns are replaced with the handoff on the next request",
+                    )
+                }
+                Ok(None) => Answer::refused(crate::app::unconfigured(st)),
+                Err(why) => Answer::refused(why),
             }
-            None => Answer::refused(crate::app::unconfigured(st)),
-        },
+        }
         // `#240`: the open session out of the list, `list` for the ones already filed, `off` to
         // put this one back. The store call is the CLI's `set_archived`, and the sentence names
         // what did *not* change — the messages, the search — because that is the difference
