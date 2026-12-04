@@ -2203,7 +2203,7 @@ Rules, and an answer that breaks them is thrown away whole:
                 Agent::TITLE_TIMEOUT.as_secs()
             )),
             Ok(Err(e)) => Err(format!("the naming call failed: {e}")),
-            Ok(Ok(reply)) => {
+            Ok(Ok((reply, _usage))) => {
                 crate::naming::clean_reply(reply.content.as_deref().unwrap_or_default(), &opening)
             }
         };
@@ -3200,8 +3200,11 @@ Rules, and an answer that breaks them is thrown away whole:
                     reply = provider.chat_stream_patched(&messages, &turn_specs, &on_delta, &patch) => reply,
                 };
                 match reply {
-                    Ok(reply) => {
-                        let usage = provider.take_usage().unwrap_or_default();
+                    Ok((reply, usage)) => {
+                        // `#558`: the number this turn spent, not whatever the provider's slot
+                        // holds when the reply lands — the title upgrade and a second session
+                        // write to that slot too.
+                        let usage = usage.unwrap_or_default();
                         chat.record("gen_ai.response.finish_reason", reply.finish_reason.clone().unwrap_or_else(|| "stop".into()));
                         chat.record("gen_ai.usage.input_tokens", usage.prompt_tokens.unwrap_or(0));
                         chat.record("gen_ai.usage.output_tokens", usage.completion_tokens.unwrap_or(0));
@@ -3665,9 +3668,10 @@ mod tests {
             tools: &[ToolSpec],
             _on_delta: &(dyn Fn(crate::stream::Delta) + Send + Sync),
             patch: &crate::hooks::RequestPatch,
-        ) -> Result<Message> {
+        ) -> Result<(Message, Option<crate::usage::TurnUsage>)> {
             self.patches.lock().unwrap().push(patch.clone());
-            self.chat(messages, tools).await
+            let reply = self.chat(messages, tools).await?;
+            Ok((reply, None))
         }
     }
 
@@ -3965,6 +3969,102 @@ mod tests {
             "the prompt estimate is measured, not zero"
         );
         assert!(got.ttft_ms.is_some(), "the first delta was timed");
+    }
+
+    /// `#558`: the cost a turn reports is the cost of *its* request. The numbers used to be left in
+    /// a slot on the provider and read afterwards, so another caller finishing in between — the
+    /// title upgrade shares the provider when no `[provider] aux` is declared — handed this turn
+    /// its numbers, which then went into the session's recorded cost and the context bar.
+    #[tokio::test]
+    async fn a_turns_cost_is_its_own_when_another_call_to_the_provider_finishes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = crate::usage::TurnUsage {
+            prompt_tokens: Some(30_000),
+            completion_tokens: Some(120),
+            ..crate::usage::TurnUsage::default()
+        };
+        let theirs = crate::usage::TurnUsage {
+            prompt_tokens: Some(99),
+            completion_tokens: Some(1),
+            ..crate::usage::TurnUsage::default()
+        };
+
+        /// Reports one cost with the reply, and leaves another caller's in the slot the old shape
+        /// read from — the interleaving that used to cost a turn its own numbers.
+        struct Shared {
+            mine: crate::usage::TurnUsage,
+            theirs: crate::usage::TurnUsage,
+            slot: Mutex<Option<crate::usage::TurnUsage>>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for Shared {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                Ok(Message::assistant("done"))
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[ToolSpec],
+                on_delta: crate::stream::DeltaFn<'_>,
+            ) -> Result<Message> {
+                on_delta(crate::stream::Delta::Text("done".into()));
+                Ok(Message::assistant("done"))
+            }
+            async fn chat_stream_patched(
+                &self,
+                messages: &[Message],
+                tools: &[ToolSpec],
+                on_delta: crate::stream::DeltaFn<'_>,
+                _patch: &crate::hooks::RequestPatch,
+            ) -> Result<(Message, Option<crate::usage::TurnUsage>)> {
+                // The title upgrade's call lands while this one is in flight.
+                *self.slot.lock().unwrap() = Some(self.theirs.clone());
+                let reply = self.chat_stream(messages, tools, on_delta).await?;
+                Ok((reply, Some(self.mine.clone())))
+            }
+            fn take_usage(&self) -> Option<crate::usage::TurnUsage> {
+                self.slot.lock().unwrap().take()
+            }
+        }
+
+        let a = agent_with(
+            Arc::new(Shared {
+                mine: mine.clone(),
+                theirs,
+                slot: Mutex::new(None),
+            }),
+            dir.path(),
+            5,
+        )
+        .with_context_budget(4096);
+        let events = Mutex::new(Vec::new());
+        a.run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        let events = events.into_inner().unwrap();
+        let cost = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::TurnStats { usage, .. } => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("one turn, one cost");
+        assert_eq!(
+            cost.prompt_tokens,
+            Some(30_000),
+            "the event carries this turn's prompt, not the other caller's"
+        );
+        let listed = a.store.list().unwrap();
+        assert_eq!(
+            listed[0]
+                .cost
+                .as_ref()
+                .expect("the turn is recorded")
+                .prompt_tokens,
+            Some(30_000),
+            "the row says what the turn cost, not what the provider's slot held"
+        );
     }
 
     /// A turn's numbers are written beside its session as it ends (#344), so the dashboard can

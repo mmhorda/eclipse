@@ -32,6 +32,7 @@ use crate::message::Message;
 use crate::provider::ChatProvider;
 use crate::stream::DeltaFn;
 use crate::tools::ToolSpec;
+use crate::usage::TurnUsage;
 
 /// One recorded request: the messages, the tools offered, and the reply that came back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,7 +250,7 @@ impl ChatProvider for RecordingProvider {
         tools: &[ToolSpec],
         on_delta: DeltaFn<'_>,
         patch: &crate::hooks::RequestPatch,
-    ) -> Result<Message> {
+    ) -> Result<(Message, Option<TurnUsage>)> {
         let reply = self
             .inner
             .chat_stream_patched(messages, tools, on_delta, patch)
@@ -263,9 +264,9 @@ impl ChatProvider for RecordingProvider {
                     .iter()
                     .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
                     .collect(),
-                reply: reply.clone(),
+                reply: reply.0.clone(),
             });
-        Ok(reply)
+        Ok((reply.0, reply.1))
     }
 
     /// Whatever the wrapped provider declares (`#361`). Without this, a recording run refuses a
@@ -372,9 +373,11 @@ impl ChatProvider for ReplayProvider {
         tools: &[ToolSpec],
         on_delta: DeltaFn<'_>,
         _patch: &crate::hooks::RequestPatch,
-    ) -> Result<Message> {
-        // A recorded run was a no-patch run; a patched replay cannot be the same run.
-        self.chat_stream(messages, tools, on_delta).await
+    ) -> Result<(Message, Option<TurnUsage>)> {
+        // A recorded run was a no-patch run; a patched replay cannot be the same run. A recording
+        // carries no usage numbers, so this one is honest and says so.
+        let reply = self.chat_stream(messages, tools, on_delta).await?;
+        Ok((reply, None))
     }
 }
 
