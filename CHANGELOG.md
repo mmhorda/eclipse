@@ -6,6 +6,37 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.19.1] — 2026-12-04
+
+Two things about the top of the screen, both of which were true before only in the narrowest
+case: a list of thirteen rows showed ten of them, and the region above the composer showed the
+plan and nothing else about the run that was doing the work.
+
+### Added
+
+- **One panel above the composer, holding the whole of the work** (`#723`). The plan had the region
+  to itself; a background run, a message waiting for the run to read it, and a child the run
+  delegated all existed and none of them were visible without a command. The region is now four
+  sections in a fixed order — plan, background, queued, delegates — drawn by both fronts from
+  `eclipse_core::panel`, inside one height budget rather than one per section. An empty section
+  draws nothing; a section with news opens itself and names the row that opened it (a task that
+  `died`, a child that `failed`); what does not fit is one `+N more in /activity`, and `/activity`
+  prints every section and every row. The queued section lists the words of each waiting message
+  rather than a count, and a message leaves the list when the run reads it. A delegated child is
+  recorded in the store — route, session, tokens, whether it failed — so its row outlives the
+  process that ran it, and `enter` on it opens a session `eclipse sessions` already lists. The
+  region takes no key: with an approval or a question up it is a read-out.
+- **`GET /api/sessions/:id/activity` and `/children`**, and the page's `#panel`, so the dashboard
+  draws the same four counts as the terminal from the same functions.
+
+### Changed
+
+- **Thirteen rows in the live region, seven of them for a list** (`#726`). The region was ten rows
+  and the chrome of a list — header, filter, footer — left six rows for names, so a picker or the
+  command menu showed six of what it had. The region is thirteen now, both lists are
+  `3 + rows` with seven rows for names, and a list that does have more says how many: `… 19 more`
+  in the menu, or the picker's footer count, rather than a silent truncation.
+
 ## [0.19.0] — 2026-12-04
 
 Seven merge requests, and the shape they share: four things this build did one at a time now happen
