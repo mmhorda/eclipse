@@ -476,6 +476,16 @@ impl WorktreeRun {
         })
     }
 
+    /// Keep every worktree and flare branch instead of deleting them, and name what was kept.
+    ///
+    /// A refused merge leaves the work in the branches and nowhere else: each flare committed into
+    /// its own branch, and `cleanup` force-removes that branch, so the only copy of the changes went
+    /// with it (#784). Marking the run cleaned is what stops [`Drop`] from doing it anyway.
+    pub fn keep(&mut self) -> Vec<String> {
+        self.cleaned = true;
+        self.worktrees.iter().map(|wt| wt.branch.clone()).collect()
+    }
+
     /// Remove every temporary worktree, delete every temporary flare branch, and remove the
     /// staging directory. Idempotent and also called from [`Drop`].
     pub fn cleanup(&mut self) {
@@ -786,6 +796,34 @@ mod tests {
         );
         assert!(!repo.path().join(".git/MERGE_HEAD").exists());
         assert!(git(repo.path(), &["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn a_refused_merge_keeps_the_flare_branches_that_hold_the_work() {
+        // `cleanup` force-removed every branch after a refused merge, so the only copy of what
+        // each flare wrote went with it (#784). `keep` names them and stops `Drop` from deleting
+        // them.
+        let repo = tempfile::tempdir().unwrap();
+        init_repo_with_commit(repo.path(), &[("a.txt", "base\n")]);
+
+        let wt = WorktreeRun::create(repo.path(), "run-keep", 2).unwrap();
+        let branches: Vec<String> = wt.worktrees.iter().map(|w| w.branch.clone()).collect();
+        assert_eq!(branches.len(), 2);
+        for (n, workspace) in wt.worktrees.iter().map(|w| (w.n, w.workspace.clone())) {
+            std::fs::write(workspace.join(format!("f{n}.txt")), format!("flare {n}\n")).unwrap();
+        }
+
+        let mut wt = wt;
+        let kept = wt.keep();
+        assert_eq!(kept, branches);
+        drop(wt);
+
+        for branch in &kept {
+            assert!(
+                !git(repo.path(), &["branch", "--list", branch]).is_empty(),
+                "branch {branch} was deleted by Drop after a refused merge"
+            );
+        }
     }
 
     #[test]

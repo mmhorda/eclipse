@@ -12,7 +12,7 @@
 use crate::audio::{
     duration_seconds, speak_bytes, transcribe_bytes, transcript_block, AudioRoute, MAX_AUDIO_BYTES,
 };
-use crate::config::{Config, Policy};
+use crate::config::Config;
 use crate::tools::{Tool, ToolError, ToolRegistry};
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -417,7 +417,10 @@ pub fn register(
                     cfg.audio.max_seconds,
                     cfg.tools.max_output_bytes,
                 )),
-                Policy::Allow,
+                // `transcribe` reads a file, so it sits under the policy the model reads with:
+                // registering it `Allow` meant `[tools] read_file = "deny"` still let the model
+                // read any workspace file through this tool (#780).
+                cfg.tools.read_file,
             ),
             None => problems.push(format!(
                 "`[audio] transcribe` names `{}`, which is not a declared route",
@@ -429,7 +432,9 @@ pub fn register(
         match AudioRoute::speak_from(cfg) {
             Some(route) => registry.register(
                 Arc::new(SpeakTool::new(route, workspace.to_path_buf())),
-                Policy::Allow,
+                // `speak` writes a file, so it sits under the write policy — the same one that
+                // guards `write_file` and `patch` (#780).
+                cfg.tools.write_file,
             ),
             None => problems.push(format!(
                 "`[audio] speak` names `{}`, which is not a declared route",
@@ -443,7 +448,7 @@ pub fn register(
 mod tests {
     use super::*;
     use crate::audio::{silent_wav_one_second, silent_wav_seconds, test_m4a_bytes};
-    use crate::config::{ProviderConfig, RouteConfig};
+    use crate::config::{Policy, ProviderConfig, RouteConfig};
     use crate::tools::{DenyAll, ToolOutcome};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
