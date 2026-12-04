@@ -356,6 +356,12 @@ pub struct Handoff {
     /// contributed and on whose authority, without parsing the document.
     #[serde(default)]
     pub judgement: Option<Judgement>,
+    /// `#657`: the plan revision the plan block was rendered from. A stored handoff is a cache of
+    /// a compile, and the plan is store state that moves between two writes — so a handoff is only
+    /// usable for the revision it was compiled at, or the block a model reads back would name the
+    /// step it finished two turns ago as the one in progress.
+    #[serde(default)]
+    pub plan_revision: Option<u64>,
 }
 
 /// One accepted judgement pass: what the model said about *why*, and which model said it.
@@ -383,10 +389,12 @@ impl Handoff {
         messages: usize,
         from: Option<u64>,
         to: Option<u64>,
+        plan_revision: Option<u64>,
     ) -> bool {
         self.version == crate::compact::VERSION
             && self.covered_turns == turns
             && self.covered_messages == messages
+            && self.plan_revision == plan_revision
             && match (self.covered_from, self.covered_to, from, to) {
                 (Some(a), Some(b), Some(c), Some(d)) => a == c && b == d,
                 _ => false,
@@ -2189,6 +2197,7 @@ impl SessionStore {
         span: (Option<u64>, Option<u64>),
         text: &str,
         judgement: Option<Judgement>,
+        plan_revision: Option<u64>,
     ) -> Result<()> {
         validate_id(id)?;
         let mut memory = self.current(id);
@@ -2201,6 +2210,7 @@ impl SessionStore {
             covered_to: span.1,
             generated_at_ms: now_ms(),
             judgement,
+            plan_revision,
         });
         self.save_memory(id, &memory)
     }
@@ -4544,6 +4554,7 @@ mod tests {
             covered_to: None,
             generated_at_ms: 1_700_000_000_000,
             judgement: None,
+            plan_revision: None,
         }
     }
 
@@ -4598,6 +4609,7 @@ mod tests {
                 NO_SPAN,
                 "## Log\n[#0]",
                 None,
+                None,
             )
             .unwrap();
         let after = store.memory(&id).unwrap().unwrap();
@@ -4638,6 +4650,7 @@ mod tests {
                 NO_SPAN,
                 "## Log\nA",
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -4661,6 +4674,7 @@ mod tests {
                     model: "aux".into(),
                     generated_at_ms: 1,
                 }),
+                None,
             )
             .unwrap();
         let now = store.readable_memory(&id).unwrap();
@@ -4726,23 +4740,23 @@ mod tests {
     fn a_handoff_is_its_range_and_not_just_its_counts() {
         let mut h = handoff("## Log\nsomeone decided something", 1, 2);
         assert!(
-            !h.covers(1, 2, Some(2), Some(3)),
+            !h.covers(1, 2, Some(2), Some(3), None),
             "a document with no endpoints cannot say which window it described"
         );
         h.covered_from = Some(0);
         h.covered_to = Some(1);
-        assert!(h.covers(1, 2, Some(0), Some(1)));
+        assert!(h.covers(1, 2, Some(0), Some(1), None));
         assert!(
-            !h.covers(1, 2, Some(2), Some(3)),
+            !h.covers(1, 2, Some(2), Some(3), None),
             "the same size and the same counts, a different window"
         );
         assert!(
-            !h.covers(1, 2, None, None),
+            !h.covers(1, 2, None, None, None),
             "no endpoints on the caller's side either"
         );
         h.covered_to = Some(9);
         assert!(
-            !h.covers(1, 2, Some(0), Some(1)),
+            !h.covers(1, 2, Some(0), Some(1), None),
             "the end is part of the range"
         );
     }
@@ -4762,6 +4776,7 @@ mod tests {
                 },
                 NO_SPAN,
                 "## Log\nthey agreed on the plan",
+                None,
                 None,
             )
             .unwrap();

@@ -6,6 +6,55 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-04
+
+### Added
+
+- **The dashboard remembers which session you were reading** (`#643`). The address in the bar is
+  now the session on screen, so a reload — or a bookmark — opens that transcript instead of a blank
+  pane, and `/new` clears it again. A link whose session was deleted opens the newest one and says
+  so once rather than drawing an empty conversation under an id that no longer exists; the page
+  asks one small endpoint (`GET /api/boot`) for that order instead of deciding it itself, and the
+  order is the store's own, the same one the sidebar draws.
+- **A plan lives in a list, and every surface draws it** (`#657`). The model could keep a goal but
+  not a plan: on a job with eight steps the steps existed only as sentences, compaction guessed at
+  them through `THREAD_WORDS`, and the order was rebuilt from the last few messages each turn. The
+  `plan` tool landed in the previous release with nothing reading it; this is the half that puts it
+  on screen and into the handoff. The plain REPL prints `plan 3/8 · next #550` on the line above the
+  prompt and `/plan` prints the steps (`--all` for what is finished); the full-screen interface
+  draws the same summary and the steps still to do as a panel above the prompt, hoisted out of the
+  transcript so the `plan` call stays the one line every tool call gets and its list never scrolls
+  away; the dashboard draws the same panel above the composer, fed by the live run and — on a
+  reload — by `GET /api/sessions/:id/plan`, both built by one function from the same rows, so the
+  two can only agree about which step is in progress. Compaction quotes the active steps into a
+  `## Plan` section beside `## Original Request`, still one line per step, ids and all, finished
+  steps left out; *Open Threads* stays because it catches what was never a plan. The handoff's
+  cache key now includes the plan revision, so a document compiled before a write cannot hand the
+  model a stale `in_progress`. Nothing new is gated: `plan` still has no `[tools]` key.
+- **A message typed during a run is read by that run** (`#646`). Both surfaces used to make a
+  person choose between stopping the turn and losing its work, or waiting and saying it too late:
+  the full-screen interface swallowed Enter while a turn ran, and the dashboard refused the press —
+  its Send button had relabelled itself Stop, so the only send control on screen was the cancel
+  control. Now `Agent` carries one channel (`Steer`, a bounded queue in `RunOptions::steer`) that
+  the loop drains at its iteration boundary — after a tool result, before the next model request —
+  and appends as ordinary `user` rows: stored, drawn where they arrived, present in the model's
+  next request. Nothing is spliced into a reply that is streaming, and a capped run's last request
+  still carries what arrived before it went out. The interface's Enter steers and echoes the
+  bubble; the dashboard's Send appends to the queue and Stop is its own control. Eight messages of
+  four thousand characters, a refusal that names the cap, a readout that shows what is waiting,
+  and a message that lands after the run settled becomes the next turn instead of disappearing.
+  `/stop` and `esc` drop the queue, and say so. `eclipse run`, cron and the gateway's API turns
+  carry the same channel and never fill it — a front with no keyboard has nothing to steer.
+
+- **`/stop` is a command** (`#645`). Stopping a run had three spellings and all of them were
+  gestures: `esc` in the full-screen interface, `⌃C` in the terminal, and a Send button in the
+  dashboard that relabels itself Stop while a turn is in flight — which is also why the dashboard
+  had no way to say it at all, since its composer refuses input while busy and `/stop` was an
+  unknown word that went to the model as prose. The table now carries it for the full-screen
+  interface and the dashboard, both reaching the same `Cancel` their existing gesture does;
+  nothing running is answered *"nothing is running"* rather than silence, and the turn's own end
+  reports how it went.
+
 ## [0.17.0] — 2026-12-04
 
 Two commits: a display choice the file can own, and the config stamp 0.16.0 left behind.

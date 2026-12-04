@@ -69,6 +69,11 @@ pub enum AgentEvent {
         /// [`Agent::context_budget`] returns, so a front end that shows it shows what was used.
         budget_tokens: usize,
     },
+    /// `#646`: a queued steer was drained into the conversation at the iteration boundary, so the
+    /// next request carries it. Sent after the message is stored, in arrival order, with how many
+    /// are still waiting — a surface that echoed the bubble when it was typed paints it as read
+    /// here instead of leaving it "queued" for the rest of the run.
+    Steered { text: String, pending: usize },
 }
 
 /// How a run used the session's long-term memory sidecar when it had to trim.
@@ -174,6 +179,11 @@ pub struct RunOptions {
     /// session reopened later still shows what was sent, and `[vision]` decides at request time
     /// whether the model sees the bytes or a description of them.
     pub images: Vec<crate::message::ImagePart>,
+    /// `#646`: the messages a person typed while this run was already working. The run drains it
+    /// at each iteration boundary — after a tool result, before the next model call — and appends
+    /// what it finds as ordinary `user` rows. Empty for every front with no keyboard, which is
+    /// what `RunOptions::default()` gives: `eclipse run`, cron and the gateway never fill it.
+    pub steer: crate::steer::Steer,
 }
 
 impl RunOptions {
@@ -191,6 +201,7 @@ impl Default for RunOptions {
             output_schema: None,
             title: true,
             images: Vec::new(),
+            steer: crate::steer::Steer::new(),
         }
     }
 }
@@ -2576,10 +2587,24 @@ Rules, and an answer that breaks them is thrown away whole:
         // The window, by the store's own message numbers: the counts beside them say how big the
         // drop was, not which drop it was.
         let span = span_of(history, &dropped);
+        // `#657`: the plan is store state, not transcript, so it is read here — once, before the
+        // cache is consulted — and handed to the compiler. Its revision is part of what a stored
+        // handoff was compiled for: a document compiled at revision 3 names one step as the one in
+        // progress, and after a write at revision 4 that sentence is stale.
+        let plan = session_id.and_then(|id| self.store.plan(id).ok().flatten());
+        let plan_revision = plan.as_ref().map(|p| p.revision);
         let stored = session_id
             .and_then(|id| self.store.readable_memory(id))
             .and_then(|m| m.usable_handoff().cloned())
-            .filter(|h| h.covers(trimmed.turns, trimmed.messages, span.0, span.1));
+            .filter(|h| {
+                h.covers(
+                    trimmed.turns,
+                    trimmed.messages,
+                    span.0,
+                    span.1,
+                    plan_revision,
+                )
+            });
         if let Some(h) = stored {
             let status = match &h.judgement {
                 Some(j) => JudgementStatus::Used {
@@ -2616,6 +2641,7 @@ Rules, and an answer that breaks them is thrown away whole:
         let options = crate::compact::Options {
             verbatim_users: None,
             judgement: judgement.as_deref(),
+            plan: plan.as_ref(),
             ..crate::compact::Options::new(session_id.unwrap_or_default(), self.handoff_budget())
         };
         let handoff = crate::compact::compile(turns, &options);
@@ -2647,7 +2673,10 @@ Rules, and an answer that breaks them is thrown away whole:
                 model: self.aux_name.clone().unwrap_or_else(|| "aux".to_string()),
                 generated_at_ms: crate::session::now_ms(),
             });
-            memory = match self.store.save_handoff(id, trimmed, span, &handoff, kept) {
+            memory = match self
+                .store
+                .save_handoff(id, trimmed, span, &handoff, kept, plan_revision)
+            {
                 Ok(()) => MemoryStatus::Saved,
                 Err(e) => MemoryStatus::SaveFailed(e.to_string()),
             };
@@ -3031,6 +3060,27 @@ Rules, and an answer that breaks them is thrown away whole:
             if cancel.is_cancelled() {
                 *turns = turn + 1;
                 return Err(Error::Cancelled);
+            }
+            // `#646`: the iteration boundary — the one point where a message can join the
+            // conversation without rewriting a request that is already streaming. After the
+            // previous turn's tool results are in, before this turn's model call; the same
+            // boundary the hooks fire on. Draining here rather than at the top of the run is
+            // also what puts a steer into the *last* request of a capped run instead of holding
+            // it for a turn that will never come.
+            //
+            // A steered message is an ordinary `user` row: stored under its own `seq`, pushed
+            // into the history the request is built from, and drawn by every surface that reads
+            // the store afterwards. No pseudo-role, no hidden document — a message the model read
+            // has to be a message the transcript has.
+            for text in opts.steer.drain() {
+                let mut said = Message::user(text.clone());
+                let seq = self.store.append_seq(session_id, &said)?;
+                said.seq = Some(seq as u64);
+                history.push(said);
+                on_event(AgentEvent::Steered {
+                    text,
+                    pending: opts.steer.pending(),
+                });
             }
             // A manual compaction (`/compress`) takes the budget out of the decision for the
             // rest of this process: the middle goes, whatever it would have cost.
@@ -4880,6 +4930,203 @@ mod tests {
         assert_eq!(sent[0].content.as_deref(), Some("sys"));
     }
 
+    /// `#646`: answers a scripted reply per request, records every body, and pushes one steer
+    /// **while a request is in flight** — so the recorded bodies prove both halves of the rule:
+    /// the call already streaming does not gain the words, and the next one does.
+    struct Steered {
+        replies: Mutex<Vec<Message>>,
+        seen: Mutex<Vec<Vec<Message>>>,
+        steer: crate::steer::Steer,
+        push_on_call: usize,
+        text: String,
+    }
+
+    impl Steered {
+        fn new(
+            mut replies: Vec<Message>,
+            steer: crate::steer::Steer,
+            push_on_call: usize,
+        ) -> Arc<Self> {
+            replies.reverse();
+            Arc::new(Self {
+                replies: Mutex::new(replies),
+                seen: Mutex::new(Vec::new()),
+                steer,
+                push_on_call,
+                text: "change course: use the smaller file".into(),
+            })
+        }
+
+        /// How many of `messages` are user rows carrying the steered text.
+        fn steered_rows(body: &[Message]) -> Vec<&Message> {
+            body.iter()
+                .filter(|m| m.role == Role::User)
+                .filter(|m| m.content.as_deref() == Some("change course: use the smaller file"))
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Steered {
+        async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            let call = self.seen.lock().unwrap().len();
+            // The words arrive mid-request: the body above was already recorded without them.
+            if call == self.push_on_call {
+                self.steer.push(self.text.clone());
+            }
+            self.replies
+                .lock()
+                .unwrap()
+                .pop()
+                .ok_or_else(|| Error::Provider("script exhausted".into()))
+        }
+    }
+
+    /// `#646`: a message typed while a run is working is read by *that* run, at the boundary
+    /// between the request that was in flight and the next one — and the request in flight is not
+    /// rewritten. Asserted on the two recorded bodies, and on the transcript the store keeps.
+    #[tokio::test]
+    async fn a_steer_joins_the_next_request_and_never_rewrites_the_one_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws/big.txt"), "BIG").unwrap();
+        std::fs::write(dir.path().join("ws/small.txt"), "small").unwrap();
+        let steer = crate::steer::Steer::new();
+        let p = Steered::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"big.txt"}"#),
+                Message::assistant("small it is"),
+            ],
+            steer.clone(),
+            1,
+        );
+        let a = agent_with(p.clone(), dir.path(), 5);
+        let events = Mutex::new(Vec::new());
+        let opts = RunOptions {
+            steer: steer.clone(),
+            ..RunOptions::default()
+        };
+        let r = a
+            .run_with(
+                None,
+                "read the big file",
+                &DenyAll,
+                &|e| events.lock().unwrap().push(e),
+                &opts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.reply, "small it is");
+
+        let seen = p.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "two requests of one run");
+        assert!(
+            Steered::steered_rows(&seen[0]).is_empty(),
+            "the request that was already streaming must not gain the words"
+        );
+        assert_eq!(
+            Steered::steered_rows(&seen[1]).len(),
+            1,
+            "the next request carries them, exactly once"
+        );
+        // It arrives after the tool result of the turn it interrupted, not at the top of the run.
+        let body = &seen[1];
+        let at = body
+            .iter()
+            .position(|m| Steered::steered_rows(std::slice::from_ref(m)).len() == 1)
+            .unwrap();
+        assert_eq!(
+            body[at - 1].role,
+            Role::Tool,
+            "the boundary is after a result"
+        );
+
+        // The transcript is the same conversation: one user row per thing that was said, in the
+        // order it happened, so a reopened session reads like the run did.
+        let saved = a.store().load(&r.session_id).unwrap();
+        let said: Vec<(Role, Option<String>)> =
+            saved.iter().map(|m| (m.role, m.content.clone())).collect();
+        assert_eq!(
+            said,
+            vec![
+                (Role::User, Some("read the big file".into())),
+                (Role::Assistant, None),
+                (Role::Tool, Some("BIG".into())),
+                (
+                    Role::User,
+                    Some("change course: use the smaller file".into())
+                ),
+                (Role::Assistant, Some("small it is".into())),
+            ]
+        );
+        assert_eq!(
+            saved
+                .iter()
+                .filter(|m| m.content.as_deref() == Some("change course: use the smaller file"))
+                .count(),
+            1,
+            "stored once, not once per request"
+        );
+        let steered: Vec<String> = events
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::Steered { text, pending } => {
+                    assert_eq!(pending, 0, "the drain empties the queue");
+                    Some(text)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steered,
+            vec!["change course: use the smaller file".to_string()]
+        );
+    }
+
+    /// `#646`: the steer a capped run could not read is not lost and is not invented into the
+    /// transcript — it waits, and the next run's first request carries it.
+    #[tokio::test]
+    async fn a_steer_that_lands_after_the_last_request_becomes_the_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let steer = crate::steer::Steer::new();
+        let p = Steered::new(vec![Message::assistant("first answer")], steer.clone(), 1);
+        let a = agent_with(p.clone(), dir.path(), 1);
+        let opts = RunOptions {
+            steer: steer.clone(),
+            ..RunOptions::default()
+        };
+        let first = a
+            .run_with(None, "one request only", &DenyAll, &|_| {}, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            steer.pending(),
+            1,
+            "there was no boundary left, so the words are still waiting"
+        );
+        assert!(
+            !a.store()
+                .load(&first.session_id)
+                .unwrap()
+                .iter()
+                .any(|m| m.content.as_deref() == Some("change course: use the smaller file")),
+            "a message the model never read must not be in the transcript"
+        );
+
+        // The same handle, the next turn: turn zero drains it, so its first request carries it.
+        let again = Steered::new(vec![Message::assistant("done")], steer.clone(), 0);
+        let a2 = agent_with(again.clone(), dir.path(), 3);
+        a2.run_with(Some(&first.session_id), "", &DenyAll, &|_| {}, &opts)
+            .await
+            .unwrap();
+        let seen = again.seen.lock().unwrap();
+        assert_eq!(Steered::steered_rows(&seen[0]).len(), 1);
+        assert_eq!(steer.pending(), 0);
+    }
+
     #[tokio::test]
     async fn tool_loop_dispatches_and_feeds_results_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -5493,6 +5740,7 @@ mod tests {
                 covered_to: Some(3),
                 generated_at_ms: 7,
                 judgement: None,
+                plan_revision: None,
             }),
         };
         let (a, _) = run_growing(p.clone(), dir.path(), &|st| {
@@ -5553,6 +5801,7 @@ mod tests {
                     covered_to: None,
                     generated_at_ms: 1,
                     judgement: None,
+                    plan_revision: None,
                 }),
             },
             crate::session::Memory {
@@ -5566,6 +5815,7 @@ mod tests {
                     covered_to: None,
                     generated_at_ms: 1,
                     judgement: None,
+                    plan_revision: None,
                 }),
             },
         ];

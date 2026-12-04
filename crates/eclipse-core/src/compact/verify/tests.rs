@@ -71,7 +71,7 @@ fn log_of(handoff: &str) -> String {
 #[test]
 fn a_fresh_compile_is_byte_identical_and_the_harness_says_so() {
     let rows = transcript();
-    let measured = verify(&rows, &rows, "s1", 6000, 2);
+    let measured = verify(&rows, &rows, "s1", 6000, 2, None);
     assert!(measured.identical, "two compiles of one transcript differ");
     assert_eq!(measured.passes, 2);
     assert_eq!(measured.budget_chars, 6000);
@@ -85,7 +85,7 @@ fn a_fresh_compile_is_byte_identical_and_the_harness_says_so() {
 #[test]
 fn every_log_line_is_re_read_from_the_row_it_cites() {
     let rows = transcript();
-    let measured = verify(&rows, &rows, "s1", 6000, 1);
+    let measured = verify(&rows, &rows, "s1", 6000, 1, None);
     let f = &measured.faithfulness;
     // A row with both prose and a call gets two lines, so the count is a floor, not an equality.
     assert!(
@@ -258,7 +258,9 @@ fn busy() -> Vec<Message> {
 #[test]
 fn retention_counts_the_facts_a_budget_ate() {
     let rows = busy();
-    let roomy = compare(&rows, &rows, "s1", 200_000).retention.unwrap();
+    let roomy = compare(&rows, &rows, "s1", 200_000, None)
+        .retention
+        .unwrap();
     assert!(roomy.files.total >= 24, "{roomy:?}");
     assert!(roomy.commands.total >= 24, "{roomy:?}");
     assert!(
@@ -270,7 +272,7 @@ fn retention_counts_the_facts_a_budget_ate() {
 
     // A budget that cannot hold the ledgers must lose whole facts, and the tally has to say how
     // many rather than round to 100%.
-    let tight = compare(&rows, &rows, "s1", 400).retention.unwrap();
+    let tight = compare(&rows, &rows, "s1", 400, None).retention.unwrap();
     let (present, total) = tight.totals();
     assert!(total >= 48, "the ledgers were not read: {tight:?}");
     assert!(
@@ -292,7 +294,7 @@ fn the_document_is_measured_against_the_transcript_it_replaces() {
         )));
     }
     let rows = numbered(rows);
-    let measured = compare(&rows, &rows, "s1", 2000);
+    let measured = compare(&rows, &rows, "s1", 2000, None);
     assert!(measured.middle_chars > 10_000, "{measured:?}");
     assert!(measured.handoff_chars <= 2000, "the budget was not hard");
     assert!(
@@ -305,7 +307,7 @@ fn the_document_is_measured_against_the_transcript_it_replaces() {
 
 #[test]
 fn an_empty_transcript_is_a_zero_and_not_a_division_by_zero() {
-    let measured = measure(&[], &[], "s1", 6000, 1, true);
+    let measured = measure(&[], &[], "s1", 6000, 1, true, None);
     assert_eq!(measured.share(), 0.0);
     assert_eq!(measured.middle_chars, 0);
     assert_eq!(measured.faithfulness.lines, 0);
@@ -331,4 +333,40 @@ fn a_row_with_no_stored_ref_is_counted_and_not_blamed() {
     assert!(f.lines > 0);
     assert_eq!(f.unreferenced, f.lines);
     assert!(f.ok());
+}
+
+/// `#657`: a handoff with a plan in it is still byte-reproducible. The plan is store state handed
+/// to the compiler, not transcript it could re-read, so the two properties that make `compact
+/// verify` worth running — the same input twice, and every `[#N]` resolving — have to hold with it
+/// in the document, not just without it.
+#[test]
+fn a_handoff_with_a_plan_is_the_same_bytes_twice() {
+    use crate::plans::{Item, Plan, Status};
+    let plan = Plan {
+        revision: 4,
+        items: vec![
+            Item::new("550", "#550 the array header", Status::Done),
+            Item::new("551", "#551 the writer cluster", Status::InProgress),
+            Item::new("552", "#552 the dashboard panel", Status::Pending),
+        ],
+    };
+    let rows = transcript();
+    let measured = verify(&rows, &rows, "s1", 6000, 2, Some(&plan));
+    assert!(measured.identical, "two compiles of one input differ");
+
+    let options = Options {
+        plan: Some(&plan),
+        ..Options::new("s1", 6000)
+    };
+    let first = compile(&rows, &options);
+    assert!(
+        first.contains(crate::compact::PLAN_HEADING)
+            && first.contains("- [~] 551 — #551 the writer cluster"),
+        "the plan block is in the document verify measured: {first}"
+    );
+    assert_eq!(
+        first,
+        compile(&rows, &options),
+        "and the block itself is deterministic"
+    );
 }

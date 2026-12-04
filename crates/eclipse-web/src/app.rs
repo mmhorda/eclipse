@@ -176,6 +176,14 @@ struct RunScope {
     token: String,
 }
 
+/// One live dashboard run: the session it belongs to, the flag that ends it, and the queue a
+/// message typed into the composer joins while it works (`#646`).
+struct LiveRun {
+    session: String,
+    cancel: Cancel,
+    steer: eclipse_core::steer::Steer,
+}
+
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
@@ -184,18 +192,6 @@ impl Drop for RunScope {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.token);
-    }
-}
-
-/// Cancels a run when the browser connection that started it goes away. Only a cancel
-/// token is held: if the run already finished, setting it does nothing.
-struct DisconnectGuard {
-    cancel: Cancel,
-}
-
-impl Drop for DisconnectGuard {
-    fn drop(&mut self) {
-        self.cancel.cancel();
     }
 }
 
@@ -386,8 +382,9 @@ pub struct AppState {
     chat_slots: Arc<Semaphore>,
     approvals: Approvals,
     /// Running chats by run id, so `POST /api/runs/:id/cancel` (or a closed browser
-    /// connection) can stop one. Removed when the run ends.
-    cancels: Mutex<HashMap<String, Cancel>>,
+    /// connection) can stop one. Removed when the run ends. Each entry carries the session it is
+    /// running for, because `/stop` is typed into a transcript and names no run id (`#645`).
+    cancels: Mutex<HashMap<String, LiveRun>>,
     approval_timeout: Duration,
     /// `#285`: `/yolo` for this dashboard process. One server, many tabs — so the switch is the
     /// server's, read per run when the approver decides, and every tab sees the same state after a
@@ -684,6 +681,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/healthz", get(health))
         .route("/api/update", get(update_state))
         .route("/api/sessions", get(list_sessions))
+        // `#643`: what the dashboard opens on boot — a URL id, the newest row, or a blank one.
+        // Asked once at the start of the page, before the list is read, and the order is the
+        // store's own: `store.list()` is the one ordering rule the sidebar draws.
+        .route("/api/boot", get(boot_page))
         // `#509`: the Bots tab. Reading lists the declarations; the three writes act on a bot's
         // live conversation, never on its identity — that is `[bots]` and belongs to the file.
         .route("/api/bots", get(list_bots))
@@ -703,6 +704,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/sessions/:id/pin", post(pin_session))
         .route("/api/sessions/:id/archive", post(archive_session))
         .route("/api/sessions/:id/delete", post(delete_session))
+        // `#657`: the plan above the composer, for a session opened from the sidebar or reloaded
+        // in a tab. The live run is handed the same object by the `tool_result` event.
+        .route("/api/sessions/:id/plan", get(get_plan))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -716,6 +720,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        .route("/api/runs/:id/steer", post(steer_run))
         // The mark and the tab's icon. No login: a favicon request carries no cookie the browser
         // will use, and a sign-in page with a blank icon is exactly what #247 set out to fix.
         .route("/logo.svg", get(logo))
@@ -1643,6 +1648,64 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
 #[derive(Deserialize)]
 struct ListQuery {
     archived: Option<u8>,
+}
+
+/// `GET /api/boot?session=<id>` — what the dashboard opens on a fresh boot (`#643`).
+///
+/// The order is the same one the sidebar draws, because a page that opened the newest session
+/// and then painted a different first row would contradict the order it claims to follow:
+///
+/// 1. A URL naming a session opens it. An archived one is still replayed — the URL is a
+///    bookmark to that session, not a filter on the list.
+/// 2. A URL naming a session that is gone (deleted, pruned, never existed) is answered with
+///    the newest row and `stale: true`, so the page can say so once instead of showing a blank.
+/// 3. No `session` at all is a fresh visit: the newest row, or a blank one when the store has
+///    none. The blank one is what `+ New session` leaves behind, so a reload after starting a
+///    new session lands on the same blank pane instead of jumping to a session the reader
+///    just left.
+async fn boot_page(State(st): State<Shared>, Query(q): Query<BootQuery>) -> Response {
+    let store = st.store.clone();
+    let asked = q.session.as_deref().map(str::trim).map(str::to_string);
+    let Some(decided) = blocking(
+        move || -> Result<(Option<String>, bool), eclipse_core::Error> {
+            let decided = match asked {
+                Some(id) if !id.is_empty() => {
+                    if store.exists(&id) {
+                        (Some(id), false)
+                    } else {
+                        (store.list()?.first().map(|s| s.id.clone()), true)
+                    }
+                }
+                // An empty value is the blank one `+ New session` leaves behind — not a stale one.
+                Some(_) => (None, false),
+                None => (store.list()?.first().map(|s| s.id.clone()), false),
+            };
+            Ok(decided)
+        },
+    )
+    .await
+    else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response();
+    };
+    match decided {
+        Ok((session_id, stale)) => Json(json!({
+            "session_id": session_id,
+            "stale": stale,
+        }))
+        .into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// The boot query string: `session` absent is a fresh visit, `session=` empty is the blank one,
+/// anything else names a session.
+#[derive(Deserialize)]
+struct BootQuery {
+    session: Option<String>,
 }
 
 /// `GET /api/bots` — the Bots tab (`#509`).
@@ -2796,6 +2859,59 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
+fn plan_json(plan: Option<&eclipse_core::plans::Plan>) -> serde_json::Value {
+    let Some(plan) = plan else {
+        return serde_json::Value::Null;
+    };
+    let counts = plan.counts();
+    let (finished, total) = plan.progress();
+    json!({
+        "revision": plan.revision,
+        // `Plan::summary` is the one line the terminal's status line and the full-screen panel
+        // print, so the three surfaces cannot name a different step as the one in progress.
+        "summary": plan.summary(),
+        "done": finished,
+        "total": total,
+        "counts": {
+            "pending": counts.pending,
+            "in_progress": counts.in_progress,
+            "done": counts.done,
+            "cancelled": counts.cancelled,
+        },
+        "items": plan.items.iter().map(|item| json!({
+            "id": item.id,
+            "label": item.label(),
+            "content": item.content,
+            "status": item.status.as_str(),
+            "parent": item.parent,
+            // Which one is being done: the list is the whole read-out, and a page that knew it
+            // only by position would be a page that breaks when the model reorders its work.
+            "current": plan.current().map(|c| c.id == item.id).unwrap_or(false),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `GET /api/sessions/:id/plan` — the panel above the composer, for a session opened from the
+/// sidebar or reloaded in a tab. `null` when the session has no plan, which the page draws as no
+/// panel at all rather than as an empty list.
+async fn get_plan(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+    if eclipse_core::session::validate_id(&id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    }
+    let store = st.store.clone();
+    let Some(found) = blocking(move || store.plan(&id)).await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response();
+    };
+    match found {
+        Ok(plan) => Json(plan_json(plan.as_ref())).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 /// The four writes the dashboard makes on a session, all through the store method the CLI
 /// calls: a rename here is the rename `eclipse sessions rename` performs, and there is no
 /// second code path that could drift from it. A pinned one sorts first in every listing and no
@@ -3739,6 +3855,13 @@ struct ChatRequest {
     attachments: Vec<Attachment>,
 }
 
+/// `POST /api/runs/:id/steer` (`#646`): the words typed while the run is working.
+#[derive(Debug, Deserialize)]
+struct SteerRequest {
+    #[serde(default)]
+    message: String,
+}
+
 /// One thing the composer attached to a turn (`#239`).
 ///
 /// Three kinds travel, and none of them makes this process read a file. `text` is a file the page
@@ -3930,14 +4053,88 @@ async fn cancel_run(State(st): State<Shared>, Path(id): Path<String>) -> Respons
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .cloned();
+        .map(|run| run.cancel.clone());
+    let dropped = st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .map(|run| run.steer.clear())
+        .unwrap_or(0);
     match cancel {
         Some(cancel) => {
             cancel.cancel();
-            Json(json!({"cancelled": true})).into_response()
+            // `#646`: a stopped run has no next boundary, so words waiting for one would never be
+            // read. Dropped here rather than left for a run that will not come.
+            Json(json!({"cancelled": true, "steer_dropped": dropped})).into_response()
         }
         None => error(StatusCode::NOT_FOUND, "no such run").into_response(),
     }
+}
+
+/// `POST /api/runs/:id/steer` `{"message": "..."}` — hold words for a run that is already working
+/// (`#646`).
+///
+/// The queue is drained by the run itself at its next iteration boundary, so the page can answer
+/// the person immediately and paint the bubble without waiting for the model. A run that has
+/// settled is answered as such: the page then sends the words as the next turn, and says so. That
+/// is the difference between a message that was late and a message that was lost.
+async fn steer_run(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<SteerRequest>,
+) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid run id").into_response();
+    }
+    let steer = st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .map(|run| run.steer.clone());
+    let Some(steer) = steer else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "that run has settled — the message was not queued, so send it as the next turn",
+        )
+        .into_response();
+    };
+    match steer.push(req.message) {
+        eclipse_core::steer::SteerPush::Queued { pending } => {
+            Json(json!({"queued": pending})).into_response()
+        }
+        // A full queue and an over-long message are both a refusal the person has to read: the
+        // sentence says which, and the page shows it in the transcript.
+        eclipse_core::steer::SteerPush::Refused(sentence) => {
+            error(StatusCode::CONFLICT, sentence).into_response()
+        }
+    }
+}
+
+/// Cancel every live dashboard run on `session`, answering how many were stopped and how many
+/// queued steers went with them.
+///
+/// `/stop` reaches the same `Cancel` the run's own stream holds, so a word typed into the composer
+/// ends the turn exactly where `POST /api/runs/:id/cancel` ends it (`#645`). A session with nothing
+/// in flight is not an error: the caller says so in the transcript. `#646`: a stopped run has no
+/// next boundary, so its steer queue is dropped here rather than left for a turn nobody will run.
+pub(crate) fn cancel_session_runs(st: &AppState, session: &str) -> Stopped {
+    let runs = st.cancels.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stopped = Stopped::default();
+    for run in runs.values().filter(|run| run.session == session) {
+        run.cancel.cancel();
+        stopped.runs += 1;
+        stopped.steers += run.steer.clear();
+    }
+    stopped
+}
+
+/// What `/stop` did: the runs it ended and the queued messages that went with them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Stopped {
+    pub runs: usize,
+    pub steers: usize,
 }
 
 /// `POST /api/approvals/:id` `{"approved": bool}` answers a pending `approval_request`.
@@ -4121,12 +4318,18 @@ async fn chat(
     let run_id = eclipse_core::token::random_hex(16)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cancel = Cancel::new();
-    st.cancels
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(run_id.clone(), cancel.clone());
+    // `#646`: one queue per run, handed to the run and kept here so a POST that arrives while the
+    // page is streaming can reach it. A turn with no keyboard never fills it.
+    let steer = eclipse_core::steer::Steer::new();
+    st.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        run_id.clone(),
+        LiveRun {
+            session: session_id.clone(),
+            cancel: cancel.clone(),
+            steer: steer.clone(),
+        },
+    );
     let run_token = run_id.clone();
-    let guard_cancel = cancel.clone();
     // The budget this run gets, decided once: the body's override, else the agent's own.
     // It is reported in the `session` event so the dashboard never has to guess.
     let budget = req.max_iterations.unwrap_or_else(|| agent.max_iterations());
@@ -4145,6 +4348,8 @@ async fn chat(
         // `#346`: the pictures ride on the user message the run stores, so the transcript still
         // shows them and `[vision]` decides what the model is sent.
         images: pictures,
+        // The queue `POST /api/runs/:id/steer` fills while this turn is streaming (`#646`).
+        steer,
     };
     // `#264`: the denominator and the tripwire are facts about the run, not about a turn, so they
     // are read once, here — before the agent is moved into the task. Each `stats` event then hands
@@ -4152,6 +4357,11 @@ async fn chat(
     // percentage computed in JavaScript from whatever number the event happened to carry.
     let rail = agent.context_reading(None);
     let report = agent.reasoning_report();
+    // `#657`: the stream reads the plan from the store after a `plan` result, so the page is handed
+    // the list rather than a sentence it would have to parse. Taken here because the spawn below
+    // moves `st`.
+    let plan_store = st.store.clone();
+    let plan_session = sid.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let _scope = RunScope {
@@ -4189,156 +4399,187 @@ async fn chat(
             json!({"session_id": session_id, "run_id": run_id, "max_iterations": budget}),
         ))
     });
-    // Dropping the response (the browser closed the tab, reloaded or navigated away) drops
-    // this stream and with it the guard, which cancels the run instead of leaving it to
-    // finish in the background.
-    let guard = DisconnectGuard {
-        cancel: guard_cancel,
-    };
+    // Closing the response (the browser went away, reloaded or navigated) drops this stream and
+    // with it `rx` — the events stop reaching the page, but the run is not cancelled: the
+    // gateway carries the turn to the end, and the store keeps the rows it wrote. The page has no
+    // run id after a reload, so nothing here can name what to stop.
     // Both ride in the stream's own state rather than in the closure's captures: `unfold` hands its
     // state back to itself, so the reading costs no clone per event and the body below keeps the
     // indentation it had.
-    let state = (rx, guard, rail, report);
-    let rest = stream::unfold(state, |(mut rx, guard, rail, report)| async move {
-        let item = rx.recv().await?;
-        let ev = match item {
-            Out::Event(AgentEvent::ToolCall {
-                call_id,
-                name,
-                arguments,
-            }) => {
-                // The row the page draws is one line, and the line is decided here so it can be
-                // tested; `arguments` still travels whole for the toggle.
-                let summary = calls::statement(&name, &arguments);
-                sse(
-                    "tool_call",
-                    json!({
+    let state = (rx, rail, report, plan_store, plan_session);
+    let rest = stream::unfold(
+        state,
+        |(mut rx, rail, report, plan_store, plan_session)| async move {
+            let item = rx.recv().await?;
+            let ev = match item {
+                Out::Event(AgentEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                }) => {
+                    // The row the page draws is one line, and the line is decided here so it can be
+                    // tested; `arguments` still travels whole for the toggle.
+                    let summary = calls::statement(&name, &arguments);
+                    sse(
+                        "tool_call",
+                        json!({
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": arguments,
+                            "summary": summary,
+                        }),
+                    )
+                }
+                Out::Event(AgentEvent::ToolResult {
+                    call_id,
+                    name,
+                    output,
+                    is_error,
+                }) => {
+                    // `#657`: a `plan` result is the list changing, so the page is handed the list —
+                    // the same JSON `/api/sessions/:id/plan` answers with. A panel that parsed the
+                    // prose output would be a second reading of the same text, and the two could
+                    // disagree about which step is in progress.
+                    let plan = if name == "plan" && !plan_session.is_empty() {
+                        let store = plan_store.clone();
+                        let session = plan_session.clone();
+                        blocking(move || store.plan(&session))
+                            .await
+                            .and_then(Result::ok)
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let mut body = json!({
                         "call_id": call_id,
                         "name": name,
-                        "arguments": arguments,
-                        "summary": summary,
-                    }),
-                )
-            }
-            Out::Event(AgentEvent::ToolResult {
-                call_id,
-                name,
-                output,
-                is_error,
-            }) => sse(
-                "tool_result",
-                json!({
-                    "call_id": call_id,
-                    "name": name,
-                    // The verdict is the server's, so a live row and the same row replayed from
-                    // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
-                    // call that worked. The output travels for the row's toggle, not for the page.
-                    "state": calls::outcome(&output, Some(is_error)).as_str(),
-                    // `#656`: the parse, so the live row and the reloaded row draw the same
-                    // rows. `null` for a result that is not an edit.
-                    "change": calls::change(&name, &output),
-                    "output": output,
-                    "is_error": is_error,
-                }),
-            ),
-            Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
-            Out::Event(AgentEvent::ReasoningDelta(text)) => sse("reasoning", json!({"text": text})),
-            Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
-                sse("tool_call_delta", json!({"index": index, "json": json}))
-            }
-            Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
-            Out::Event(AgentEvent::TurnStats {
-                usage,
-                context_tokens,
-                budget_tokens,
-            }) => sse(
-                "stats",
-                json!({
-                    "prompt_tokens": usage.prompt_tokens,
-                    "completion_tokens": usage.completion_tokens,
-                    "total_tokens": usage.total_tokens,
-                    "cached_tokens": usage.cached_tokens,
-                    "prompt_ms": usage.prompt_ms,
-                    "completion_ms": usage.completion_ms,
-                    "latency_ms": usage.latency_ms,
-                    "ttft_ms": usage.ttft_ms,
-                    "tokens_per_sec": usage.tokens_per_sec(),
-                    "context_tokens": context_tokens,
-                    "budget_tokens": budget_tokens,
-                    "window_tokens": rail.denominator,
-                    // The prompt the server counted, else the runtime's estimate — the CLI's
-                    // preference, in the CLI's own function.
-                    "ctx": Reading::new(
-                        usage
-                            .prompt_tokens
-                            .or((context_tokens > 0).then_some(context_tokens as u64)),
-                        rail.denominator,
-                        rail.marker,
-                        )
-                        .text(12),
-                        "effort": report.label.clone(),
-                        "effort_detail": report.sentence(),
-                        "effort_session": report.session,
-                }),
-            ),
-            // The dashboard reports the refusal so a run that took two turns says why it did.
-            // There is no schema input here yet, so this can only arrive from a config default.
-            Out::Event(AgentEvent::SchemaRejected { error, retrying }) => sse(
-                "schema_rejected",
-                json!({ "error": error, "retrying": retrying }),
-            ),
-            Out::Event(AgentEvent::ContextTrimmed {
-                turns,
-                messages,
-                memory,
-                judgement,
-            }) => {
-                let (memory, memory_error) = match memory {
-                    eclipse_core::MemoryStatus::NotUsed => ("not_used", None),
-                    eclipse_core::MemoryStatus::Reused => ("reused", None),
-                    eclipse_core::MemoryStatus::Saved => ("saved", None),
-                    eclipse_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
-                };
-                // The judgement pass is the one part of a trim that a model wrote, so the
-                // dashboard says whether it ran, how much of it survived, and why not.
-                let (judgement, judgement_bullets, judgement_error) = match judgement {
-                    eclipse_core::JudgementStatus::Off => ("off", 0, None),
-                    eclipse_core::JudgementStatus::Used { bullets } => ("used", bullets, None),
-                    eclipse_core::JudgementStatus::Rejected(e) => ("rejected", 0, Some(e)),
-                    eclipse_core::JudgementStatus::Failed(e) => ("failed", 0, Some(e)),
-                };
-                sse(
-                    "context_trimmed",
+                        // The verdict is the server's, so a live row and the same row replayed from
+                        // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
+                        // call that worked. The output travels for the row's toggle, not for the page.
+                        "state": calls::outcome(&output, Some(is_error)).as_str(),
+                        // `#656`: the parse, so the live row and the reloaded row draw the same
+                        // rows. `null` for a result that is not an edit.
+                        "change": calls::change(&name, &output),
+                        "output": output,
+                        "is_error": is_error,
+                    });
+                    // The key exists only on a `plan` result: a `null` on every other tool would be a
+                    // page that cleared its panel whenever the model read a file.
+                    if name == "plan" {
+                        body["plan"] = plan_json(plan.as_ref());
+                    }
+                    sse("tool_result", body)
+                }
+                Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
+                Out::Event(AgentEvent::ReasoningDelta(text)) => {
+                    sse("reasoning", json!({"text": text}))
+                }
+                Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
+                    sse("tool_call_delta", json!({"index": index, "json": json}))
+                }
+                Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
+                Out::Event(AgentEvent::TurnStats {
+                    usage,
+                    context_tokens,
+                    budget_tokens,
+                }) => sse(
+                    "stats",
                     json!({
-                        "turns": turns,
-                        "messages": messages,
-                        "memory": memory,
-                        "memory_error": memory_error,
-                        "judgement": judgement,
-                        "judgement_bullets": judgement_bullets,
-                        "judgement_error": judgement_error,
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                        "total_tokens": usage.total_tokens,
+                        "cached_tokens": usage.cached_tokens,
+                        "prompt_ms": usage.prompt_ms,
+                        "completion_ms": usage.completion_ms,
+                        "latency_ms": usage.latency_ms,
+                        "ttft_ms": usage.ttft_ms,
+                        "tokens_per_sec": usage.tokens_per_sec(),
+                        "context_tokens": context_tokens,
+                        "budget_tokens": budget_tokens,
+                        "window_tokens": rail.denominator,
+                        // The prompt the server counted, else the runtime's estimate — the CLI's
+                        // preference, in the CLI's own function.
+                        "ctx": Reading::new(
+                            usage
+                                .prompt_tokens
+                                .or((context_tokens > 0).then_some(context_tokens as u64)),
+                            rail.denominator,
+                            rail.marker,
+                            )
+                            .text(12),
+                            "effort": report.label.clone(),
+                            "effort_detail": report.sentence(),
+                            "effort_session": report.session,
                     }),
-                )
-            }
-            Out::ApprovalRequest {
-                id,
-                tool,
-                summary,
-                timeout_secs,
-            } => sse(
-                "approval_request",
-                json!({"id": id, "tool": tool, "summary": summary, "timeout_secs": timeout_secs}),
-            ),
-            Out::ApprovalResolved { id, verdict } => sse(
-                "approval_resolved",
-                json!({"id": id, "outcome": verdict.as_str()}),
-            ),
-            Out::Cancelled => sse("cancelled", json!({})),
-            Out::Failed(message) => sse("error", json!({"message": message})),
-            Out::Done => sse("done", json!({})),
-        };
-        Some((Ok::<_, Infallible>(ev), (rx, guard, rail, report)))
-    });
+                ),
+                // The dashboard reports the refusal so a run that took two turns says why it did.
+                // There is no schema input here yet, so this can only arrive from a config default.
+                Out::Event(AgentEvent::SchemaRejected { error, retrying }) => sse(
+                    "schema_rejected",
+                    json!({ "error": error, "retrying": retrying }),
+                ),
+                // `#646`: the run read the words at its iteration boundary. The bubble the page
+                // already drew is marked read here rather than drawn again — the message is one row,
+                // and a second one would make the transcript disagree with the store.
+                Out::Event(AgentEvent::Steered { text, pending }) => {
+                    sse("steered", json!({ "text": text, "pending": pending }))
+                }
+                Out::Event(AgentEvent::ContextTrimmed {
+                    turns,
+                    messages,
+                    memory,
+                    judgement,
+                }) => {
+                    let (memory, memory_error) = match memory {
+                        eclipse_core::MemoryStatus::NotUsed => ("not_used", None),
+                        eclipse_core::MemoryStatus::Reused => ("reused", None),
+                        eclipse_core::MemoryStatus::Saved => ("saved", None),
+                        eclipse_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
+                    };
+                    // The judgement pass is the one part of a trim that a model wrote, so the
+                    // dashboard says whether it ran, how much of it survived, and why not.
+                    let (judgement, judgement_bullets, judgement_error) = match judgement {
+                        eclipse_core::JudgementStatus::Off => ("off", 0, None),
+                        eclipse_core::JudgementStatus::Used { bullets } => ("used", bullets, None),
+                        eclipse_core::JudgementStatus::Rejected(e) => ("rejected", 0, Some(e)),
+                        eclipse_core::JudgementStatus::Failed(e) => ("failed", 0, Some(e)),
+                    };
+                    sse(
+                        "context_trimmed",
+                        json!({
+                            "turns": turns,
+                            "messages": messages,
+                            "memory": memory,
+                            "memory_error": memory_error,
+                            "judgement": judgement,
+                            "judgement_bullets": judgement_bullets,
+                            "judgement_error": judgement_error,
+                        }),
+                    )
+                }
+                Out::ApprovalRequest {
+                    id,
+                    tool,
+                    summary,
+                    timeout_secs,
+                } => sse(
+                    "approval_request",
+                    json!({"id": id, "tool": tool, "summary": summary, "timeout_secs": timeout_secs}),
+                ),
+                Out::ApprovalResolved { id, verdict } => sse(
+                    "approval_resolved",
+                    json!({"id": id, "outcome": verdict.as_str()}),
+                ),
+                Out::Cancelled => sse("cancelled", json!({})),
+                Out::Failed(message) => sse("error", json!({"message": message})),
+                Out::Done => sse("done", json!({})),
+            };
+            Some((
+                Ok::<_, Infallible>(ev),
+                (rx, rail, report, plan_store, plan_session),
+            ))
+        },
+    );
     Ok(Sse::new(first.chain(rest).boxed()).keep_alive(KeepAlive::default()))
 }
 
@@ -4476,6 +4717,29 @@ mod tests {
             let _dropped = MarkDropped(self.dropped.clone());
             tokio::time::sleep(Duration::from_secs(600)).await;
             Ok(Message::assistant("too late"))
+        }
+    }
+
+    /// Answers after a moment, so a test can prove a run is in flight when the connection goes
+    /// away and then carries it to the end. `entered` is set when the model call starts.
+    struct Slow {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ChatProvider for Slow {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            _: eclipse_core::stream::DeltaFn<'_>,
+        ) -> CoreResult<Message> {
+            self.entered.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(Message::assistant("slow reply"))
         }
     }
 
@@ -4758,6 +5022,90 @@ mod tests {
             "and the arguments are exactly what the store holds, for the toggle"
         );
         assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
+    }
+
+    /// `#657`: a reloaded session's panel equals the live run's, because both are one function —
+    /// [`plan_json`] — applied to the same rows. This pins the endpoint to that function: the page
+    /// gets the summary line the terminal prints, the revision, and which single step is in
+    /// progress. A second `in_progress` cannot reach it: the store's writer normalises the list.
+    #[tokio::test]
+    async fn a_reloaded_sessions_plan_is_the_json_a_live_plan_result_carries() {
+        use eclipse_core::plans::{Item, Status as Step};
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), false);
+        let store = st.store.clone();
+        let id = store.new_id();
+        store
+            .set_plan(
+                &id,
+                &[
+                    Item::new("550", "#550 the header", Step::Done),
+                    Item::new("551", "#551 the writer", Step::InProgress),
+                    Item::new("552", "#552 the panel", Step::Pending),
+                ],
+            )
+            .unwrap();
+        let stored = store.plan(&id).unwrap().unwrap();
+
+        let r = router(st)
+            .oneshot(get_req(
+                &format!("/api/sessions/{id}/plan"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(
+            body,
+            plan_json(Some(&stored)),
+            "the endpoint and the live frame are one shape from one function"
+        );
+        assert_eq!(body["summary"], "plan 1/3 \u{00b7} next #551");
+        assert_eq!(body["revision"], 1);
+        assert_eq!(body["done"], 1);
+        assert_eq!(body["total"], 3);
+        let reading: Vec<&str> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["current"] == true)
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reading,
+            ["551"],
+            "exactly one step is in progress, and it is the one the live run coloured"
+        );
+        assert_eq!(
+            body["items"][1]["label"], "#551",
+            "an issue-number id is shown as a person would type it"
+        );
+        assert_eq!(body["items"][1]["status"], "in_progress");
+    }
+
+    /// A session that has never had a plan answers `null`, which the page draws as no panel:
+    /// `plan 0/0` above the composer would be a list the model never wrote.
+    #[tokio::test]
+    async fn a_session_with_no_plan_answers_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), false);
+        let id = st.store.new_id();
+        st.store.append(&id, &Message::user("hello")).unwrap();
+        let r = router(st)
+            .oneshot(get_req(
+                &format!("/api/sessions/{id}/plan"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert!(
+            body.is_null(),
+            "no plan is a null, not an empty list: {body}"
+        );
     }
 
     /// `#656`: an edit's rows travel beside the stored output, parsed once in core. The page does
@@ -5895,16 +6243,16 @@ mod tests {
             "the meta tag the script reads"
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
-        // settings, the context files, approval, chat, cancel, sign-out, the session writes
+        // settings, the context files, approval, chat, cancel, steer, sign-out, the session writes
         // (rename, pin, delete), the bot writes (`#509`) and the flare cancel (`#171`) — one
         // helper, so another verb cannot be the one request that forgot the token. The flare
         // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and
         // the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            11,
-            "model, reasoning, settings, context, approval, chat, cancel, logout, the session \
-             writes, the bot writes and the flare cancel"
+            12,
+            "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
+             session writes, the bot writes and the flare cancel"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -6076,6 +6424,15 @@ mod tests {
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn steer_req(run_id: &str, message: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::post(format!("/api/runs/{run_id}/steer"))
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "message": message }).to_string()))
             .unwrap()
     }
 
@@ -7184,7 +7541,8 @@ mod tests {
         );
 
         // `#391`: a malformed event is a row, not the end of the run, and the stream is closed on
-        // every way out so the server's disconnect guard cancels what the page can no longer show.
+        // every way out so this tab stops reading a run it can no longer show. Closing the reader
+        // does not cancel the turn — the server carries it to the end.
         assert!(
             html.contains("try { handle(event, JSON.parse(data)); }"),
             "one bad event is contained where it happens"
@@ -7382,9 +7740,11 @@ mod tests {
         );
     }
 
-    /// `#236`: one control for one job — Send while idle, Stop while a turn runs, small.
+    /// `#646`: two controls for two verbs — Send is never the stop control, and Stop exists only
+    /// while there is something to stop. The one-button relabelling is what made "I have another
+    /// thought while it works" unexpressible.
     #[tokio::test]
-    async fn the_composer_has_one_control_with_two_states() {
+    async fn the_composer_sends_and_stops_with_two_controls() {
         let dir = tempfile::tempdir().unwrap();
         let html = text(
             router(state(dir.path(), true))
@@ -7399,15 +7759,19 @@ mod tests {
             .and_then(|rest| rest.split("</form>").next())
             .expect("the composer form");
 
-        // One *send* control with two states (#262) — not one button in the form: `#239` put the
-        // `+` menu in there, and its rows are buttons too. What this test is for is that sending
-        // and stopping are the same element, and that is `class="go"`.
+        // One send control and one stop control, both buttons of the composer.
         assert_eq!(form.matches("class=\"go\"").count(), 1, "{form}");
+        assert_eq!(form.matches("class=\"stop\"").count(), 1, "{form}");
         assert!(form.contains("id=\"go\""), "{form}");
-        assert!(!html.contains("id=\"send\""), "the second button is gone");
-        assert!(!html.contains("id=\"stop\""), "not hidden, removed");
+        assert!(form.contains("id=\"stop\""), "{form}");
+        // Stop starts hidden: with nothing running there is nothing to stop.
+        assert!(
+            form.contains("id=\"stop\" type=\"button\" hidden"),
+            "stop is hidden until a run is in flight: {form}"
+        );
+        assert!(!html.contains("id=\"send\""), "one send control, not two");
 
-        // It is a button, not an edge of the textarea.
+        // Both are buttons, not edges of the textarea.
         let styles = html.split("</style>").next().unwrap_or_default();
         let go = styles
             .split("button.go {")
@@ -7416,27 +7780,54 @@ mod tests {
             .unwrap_or_default();
         assert!(go.contains("align-self:center"), "{go}");
         assert!(go.contains("height:34px"), "{go}");
+        let stop = styles
+            .split("button.stop {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .unwrap_or_default();
+        assert!(stop.contains("align-self:center"), "{stop}");
 
-        // Both states say what they are, and the stop state reaches the cancel route.
+        // Send is Send in every state; the press is acknowledged, and the control comes back.
         assert!(
             html.contains("setGo('starting')"),
             "the press is acknowledged"
         );
-        assert!(
-            html.contains("setGo('stop')"),
-            "a run with an id can be stopped"
-        );
         assert!(html.contains("setGo('idle')"), "and the control comes back");
         assert!(
-            html.contains("'Stop the run in flight'"),
-            "the accessible name changes with the state"
+            !html.contains("setGo('stop')"),
+            "Send is never relabelled as Stop — that is the bug this change removes"
+        );
+        // Stop is its own control, reaching the route the server already has; Send reaches the
+        // steer route, which is what makes a press during a run a message rather than a cancel.
+        assert!(
+            html.contains("stop.addEventListener('click', cancelRun)"),
+            "stop is wired to the cancel route"
         );
         assert!(
             html.contains("/cancel"),
-            "the Stop state posts the route the server has"
+            "and posts the route the server has"
+        );
+        assert!(html.contains("/steer"), "Send joins the run in flight");
+        // A run that names itself hands Send back: leaving the state at `starting` greyed out the
+        // only send control for the rest of the run, which the browser check caught.
+        let shown = html.find("paintStop(true)").expect("stop is painted");
+        assert!(
+            html[..shown].ends_with("setGo('idle');\n          "),
+            "the run's id brings Send back before Stop appears: {}",
+            &html[shown.saturating_sub(120)..shown]
+        );
+        // The bubble is drawn before the request that queues it: the transcript says the words
+        // were heard while the server is still being told, and a refusal takes it back out.
+        let draws = html
+            .find("const bubble = userMessage(said)")
+            .expect("the bubble");
+        let posts = html.find("'/steer'").expect("the steer route");
+        assert!(
+            draws < posts,
+            "the echo comes before the POST, not after it"
         );
         assert!(
-            html.contains("nothing to cancel yet"),
+            html.contains("nothing to steer or stop yet"),
             "a press in the gap says so instead of doing nothing"
         );
     }
@@ -7567,6 +7958,114 @@ mod tests {
         assert!(
             mark.contains("isConnected"),
             "a row that is not in the DOM marks its heading instead: {mark}"
+        );
+    }
+
+    /// `#643`: the URL is the address of the session on screen — the boot order is asked of the
+    /// server, the pane replays what it gets, and the URL follows the pane on every open and on
+    /// every blank.
+    #[tokio::test]
+    async fn the_url_names_the_session_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // The page reads and writes the URL the same way every time: one function per direction.
+        let reader = function_body(&html, "urlSessionId").expect("the URL reader");
+        assert!(
+            reader.contains("URLSearchParams") && reader.contains("params.has('session')"),
+            "the reader keeps the param's presence distinct from its value: {reader}"
+        );
+        let writer = function_body(&html, "writeUrl").expect("the URL writer");
+        assert!(
+            writer.contains("history.replaceState"),
+            "the writer is a replace, not a navigation: {writer}"
+        );
+
+        // The boot asks the server for the decision, once, before the list is read back — the
+        // page replays the answer rather than re-deriving the order.
+        let boot = function_body(&html, "bootSession").expect("the boot");
+        for bit in [
+            "fetch('/api/boot",
+            "urlSessionId()",
+            "loadSession(id)",
+            "writeUrl(null)",
+            "That session is gone",
+        ] {
+            assert!(boot.contains(bit), "the boot carries {bit}: {boot}");
+        }
+        let tail = html
+            .split("// The server-rendered rows carry no actions")
+            .nth(1)
+            .map(|rest| rest.split("})();").next().unwrap_or(""))
+            .expect("the boot tail");
+        let boot_at = tail.find("bootSession()").expect("bootSession runs");
+        let list_at = tail
+            .find("refreshSessions()")
+            .expect("the list is read too");
+        assert!(
+            boot_at < list_at,
+            "the pane opens before the sidebar is read: {tail}"
+        );
+
+        // Every path that opens a session writes the URL; every path that blanks the pane
+        // clears it. The one carried risk is the writer itself — a URL must never outlive the
+        // pane it names.
+        let session = function_body(&html, "loadSession").expect("loadSession");
+        assert!(
+            session.contains("writeUrl(id)"),
+            "opening a session writes the URL: {session}"
+        );
+        let new_handler = html
+            .split("getElementById('new').addEventListener")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  });").next())
+            .expect("the + New session handler");
+        assert!(
+            new_handler.contains("writeUrl(null)"),
+            "New clears the URL: {new_handler}"
+        );
+        assert!(
+            new_handler.contains("clearLog()"),
+            "New clears the pane: {new_handler}"
+        );
+
+        // Deleting the session that is open, and a `/new` answered by the server, are the two
+        // other ways the pane stops naming a session.
+        let delete_branch = html
+            .split("if (act === 'delete')")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .expect("the delete branch");
+        assert!(
+            delete_branch.contains("writeUrl(null)"),
+            "a deleted session leaves the URL blank: {delete_branch}"
+        );
+        let cleared = html
+            .split("if (data.clear_session)")
+            .nth(1)
+            .and_then(|rest| rest.split("\n").next())
+            .expect("the clear_session line");
+        assert!(
+            cleared.contains("writeUrl(null)"),
+            "`/new` in the run leaves the URL blank: {cleared}"
+        );
+
+        // A blank pane says it is new, in the place the open bar lives — the same bar that
+        // names a session, so the two states cannot be confused.
+        let open = function_body(&html, "showOpen").expect("showOpen");
+        assert!(
+            open.contains("'New session'"),
+            "a blank pane names itself: {open}"
+        );
+        assert!(
+            !open.contains("openbar.hidden = !sessionId"),
+            "the bar is not hidden on a blank pane: {open}"
         );
     }
 
@@ -10458,11 +10957,277 @@ mod tests {
         assert_eq!(again.status(), StatusCode::NOT_FOUND);
     }
 
+    /// `#646`: a message POSTed to a live run's steer route is read by that run's *next* request,
+    /// and the request that was already streaming is not rewritten. The page's own contract is
+    /// the `steered` event: it says the words were read, so a bubble that said "queued" stops
+    /// saying it.
     #[tokio::test]
-    async fn closing_the_connection_cancels_the_run() {
+    async fn a_steer_posted_while_a_run_streams_reaches_its_next_request() {
+        use eclipse_core::message::{FunctionCall, ToolCall};
+        use futures_util::StreamExt;
+
+        /// Holds its first request open until the test says the page has posted, answers with a
+        /// tool call so the run reaches a boundary, then answers the second request.
+        struct TwoBodies {
+            seen: Arc<Mutex<Vec<Vec<Message>>>>,
+            calls: AtomicU64,
+            entered: Arc<std::sync::atomic::AtomicBool>,
+            proceed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for TwoBodies {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+                unreachable!()
+            }
+
+            async fn chat_stream_patched(
+                &self,
+                messages: &[Message],
+                _: &[ToolSpec],
+                _: eclipse_core::stream::DeltaFn<'_>,
+                _: &eclipse_core::hooks::RequestPatch,
+            ) -> CoreResult<(Message, Option<TurnUsage>)> {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(messages.to_vec());
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    // The first request is in flight from here, and its body is already recorded.
+                    self.entered.store(true, Ordering::SeqCst);
+                    while !self.proceed.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    return Ok((
+                        Message::assistant_tool_calls(
+                            None,
+                            vec![ToolCall {
+                                id: "c1".into(),
+                                kind: "function".into(),
+                                function: FunctionCall {
+                                    name: "no_such_tool".into(),
+                                    arguments: "{}".into(),
+                                },
+                            }],
+                        ),
+                        None,
+                    ));
+                }
+                Ok((Message::assistant("small it is"), None))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::default();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let proceed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = TwoBodies {
+            seen: seen.clone(),
+            calls: AtomicU64::new(0),
+            entered: entered.clone(),
+            proceed: proceed.clone(),
+        };
+        // The provider's own bodies are read through the Arc the test holds.
+        let agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            4,
+        );
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+
+        let resp = router(st.clone())
+            .oneshot(chat_req(json!({"message": "read the big file"})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body().into_data_stream();
+        let first = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+        let run_id = first
+            .split("run_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no run_id in {first}"))
+            .to_string();
+
+        // The page posts while the first request is still open — and only once it is, or the words
+        // would join turn zero and the test would prove the opposite of the rule.
+        assert!(
+            wait_for(&entered, 5000).await,
+            "the first request never started"
+        );
+        let r = router(st.clone())
+            .oneshot(steer_req(&run_id, json!("use the smaller file")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(text(r).await.contains("\"queued\":1"));
+        proceed.store(true, Ordering::SeqCst);
+
+        let mut all = String::new();
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_secs(10), body.next()).await
+        {
+            all.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(all.contains("event: steered"), "{all}");
+        assert!(all.contains("use the smaller file"), "{all}");
+
+        let (first_body, second_body) = {
+            let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(seen.len(), 2, "one run, two requests");
+            (seen[0].clone(), seen[1].clone())
+        };
+        let steered = |body: &[Message]| {
+            body.iter()
+                .filter(|m| m.content.as_deref() == Some("use the smaller file"))
+                .count()
+        };
+        assert_eq!(
+            steered(&first_body),
+            0,
+            "the streaming request is not rewritten"
+        );
+        assert_eq!(steered(&second_body), 1, "the next one carries the words");
+
+        // The route answers a settled run as settled, which is what lets the page turn it into the
+        // next turn rather than dropping it.
+        let gone = router(st)
+            .oneshot(steer_req(&run_id, json!("too late")))
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert!(text(gone).await.contains("has settled"));
+    }
+
+    /// `#646`: the queue is bounded, and the refusal names the cap in the page's own words.
+    #[tokio::test]
+    async fn a_full_steer_queue_refuses_in_a_sentence_the_page_can_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let steer = eclipse_core::steer::Steer::new();
+        st.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            "abc123".to_string(),
+            LiveRun {
+                session: "s1".into(),
+                cancel: Cancel::new(),
+                steer: steer.clone(),
+            },
+        );
+        let app = router(st);
+        for i in 0..eclipse_core::steer::STEER_CAP {
+            let r = app
+                .clone()
+                .oneshot(steer_req("abc123", json!(format!("message {i}"))))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let r = app
+            .oneshot(steer_req("abc123", json!("one too many")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert!(
+            text(r)
+                .await
+                .contains(&eclipse_core::steer::STEER_CAP.to_string()),
+            "the sentence has to name the cap"
+        );
+    }
+
+    /// `#645`: the word reaches the run by the session the composer is holding, because a page has
+    /// no run id to name and no keyboard to press. The cancellation is the stream's own token.
+    #[tokio::test]
+    async fn stop_typed_into_the_composer_cancels_the_session_s_run() {
         use futures_util::StreamExt;
         let dir = tempfile::tempdir().unwrap();
         let (st, entered, dropped) = hanging_state(dir.path());
+
+        let resp = router(st.clone())
+            .oneshot(chat_req(json!({"message": "hang"})))
+            .await
+            .unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        let first = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+        let session_id = first
+            .split("session_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no session_id in {first}"))
+            .to_string();
+        assert!(
+            wait_for(&entered, 2000).await,
+            "the model call never started"
+        );
+
+        let r = router(st.clone())
+            .oneshot(chat_req(
+                json!({"message": "/stop", "session_id": session_id}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let notice = text(r).await;
+        assert!(
+            notice.contains("stopping the run in flight"),
+            "the word has to answer: {notice}"
+        );
+
+        let mut all = String::new();
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_secs(5), body.next()).await
+        {
+            all.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(all.contains("event: cancelled"), "{all}");
+        assert!(all.contains("event: done"), "{all}");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the provider request must be dropped, not waited out"
+        );
+    }
+
+    /// With nothing in flight the word is still answered, once, in the transcript — a verb that
+    /// does nothing visible is a verb nobody trusts.
+    #[tokio::test]
+    async fn stop_with_nothing_running_says_so_and_starts_no_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _entered, _dropped) = hanging_state(dir.path());
+        let r = router(st.clone())
+            .oneshot(chat_req(
+                json!({"message": "/stop", "session_id": "0123456789abcdef0123456789abcdef"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let notice = text(r).await;
+        assert!(notice.contains("nothing is running"), "{notice}");
+        assert!(st.store.list().unwrap().is_empty(), "no turn was written");
+    }
+
+    /// `#643`: a reload mid-run does not cancel the run — the run belongs to the gateway, not to
+    /// the tab that happened to ask for it. The browser drops its body mid-turn and the store
+    /// still ends up with the user row and the answer: the turn completes server-side.
+    #[tokio::test]
+    async fn a_closed_connection_leaves_the_run_to_finish() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agent = Agent::new(
+            Arc::new(Slow {
+                entered: entered.clone(),
+            }),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
         let resp = router(st.clone())
             .oneshot(chat_req(json!({"message": "hang"})))
             .await
@@ -10473,18 +11238,37 @@ mod tests {
             wait_for(&entered, 2000).await,
             "the model call never started"
         );
-        assert!(
-            !dropped.load(Ordering::SeqCst),
-            "the run must still be in flight"
-        );
-        // The browser closes the tab: the response body goes away.
+        // The browser reloads: the response body goes away mid-run.
         drop(body);
-        assert!(
-            wait_for(&dropped, 3000).await,
-            "a closed connection must cancel the run, not leave it running"
+        // The run is the gateway's, not this tab's: it finishes and the store keeps both rows.
+        let mut stored = 0usize;
+        for _ in 0..100 {
+            stored = st
+                .store
+                .list()
+                .unwrap()
+                .first()
+                .map(|s| s.messages)
+                .unwrap_or(0);
+            if stored >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            stored, 2,
+            "the run must finish server-side after the connection drops"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(st.store.list().unwrap()[0].messages, 1);
+        let id = st.store.list().unwrap().first().unwrap().id.clone();
+        let msgs = st.store.load(&id).unwrap();
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert_eq!(msgs[0].role, eclipse_core::message::Role::User, "{msgs:?}");
+        assert_eq!(
+            msgs[1].role,
+            eclipse_core::message::Role::Assistant,
+            "{msgs:?}"
+        );
+        assert_eq!(msgs[1].content.as_deref(), Some("slow reply"), "{msgs:?}");
     }
 
     #[tokio::test]
@@ -10859,6 +11643,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `#643`: the boot order is the sidebar's own ordering rule — a URL id opens the session it
+    /// names, a stale id is answered with the newest row and `stale: true`, and no `session` at
+    /// all is a fresh visit (the newest row, or a blank one when the store is empty). A blank URL
+    /// value is the blank one `+ New session` leaves behind, so a reload after starting a new
+    /// session lands on the same blank pane.
+    #[tokio::test]
+    async fn the_boot_order_is_url_id_then_newest_then_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let older = store.new_id();
+        store
+            .append(&older, &Message::user("the older one"))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let newer = store.new_id();
+        store
+            .append(&newer, &Message::user("the newer one"))
+            .unwrap();
+        let app = router(st);
+
+        async fn boot(app: axum::Router, uri: &str) -> serde_json::Value {
+            let body = body_text(
+                app.clone()
+                    .oneshot(get_req(uri, "127.0.0.1:8787"))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            serde_json::from_str(&body).unwrap()
+        }
+
+        // A URL naming a session opens it — the older one, not the newest.
+        let body = boot(app.clone(), &format!("/api/boot?session={older}")).await;
+        assert_eq!(body["session_id"], json!(older), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
+
+        // A URL naming a session that is gone is answered with the newest row and says so.
+        let body = boot(app.clone(), "/api/boot?session=gone").await;
+        assert_eq!(body["session_id"], json!(newer), "{body}");
+        assert_eq!(body["stale"], json!(true), "{body}");
+
+        // No `session` at all is a fresh visit: the newest non-archived row.
+        let body = boot(app.clone(), "/api/boot").await;
+        assert_eq!(body["session_id"], json!(newer), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
+
+        // An empty value is the blank one `+ New session` leaves behind — not the newest, and
+        // not a stale one.
+        let body = boot(app.clone(), "/api/boot?session=").await;
+        assert_eq!(body["session_id"], json!(null), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
+
+        // An empty store is blank, whatever the URL says — a dangling bookmark in an empty
+        // store lands on the same blank pane a fresh visit does.
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let ghost = store.new_id();
+        store.append(&ghost, &Message::user("doomed")).unwrap();
+        store.delete(&ghost).unwrap();
+        let app = router(st);
+        let body = boot(app.clone(), &format!("/api/boot?session={ghost}")).await;
+        assert_eq!(body["session_id"], json!(null), "{body}");
+        assert_eq!(body["stale"], json!(true), "{body}");
+    }
+
+    /// `#643`: the order the boot follows is the order the sidebar draws, so a URL that names a
+    /// session the sidebar does not show (pinned past the date buckets, or parked in a closed
+    /// section) is still replayed — the URL is a bookmark, not a filter on the list.
+    #[tokio::test]
+    async fn the_boot_replays_a_url_naming_an_archived_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("the zfs pool was rebuilt"))
+            .unwrap();
+        store.set_archived(&id, true).unwrap();
+        let app = router(st);
+
+        let body = body_text(
+            app.clone()
+                .oneshot(get_req(
+                    &format!("/api/boot?session={id}"),
+                    "127.0.0.1:8787",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["session_id"], json!(id), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
+
+        // A fresh visit with the same store is still the blank case, not the archived one: the
+        // boot order never falls into a session the sidebar does not show.
+        let body = body_text(
+            app.clone()
+                .oneshot(get_req("/api/boot", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["session_id"], json!(null), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
     }
 
     #[tokio::test]

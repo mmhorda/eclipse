@@ -25,6 +25,9 @@ pub struct Window {
     /// compaction would not have happened, and a report that said it had would be a lie.
     pub drops: bool,
     pub budget: usize,
+    /// `#657`: the session's plan, read by the same store the loop writes it to. A harness that
+    /// compiled without it would measure a document the loop would never send.
+    pub plan: Option<eclipse_core::plans::Plan>,
 }
 
 /// The middle window of a stored session, planned exactly as `eclipse context handoff` plans it
@@ -47,6 +50,7 @@ pub fn window(cfg: &Config, session: &str, chars: Option<usize>) -> Result<Windo
         agent.tool_spec_tokens(),
         cfg.context.protect_last_n.max(1),
     );
+    let plan = store.plan(session)?;
     let budget = chars.unwrap_or_else(|| agent.handoff_budget());
     // With nothing over the rail the whole transcript is what a compaction would be given,
     // which is the honest answer to "what would this document look like" for a short session.
@@ -61,6 +65,7 @@ pub fn window(cfg: &Config, session: &str, chars: Option<usize>) -> Result<Windo
         dropped,
         drops,
         budget,
+        plan,
     })
 }
 
@@ -80,6 +85,7 @@ pub fn verify(
         session,
         window.budget,
         passes,
+        window.plan.as_ref(),
     );
 
     if as_json {
@@ -137,6 +143,7 @@ pub fn compare(cfg: &Config, session: &str, chars: Option<usize>, as_json: bool)
         &window.rows[window.dropped.clone()],
         session,
         window.budget,
+        window.plan.as_ref(),
     );
 
     if as_json {

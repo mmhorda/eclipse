@@ -60,6 +60,10 @@ pub struct Status {
     /// card. Shown on the same row as `/yolo` for the same reason: a mode that decides without
     /// asking has to be visible while it is deciding.
     pub judged: bool,
+    /// `#657`: the steps of the job in hand, read from the store before each prompt. `None` when
+    /// the session has no plan, and then the line says nothing — a session without a list is the
+    /// ordinary case, not a gap to fill with `plan 0/0`.
+    pub plan: Option<eclipse_core::plans::Plan>,
 }
 
 /// `summary → cheap, delegate → big`: the roles that have a route in effect, on one line;
@@ -109,6 +113,7 @@ impl Status {
             last_hops: Vec::new(),
             effort: None,
             judged: false,
+            plan: None,
         }
     }
 
@@ -333,6 +338,15 @@ impl Status {
         }
         parts.push(ctx);
 
+        // `#657`: where the job is, on the line that is reprinted under every prompt — `plan 3/8 ·
+        // next #550`. The same string the full-screen panel and the dashboard draw, from
+        // `Plan::summary`, so the three cannot disagree about which step is being done.
+        if let Some(plan) = &self.plan {
+            if !plan.items.is_empty() {
+                parts.push(style.dim(&plan.summary()));
+            }
+        }
+
         // The effort the next request will carry, every frame (#264). Before this, a session
         // could have `/reasoning high` in force with nothing on screen saying so once the note
         // had scrolled away — the one knob whose state is invisible until the bill arrives.
@@ -426,6 +440,16 @@ impl Status {
             self.profile.clone().unwrap_or_else(|| "default".into()),
         );
         row("context", budget_line(self.budget, self.window, self.keep));
+        // `#657`: `/status` and the line under the prompt say the same thing about the list; the
+        // long form names the revision the client would be applying.
+        if let Some(plan) = &self.plan {
+            if !plan.items.is_empty() {
+                row(
+                    "plan",
+                    format!("{} · revision {}", plan.summary(), plan.revision),
+                );
+            }
+        }
         // `#264`: what the *next* request will ask for, and what that becomes on the route in
         // force. The long form is the point — `high (this session; config.toml says low)` is the
         // sentence a person needs when the level they set is not the level the file names.
@@ -1185,5 +1209,44 @@ mod tests {
         assert_eq!(loop_line(10, 1), "10 turns · tools one at a time");
         assert_eq!(loop_line(1, 4), "1 turn · tools 4 at a time");
         assert_eq!(loop_line(3, 0), "3 turns · tools one at a time");
+    }
+
+    /// `#657`: the list is a segment of the line under the prompt — `plan 3/8 · next #550` — and a
+    /// session that has no plan, or a plan with nothing in it, says nothing at all there.
+    #[test]
+    fn the_plan_is_a_segment_of_the_line_and_a_session_without_one_says_nothing() {
+        use eclipse_core::plans::{Item, Plan, Status as Step};
+
+        let style = plain();
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+        assert!(
+            !s.line(&style).contains("plan"),
+            "no list, no word: {}",
+            s.line(&style)
+        );
+        assert!(!s.detail(&style).contains("plan"));
+
+        s.plan = Some(Plan {
+            revision: 5,
+            items: vec![
+                Item::new("550", "#550 the array header", Step::Done),
+                Item::new("551", "#551 the writer", Step::InProgress),
+                Item::new("552", "#552 the panel", Step::Pending),
+            ],
+        });
+        let line = flat(&s.line(&style));
+        assert!(
+            line.contains("plan 1/3 \u{00b7} next #551"),
+            "the same words the panel and the dashboard use: {line}"
+        );
+        let detail = flat(&s.detail(&style));
+        assert!(
+            detail.contains("plan 1/3 \u{00b7} next #551 \u{00b7} revision 5"),
+            "{detail}"
+        );
+
+        // A cleared plan is a plan with no rows: the line goes back to saying nothing.
+        s.plan = Some(Plan::default());
+        assert!(!s.line(&style).contains("plan"), "{}", s.line(&style));
     }
 }

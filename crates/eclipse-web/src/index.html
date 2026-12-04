@@ -54,6 +54,28 @@
   #effort { flex:none; font:11px/1.5 ui-monospace, monospace; color:var(--faint);
     white-space:nowrap; }
   #effort.session { color:var(--accent); }
+  /* `#657`: the plan — the steps of the job in hand, above the composer and beside the row that
+     already says what this turn will do. It is a read-out, not a transcript: the `plan` call's own
+     row stays one line, and this is where the list is drawn. Hidden entirely when the session has
+     no plan, because an empty list is not news. */
+  #plan { flex:none; padding:5px 20px 0; font:12px/1.5 ui-monospace, monospace; }
+  #plan[hidden] { display:none; }
+  #planhead { display:flex; align-items:baseline; gap:8px; color:var(--dim); }
+  #plansummary { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #planall { flex:none; background:transparent; border:1px solid var(--line); border-radius:999px;
+    color:var(--faint); font:11px/1.4 ui-monospace, monospace; padding:0 8px; cursor:pointer; }
+  #planall:hover, #planall[aria-pressed="true"] { color:var(--fg); border-color:var(--accent); }
+  /* Three steps and the counting line: the panel has room for three, like the full-screen one. */
+  #planitems { list-style:none; margin:2px 0 0; padding:0; max-height:6.2em; overflow:hidden; }
+  #planitems li { display:flex; gap:8px; color:var(--dim); white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; }
+  #planitems li .mark { flex:none; color:var(--faint); }
+  #planitems li .what { overflow:hidden; text-overflow:ellipsis; }
+  /* The one step being done is the one the eye should land on — the same rule the full-screen panel
+     and the terminal's status line follow. */
+  #planitems li.current { color:var(--accent); }
+  #planitems li.finished { color:var(--faint); text-decoration:line-through; }
+  #planitems li.more { color:var(--faint); }
   #models { position:absolute; right:20px; bottom:calc(100% + 6px); z-index:20; min-width:280px;
     max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
     border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); }
@@ -308,6 +330,12 @@
   .msg img.sent { display:block; margin-top:8px; max-width:100%; max-height:340px;
                   border:1px solid var(--line); border-radius:8px; }
   .msg.user { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; padding:10px 14px; }
+  /* `#646`: a message queued for the run in flight, and the same message once the run read it.
+     The marker is a status for a message the model has not seen yet; it goes away rather than
+     staying as a permanent label, because after the boundary it is an ordinary user row. */
+  .msg.user.queued { opacity:.8; }
+  .msg.user.queued::after { content:" · queued for this run"; color:var(--dim); font-size:11px; }
+  .msg.user.dropped::after { content:" · not read: the run was stopped"; color:var(--bad); font-size:11px; }
   /* The line that was a command (#254): the person's own words, unboxed — it is not a turn, so
      it does not wear a turn's panel. */
   .msg.command { font:12px/1.5 ui-monospace, monospace; color:var(--dim); padding:2px 0; }
@@ -385,14 +413,17 @@
   .paste:hover { color:var(--fg); border-color:var(--bad); }
   .paste .x { color:var(--faint); }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
-  /* One control, two states (#236). Two buttons for one job put a dead button on screen next to a
-     live one; and neither had a height, so both stretched to the textarea and read as a slab.
-     It is the height of one line of that textarea, not of the textarea. */
+  /* Two controls now (#646). Send always sends — while a run is in flight it queues the words for
+     that run instead of cancelling it — and Stop is its own button, shown only while there is
+     something to stop. The one-button relabelling was what made "I have another thought"
+     unexpressible: the only send control on screen was the stop control. */
   button.go { align-self:center; height:34px; min-width:74px; padding:0 16px; border-radius:8px;
     background:var(--accent); color:var(--ink); border:0; font-weight:600; cursor:pointer; }
-  button.go.stop { background:transparent; color:var(--dim); border:1px solid var(--line); }
-  button.go.stop:hover { color:var(--fg); border-color:var(--bad); }
   button.go[data-state="starting"] { color:var(--dim); }
+  button.stop { align-self:center; height:34px; padding:0 14px; border-radius:8px; cursor:pointer;
+    background:transparent; color:var(--dim); border:1px solid var(--line); }
+  button.stop:hover { color:var(--fg); border-color:var(--bad); }
+  button.stop[hidden] { display:none; }
   button:disabled { opacity:.5; cursor:default; }
   #status { color:var(--dim); font-size:12px; text-align:center; padding-bottom:8px; }
   #open { display:flex; gap:10px; align-items:baseline; padding:2px 20px 8px; font-size:13px; color:var(--fg); }
@@ -808,6 +839,18 @@
     </div>
   </div>
   <div id="status">{{STATUS}}</div>
+  <!-- `#657`: the plan, above the composer and on the row that already carries the effort and the
+       model. Fed by the live frame after a `plan` call and by `/api/sessions/:id/plan` when a
+       session is opened, so a reloaded session's panel equals the one a run painted — including
+       which single step is in progress. The `plan` call's transcript row stays one line. -->
+  <div id="plan" hidden>
+    <div id="planhead">
+      <span id="plansummary"></span>
+      <button id="planall" type="button" aria-pressed="false"
+              title="show the steps that are finished too">all</button>
+    </div>
+    <ul id="planitems"></ul>
+  </div>
   <form id="form" data-paste-limit="{{PASTE_LIMIT}}">
     <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
          one removable element per paste, saying what it is and how much of it there is (#220). -->
@@ -835,6 +878,9 @@
       <input id="attachfile" type="file" hidden>
       <input id="attachpicture" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
       <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
+      <!-- `#646`: Stop is its own control. Send stays Send while a run works, and what it sends
+           joins that run at its next step. -->
+      <button class="stop" id="stop" type="button" hidden aria-label="Stop the run in flight">Stop</button>
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
   </form>
@@ -857,6 +903,7 @@
   const input = document.getElementById('input');
   const cmdmenu = document.getElementById('cmdmenu');
   const go = document.getElementById('go');
+  const stop = document.getElementById('stop');
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
   const showarchived = document.getElementById('showarchived');
@@ -882,8 +929,33 @@
   const EFFORT_DETAIL0 = effortEl.title;
   // The level as last reported, so the picker's head row can name it without parsing the row.
   let effortLabel = EFFORT0;
+  // `#657`: the plan above the composer. `planData` is the last thing the server said — the same
+  // JSON from a live `tool_result` and from `/api/sessions/:id/plan` — and `planAll` is this page's
+  // own display choice, like `/plan --all` in a terminal. Nothing here derives the summary: the
+  // string comes from `Plan::summary`, so all three surfaces print the same words.
+  const planEl = document.getElementById('plan');
+  const planSummary = document.getElementById('plansummary');
+  const planItems = document.getElementById('planitems');
+  const planAllBtn = document.getElementById('planall');
+  let planData = null;
+  let planAll = false;
+  const PLAN_ROWS = 3;
   let sessionId = null;
   let runId = null;   // id of the chat run in flight; the one control cancels it
+  // `#643`: the URL names the session that is on screen, so a reload, a bookmark and a second
+  // tab all land on the same transcript. `history.replaceState`, not a navigation — a session is
+  // a place, not a page load. An empty value is the blank one `+ New session` leaves behind,
+  // which is what keeps "new" and "a reload after starting a new session" the same page.
+  function urlSessionId() {
+    const params = new URLSearchParams(location.search);
+    if (!params.has('session')) return undefined;
+    return params.get('session') || '';
+  }
+  function writeUrl(id) {
+    try {
+      history.replaceState(null, '', '?session=' + encodeURIComponent(id || ''));
+    } catch (e) { /* no history to keep — the pane still opens */ }
+  }
   // Every session row the page holds, in the store's order — including the ones a closed section
   // has taken out of the DOM (#345). Three readers need a row the list may not be showing
   // (`markActive`, `showOpen`, `costOf`), and a row that is off screen is still a place: finding
@@ -891,20 +963,34 @@
   // collapsed, and would lose the open session's numbers with it.
   let master = [];
 
-  // One control, three states (#236). `starting` is the gap between the press and the run's id
-  // arriving with the `session` event: it says what is happening rather than swallowing the press,
-  // which is what the old second button did while it was enabled with nothing to cancel.
+  // Two controls, two verbs (#646). `go` is Send in every state — it is never the stop control, so
+  // a person with something to add always has somewhere to put it — and `stop` is its own button,
+  // shown while a run is in flight. `starting` is the gap between the press and the run's id
+  // arriving: it says what is happening rather than swallowing the press.
   function setGo(state) {
     go.dataset.state = state;
-    go.classList.toggle('stop', state === 'stop');
-    go.textContent = state === 'idle' ? 'Send' : state === 'starting' ? 'Starting…' : 'Stop';
+    go.textContent = state === 'idle' ? 'Send' : 'Starting…';
     go.setAttribute('aria-label',
-      state === 'idle' ? 'Send'
-        : state === 'starting' ? 'Starting — nothing to stop yet'
-        : 'Stop the run in flight');
+      state === 'idle' ? 'Send (while a run is working this joins it)'
+        : 'Starting — nothing to steer or stop yet');
     go.disabled = state === 'starting';
   }
+  // Stop is reachable exactly when there is something to stop. `starting` means the server has not
+  // said the run's id yet, so there is nothing either verb could address.
+  function paintStop(on) {
+    stop.hidden = !on;
+  }
   let busy = false;
+  // `#646`: bubbles drawn for text that has not been read by the run yet, oldest first. The server
+  // confirms each read with its own `steered` event, and the text is the key: the message the model
+  // read is the message that was echoed.
+  let steerQueue = [];
+  // Set by the `cancelled` event, so the end of the stream knows not to turn what is still queued
+  // into a new turn: a stopped run's queue was dropped on purpose.
+  let runStopped = false;
+  // `#646`: words pressed in the gap between the press and the run's id. Sent by the `session`
+  // event, so a press that is a few hundred milliseconds early is not a lost message.
+  let held = null;
   let live = null; // assistant bubble currently being filled by `delta` events
   let deferredLine = null; // a `/` line whose echo waits for the server's answer (#254)
   let thinking = null; // reasoning block currently being filled by `reasoning` events
@@ -1305,6 +1391,68 @@
     paintCost(costOf(sessionId));
   }
 
+  // `#657`: the panel above the composer. `null` — a session with no plan, or one whose plan was
+  // just cleared — takes the whole region away: an empty list is not news, and a panel that stayed
+  // behind would belong to a session that is no longer on screen.
+  function paintPlan(data) {
+    planData = data && data.items ? data : null;
+    planEl.hidden = !planData;
+    if (!planData) { planItems.replaceChildren(); planSummary.textContent = ''; return; }
+    planSummary.textContent = planData.summary;
+    const marks = { pending: '[ ]', in_progress: '[~]', done: '[x]', cancelled: '[-]' };
+    // The three steps the panel has room for, as the full-screen panel draws three: the rest are
+    // counted, never silently dropped. `all` is the page's own choice, like `/plan --all`.
+    const active = planData.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    const shown = planAll ? planData.items : active.slice(0, PLAN_ROWS);
+    planItems.replaceChildren(...shown.map(item => {
+      const li = document.createElement('li');
+      // The one step being done is the server's answer (`current`), not a position this page
+      // recomputes: a list whose order changed must not move the accent to a different step.
+      if (item.current) li.classList.add('current');
+      if (item.status === 'done' || item.status === 'cancelled') li.classList.add('finished');
+      const mark = document.createElement('span');
+      mark.className = 'mark';
+      mark.textContent = marks[item.status] || '[ ]';
+      const what = document.createElement('span');
+      what.className = 'what';
+      what.textContent = item.label + ' ' + item.content;
+      li.append(mark, what);
+      return li;
+    }));
+    // The steps the page is not drawing are counted, never silently dropped — the rule the
+    // handoff and `/plan` follow, and the reason the `all` control exists.
+    const hidden = planData.items.length - shown.length;
+    if (hidden > 0) {
+      const li = document.createElement('li');
+      li.className = 'more';
+      const what = document.createElement('span');
+      what.className = 'what';
+      what.textContent = '(' + hidden + ' more step(s) not shown; `all` shows them)';
+      li.append(what);
+      planItems.appendChild(li);
+    }
+    planAllBtn.setAttribute('aria-pressed', planAll ? 'true' : 'false');
+  }
+
+  planAllBtn.addEventListener('click', () => {
+    planAll = !planAll;
+    paintPlan(planData);
+  });
+
+  // The reload path: what the store holds for this session, in the same shape the live frame
+  // sends. Guarded by `sessionId` because two clicks can be in flight, and a panel for the session
+  // that was on screen a moment ago is exactly the disagreement the revision exists to catch.
+  async function loadPlan(id) {
+    let r;
+    try { r = await fetch('/api/sessions/' + encodeURIComponent(id) + '/plan'); }
+    catch (e) { return; }
+    if (r.status === 401) return location.reload();
+    if (!r.ok) return;
+    const data = await r.json();
+    if (sessionId !== id) return;
+    paintPlan(data);
+  }
+
   // The row being read can be off screen — its section may be closed (#345) — so the mark has two
   // homes: the row when it is in the DOM, and the heading of the section holding it when it is not.
   // Without the second, closing `Today` while reading today's session leaves the sidebar with no
@@ -1336,8 +1484,13 @@
   function showOpen(parked) {
     const row = parked || master.find(li => li.dataset.id === sessionId);
     const name = row && row.querySelector('.name');
-    openbar.hidden = !sessionId;
-    openname.textContent = name ? name.textContent.replace(MARKS, '') : '';
+    openbar.hidden = false;
+    // `#643`: a reader who just started a new session is told what they are looking at — the
+    // header names the session being read, and on a blank pane it says the pane is new rather
+    // than hiding a bar that would otherwise be empty.
+    openname.textContent = sessionId
+      ? (name ? name.textContent.replace(MARKS, '') : '')
+      : 'New session';
     openid.textContent = sessionId || '';
   }
 
@@ -1611,6 +1764,11 @@
     sessionId = id;
     clearLog();
     clearStats();
+    // `#657`: the panel belongs to the session, not to the pane. Cleared here so a session with no
+    // plan cannot arrive under the last one's list, then read from the store — the same JSON a live
+    // `plan` result carries, so a reload shows what the run painted.
+    paintPlan(null);
+    loadPlan(id);
     // Oldest first, in the order a turn produced them: what the model thought, what it asked
     // for, what it said. The reasoning field is `reasoning_content` on the wire, and `calls`
     // carries the server's statement and verdict for each tool call in `tool_calls`, by index.
@@ -1654,6 +1812,10 @@
         else add(m.role, m.content);
       }
     }
+    // `#643`: the session that is on screen is the URL's — the same session the next reload,
+    // bookmark or second tab lands on. After the replay, so a URL that named a session that was
+    // not replayed yet is never written.
+    writeUrl(id);
     // A stored session opens at its end. The replay appends through the same `add`/`addCall`, so it
     // followed along by itself while the pane fit; this is the one place that promises it either
     // way, because opening a session and landing halfway up it would look like a lost place.
@@ -1715,7 +1877,7 @@
     if (act === 'delete') {
       if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
       if (await sessionWrite(id, 'delete')) {
-        if (sessionId === id) { sessionId = null; clearLog(); clearStats(); }
+        if (sessionId === id) { sessionId = null; clearLog(); clearStats(); writeUrl(null); }
         status.textContent = 'deleted ' + id;
         await afterWrite();
       }
@@ -1724,7 +1886,7 @@
   document.getElementById('new').addEventListener('click', () => {
     if (busy) return;
     setView('session');
-    sessionId = null; clearLog(); markActive(); clearStats(); input.focus();
+    sessionId = null; clearLog(); markActive(); clearStats(); paintPlan(null); writeUrl(null); input.focus();
   });
 
   // The find box: `store.search` over every transcript, one row per matching message. While a
@@ -2619,9 +2781,25 @@
         // A run that starts a session takes the column, whatever was in it.
         setView('session');
         if (deferredLine) { userMessage(deferredLine); deferredLine = null; }
+        // `#657`: a run in a *new* session has no plan yet, so the panel must not keep the previous
+        // session's list. A run continuing the session already on screen keeps what it shows.
+        if (sessionId !== data.session_id) paintPlan(null);
         sessionId = data.session_id;
         runId = data.run_id || null;
-        if (runId && busy) setGo('stop');
+        if (runId && busy) {
+          // The run has named itself, so both verbs are addressable: Send is Send again (enabled,
+          // as it was between turns) and Stop becomes reachable. Leaving the state at `starting`
+          // left the only send control greyed out for the rest of the run.
+          setGo('idle');
+          paintStop(true);
+        }
+        // `#646`: words typed in the few hundred milliseconds before the run had an id are sent
+        // now, against the id that just arrived — they join its first boundary.
+        if (held) {
+          const words = held;
+          held = null;
+          steer(words.typed, words.said);
+        }
         // A session that starts while the find box has text would otherwise be prepended into a
         // list of search hits, which is a different list. The box empties and the list comes back.
         if (find.value) dropFind({ rebuild: false });
@@ -2694,6 +2872,11 @@
         // The row the call already made gains its mark and its output; nothing is printed here.
         // A result with no row (a call from a turn this tab did not see) is shown, because losing
         // it silently would be worse than one line of text.
+        //
+        // `#657`: a `plan` result carries the list, and the panel above the composer is painted
+        // from it — the row itself stays the one line every call gets, which is why the list is
+        // not left to the transcript.
+        if (data.name === 'plan') paintPlan(data.plan);
         const row = callRow(data.call_id, data.name);
         if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
         callState(row, data.state);
@@ -2719,8 +2902,8 @@
           if (data.kind === 'refusal') row.classList.add('refusal');
         }
         // `/new` is a promise, not a switch: the page stops holding a session and the next
-        // message opens one.
-        if (data.clear_session) { sessionId = null; runId = null; markActive(); }
+        // message opens one. The URL goes with it, so a reload lands on the same blank pane.
+        if (data.clear_session) { sessionId = null; runId = null; markActive(); paintPlan(null); writeUrl(null); }
         // `#285`: approvals off is a mode with a word on the stats row. It is painted from the
         // server's answer, never from the line that was typed — a refusal must leave it alone.
         if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
@@ -2732,7 +2915,35 @@
         paintLive(data);
         if (data.effort) setEffort(data.effort, data.effort_detail, data.effort_session);
         break;
-      case 'cancelled': endBlocks(); add('tool', '[cancelled]'); break;
+      case 'steered': {
+        // `#646`: the run read the words at its iteration boundary. The bubble is already in the
+        // transcript — this only takes its "queued" mark off, so what is on screen says what the
+        // model has actually seen.
+        const at = steerQueue.findIndex(q => q.said === data.text);
+        const row = steerQueue.length ? steerQueue.splice(at >= 0 ? at : 0, 1)[0] : null;
+        if (row) row.el.classList.remove('queued');
+        status.textContent = data.pending
+          ? data.pending + ' message(s) still queued for this run'
+          : 'thinking…';
+        break;
+      }
+      case 'cancelled':
+        endBlocks();
+        add('tool', '[cancelled]');
+        // A stopped run has no next boundary: the server dropped the queue, and the page says so
+        // rather than leaving bubbles that look like messages the model read.
+        runStopped = true;
+        for (const q of steerQueue) {
+          q.el.classList.remove('queued');
+          q.el.classList.add('dropped');
+        }
+        if (steerQueue.length) {
+          add('tool', steerQueue.length === 1
+            ? 'the message queued for it was dropped with it'
+            : 'the ' + steerQueue.length + ' messages queued for it were dropped with it');
+        }
+        steerQueue = [];
+        break;
       case 'error': endBlocks(); add('error', data.message); break;
     }
   }
@@ -2982,13 +3193,79 @@
     if (!attachMenu.hidden && !attachMenu.contains(e.target) && e.target !== plus) closeAttach();
   });
 
+  // `#646`: words typed while a run is working join that run at its next iteration boundary. The
+  // bubble is drawn at once — the transcript is where a person checks that they were heard — and
+  // the server is told which run it belongs to. A run that has settled means the words arrived
+  // after the last request: they go out as the next turn, and the page says which happened.
+  //
+  // Returns false when the composer is left as it was (a refusal, or words that need the ordinary
+  // path), so the caller does not clear what it did not send.
+  async function steer(typed, said) {
+    if (attached.length) {
+      status.textContent = 'a run is in flight — a message typed now carries words only; ' +
+        'attach after it settles';
+      return false;
+    }
+    if (!runId) {
+      // `starting`: the server has not named the run yet. Hold the words, and the `session` event
+      // will send them — a press that is a few hundred milliseconds early is not a lost message.
+      held = { typed, said };
+      status.textContent = 'starting — the message will join the run as it begins';
+      return true;
+    }
+    const bubble = userMessage(said);
+    bubble.classList.add('queued');
+    steerQueue.push({ said, el: bubble });
+    input.value = '';
+    pastes.length = 0;
+    renderPastes();
+    status.textContent = 'queued for this run — it reads the message at its next step';
+    try {
+      const resp = await post('/api/runs/' + encodeURIComponent(runId) + '/steer',
+        { message: said });
+      if (resp.status === 401) { location.reload(); return true; }
+      if (resp.ok) return true;
+      if (resp.status === 404) {
+        // The run settled between the press and the request, so there is nothing left to join.
+        // The bubble stays queued, and the end of the stream turns it into the next turn and says
+        // so — the same path a message the run never reached takes. Submitting from here would
+        // recurse: this call is inside the run that is still ending.
+        status.textContent = 'the run had finished — that message starts the next turn';
+        return true;
+      }
+      // Refused. The words go back where they came from and the bubble goes away: the transcript
+      // must not claim the model was told something it never read.
+      const err = await resp.json().catch(() => ({}));
+      bubble.remove();
+      steerQueue = steerQueue.filter(q => q.el !== bubble);
+      input.value = typed;
+      renderPastes();
+      status.textContent = err.error || ('HTTP ' + resp.status);
+      return true;
+    } catch (e) {
+      bubble.remove();
+      steerQueue = steerQueue.filter(q => q.el !== bubble);
+      input.value = typed;
+      renderPastes();
+      status.textContent = String(e);
+      return true;
+    }
+  }
+
   async function submit() {
     // The chips become text here, before anything is sent: the transcript and the model both see
     // what was pasted, and nothing else in the app has to know chips exist.
     const text = expandPastes(input.value).trim();
     // A turn may be the attachment alone ("this is the file"), so the words are not required when
     // something is attached (#239).
-    if ((!text && attached.length === 0) || busy) return;
+    if (!text && attached.length === 0) return;
+    // `#646`: a run in flight takes the words as a steer. The press is no longer refused, and the
+    // send control no longer turns into the stop control — one button, two verbs was the bug.
+    if (busy) {
+      const said = text || ('(' + attached.length + ' attached)');
+      await steer(input.value, said);
+      return;
+    }
     const carrying = attached.map(a => ({ kind: a.kind, name: a.name || '', value: a.value }));
     // `#389`: the composer is cleared optimistically, so a refusal has to put it back — a 413, a
     // refused attachment, a 429 ("too many chats") or a 503 used to cost the words *and* the chips,
@@ -3007,6 +3284,7 @@
       renderAttached();
     };
     busy = true;
+    runStopped = false;
     endBlocks();
     clearStats();
     // The line is about to go: a menu with no word to complete would stay open over the answer.
@@ -3024,7 +3302,7 @@
     const said = text || (carrying.length ? '(' + carrying.length + ' attached)' : '');
     let echo = null;
     if (text.startsWith('/')) deferredLine = said; else echo = userMessage(said);
-    setGo('starting'); status.textContent = 'thinking…';
+    setGo('starting'); paintStop(false); status.textContent = 'thinking…';
     let reader = null;
     try {
       const resp = await post('/api/chat',
@@ -3070,16 +3348,37 @@
     } catch (e) {
       add('error', String(e));
     } finally {
-      // `#391`: a loop that leaves early leaves the connection open otherwise, and the server's
-      // disconnect guard is what cancels the turn — closing the reader is how the page stops a run it
-      // can no longer show or offer a Stop for.
+      // `#391`: a loop that leaves early leaves the connection open otherwise. Closing the reader
+      // stops this tab from reading the rest of a stream it no longer wants — it does NOT cancel
+      // the run: a closed connection leaves the turn to the server, which carries it to the end.
       if (reader) { try { await reader.cancel(); } catch (e) { /* the stream is already gone */ } }
       // `#390`: a `/command` line whose request never landed left this set, and the next successful
       // turn consumed it — an old command printed above a new answer. Every event that could use it
       // has been handled by now, so it is spent either way.
       deferredLine = null;
       busy = false; setGo('idle'); runId = null;
+      paintStop(false);
+      // `#646`: words held for a run that never named itself — a turn that failed before its
+      // `session` event — go back into the composer. Nothing was queued, so nothing is lost.
+      if (held) {
+        input.value = held.typed;
+        held = null;
+        status.textContent = 'the run never started — your message is back in the composer';
+      }
       status.textContent = ''; input.focus();
+      // `#646`: a message the run never reached a boundary for is not lost. It was already echoed,
+      // so the bubbles come out of the transcript and the words go back through the one path that
+      // starts a turn — the same one a press uses — and the transcript says which happened.
+      if (!runStopped && steerQueue.length) {
+        const words = steerQueue.map(q => q.said).join('\n\n');
+        for (const q of steerQueue) q.el.remove();
+        steerQueue = [];
+        input.value = words;
+        add('notice', 'the run had finished — that message starts the next turn');
+        submit();
+        return;
+      }
+      steerQueue = [];
       // The store now has the reply, and with it the preview or title the row should show. A
       // session named by a model gets its name from a call that runs beside this turn, so one more
       // read a few seconds later is what makes that name appear without the user doing anything.
@@ -3100,16 +3399,17 @@
     }
   }
 
-  // The one control: idle sends, a run in flight stops, and the gap between them says so. It is a
-  // `type="button"` on purpose — a submit button would fire the form's own submit on the same click
-  // and race the cancel.
+  // Two controls, two verbs (#646): Send always sends — during a run it joins that run — and Stop
+  // only stops. Both are `type="button"` on purpose: a submit button would fire the form's own
+  // submit on the same click and race the other verb.
   go.addEventListener('click', () => {
-    switch (go.dataset.state) {
-      case 'stop': cancelRun(); break;
-      case 'starting': status.textContent = 'starting — nothing to cancel yet'; break;
-      default: document.getElementById('form').requestSubmit();
+    if (go.dataset.state === 'starting') {
+      status.textContent = 'starting — nothing to steer or stop yet';
+      return;
     }
+    document.getElementById('form').requestSubmit();
   });
+  stop.addEventListener('click', cancelRun);
   document.getElementById('logout').addEventListener('submit', async e => {
     e.preventDefault();
     try { await post('/logout'); } finally { location.href = '/login'; }
@@ -4380,8 +4680,40 @@
 
   mcpBtn.addEventListener('click', () => showMcp(!mcpOpen));
 
+  // `#643`: the boot order — the session the URL names, else the newest non-archived one, else
+  // the blank one. The server answers the decision; the page only replays it. Asked before the
+  // list is read back, so a reload opens the pane and then paints the row that is open.
+  async function bootSession() {
+    const asked = urlSessionId();
+    let data;
+    try {
+      const qs = asked === undefined ? '' : '?session=' + encodeURIComponent(asked);
+      const r = await fetch('/api/boot' + qs);
+      if (r.status === 401) return location.reload();
+      if (!r.ok) return;
+      data = await r.json().catch(() => ({}));
+    } catch (e) { return; }
+    const id = typeof data.session_id === 'string' && data.session_id ? data.session_id : null;
+    if (!id) {
+      // The blank one: a fresh store, or a URL that explicitly declined a session. The pane
+      // says what it is — the header carries "New session" (`showOpen`), and the URL is kept
+      // empty so a reload lands here again instead of jumping to a session.
+      writeUrl(null);
+      setView('session');
+      sessionId = null; clearLog(); clearStats(); markActive();
+      return;
+    }
+    // A reload mid-run shows the stored rows and leaves the run alone: the run belongs to the
+    // gateway, the page has no `runId` after a reload, and nothing here can cancel it — the
+    // Send button stays Send, and the transcript draws what the store says it holds.
+    const stale = data.stale === true;
+    await loadSession(id);
+    if (stale) add('notice', 'That session is gone — here is the newest.');
+  }
+
   // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
   // read back once on load and from then on it is the API's.
+  bootSession();
   refreshSessions();
   // `#505`: the count on the sidebar button, so a broken skill is visible without opening the
   // pane. Quiet: it must not put an error line on a dashboard that opened fine.

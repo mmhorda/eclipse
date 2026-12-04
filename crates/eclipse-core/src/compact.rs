@@ -12,6 +12,8 @@
 //! ```text
 //! ## Historical Task Snapshot     the most recent user ask, one line
 //! ## Original Request             the first user ask
+//! ## Plan                         the steps still to do, in order, quoted from the list the
+//!                                 session keeps (`#657`)
 //! ## Constraints & Preferences    the user's own words, quoted
 //! ## Blocked                      calls that failed and were never retried successfully
 //! ## Errors & Fixes               a failure that a later call fixed
@@ -42,10 +44,11 @@ pub mod verify;
 
 /// Bumped when the rendered text changes shape: a handoff written by another version is
 /// recompiled rather than reused.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.1.0";
 
 pub const TASK_HEADING: &str = "## Historical Task Snapshot";
 pub const GOAL_HEADING: &str = "## Original Request";
+pub const PLAN_HEADING: &str = "## Plan";
 pub const CONSTRAINTS_HEADING: &str = "## Constraints & Preferences (quoted)";
 pub const JUDGEMENT_HEADING: &str = "## Decisions & Rationale";
 pub const BLOCKED_HEADING: &str = "## Blocked";
@@ -68,9 +71,10 @@ pub const MEMORY_NOTE: &str =
 
 /// Every heading this module owns, so a previous handoff can be parsed back into sections and
 /// nothing outside this list is ever mistaken for one.
-pub const OWN_HEADINGS: [&str; 14] = [
+pub const OWN_HEADINGS: [&str; 15] = [
     TASK_HEADING,
     GOAL_HEADING,
+    PLAN_HEADING,
     CONSTRAINTS_HEADING,
     JUDGEMENT_HEADING,
     BLOCKED_HEADING,
@@ -105,6 +109,11 @@ pub struct Limits {
     pub max_fixes: usize,
     pub max_error_names: usize,
     pub max_threads: usize,
+    /// How long one step's own words may be, and how many steps the section may carry. A plan is
+    /// written one line per step, so the cap is the length of a checklist, not of a document — the
+    /// rest is counted rather than dropped silently.
+    pub plan_chars: usize,
+    pub max_plan_items: usize,
     pub earlier_share: f64,
 }
 
@@ -128,6 +137,8 @@ impl Default for Limits {
             max_fixes: 12,
             max_error_names: 20,
             max_threads: 10,
+            plan_chars: 240,
+            max_plan_items: 16,
             earlier_share: 0.15,
         }
     }
@@ -148,6 +159,10 @@ pub struct Options<'a> {
     pub judgement: Option<&'a str>,
     /// The user's own messages, verbatim, when the caller wants them quoted separately.
     pub verbatim_users: Option<&'a str>,
+    /// `#657`: the session's plan, when it has one. It is not in the transcript — it is two rows in
+    /// the store — so it has to be handed in; a compiler that guessed a plan from the last few
+    /// messages is exactly what the plan table replaced.
+    pub plan: Option<&'a crate::plans::Plan>,
     /// Words that keep a log line even when the budget is tight.
     pub focus: Option<&'a str>,
     pub limits: Limits,
@@ -1006,6 +1021,8 @@ struct Line {
 struct Projection {
     task: String,
     goal: String,
+    /// `#657`: the plan section's body, already rendered — one line per active step.
+    plan: String,
     constraints: Vec<String>,
     threads: Vec<String>,
     judgement: String,
@@ -1909,6 +1926,44 @@ fn outcome_text(runs: &[String]) -> String {
     }
 }
 
+/// The plan section's body: what is left, in the order the model wrote it.
+///
+/// One line per **active** step, with the id, because the id is what a merge patches by and what a
+/// reader of the handoff types into `session_search`. Finished steps are left out for the reason
+/// Hermes leaves them out of its todo injection: a finished step in a handoff invites the model to
+/// do it again. The revision is on the first line so a recompile after a write is visibly a
+/// different document, not a silently stale one.
+fn plan_block(plan: &crate::plans::Plan, limits: &Limits) -> String {
+    let (finished, total) = plan.progress();
+    let mut out = vec![format!(
+        "{finished}/{total} done · revision {}",
+        plan.revision
+    )];
+    let mut shown = 0usize;
+    let mut left = 0usize;
+    for item in plan.active() {
+        if shown == limits.max_plan_items {
+            left += 1;
+            continue;
+        }
+        shown += 1;
+        // Quoted, not paraphrased: the step's words are the model's own, and `clean` is what keeps
+        // a newline or an escape sequence in them from opening a section of its own.
+        out.push(format!(
+            "- {} {} — {}",
+            item.status.mark(),
+            item.id,
+            clean(&item.content, limits.plan_chars)
+        ));
+    }
+    if left > 0 {
+        out.push(format!(
+            "- … {left} more step(s) to do; `plan` reads the whole list"
+        ));
+    }
+    out.join("\n")
+}
+
 fn render(proj: &Projection, session_id: &str, limits: &Limits, lines: &[Line]) -> String {
     render_with(proj, session_id, limits, lines, false)
 }
@@ -1932,6 +1987,11 @@ fn render_with(
     if !proj.goal.is_empty() && proj.goal != proj.task {
         out.push(GOAL_HEADING.to_string());
         out.push(proj.goal.clone());
+        out.push(String::new());
+    }
+    if !proj.plan.is_empty() {
+        out.push(PLAN_HEADING.to_string());
+        out.push(proj.plan.clone());
         out.push(String::new());
     }
     if !proj.constraints.is_empty() {
@@ -2101,7 +2161,14 @@ fn omitted_room(lines: &[Line]) -> usize {
 /// re-extractable. The judgement section is *not* on this list: it is the one part of a handoff no
 /// later reader can reconstruct, so [`fit`] gives it up only after every other measure, including
 /// trimming the log, has failed.
-const DROPPABLE_SECTIONS: [&str; 5] = ["threads", "error_names", "fixes", "earlier", "memory"];
+const DROPPABLE_SECTIONS: [&str; 6] = [
+    "threads",
+    "error_names",
+    "fixes",
+    "earlier",
+    "memory",
+    "plan",
+];
 
 fn drop_section(proj: &mut Projection, name: &str) {
     match name {
@@ -2110,6 +2177,7 @@ fn drop_section(proj: &mut Projection, name: &str) {
         "fixes" => proj.fixes.clear(),
         "earlier" => proj.earlier.clear(),
         "memory" => proj.memory.clear(),
+        "plan" => proj.plan.clear(),
         "judgement" => proj.judgement.clear(),
         _ => {}
     }
@@ -2119,6 +2187,7 @@ fn drop_section(proj: &mut Projection, name: &str) {
         "fixes" => "fixes",
         "earlier" => "earlier",
         "memory" => "memory",
+        "plan" => "plan",
         _ => "judgement",
     };
     proj.dropped_sections.push(leaked);
@@ -2131,6 +2200,7 @@ fn has_section(proj: &Projection, name: &str) -> bool {
         "fixes" => !proj.fixes.is_empty(),
         "earlier" => !proj.earlier.is_empty(),
         "memory" => !proj.memory.is_empty(),
+        "plan" => !proj.plan.is_empty(),
         _ => !proj.judgement.is_empty(),
     }
 }
@@ -2431,6 +2501,13 @@ pub fn compile(messages: &[Message], options: &Options<'_>) -> String {
             if !text.trim().is_empty() {
                 let cap = ((budget as f64) * options.limits.earlier_share) as usize;
                 proj.memory = block(text, cap.max(400));
+            }
+        }
+        // `#657`: the plan is store state, not transcript, so it arrives already read. A plan with
+        // nothing active says nothing: an empty section would be a heading with no list under it.
+        if let Some(plan) = options.plan {
+            if plan.active().next().is_some() {
+                proj.plan = plan_block(plan, &options.limits);
             }
         }
         proj

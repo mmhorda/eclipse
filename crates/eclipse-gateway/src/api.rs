@@ -394,6 +394,9 @@ pub async fn chat_completions(
         // here on the turn is an ordinary one — the same sight plan, the same describe route, the
         // same refusal when the answering model cannot see.
         images,
+        // `#646`: the channel exists on this path too, and an API caller simply never fills it —
+        // an assistant API has no keyboard between its requests.
+        steer: Default::default(),
     };
     let result = agent
         .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)

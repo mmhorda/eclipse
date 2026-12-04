@@ -1536,6 +1536,10 @@ eclipse -y run "list the TODOs in src/" # -y approves every ask-tool (see below)
 eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, not 10
 ```
 
+- **`run` has no keyboard, so it has nothing to steer.** The runtime carries the same channel the
+  interface and the dashboard fill — a message typed mid-run joins the run's next request — and
+  this front simply never opens it: one prompt, one process, and no keystroke to arrive between
+  the requests. `cron` and the gateway's API turns are the same.
 - An empty or whitespace-only prompt fails with `error: empty prompt`.
 - `--max-iterations N` gives **this run** a different turn budget than
   `[agent] max_iterations`: the loop stops after `N` model <-> tool round-trips and the
@@ -2044,11 +2048,13 @@ you> ...
 | `/help` | list the commands |
 | `/new` | start a new session on the next message |
 | `/retry` | send the last question again — one question, another answer, nothing stored twice |
+| `/stop` | stop the run in flight — the turn ends where it is, the transcript says `[cancelled]`, and anything you queued for it is dropped |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
+| `/plan` | the steps of the job in hand: what is left, in order, and which one is being done. `/plan --all` includes the finished steps |
 | `/loop` | a prompt that re-sends itself: `/loop <every> <prompt> [--times N]`, plus `/loop` for the status and `pause` · `resume` · `stop` |
 | `/settings` | every setting and the value in force, with the file it came from |
 | `/set <key> <value>` | change one of them (`/set` alone lists the keys) |
@@ -2524,9 +2530,55 @@ The model can call:
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
+| `plan` | always | The steps of the job in hand: what is left, in what order, and which one is being done. Omit `items` to read the list back. It writes one row in the session's own store — no file, no network, no process — so it has no key in `[tools]` and never asks (see [A plan the session keeps](#a-plan-the-session-keeps)). |
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
-only if the front-end approver says yes; `allow` runs it without asking.
+only if the front-end approver says yes; `allow` runs it without asking. `plan` is the one
+built-in with no key at all: it writes a row in the store the session already owns, so a gate
+would have nothing to refuse — and a preset that forgot to allow it would silently break the
+list the model keeps.
+
+### A plan the session keeps
+
+On a job with eight steps the steps used to exist only as sentences in the transcript, and the
+order had to be rebuilt from the last few messages every turn. Now the model keeps a list:
+
+```json
+{"items": [
+  {"id": "550", "content": "#550 the array header", "status": "done"},
+  {"id": "551", "content": "#551 the writer cluster", "status": "in_progress"},
+  {"id": "552", "content": "#552 the dashboard panel"}
+], "merge": false}
+```
+
+`id` is a short unique word for the step, and a merge patches by it; `content` is one line, and
+an empty one is refused with a sentence naming the item and the list left as it was. Statuses are
+`pending`, `in_progress`, `done` and `cancelled`, and **only one step may be `in_progress`**: a
+write that marks two keeps the first in list order and demotes the rest to `pending`, saying which
+it demoted. List order is priority. `parent` puts a step inside a phase, which is itself an item —
+so a nested list needs no second shape. `merge: true` patches the steps it names in place and
+appends the new ones; without it the whole list is replaced, and `items: []` clears it. Every call
+answers with the full list, a `revision` and the four counts, and every write bumps the revision —
+which is how two surfaces that are looking at the same list can tell whose copy is stale.
+
+The same list is drawn three ways, from one string (`plan 3/8 · next #550`):
+
+- **The plain REPL** prints it as a segment of the line above the prompt, and `/plan` prints the
+  steps themselves. The finished ones are left out until `/plan --all`, and the count says how
+  many were left out.
+- **The full-screen interface** draws a panel above the prompt: the summary line, then the steps
+  still to do, with the one in progress in the accent colour. Three fit; `/plan` has the rest. The
+  `plan` call itself is still one line in the transcript, and its output is never drawn there —
+  a list printed into the transcript scrolls away and then grows a second copy on the next read.
+- **The dashboard** draws the same panel above the composer, beside the effort and the model. It
+  is fed by the live run and, when a session is opened or a page reloaded, by the session's own
+  stored list — both are the same rows, so a reload shows exactly what the run painted, including
+  which single step is in progress.
+
+Compaction quotes the plan into the handoff as its own `## Plan` section: one line per step still
+to do, with its id, and the finished ones left out — a finished step in a handoff invites the model
+to do it again. *Open Threads* stays beside it, because it catches the things that were never a
+plan.
 
 ### An edit is drawn as a diff
 
@@ -4071,6 +4123,7 @@ different thing from being offered a list.
 | `/gateway`, `/platforms` | what the gateway is doing: state, age, port and whether it answers, job count and the newest run |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
+| `/plan` | the steps of the job in hand, in full: what is left, in order, and which one is being done (`/plan --all` includes the finished steps). The panel above the prompt carries the same list, three steps deep |
 | `/loop` | a prompt that re-sends itself: `/loop <every> <prompt> [--times N]`, plus `/loop` for the status and `pause` · `resume` · `stop` |
 | `/settings` | every setting and the value in force, with the file it came from |
 | `/set <key> <value>` | change one of them (`/set` alone lists the keys) |
@@ -4080,6 +4133,7 @@ different thing from being offered a list.
 | `/status` | tokens, cache, timings for this process |
 | `/archive` | file this session away: out of the list, still in `sessions search` (`/archive list` shows what is filed away, `/archive off` puts this one back) |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |
+| `/stop` | stop the run in flight (`esc` and `⌃C` do the same in the full-screen interface), dropping anything queued for it |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
 | `/tasks` | the background runs: state, age and what each last did (↑↓, enter opens one) |
 | `/clear` | clear the transcript |
@@ -4167,6 +4221,35 @@ reasoning at 100 tokens/s is working, not hung, and is no longer cut off at the 
 with an error blaming the server. If an endpoint really does stop talking, the error says
 `the endpoint sent nothing for 120 s` — which is a different sentence from "the connection dropped
 mid-reply", and now means it.
+
+### Typing while it works
+
+Press enter while a turn is running and the words do not wait for it: they **join it**. The run reads
+them at its next step — after the tool result it just got, before the next model request — so an
+instruction that arrives while the model is reading a file, running a test or halfway through an
+answer actually changes what it does next instead of arriving after the wall.
+
+```
+❯ make the parser accept the new format
+  ⏺ read_file  src/parser.rs
+❯ actually use serde for the tags
+  ✓ read_file  src/parser.rs
+  ⏺ patch  src/parser.rs
+```
+
+The bubble is printed where you typed it, because that is where it arrived; the model reads it at
+the next boundary, which is why the answer continues *below* it. Nothing is spliced into a reply that
+is already streaming — a half-written answer is never rewritten — and a message typed during the
+last request of a capped run is delivered before that request goes out rather than held for a turn
+that will not come.
+
+The bar says `· 1 message queued for this run` while the words are waiting, and stops saying it when
+the run has read them. Up to eight messages of four thousand characters each are held; past that the
+message is **refused with a sentence naming the cap** rather than dropped quietly, and no bubble is
+printed for a message nobody took. `esc`, `⌃C` and `/stop` still stop the run, and stopping drops
+whatever was queued for it — a stopped run has no next step to deliver at, and the note says how many
+went. A message that arrives after the turn has settled becomes the next turn, and the transcript
+says so.
 
 ### Scrolling, and pasting something long
 
@@ -4275,6 +4358,29 @@ On start it prints `eclipse dashboard on http://127.0.0.1:8787 (…)`, and the b
 door this install has: `sign in with web.auth_token from your config` until you set a password,
 `sign in with the user and password from .env` afterwards. Open that address in a browser on the
 same machine. Ctrl-C shuts it down gracefully.
+
+The address in the bar is the session on screen (`?session=<id>`), so a reload — or a bookmark — lands
+in the transcript you were reading rather than on a blank pane. A link whose session has since been
+deleted opens the newest one and says so once, instead of drawing an empty conversation under an id
+that no longer exists.
+
+### Typing while a run is in progress
+
+The composer does not lock while a turn runs. Type, press **Send**, and the message joins the run
+that is already working: it is echoed in the transcript at once with a `· queued for this run` mark,
+and the run reads it at its next step — after the tool call it is in the middle of, before the next
+model request — so the mark disappears exactly when the model has seen the words. Nothing is lost
+and nothing arrives too late to matter.
+
+**Stop is its own button**, next to Send, and it appears only while there is something to stop. Send
+never turns into Stop: a control that changes what it does is how "I have another thought" became
+unexpressible in the first place.
+
+The same bounds as the interface: eight messages of four thousand characters each, a message past
+that is refused in the transcript with the number in it, and a message that arrives after the run
+settled is sent as the next turn — the page says `the run had finished — that message starts the
+next turn` rather than dropping it. Stop and `/stop` drop what was queued, and the transcript names
+the count.
 
 ### Reading while a run is in progress
 
@@ -4696,7 +4802,8 @@ the top of this file).
   the composer and the bubble the press drew is taken away, because nothing ran and so nothing was
   said (`#389`). A `/command` that never landed is no longer echoed above the next answer either
   (`#390`), and an event the page cannot parse is a row rather than the end of the transcript — the
-  connection is closed on the way out, which is what cancels the run (`#391`).
+  connection is closed on the way out, which stops the page from reading the rest of a stream it
+  no longer wants, not the turn itself (`#391`).
 - **The header is the CLI's header.** The mark (a dark disc in an amber ring, the same one the
   sidebar has always needed), the word `eclipse` in the accent, and the version faint beside it —
   the three things the terminal's own header line carries, so the two surfaces are recognisably one
@@ -4736,10 +4843,25 @@ the top of this file).
   is a block (the panel fill and the blue left rule); the model's answer, its reasoning fold and
   its tool rows sit on the page background with no box, the way the terminal prints them. An
   approval card and an error keep their frame: they are a question and a verdict, not a turn.
-- **Closing the page stops the run.** If the browser goes away (tab closed, reloaded,
-  navigated off) the connection closes and the server cancels that run — it does not keep
-  working on an answer nobody will read. That is newer than the old behaviour and is
-  covered by a test.
+- **Closing the page does not stop the run.** If the browser goes away (tab closed, reloaded,
+  navigated off) the connection closes, the page stops reading the stream — and the run goes on
+  in the server, which is where the run was always going: it carries the turn to the end and the
+  store keeps the rows it wrote, so a reopened session shows the full transcript. This is the
+  issue's (`#643`) rule, and it is covered by a test. The page has no `runId` after a reload and
+  therefore offers no Stop for a run it cannot name; the gateway is the one that can stop it,
+  through `POST /api/runs/<run_id>/cancel` with the id from the first SSE event — but with no id
+  in hand, the honest version is that the run is not this tab's and leaves it alone.
+- **The URL is the address of the session on screen.** Opening a session, or starting a new
+  one, writes the session into the address bar (`?session=<id>`) with `history.replaceState`, so
+  a reload, a bookmark and a second tab all land on the same transcript instead of a blank page.
+  What a boot opens is decided server-side by `GET /api/boot`, in one order: a URL naming a
+  session reopens that session (filed away or not — a bookmark is not a filter on the sidebar);
+  a URL naming a session that is gone opens the newest one, with a sentence saying the session it
+  named is gone; no URL at all opens the newest; and an empty value is the blank one, so a reload
+  after `+ New session` lands on the same blank pane rather than jumping to a session the reader
+  just left. The blank pane names itself in the bar — `New session`, never a session title — and
+  starting a new session clears the URL. The run is not re-traced by a reload: the page has no run
+  id once it loads, and nothing in it can stop one.
 - **One run per session at a time.** Runs on the same session are serialised inside the
   server, and the session is locked across processes: if the CLI is running a turn on a
   session, a dashboard message on that session waits up to `sessions.lock_wait_secs`
