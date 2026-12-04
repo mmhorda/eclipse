@@ -2608,6 +2608,8 @@ The model can call:
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
+| `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.flac`, `.webm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). Absent when `[audio] transcribe` is empty. |
+| `speak` | `allow` | Synthesise speech through `[audio] speak`'s `/audio/speech` endpoint and write a playable file inside the workspace, reporting bytes and duration. Absent when `[audio] speak` is empty. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 | `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
@@ -2751,6 +2753,60 @@ overriding the section for that call.
 - **`[tools] search` is the policy**, default `ask` like `fetch` — it is a request the model
   decided to make. With `url` empty the tool is not registered at all: not offered, not
   described, and a call naming it is refused.
+
+### Audio: transcribing and speaking
+
+Audio is a client for OpenAI-compatible speech endpoints you already run (or opt into), split into
+two halves under `[audio]`:
+
+```toml
+[[provider.route]]
+name = "aux-audio"
+base_url = "http://127.0.0.1:18001/v1"   # example local STT endpoint serving /audio/transcriptions
+model = "whisper-large-v3"
+
+[[provider.route]]
+name = "aux-tts"
+base_url = "http://127.0.0.1:10203/v1"   # example local TTS endpoint serving /audio/speech
+model = "kokoro"
+
+[audio]
+transcribe = "aux-audio"   # route used for speech-to-text; empty = no audio input
+speak = ""                 # route used for text-to-speech; empty = no audio output
+allow_cloud = false        # voice memos are private; cloud routes are refused at load unless true
+max_seconds = 600          # duration ceiling on one file, checked before upload
+```
+
+- **Half one — input through a transcript.** The `transcribe {path, language?}` tool in the
+  terminal (and **audio…** in the dashboard's `+` menu) posts the audio as `multipart/form-data`
+  to `<route>/audio/transcriptions` using the route's `model`. The answer enters the turn as a
+  labelled block — `[transcript of memo.m4a, written by <model> — you did not hear the audio
+  yourself; this is a transcript.]` — never "I heard", so the turn model never pretends it listened
+  directly. The block is persisted as a message in the session store, so a reopened session explains
+  itself.
+- **Half two — output through a file.** The `speak {text, path?, voice?, format?}` tool posts JSON
+  (`model`, `input`, `voice`, `response_format`) to `<route>/audio/speech` and writes a playable
+  audio file inside the workspace, reporting bytes and duration. Any `path` outside the workspace
+  (including symlinks pointing outside) is refused before any network request, naming both the
+  requested path and the workspace root.
+- **Its own route, not `[provider] aux`.** A transcription endpoint is not a chat endpoint:
+  `[provider] aux` stays the summariser/compaction lane, and `[audio] transcribe` names a route
+  whose `base_url` serves `/audio/transcriptions`. `eclipse config check` and `eclipse doctor` warn
+  when an audio route looks like a chat endpoint (such as `default`, `[provider] aux`, `llamacpp`,
+  or a `/chat/completions` URL).
+- **Privacy (`allow_cloud = false`).** A voice memo is among the most private things the agent
+  touches. Any non-local route named in `[audio] transcribe` or `[audio] speak` is refused **at
+  config load** with a sentence naming `[audio] allow_cloud = true`, not at request time. A local
+  or LAN route (`127.0.0.1`, `localhost`, `[::1]`, RFC1918, `.local`, `.lan`) needs no flag.
+- **Bounded everywhere.** File size (25 MiB) and duration (`[audio] max_seconds`, default 600 s)
+  are checked before any byte is uploaded. Each call runs once against the route's `timeout_secs`
+  with no retry storm — an unreachable or slow endpoint returns a tool error naming `[audio]
+  transcribe` (or `[audio] speak`) and the URL within the timeout, never a hang or an empty
+  transcript. Transcripts pass through `redact-secrets` and `[tools] max_output_bytes`.
+- **Setup and doctor.** `eclipse setup` offers to configure `[audio] transcribe` by probing the
+  endpoint with a one-second silent WAV clip and writes the section only when it answers; when it
+  does not, setup says so plainly and leaves the file untouched. `eclipse doctor` checks the route
+  shapes offline and re-probes `/audio/transcriptions` when online.
 
 ### What a shell command may reach
 
@@ -4734,9 +4790,12 @@ the top of this file).
   path" is a separate row). **path…** takes a path you type and spells it into the message as a
   reference — the agent's own `read_file` is what confines a path to the workspace, and this page
   does not get to be a second door. **link…** does the same for a URL, and `fetch` takes it from
-  there. **image** and **audio** are there and disabled, and the row says what has to land first:
-  the request has no part for either, so a picture would arrive as a filename and the model would
-  answer around it. Each attachment is a chip above the box that says what it is and how much of it
+  there. **image…** reads a picture as a base64 `data:` URL and sends it with the turn (`[vision]`
+  decides whether the turn model sees it directly or reads a description). **audio…** reads an
+  audio clip and transcribes it through `[audio] transcribe` before the turn starts, entering the
+  stored user message as a labelled transcript block (or refuses honestly naming `[audio]
+  transcribe` when unset). Each attachment is a chip above the box that says what it is and how
+  much of it
   there is, and its `×` removes it before sending. A turn can be the attachment alone — "this is the
   file" needs no sentence. Two caps, both refused in words rather than quietly: 64 KiB per file and
   192 KiB of attachments per turn (a bigger file belongs in `path…`, where the agent reads only what

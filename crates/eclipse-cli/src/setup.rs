@@ -630,7 +630,89 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         }
     };
 
-    // 7. The dashboard is a second binary; this only decides whether it is set up. It reads
+    // 7. Audio transcription (`#648`): an OpenAI-compatible STT endpoint the person runs.
+    // Probed with a one-second silent clip; written only when it answers, and refused if remote
+    // without an explicit opt-in to `[audio] allow_cloud = true`.
+    let current_audio_route = current("audio", "transcribe");
+    let current_audio_url = current_audio_route
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .and_then(|name| {
+            config::parse_text(&base).ok().and_then(|c| {
+                c.declared_routes()
+                    .into_iter()
+                    .find(|r| r.name == name)
+                    .map(|r| r.config.base_url)
+            })
+        });
+    let Some(answer) = ask(
+        "\nAudio transcription URL (OpenAI-compatible /v1, empty = no audio input)",
+        current_audio_url.as_deref(),
+    )?
+    else {
+        return Ok(Outcome::Cancelled);
+    };
+    let audio_url = answer.trim().trim_end_matches('/').to_string();
+    let audio_setup: Option<(String, String, bool)> = if audio_url.is_empty() {
+        None
+    } else {
+        let local = eclipse_core::vision::is_local_url(&audio_url);
+        let allow_cloud = if local {
+            false
+        } else {
+            let Some(ok) = ask_yes_no(
+                "  That endpoint is not on this machine; allow sending audio off-machine ([audio] allow_cloud = true)?",
+                false,
+            )?
+            else {
+                return Ok(Outcome::Cancelled);
+            };
+            if !ok {
+                println!(
+                    "  keeping audio local-only; not writing `[audio]` to {}.",
+                    config_path.display()
+                );
+            }
+            ok
+        };
+        if !local && !allow_cloud {
+            None
+        } else {
+            let Some(model_ans) = ask(
+                "  Transcription model name on that endpoint",
+                Some("whisper-1"),
+            )?
+            else {
+                return Ok(Outcome::Cancelled);
+            };
+            let audio_model = model_ans.trim().to_string();
+            match eclipse_core::audio::probe_transcribe(
+                &audio_url,
+                &audio_model,
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok(_) => {
+                    println!(
+                        "  {audio_url} answered the 1s silent clip; `[audio] transcribe = \"aux-audio\"` will be written."
+                    );
+                    Some((audio_url, audio_model, allow_cloud))
+                }
+                Err(why) => {
+                    println!("  {audio_url} did not answer the 1s silent clip: {why}");
+                    println!(
+                        "  not writing `[audio]`; add it to {} when the transcription endpoint is up.",
+                        config_path.display()
+                    );
+                    None
+                }
+            }
+        }
+    };
+
+    // 8. The dashboard is a second binary; this only decides whether it is set up. It reads
     // the base config, so a profile has nothing to say about it.
     let dashboard = if target.overlay() {
         false
@@ -657,6 +739,9 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     text = config::toml_set_string(&text, "provider", "profile", &profile);
     if search_wanted {
         text = config::toml_set_string(&text, "search", "url", &search_url);
+    }
+    if let Some((ref url, ref audio_model, allow_cloud)) = audio_setup {
+        text = apply_audio_transcribe_setup(&text, url, audio_model, allow_cloud);
     }
     if key_to_use.is_some() {
         // The secret stays in .env; the config only names the variable, so the file remains
@@ -795,13 +880,64 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         );
     }
 
+    if let Some((ref url, ref audio_model, _)) = audio_setup {
+        println!("    audio     transcribe -> aux-audio ({audio_model} @ {url})");
+    }
+
     Ok(Outcome::Wrote(Done { dashboard }))
+}
+
+/// Write `[[provider.route]]` (`aux-audio`) and `[audio] transcribe = "aux-audio"` into the config
+/// text when the setup silent-clip probe succeeded (`#648`).
+fn apply_audio_transcribe_setup(text: &str, url: &str, model: &str, allow_cloud: bool) -> String {
+    let mut out = config::toml_set_string(text, "audio", "transcribe", "aux-audio");
+    if allow_cloud {
+        out = config::toml_set_value(&out, "audio", "allow_cloud", "true");
+    }
+    let has_route = config::parse_text(&out)
+        .ok()
+        .is_some_and(|c| c.provider.route.iter().any(|r| r.name == "aux-audio"));
+    if !has_route {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let q_url = serde_json::to_string(url).unwrap_or_else(|_| format!("\"{url}\""));
+        let q_model = serde_json::to_string(model).unwrap_or_else(|_| format!("\"{model}\""));
+        out.push_str(&format!(
+            "\n[[provider.route]]\nname = \"aux-audio\"\nbase_url = {q_url}\nmodel = {q_model}\n"
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn audio_setup_writes_the_dedicated_route_and_audio_section_and_loads_cleanly() {
+        let starter = config::starter_config().unwrap();
+        let edited = apply_audio_transcribe_setup(
+            &starter,
+            "http://127.0.0.1:18001/v1",
+            "whisper-large-v3",
+            false,
+        );
+        let parsed = config::parse_text(&edited).expect("edited starter parses");
+        assert_eq!(parsed.audio.transcribe, "aux-audio");
+        assert!(!parsed.audio.allow_cloud);
+        let route = parsed
+            .declared_routes()
+            .into_iter()
+            .find(|r| r.name == "aux-audio")
+            .expect("aux-audio route declared");
+        assert_eq!(route.config.base_url, "http://127.0.0.1:18001/v1");
+        assert_eq!(route.config.model, "whisper-large-v3");
+        parsed
+            .validate_routes()
+            .expect("local aux-audio route validates without allow_cloud");
+    }
 
     /// `#587`: the wizard starts from the file it is about to write. With `base: None` it read the
     /// default install's config, so every default it offered belonged to an install the user was
