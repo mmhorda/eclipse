@@ -3005,19 +3005,36 @@ mitigated and not tested.
   after half a second is abandoned: what was read is returned with a sentence saying so, and the
   reader is dropped, which closes our end. Under `shell_isolate = "process"` the namespace usually
   ends the holder first, which is why the stall only showed where bubblewrap was missing.
-- `[tools] shell_isolate` decides what a command can touch: `off` (a plain process), `process`
-  (the default — a private PID namespace, filesystem unchanged) or `fs` (the same namespace plus
-  `/` read-only, a fresh `/tmp`, the workspace and scripts directory writable, `shell_isolate_hide`
-  emptied — or, for a file, bound over with `/dev/null` — and the network optional — bubblewrap,
-  refused if it is missing). Hides are resolved before they are compared with the workspace, so a
-  symlinked home cannot make a hide erase it, and a hide that cannot be applied is reported rather
-  than dropped in silence (#552). It is a partial
-  sandbox in both modes, not a complete one: no resource limits (CPU, memory,
-  processes), and a daemon that double-forks is reparented to init and survives the kill. One
-  `Sandbox` value is built per registry and handed to every tool that starts a process — `shell`,
-  `script` and `execute_code` — so `plan()` is the only place the wrap is decided and `refusal()`
-  the only place `fs`-without-bwrap is refused; a tool that built its own command would be a
-  policy the mode does not reach (#550).
+- `[tools] shell_isolate` decides what a command can touch and consume: `off` (a plain process,
+  no cgroup), `process` (the default — a private PID namespace plus a per-call cgroup v2,
+  filesystem unchanged) or `fs` (the same namespace and cgroup plus `/` read-only, a fresh `/tmp`,
+  the workspace and scripts directory writable, `shell_isolate_hide` emptied — or, for a file,
+  bound over with `/dev/null` — and the network optional — bubblewrap, refused if it is missing).
+  Hides are resolved before they are compared with the workspace, so a symlinked home cannot make
+  a hide erase it, and a hide that cannot be applied is reported rather than dropped in silence
+  (#552).
+- **Per-call cgroups v2 (`cgroup.rs`, `#242`)**: probed once at startup inside `Sandbox::new`
+  (checking `/sys/fs/cgroup/cgroup.controllers`, `/proc/self/cgroup`, writable `cgroup.procs` at
+  the LCA, delegated `memory` and `pids`, and a temporary leaf with writable `memory.max`,
+  `pids.max`, `cgroup.kill` and `cgroup.procs`). When available, each `shell`, `script`,
+  `execute_code` and `!command` invocation creates a leaf directory (`eclipse-call-<pid>-<seq>`),
+  writes `memory.max` (`[tools] shell_memory_max_mb`, default 4096 MiB, clamped to the current
+  scope's own `memory.max` when placed under a shared ancestor), `memory.swap.max = 0`
+  (best-effort so swap cannot mask OOM), `memory.oom.group = 1` (best-effort so the whole call
+  cgroup dies atomically), and `pids.max` (`[tools] shell_pids_max`, default 512, clamped the
+  same way). A `pre_exec` hook writes `"0"` to the already-opened `O_CLOEXEC` `cgroup.procs`
+  descriptor before `execve`, so ceilings hold from the first instruction with no spawn race. On
+  exit, `Running::finish` reads `memory.events` (`oom_kill`, `oom_group_kill`) and `pids.events`
+  (`max`) before writing `"1"` to `cgroup.kill`, waiting for `cgroup.events` `populated 0`, and
+  removing the leaf directory — so any double-forked daemon reparented to init is gone by PID
+  before the call returns, and any hit ceiling is named in the tool result. Timeouts and dropped
+  futures likewise stop the call with `cgroup.kill` instead of walking `/proc`. Without a
+  writable cgroup v2 hierarchy (or on non-Linux hosts), execution falls back to the process-group
+  and `/proc` descendant walk, no memory/pids ceilings are enforced, and the result carries one
+  sentence naming the missing mechanism. Still not a complete sandbox: there is no CPU quota or
+  seccomp filter. One `Sandbox` value is built per registry and handed to every tool that starts a
+  process — `shell`, `script` and `execute_code` — so `plan()`, `refusal()` and `enter_cgroup()`
+  live in one place (#550).
 
 ### `fetch` and SSRF classification
 
@@ -3990,10 +4007,13 @@ Deliberately not implemented (the authoritative list is the README TODO):
   plus `SHA256SUMS` on a tag, and `v0.1.0` through `v0.13.2` are public with both attached.
 - A complete `shell` sandbox: `[tools] shell_isolate` names a private process view (`process`) or
   a read-only root with a hidden-path list and an optional network switch (`fs`), both under
-  bubblewrap — but no resource limits. The kill
-  walks `/proc` for descendants, so a child that leaves the process group dies *while it is
-  still a child of something visible*; a daemon that double-forks and is reparented to init
-  survives, and on non-Unix only the direct child is killed.
+  bubblewrap, paired with per-call cgroups v2 (`memory.max` via `[tools] shell_memory_max_mb`,
+  `pids.max` via `[tools] shell_pids_max`, and `cgroup.kill` on exit/timeout/cancel so even a
+  double-forked daemon reparented to init dies with the call). What is still not bounded: there is
+  no CPU quota (`cpu.max`), no I/O limit, and no seccomp filter; and on hosts without a writable
+  cgroup v2 hierarchy (or non-Linux targets) the call degrades with a note in the result to the
+  `/proc` descendant walk (where a double-forked daemon reparented to init survives if `bwrap` is
+  also absent, and on non-Unix only the direct child is killed).
 - TLS and multi-user auth (the dashboard stays loopback-only, single shared token).
 
 Other honest limits found while documenting:

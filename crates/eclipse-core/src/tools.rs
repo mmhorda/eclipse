@@ -1703,26 +1703,16 @@ impl Shell {
 
     /// A run under isolation cannot leave a daemon behind, which is the point — but it also
     /// means a deliberate `nohup server &` is stopped when the call returns. Saying so beats
-    /// letting someone discover it, so a command that looks like it backgrounds something gets
-    /// one sentence after its output.
-    fn afterwards(&self, command: &str, out: String) -> String {
-        if self.sandbox.degraded() {
-            return format!(
-                "{out}\n\n[shell_isolate = \"process\": bubblewrap (`bwrap`) is not on PATH, so this \
-                 command ran uncontained — with your files, your network, and anything it started \
-                 still running after it returned. Installing bubblewrap contains it.]"
-            );
+    /// letting someone discover it, and a missing bubblewrap or cgroup v2 hierarchy gets one
+    /// sentence naming the missing mechanism.
+    fn afterwards(&self, command: &str, out: String, cgroup_unavailable: Option<&str>) -> String {
+        match self
+            .sandbox
+            .afterwards_note(looks_backgrounded(command), cgroup_unavailable)
+        {
+            Some(note) => format!("{out}\n\n{note}"),
+            None => out,
         }
-        if !self.sandbox.is_on() || !looks_backgrounded(command) {
-            return out;
-        }
-        format!(
-            "{out}\n\n[shell_isolate = \"{}\": anything this command started in the background \
-             was stopped when it returned, because the run's PID namespace dies with it. Set \
-             [tools] shell_isolate = \"off\" for this profile if a process has to outlive the \
-             call.]",
-            self.sandbox.mode()
-        )
     }
 }
 
@@ -1784,8 +1774,14 @@ command has that name."
         // The outer process needs a directory too: bubblewrap inherits it and then lands in the
         // one it was told to `--chdir` to.
         cmd.current_dir(&dir);
-        let out = run_to_completion(cmd, self.timeout, self.max_bytes, self.kill_grace).await?;
-        Ok(self.afterwards(command, out))
+        let (cgroup, cgroup_unavailable) = match self.sandbox.enter_cgroup() {
+            crate::sandbox::CgroupAttachment::Disabled => (None, None),
+            crate::sandbox::CgroupAttachment::Active(cg) => (Some(cg), None),
+            crate::sandbox::CgroupAttachment::Unavailable(why) => (None, Some(why)),
+        };
+        let out =
+            run_to_completion(cmd, self.timeout, self.max_bytes, self.kill_grace, cgroup).await?;
+        Ok(self.afterwards(command, out, cgroup_unavailable.as_deref()))
     }
 }
 
@@ -1804,14 +1800,23 @@ command has that name."
 /// child forked by another thread — the descriptor is inherited until that child execs. The
 /// window is microseconds, so a fresh attempt is the right answer, not an error the person has to
 /// interpret and work around.
-pub(crate) async fn start_retrying<F>(mut build: F, max_bytes: usize) -> Result<Running, ToolError>
+pub(crate) async fn start_retrying<F>(
+    mut build: F,
+    max_bytes: usize,
+    sandbox: &crate::sandbox::Sandbox,
+) -> Result<(Running, Option<String>), ToolError>
 where
     F: FnMut() -> tokio::process::Command,
 {
     let mut attempt = 0u32;
     loop {
-        match start(build(), max_bytes) {
-            Ok(running) => return Ok(running),
+        let (cgroup, cgroup_unavailable) = match sandbox.enter_cgroup() {
+            crate::sandbox::CgroupAttachment::Disabled => (None, None),
+            crate::sandbox::CgroupAttachment::Active(cg) => (Some(cg), None),
+            crate::sandbox::CgroupAttachment::Unavailable(why) => (None, Some(why)),
+        };
+        match start(build(), max_bytes, cgroup) {
+            Ok(running) => return Ok((running, cgroup_unavailable)),
             Err(e) if attempt < 4 && is_text_busy(&e) => {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
@@ -1837,16 +1842,23 @@ pub(crate) async fn run_built<F>(
     timeout: Duration,
     max_bytes: usize,
     kill_grace: Duration,
+    sandbox: &crate::sandbox::Sandbox,
 ) -> Result<String, ToolError>
 where
     F: FnMut() -> tokio::process::Command,
 {
-    let mut running = start_retrying(&mut build, max_bytes).await?;
+    let (mut running, cgroup_unavailable) = start_retrying(&mut build, max_bytes, sandbox).await?;
     let status = match tokio::time::timeout(timeout, running.wait()).await {
         Ok(done) => done?,
         Err(_) => return Err(running.timed_out(timeout, kill_grace).await),
     };
-    Ok(running.finish(status).await)
+    let out = running.finish(status).await;
+    Ok(
+        match sandbox.afterwards_note(false, cgroup_unavailable.as_deref()) {
+            Some(note) => format!("{out}\n\n{note}"),
+            None => out,
+        },
+    )
 }
 
 pub(crate) async fn run_to_completion(
@@ -1854,8 +1866,9 @@ pub(crate) async fn run_to_completion(
     timeout: Duration,
     max_bytes: usize,
     kill_grace: Duration,
+    cgroup: Option<crate::cgroup::CallCgroup>,
 ) -> Result<String, ToolError> {
-    let mut running = spawn(cmd, max_bytes)?;
+    let mut running = spawn(cmd, max_bytes, cgroup)?;
     let status = match tokio::time::timeout(timeout, running.wait()).await {
         Ok(done) => done?,
         Err(_) => return Err(running.timed_out(timeout, kill_grace).await),
@@ -1870,13 +1883,17 @@ const DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// A child that has been started, with its output being drained.
 ///
 /// Split out of [`run_to_completion`] so that the one place which decides what a child process
-/// gets — no stdin, piped output, its own process group, killed when the future is dropped — is
-/// also the one place the bridge in [`crate::tools_bridge`] starts from. It waits differently
-/// (it also answers the child's tool calls), but it must not spawn differently.
+/// gets — no stdin, piped output, its own process group, per-call cgroup when available, killed
+/// when the future is dropped — is also the one place the bridge in [`crate::tools_bridge`] starts
+/// from. It waits differently (it also answers the child's tool calls), but it must not spawn
+/// differently.
 pub(crate) struct Running {
-    /// Declared before `child` on purpose: fields drop in declaration order, and `child` is
-    /// `kill_on_drop`. If the child is killed first, a `setsid` grandchild is reparented to init and
-    /// the guard's walk can no longer find it — the one case it exists for.
+    /// Declared before `child` on purpose: fields drop in declaration order. When a cgroup is
+    /// present, `CallCgroup::drop` kills every process in it with `cgroup.kill` (including any
+    /// double-forked daemon reparented to init) before `child`'s `kill_on_drop` runs. Without a
+    /// cgroup, `guard` walks `/proc` while the child is still alive so `setsid` grandchildren are
+    /// still reachable by parent link.
+    cgroup: Option<crate::cgroup::CallCgroup>,
     guard: pgroup::Guard,
     pgid: Option<u32>,
     pub(crate) child: tokio::process::Child,
@@ -1884,8 +1901,13 @@ pub(crate) struct Running {
     err: Drain,
 }
 
-pub(crate) fn spawn(cmd: tokio::process::Command, max_bytes: usize) -> Result<Running, ToolError> {
-    start(cmd, max_bytes).map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))
+pub(crate) fn spawn(
+    cmd: tokio::process::Command,
+    max_bytes: usize,
+    cgroup: Option<crate::cgroup::CallCgroup>,
+) -> Result<Running, ToolError> {
+    start(cmd, max_bytes, cgroup)
+        .map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))
 }
 
 /// [`spawn`] with the `io::Error` kept: "Text file busy" is a refusal that passes in a moment,
@@ -1893,6 +1915,7 @@ pub(crate) fn spawn(cmd: tokio::process::Command, max_bytes: usize) -> Result<Ru
 pub(crate) fn start(
     mut cmd: tokio::process::Command,
     max_bytes: usize,
+    mut cgroup: Option<crate::cgroup::CallCgroup>,
 ) -> std::io::Result<Running> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1900,15 +1923,28 @@ pub(crate) fn start(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    if let Some(cg) = &cgroup {
+        cg.attach(&mut cmd);
+    }
     let mut child = cmd.spawn()?;
+    if let Some(cg) = &mut cgroup {
+        cg.after_spawn();
+    }
     let pgid = child.id();
-    let guard = pgroup::Guard::new(pgid);
+    // When a cgroup bounds this call, `CallCgroup::drop` uses `cgroup.kill` instead of walking
+    // `/proc`, so the pgroup guard stays disarmed.
+    let guard = if cgroup.is_some() {
+        pgroup::Guard::new(None)
+    } else {
+        pgroup::Guard::new(pgid)
+    };
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     // Readers are their own tasks so that a child filling one pipe cannot block on the other,
     // and so that a caller which waits some other way still drains both.
     let out = Drain::start(stdout, max_bytes);
     let err = Drain::start(stderr, max_bytes);
     Ok(Running {
+        cgroup,
         guard,
         pgid,
         child,
@@ -1929,13 +1965,18 @@ impl Running {
         }
     }
 
-    /// The timeout message, after stopping the whole group. `kill_grace` is honoured for the
-    /// same reason as in a normal run: a child that ignores SIGTERM must not hold the turn.
+    /// The timeout message, after stopping everything the call started. With a cgroup,
+    /// `cgroup.kill` stops every process in it — including any double-forked daemon reparented to
+    /// init — without walking `/proc`. Without one, `pgroup::terminate` honours `kill_grace`.
     pub(crate) async fn timed_out(&mut self, timeout: Duration, kill_grace: Duration) -> ToolError {
-        if let Some(pgid) = self.pgid {
+        if let Some(mut cg) = self.cgroup.take() {
+            cg.kill_now();
+            let _ = self.child.wait().await;
+            cg.wait_empty_and_remove_async().await;
+        } else if let Some(pgid) = self.pgid {
             pgroup::terminate(&mut self.child, pgid, kill_grace).await;
         }
-        // `terminate` reaped the child, so the group id is the kernel's to hand out again. The
+        // The child has been reaped, so the group id is the kernel's to hand out again. The
         // guard must not fire on the way out: on a host with a small `pid_max` that kill reaches
         // whoever was given the id next.
         self.guard.disarm();
@@ -1944,14 +1985,25 @@ impl Running {
 
     /// The result text every process tool returns, in one spelling.
     ///
-    /// `#368`: the drain ends at pipe EOF, which is when the *last* holder of the write end closes
-    /// it — and a background process the command started inherits that end. `sh -c 'sleep 1000 &
-    /// echo started'` exits in a millisecond, so `wait` returned, the guard was disarmed, and the
-    /// turn then sat in this function for 1000 seconds. After the child is reaped a real drain has
-    /// nothing left to read; whatever is still quiet after the grace is not this call's output, so
-    /// it is taken as it stands and the reader is let go.
+    /// With a cgroup, `memory.events` and `pids.events` are read before `cgroup.kill` tears down
+    /// any lingering background process (including a double-forked daemon reparented to init) and
+    /// waits until the cgroup is unpopulated — so every leftover PID is gone and any inherited
+    /// pipe write-end is closed before the output drain runs.
+    ///
+    /// Without a cgroup (`#368`): the drain ends at pipe EOF, which is when the *last* holder of
+    /// the write end closes it — and a background process the command started inherits that end.
+    /// After the child is reaped a real drain has nothing left to read; whatever is still quiet
+    /// after `DRAIN_GRACE` is not this call's output, so it is taken as it stands and the reader
+    /// is let go.
     pub(crate) async fn finish(mut self, status: std::process::ExitStatus) -> String {
         self.guard.disarm();
+        let limit_note = if let Some(mut cg) = self.cgroup.take() {
+            let events = cg.read_events();
+            cg.kill_and_remove_async().await;
+            events.note()
+        } else {
+            None
+        };
         let stalled = tokio::time::timeout(DRAIN_GRACE, async {
             let _ = (&mut self.out.task).await;
             let _ = (&mut self.err.task).await;
@@ -1971,8 +2023,12 @@ impl Running {
         } else {
             ""
         };
+        let limit = match limit_note {
+            Some(line) => format!("\n{line}"),
+            None => String::new(),
+        };
         format!(
-            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}{held}",
+            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}{held}{limit}",
             status.code().map_or("signal".into(), |c| c.to_string()),
             note(out_cut),
             note(err_cut),
@@ -3873,5 +3929,200 @@ mod tests {
             "the link is still a link, not a copy of the file"
         );
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "new\n");
+    }
+
+    #[cfg(unix)]
+    struct KillPidOnDrop(Option<i32>);
+
+    #[cfg(unix)]
+    impl Drop for KillPidOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                // SAFETY: test cleanup so a failing assertion never leaks a background daemon.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_call_that_allocates_past_memory_max_is_killed_and_names_the_limit() {
+        if let crate::cgroup::CgroupProbe::Unavailable(why) = crate::cgroup::probe() {
+            eprintln!("skipping memory.max cgroup test: {why}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| {
+            c.shell_isolate = ShellIsolate::Process;
+            c.shell_memory_max_mb = 32;
+            c.shell_timeout_secs = 15;
+        });
+        let args = json!({
+            "command": "python3 -c \"b = bytearray(96 * 1024 * 1024); b[:] = b'x' * len(b); print('survived')\""
+        })
+        .to_string();
+        let out = r.dispatch("shell", &args, &DenyAll).await;
+        assert!(
+            !out.output.contains("survived"),
+            "allocator should have been killed at 32 MiB: {}",
+            out.output
+        );
+        assert!(
+            out.output.contains("memory.max") && out.output.contains("shell_memory_max_mb"),
+            "result must name the memory limit it hit: {}",
+            out.output
+        );
+        // The rest of the process is completely unaffected.
+        let after = r
+            .dispatch("shell", r#"{"command":"echo still-alive"}"#, &DenyAll)
+            .await;
+        assert!(!after.is_error, "{}", after.output);
+        assert!(after.output.contains("still-alive"), "{}", after.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_double_forked_daemon_reparented_to_init_is_gone_by_pid_when_shell_returns() {
+        if let crate::cgroup::CgroupProbe::Unavailable(why) = crate::cgroup::probe() {
+            eprintln!("skipping double-fork cgroup.kill test: {why}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ToolsConfig {
+            shell_isolate: ShellIsolate::Process,
+            shell_timeout_secs: 15,
+            ..ToolsConfig::default()
+        };
+        // Deliberately disable bubblewrap while keeping real cgroups v2 so this test proves
+        // `cgroup.kill` — not a private PID namespace — killed the reparented daemon.
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: None,
+                timeout: Duration::from_secs(15),
+                allowlist: Vec::new(),
+                max_bytes: 4096,
+                kill_grace: SHELL_KILL_GRACE,
+                sandbox: crate::sandbox::Sandbox::without_bwrap_with_probed_cgroup(
+                    ShellIsolate::Process,
+                    &cfg,
+                ),
+                ask: crate::config::ShellAsk::Dangerous,
+            }),
+            Policy::Allow,
+        );
+        // Double-fork: first child setsid + forks grandchild + exits immediately; outer process
+        // reaps first child (so grandchild is reparented to init/subreaper) and waits on a pipe
+        // until grandchild has written `daemon.pid`, then exits 0.
+        let script = r#"python3 -c "
+import os, sys, time
+r_fd, w_fd = os.pipe()
+pid = os.fork()
+if pid > 0:
+    os.close(w_fd)
+    os.waitpid(pid, 0)
+    os.read(r_fd, 1)
+    os.close(r_fd)
+    sys.exit(0)
+os.close(r_fd)
+os.setsid()
+pid2 = os.fork()
+if pid2 > 0:
+    os._exit(0)
+with open('daemon.pid', 'w') as f:
+    f.write(str(os.getpid()))
+    f.flush()
+os.write(w_fd, b'1')
+os.close(w_fd)
+devnull = os.open('/dev/null', os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(devnull, fd)
+os.close(devnull)
+time.sleep(300)
+""#;
+        let out = r
+            .dispatch("shell", &json!({ "command": script }).to_string(), &DenyAll)
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        let pid: i32 = std::fs::read_to_string(dir.path().join("daemon.pid"))
+            .expect("daemon wrote its pid")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let _cleanup = KillPidOnDrop(Some(pid));
+        assert!(
+            !process_alive(pid),
+            "double-forked daemon pid {pid} survived shell return; stat = {:?}",
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_call_that_hits_pids_max_reports_the_limit() {
+        if let crate::cgroup::CgroupProbe::Unavailable(why) = crate::cgroup::probe() {
+            eprintln!("skipping pids.max cgroup test: {why}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| {
+            c.shell_isolate = ShellIsolate::Process;
+            c.shell_pids_max = 8;
+            c.shell_timeout_secs = 15;
+        });
+        let args = json!({
+            "command": "python3 -c \"import subprocess; procs = []; [procs.append(subprocess.Popen(['sleep', '5'])) for _ in range(24)]\""
+        })
+        .to_string();
+        let out = r.dispatch("shell", &args, &DenyAll).await;
+        assert!(
+            out.output.contains("pids.max") && out.output.contains("shell_pids_max"),
+            "result must name the pids limit it hit: {}",
+            out.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shell_call_without_writable_cgroups_runs_plainly_and_names_the_missing_mechanism() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ToolsConfig {
+            shell_isolate: ShellIsolate::Process,
+            shell_memory_max_mb: 256,
+            shell_pids_max: 64,
+            ..ToolsConfig::default()
+        };
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: None,
+                timeout: Duration::from_secs(10),
+                allowlist: Vec::new(),
+                max_bytes: 4096,
+                kill_grace: SHELL_KILL_GRACE,
+                sandbox: crate::sandbox::Sandbox::without_cgroup(
+                    &cfg,
+                    dir.path(),
+                    "read-only /sys/fs/cgroup",
+                ),
+                ask: crate::config::ShellAsk::Dangerous,
+            }),
+            Policy::Allow,
+        );
+        let out = r
+            .dispatch("shell", r#"{"command":"echo hello-degraded"}"#, &DenyAll)
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("exit code: 0"), "{}", out.output);
+        assert!(out.output.contains("hello-degraded"), "{}", out.output);
+        assert!(
+            out.output.contains("cgroup v2") && out.output.contains("read-only /sys/fs/cgroup"),
+            "degraded result must name the missing cgroup mechanism: {}",
+            out.output
+        );
     }
 }

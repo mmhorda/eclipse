@@ -207,8 +207,20 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
     {
         cmd.process_group(0);
     }
+    let mut cgroup = match sandbox.enter_cgroup() {
+        eclipse_core::sandbox::CgroupAttachment::Active(cg) => {
+            cg.attach(&mut cmd);
+            Some(cg)
+        }
+        _ => None,
+    };
     let mut child = match cmd.spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            if let Some(cg) = &mut cgroup {
+                cg.after_spawn();
+            }
+            child
+        }
         Err(why) => {
             return Ran {
                 refused: Some(format!("could not start `sh`: {why}")),
@@ -264,13 +276,21 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
     }
 
     let ended = tokio::time::timeout(ceiling, child.wait()).await;
-    // `#583`: stop it, *then* drain. The readers finish only when the child closes its write ends,
-    // so awaiting them first waited for a process nobody had told to stop — `!tail -f` wedged the
-    // composer for as long as the command ran, which is the one thing the ceiling exists to stop.
+    // `#583` / `#242`: stop it, *then* drain. With a cgroup, `cgroup.kill` stops every child on
+    // exit or timeout (including any double-forked daemon reparented to init).
     let timed_out = if ended.is_err() {
-        stop(&mut child).await;
+        if let Some(mut cg) = cgroup.take() {
+            cg.kill_now();
+            let _ = child.wait().await;
+            cg.wait_empty_and_remove_async().await;
+        } else {
+            stop(&mut child).await;
+        }
         true
     } else {
+        if let Some(mut cg) = cgroup.take() {
+            cg.kill_and_remove_async().await;
+        }
         false
     };
     for reader in readers {

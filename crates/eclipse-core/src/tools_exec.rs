@@ -229,6 +229,7 @@ impl Tool for ExecuteCode {
             self.max_bytes,
             self.timeout,
             self.kill_grace,
+            &self.sandbox,
             scope,
         )
         .await;

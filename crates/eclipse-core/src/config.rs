@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 2;
+pub const CONFIG_VERSION: u32 = 3;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -944,6 +944,12 @@ pub struct ToolsConfig {
     /// Whether `fs` mode keeps the network. `true` by default: a build needs it, and a task
     /// that only edits files can turn it off.
     pub shell_isolate_network: bool,
+    /// Hard memory ceiling (`memory.max`) for one `shell`, `script` or `execute_code` call under
+    /// cgroup v2, in MiB. `4096` (4 GiB) by default; refused below 16 MiB or above 1 TiB.
+    pub shell_memory_max_mb: u64,
+    /// Hard process/thread ceiling (`pids.max`) for one `shell`, `script` or `execute_code` call
+    /// under cgroup v2. `512` by default; refused below 4 or above 1 048 576.
+    pub shell_pids_max: u64,
     pub fetch_timeout_secs: u64,
     /// `text` (default) converts HTML responses to plain text; `raw` returns the source.
     /// The model can override per call with `{"raw": true|false}`.
@@ -1014,6 +1020,38 @@ fn default_rewrite_guard() -> usize {
     32 * 1024
 }
 
+pub const DEFAULT_SHELL_MEMORY_MAX_MB: u64 = 4096;
+pub const SHELL_MEMORY_MIN_MB: u64 = 16;
+pub const SHELL_MEMORY_MAX_MB: u64 = 1024 * 1024;
+pub const DEFAULT_SHELL_PIDS_MAX: u64 = 512;
+pub const SHELL_PIDS_MIN: u64 = 4;
+pub const SHELL_PIDS_MAX: u64 = 1_048_576;
+
+impl ToolsConfig {
+    /// Reject absurd cgroup ceilings at load time rather than discovering mid-run that the kernel
+    /// OOM-kills `sh` on startup or refuses every fork (`#242`).
+    pub fn validate(&self) -> Result<()> {
+        if self.shell_memory_max_mb < SHELL_MEMORY_MIN_MB
+            || self.shell_memory_max_mb > SHELL_MEMORY_MAX_MB
+        {
+            return Err(Error::Config(format!(
+                "tools.shell_memory_max_mb: {} MiB is out of range; use between \
+                 {SHELL_MEMORY_MIN_MB} and {SHELL_MEMORY_MAX_MB} MiB \
+                 ({DEFAULT_SHELL_MEMORY_MAX_MB} is the default)",
+                self.shell_memory_max_mb
+            )));
+        }
+        if self.shell_pids_max < SHELL_PIDS_MIN || self.shell_pids_max > SHELL_PIDS_MAX {
+            return Err(Error::Config(format!(
+                "tools.shell_pids_max: {} is out of range; use between {SHELL_PIDS_MIN} and \
+                 {SHELL_PIDS_MAX} ({DEFAULT_SHELL_PIDS_MAX} is the default)",
+                self.shell_pids_max
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
@@ -1043,6 +1081,8 @@ impl Default for ToolsConfig {
             shell_isolate_writable: Vec::new(),
             shell_isolate_hide: default_hidden_paths(),
             shell_isolate_network: true,
+            shell_memory_max_mb: DEFAULT_SHELL_MEMORY_MAX_MB,
+            shell_pids_max: DEFAULT_SHELL_PIDS_MAX,
             fetch_timeout_secs: 20,
             fetch_html: FetchHtml::Text,
             max_output_bytes: 32 * 1024,
@@ -1855,6 +1895,7 @@ impl Config {
         // run trips over once it has already started talking to a server.
         cfg.validate_routes()?;
         cfg.context.validate()?;
+        cfg.tools.validate()?;
         // `#509`: a bot name is parsed back out of `origin` and spelled into a URL, so a name
         // that cannot survive either is a startup error rather than a tab that never lists it.
         cfg.validate_bots()?;
@@ -6425,5 +6466,43 @@ policy = "allow"
             out.contains("policy = \"allow\"\n\n[[mcp]]\nname = \"third\""),
             "{out}"
         );
+    }
+
+    #[test]
+    fn absurd_shell_memory_and_pids_ceilings_are_refused_by_the_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let empty_env = |_: &str| None;
+
+        for bad in [
+            "[tools]\nshell_memory_max_mb = 0\n",
+            "[tools]\nshell_memory_max_mb = 1\n",
+            "[tools]\nshell_memory_max_mb = 15\n",
+            "[tools]\nshell_memory_max_mb = 2000000\n",
+            "[tools]\nshell_pids_max = 0\n",
+            "[tools]\nshell_pids_max = 1\n",
+            "[tools]\nshell_pids_max = 3\n",
+            "[tools]\nshell_pids_max = 2000000\n",
+        ] {
+            std::fs::write(&cfg_path, bad).unwrap();
+            let err = match Config::load_with(Some(&cfg_path), &empty_env) {
+                Ok(cfg) => panic!("must refuse absurd ceiling ({bad}): {cfg:?}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("tools.shell_memory_max_mb") || err.contains("tools.shell_pids_max"),
+                "error should name the offending key: {err}"
+            );
+        }
+
+        for good in [
+            "[tools]\nshell_memory_max_mb = 16\nshell_pids_max = 4\n",
+            "[tools]\nshell_memory_max_mb = 4096\nshell_pids_max = 512\n",
+            "[tools]\nshell_memory_max_mb = 1048576\nshell_pids_max = 1048576\n",
+        ] {
+            std::fs::write(&cfg_path, good).unwrap();
+            Config::load_with(Some(&cfg_path), &empty_env)
+                .unwrap_or_else(|e| panic!("valid ceiling refused ({good}): {e}"));
+        }
     }
 }
