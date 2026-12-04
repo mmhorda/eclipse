@@ -57,6 +57,7 @@ const KNOWN_WHEN_EMPTY: &[(&str, &str)] = &[
     ("provider", "fallback"),
     ("provider", "aux"),
     ("provider", "delegate"),
+    ("provider", "name"),
     ("provider", "route"),
     ("provider", "api_key"),
     ("provider", "api_key_env"),

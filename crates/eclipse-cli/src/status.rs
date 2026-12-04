@@ -80,7 +80,7 @@ pub fn roles_line(roles: &[RoleRoute]) -> Option<String> {
 
 /// `local → big → cloud`, or `local (pinned)`: the chain on one line.
 pub fn chain_line(routes: &[RouteInfo], pinned: bool) -> String {
-    let names: Vec<&str> = routes.iter().map(|r| r.name.as_str()).collect();
+    let names: Vec<String> = routes.iter().map(|r| r.label_line()).collect();
     let line = names.join(" \u{2192} ");
     if pinned {
         format!("{line} (pinned, no fallback)")
@@ -425,7 +425,12 @@ impl Status {
             for r in &self.routes {
                 row(
                     "",
-                    format!("{}: {} @ {}", r.name, r.model, endpoint_host(&r.endpoint)),
+                    format!(
+                        "{}: {} @ {}",
+                        r.label_line(),
+                        r.model,
+                        endpoint_host(&r.endpoint)
+                    ),
                 );
             }
         }
@@ -622,7 +627,12 @@ impl Panel {
                 &chain_line(&self.routes, self.pinned),
             );
             for r in &self.routes {
-                out.push_str(&format!("  {}{}: {}\n", " ".repeat(11), r.name, r.model));
+                out.push_str(&format!(
+                    "  {}{}: {}\n",
+                    " ".repeat(11),
+                    r.label_line(),
+                    r.model
+                ));
             }
         }
         if let Some(roles) = roles_line(&self.roles) {
@@ -711,6 +721,7 @@ mod tests {
             .iter()
             .map(|n| RouteInfo {
                 name: (*n).to_string(),
+                label: (*n).to_string(),
                 model: format!("{n}-model"),
                 endpoint: format!("http://{n}:8080/v1"),
             })

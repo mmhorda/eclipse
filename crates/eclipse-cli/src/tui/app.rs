@@ -1044,7 +1044,7 @@ impl App {
                 } else {
                     String::new()
                 },
-                title: Some(p.name.clone()),
+                title: Some(p.label.clone()),
                 ago: String::new(),
                 messages: 0,
                 preview: if p.lanes.len() > 1 {

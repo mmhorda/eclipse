@@ -2243,13 +2243,16 @@
       modelRow('provider', 'head');
       for (const p of providers) {
         const dead = p.reachable === false;
-        // One row per endpoint. The lanes that share it are the detail, so `default · aux, pc1`
+        // The row says the label; the click sends the id. They are the same word unless the
+        // config named its first route (#735).
+        const label = p.label || p.name;
+        // One row per endpoint. The lanes that share it are the detail, so `mmnuc · aux, pc1`
         // never becomes two rows with the same model list (#718).
-        const lanes = (p.lanes || []).filter((n) => n !== p.name);
+        const lanes = (p.lanes || []).filter((n) => n !== label);
         const detail = lanes.length ? ' · ' + lanes.join(', ') : '';
-        modelRow(p.name + detail + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
+        modelRow(label + detail + (p.name === current ? ' · current' : '') + (dead ? ' · not answering' : ''),
           (p.name === current ? 'current' : '') + (dead ? ' dim' : ''),
-          dead ? null : () => loadModels(p.name, current));
+          dead ? null : () => loadModels(p.name, current, label));
       }
       modelNote.textContent = providers.length + (providers.length === 1 ? ' provider' : ' providers')
         + ' · pick where to look, then the model';
@@ -2262,7 +2265,7 @@
 
   // The model list for one route. `null` is the route in force, which is what a one-provider
   // install always has.
-  async function loadModels(route, current) {
+  async function loadModels(route, current, label) {
     const mine = ++modelSeq;
     models.hidden = false;
     modelList.hidden = false;
@@ -2270,7 +2273,7 @@
     modelLabel.setAttribute('aria-expanded', 'true');
     modelList.textContent = '';
     modelNote.textContent = '';
-    modelRow(route ? 'listing ' + route + '…' : 'listing models…', 'dim');
+    modelRow(label ? 'listing ' + label + '…' : 'listing models…', 'dim');
     let r;
     const url = '/api/models' + (route ? '?route=' + encodeURIComponent(route) : '');
     try { r = await fetch(url); }

@@ -1093,6 +1093,7 @@ mod tests {
                 .iter()
                 .map(|(n, _)| RouteInfo {
                     name: n.clone(),
+                    label: n.clone(),
                     model: format!("{n}-model"),
                     endpoint: String::new(),
                 })

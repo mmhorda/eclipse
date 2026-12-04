@@ -216,6 +216,29 @@ async fn a_fallback_lane_on_the_same_endpoint_is_one_provider() {
     assert_eq!(listed[0].lanes_line(), "default \u{b7} pc1");
 }
 
+/// A named `[provider]` is one endpoint whose row says `mmnuc` while the click still sends
+/// `default`: `#735`'s rule, on the same call the picker and `/api/providers` make.
+#[tokio::test]
+async fn a_provider_row_wears_its_label_and_sends_its_id() {
+    let base = dead();
+    let toml = format!(
+        "[provider]\nname = \"mmnuc\"\nbase_url = \"{base}\"\nmodel = \"main\"\n\
+         fallback = [\"default\", \"pc1\"]\n{}",
+        route("pc1", &base)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let listed = fx.agent().providers();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "default", "what a choice sends");
+    assert_eq!(listed[0].label, "mmnuc", "what the row says");
+    assert_eq!(
+        listed[0].lanes,
+        ["mmnuc", "pc1"],
+        "the detail line is read, not sent"
+    );
+    assert_eq!(listed[0].lanes_line(), "mmnuc \u{b7} pc1");
+}
+
 /// A third route on an endpoint that is already listed adds a lane and no row, and a second
 /// address adds exactly one row: the count is endpoints.
 #[tokio::test]

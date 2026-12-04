@@ -803,6 +803,26 @@ status check:
 listed is a lane, not a second provider, and `/model`'s first step and `GET /api/providers` count
 endpoints instead of chain members (#718).
 
+**An id is an identity; a label is a spelling (#735).** `[provider]` is the route whose id is
+`DEFAULT_ROUTE` (`"default"`), because that string is what a chain, a pin and `/api/models?route=`
+already carry. `[provider] name` adds a second word for the same route, and it lives only in
+`NamedRoute::label` / `RouteInfo::label` / `ProviderInfo::label` — the read side. Three rules keep
+the two from drifting apart:
+
+- `config::find_route(routes, wanted)` tries `name` then `label`, and it is the **only** resolver:
+  `pin_route`, `chain()`'s `fallback` lookup, `[vision] route`, `[audio] transcribe|speak`,
+  `[provider] aux|delegate` and `doctor`'s vision check all call it, so a word that resolves for a
+  run resolves for every surface that names a route. Ids first means a label can never shadow
+  another route's id, and `validate_routes` refuses that collision anyway.
+- `ProviderInfo.name` stays the id (what a picker row or `/api/providers` row sends) while
+  `ProviderInfo.label` is what the row says; `lanes` holds labels because it is only ever read.
+  The page and the picker both draw `label` and post `name`.
+- `RouteInfo::label_line()` writes `mmnuc (default)` for a readout — status rows, `/route`, the
+  unknown-route message — so a person sees the word they typed and the word a command needs.
+
+`[provider] name` is a shape change (`CONFIG_VERSION` 4), ships commented in the starter as
+`# name =`, and is in `KNOWN_WHEN_EMPTY` because an empty value loads as absent.
+
 `router.rs` holds `Router`, a `ChatProvider` over an ordered `Vec<RouterEntry>` (a name and an
 `Arc<dyn ChatProvider>`). It is a provider so the loop is untouched: `RunCtx.provider` is still
 one `&dyn ChatProvider`. It is its own module because it knows nothing about HTTP, and

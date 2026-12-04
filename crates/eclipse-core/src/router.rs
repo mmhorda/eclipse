@@ -74,12 +74,30 @@ pub enum RouteStop {
     AfterText,
 }
 
-/// What a readout needs to say about one route: its name and what it serves.
+/// What a readout needs to say about one route: its id, what to call it, and what it serves.
+///
+/// `name` is the identity a request or a pin uses; `label` is the word a person reads, which is
+/// the same string unless `[provider] name` gave the first route another one (`#735`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteInfo {
     pub name: String,
+    pub label: String,
     pub model: String,
     pub endpoint: String,
+}
+
+impl RouteInfo {
+    /// `mmnuc`, or `mmnuc (default)` when the config gave the route a name.
+    ///
+    /// The label is what a person reads and the id is what a command takes, so a readout that
+    /// showed only one of them would send the reader looking for the other (`#735`).
+    pub fn label_line(&self) -> String {
+        if self.label == self.name {
+            self.label.clone()
+        } else {
+            format!("{} ({})", self.label, self.name)
+        }
+    }
 }
 
 /// One endpoint a person wrote down, and every lane that answers on it.
@@ -89,63 +107,69 @@ pub struct RouteInfo {
 /// of two identical answers to use (`#718`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderInfo {
-    /// The route that names the endpoint: `default` when the chain has one on that address,
-    /// otherwise the first route declared on it.
+    /// The route that names the endpoint, by **id**: `default` when the chain has one on that
+    /// address, otherwise the first route declared on it. What a choice sends (`#735`).
     pub name: String,
+    /// What that route is called on screen, which is what the row says.
+    pub label: String,
     /// The address itself, as the configuration spells it.
     pub endpoint: String,
-    /// Every route on that address, in configured order.
+    /// Every lane on that address, in configured order, by label — this list is read, never sent.
     pub lanes: Vec<String>,
 }
 
 impl ProviderInfo {
-    /// `default · aux, pc1` — the name, then the other lanes on the same box. Just the name when
+    /// `mmnuc · aux, pc1` — the label, then the other lanes on the same box. Just the label when
     /// the endpoint carries one route, because there is nothing to add.
     pub fn lanes_line(&self) -> String {
         if self.lanes.len() < 2 {
-            return self.name.clone();
+            return self.label.clone();
         }
-        let others: Vec<&str> = self
-            .lanes
-            .iter()
-            .filter(|n| **n != self.name)
-            .map(String::as_str)
-            .collect();
-        format!("{} · {}", self.name, others.join(", "))
+        let mut others = self.lanes.clone();
+        if let Some(at) = others.iter().position(|lane| *lane == self.label) {
+            others.remove(at);
+        }
+        format!("{} · {}", self.label, others.join(", "))
     }
 }
 
 /// Group `routes` by endpoint, first appearance first, so the list is stable under a `fallback`
-/// that reorders the chain. The name is the one a person would call the server: `default` when
-/// that route sits on the address, else the first route declared there.
+/// that reorders the chain. The row is named after the route a person would call the server:
+/// `[provider]` when it sits on the address, else the first route declared there — and it says
+/// that route's *label*, while the id it sends stays on `name` (`#735`).
 pub fn providers(routes: &[RouteInfo]) -> Vec<ProviderInfo> {
     fn key(e: &str) -> &str {
         e.trim_end_matches('/')
     }
-    let mut out: Vec<ProviderInfo> = Vec::new();
+    // Endpoint, then every lane on it as (id, label): the naming rule looks at ids, the row and
+    // its detail line are built from labels.
+    let mut groups: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for r in routes {
-        match out
+        match groups
             .iter_mut()
-            .find(|p| key(&p.endpoint) == key(&r.endpoint))
+            .find(|(endpoint, _)| key(endpoint) == key(&r.endpoint))
         {
-            Some(p) => p.lanes.push(r.name.clone()),
-            None => out.push(ProviderInfo {
-                name: r.name.clone(),
-                endpoint: r.endpoint.clone(),
-                lanes: vec![r.name.clone()],
-            }),
+            Some((_, lanes)) => lanes.push((r.name.clone(), r.label.clone())),
+            None => groups.push((r.endpoint.clone(), vec![(r.name.clone(), r.label.clone())])),
         }
     }
-    for p in &mut out {
-        if let Some(default) = p
-            .lanes
-            .iter()
-            .find(|n| n.as_str() == crate::config::DEFAULT_ROUTE)
-        {
-            p.name = default.clone();
-        }
-    }
-    out
+    groups
+        .into_iter()
+        .map(|(endpoint, lanes)| {
+            let naming = lanes
+                .iter()
+                .find(|(id, _)| id == crate::config::DEFAULT_ROUTE)
+                .or_else(|| lanes.first())
+                .cloned()
+                .unwrap_or_default();
+            ProviderInfo {
+                name: naming.0,
+                label: naming.1,
+                endpoint,
+                lanes: lanes.into_iter().map(|(_, label)| label).collect(),
+            }
+        })
+        .collect()
 }
 
 /// The jobs the agent does on its own behalf that can be sent to a route of their own.

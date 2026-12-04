@@ -209,6 +209,7 @@ pub(crate) const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
     ("flares", "total_tokens", Kind::Integer),
     ("provider", "api_key", Kind::Str),
     ("provider", "api_key_env", Kind::Str),
+    ("provider", "name", Kind::Str),
     ("provider", "aux", Kind::Str),
     ("provider", "delegate", Kind::Str),
     ("provider", "fallback", Kind::List),
@@ -462,6 +463,18 @@ pub fn set_in_text(
             )
         })?;
     }
+    // `provider.name` is not a route *name* but a label the route checks look at (`#735`): it must
+    // not repeat a route's id and it is capped in length, so the same refusal applies before the
+    // file is written — otherwise `config set provider.name cloud` saves a config the next load
+    // rejects.
+    if setting.path() == "provider.name" {
+        checked.validate_routes().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
     // `[context]` is the other block whose keys are checked at load — a share outside 0..=1, a
     // handoff too small to compile. Unchecked here, `config set context.compact_at 1.5` saved and
     // every later command died in `load_with_profile` (#540).
@@ -592,6 +605,7 @@ pub fn about(path: &str) -> &'static str {
         ("provider.max_retries", "Extra attempts after a request fails with 408, 429 or 5xx, or could not be sent (0 = never)"),
         ("provider.max_tokens", "Cap on the reply, in tokens"),
         ("provider.model", "The model every request asks for"),
+        ("provider.name", "What this route is called on screen; the id stays `default`, so `--route default` keeps working and this is a second spelling that also resolves"),
         ("provider.parallel_tool_calls", "Ask for several tool calls in one reply"),
         ("provider.profile", "Wire profile: `openai` (default), `llamacpp`, or one a plugin declares"),
         ("provider.reasoning_effort", "How much the model thinks, on backends that have the knob (`low`, `medium`, `high` …), or `omit` to put no reasoning field on the wire at all"),
@@ -1397,6 +1411,27 @@ mod tests {
         // And a key that names no route is not held hostage by an unrelated broken one.
         let edited = set_in_text("", "agent.max_iterations", &toml::Value::Integer(40)).unwrap();
         assert!(edited.contains("max_iterations = 40"));
+    }
+
+    /// `#735`: the label is written like any other key, but a label that repeats a route's id is
+    /// refused before the file is saved — otherwise the next load is the one that says no.
+    #[test]
+    fn a_label_that_repeats_a_route_name_is_refused_before_it_is_saved() {
+        let text =
+            "[provider]\nbase_url = \"u\"\nmodel = \"m\"\nfallback = [\"default\", \"cloud\"]\n\n\
+                    [[provider.route]]\nname = \"cloud\"\nbase_url = \"v\"\nmodel = \"m\"\n";
+        let err =
+            set_in_text(text, "provider.name", &toml::Value::String("cloud".into())).unwrap_err();
+        assert!(err.contains("label") && err.contains("cloud"), "{err}");
+        // A word no route uses is written, and reads back as itself.
+        let edited = set_in_text(text, "provider.name", &toml::Value::String("mmnuc".into()))
+            .expect("a free label is written");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.provider.name.as_deref(), Some("mmnuc"));
+        // And unsetting it puts `default` back on screen.
+        let off = unset_in_text(&edited, "provider.name").expect("a comment, not a failure");
+        let cfg = super::super::parse_text(&off).unwrap();
+        assert_eq!(cfg.declared_routes()[0].label, "default");
     }
 
     /// `#403`: the gateway reads its intervals once, at startup, so a change to one is not "next

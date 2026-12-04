@@ -764,7 +764,7 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     if mode == VisionMode::Auto {
         let route = cfg.vision.route.trim();
         if !route.is_empty() {
-            if let Some(named) = routes.iter().find(|r| r.name == route) {
+            if let Some(named) = crate::config::find_route(&routes, route) {
                 if !crate::vision::route_sees(&named.config, &profiles) {
                     let profile = named.config.profile.as_deref().unwrap_or("openai");
                     found.push(

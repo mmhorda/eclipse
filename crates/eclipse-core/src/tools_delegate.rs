@@ -122,6 +122,7 @@ impl ChildProviders for ConfigRoutes {
             })
             .map(|r| RouteInfo {
                 name: r.name.clone(),
+                label: r.label.clone(),
                 model: r.config.model.clone(),
                 endpoint: r.config.base_url.clone(),
             })
@@ -892,6 +893,7 @@ mod tests {
                 .iter()
                 .map(|(n, _)| RouteInfo {
                     name: n.clone(),
+                    label: n.clone(),
                     model: format!("{n}-model"),
                     endpoint: String::new(),
                 })
