@@ -447,6 +447,19 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 if app.ticks.is_multiple_of(10) && app.reread_update() {
                     redraw = true;
                 }
+                // `#713`: the background panel is read once a second from the registry, on the same
+                // clock as the badge. A run started in another terminal, or one that just died,
+                // has to reach the row without anything being typed — the panel exists to answer
+                // "is it still alive", and a read-out that only moves when poked does not.
+                if app.ticks.is_multiple_of(10) {
+                    if let Some(spawner) = &l.spawner {
+                        let rows = spawner.registry.rows();
+                        if rows != app.tasks {
+                            app.set_task_rows(rows);
+                            redraw = true;
+                        }
+                    }
+                }
                 // `#173`: a loop tick. Once a second rather than every 90 ms — the record is a
                 // file, and a file read four times a second to answer "is it due" is a poll no
                 // loop needs. The run is submitted exactly as typed input is, so the transcript,
@@ -870,7 +883,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     "this session has no state directory, so there are no tasks to \
                                      list",
                                 ),
-                                Some(spawner) => app.set_tasks(spawner.registry.list()),
+                                Some(spawner) => {
+                                    // `#713`: the panel above the prompt opens on the same word,
+                                    // and the picker still opens below it — the panel is the
+                                    // read-out, the picker is where `enter` opens a transcript.
+                                    app.tasks_open = true;
+                                    app.set_task_rows(spawner.registry.rows());
+                                    app.set_tasks(spawner.registry.list());
+                                }
                             },
                             Command::Compress => {
                                 l.agent.compress_now();

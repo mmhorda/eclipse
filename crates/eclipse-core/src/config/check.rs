@@ -87,6 +87,8 @@ const ROUTE_BASE_TABLE: &str = "provider";
 fn known_when_empty(path: &str, key: &str) -> bool {
     KNOWN_WHEN_EMPTY.contains(&(path, key))
         || (path == ROUTE_TABLE && KNOWN_WHEN_EMPTY.contains(&(ROUTE_BASE_TABLE, key)))
+        || (path.starts_with("bots.")
+            && matches!(key, "instructions" | "memory" | "adapter" | "token_env"))
 }
 
 impl Config {

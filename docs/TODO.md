@@ -2797,16 +2797,22 @@ is a request rather than a plan: kept so it is not lost in a chat log.
       or splitting the log into a fixed per-category cap like Hermes' anchor index. Both are
       follow-ups with numbers now.
 
-15. **`shell` isolation is bubblewrap: probed, never bundled, never silent.** `process` by
-    default — a private PID namespace, so nothing a command starts outlives the call, which is
-    the half of cancellation no client could reach. `fs` is opt-in: read-only `/`, the workspace
-    and scripts directory writable, the hide list emptied, network optional. `off` is what came
-    before. What happens without the package is decided per mode: `fs` **refuses**, because it
-    promised a read-only machine and running anyway is the one outcome it exists to prevent;
-    `process` runs the command plainly and appends a sentence to the result, because a default
-    that broke every command on a fresh machine would be an outage wearing safety's clothes.
-    Shipping a static bwrap is a separate decision; a distro package that receives CVE fixes is
-    the right first answer. Max, 2026-11-29.
+15. **`shell` isolation is bubblewrap for namespaces and cgroups v2 for resource bounds: both
+    probed, never bundled, never silent.** `process` by default — a private PID namespace
+    (bubblewrap) plus a per-call cgroup v2 (`memory.max` via `[tools] shell_memory_max_mb`,
+    `pids.max` via `[tools] shell_pids_max`, and `cgroup.kill` on exit, timeout and cancel), so
+    memory and process count are bounded and nothing a command starts — including a double-forked
+    daemon reparented to init — outlives the call, even if `bwrap` is absent. `fs` is opt-in:
+    read-only `/`, the workspace and scripts directory writable, the hide list emptied, network
+    optional, plus the same per-call cgroup ceilings. `off` is what came before (plain process,
+    no bubblewrap, no cgroup). What happens without a mechanism is decided per promise: `fs`
+    **refuses** without `bwrap`, because it promised a read-only machine and running anyway is the
+    one outcome it exists to prevent; `process` without `bwrap` and either mode without a writable
+    cgroup v2 hierarchy run with what is available and append one sentence to the result naming
+    the missing mechanism, because a default that broke every command on a fresh machine would be
+    an outage wearing safety's clothes. Shipping a static bwrap is a separate decision; a distro
+    package that receives CVE fixes is the right first answer. Max, 2026-11-29; amended for
+    cgroups v2 (`#242`), 2026-12-04.
 16. **The dashboard stays loopback-only: one token, no TLS, no multi-user.** A LAN name or a
     proxy in front would need all three, so it is refused by design and an SSH tunnel is the way
     in from another machine. 0.3.1 hardened the request guard — writes carry a session CSRF token

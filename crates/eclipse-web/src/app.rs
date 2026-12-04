@@ -72,6 +72,25 @@ const FLARES_PANE: &str = r#"  <section id="flarespane" hidden aria-label="flare
   </section>
 "#;
 
+/// `#713`: the background runs, as a pane. Always in the document — unlike the bots and flares
+/// panes, the set of tasks changes while the page is open, so the element cannot be written only
+/// when the set is non-empty. It is served hidden, and the rows are drawn client-side from
+/// `GET /api/tasks` on the event stream's clock.
+const TASKS_PANE: &str = r#"  <section id="taskspane" hidden aria-label="background runs">
+    <header>
+      <h2>background runs</h2>
+      <small id="tasksfile"></small>
+      <span class="grow"></span>
+      <button id="tasksrefresh" type="button">refresh</button>
+    </header>
+    <div id="tasksmsg"></div>
+    <table id="taskstable">
+      <thead><tr><th>id</th><th>state</th><th>age</th><th>prompt</th><th>last</th><th></th></tr></thead>
+      <tbody id="taskrows"></tbody>
+    </table>
+  </section>
+"#;
+
 /// The most one chat message may weigh. A paste over this is refused by name rather than by
 /// axum's own 413, which says nothing a person can act on.
 ///
@@ -505,6 +524,10 @@ pub struct AppState {
     pub profiles_root: Option<std::path::PathBuf>,
     /// The install root whose cron state is probed by /healthz. `None` in unit tests.
     pub cron_root: Option<std::path::PathBuf>,
+    /// `#713`: the state directory the background registry reads (`~/.eclipse/state`). `None` on a
+    /// dashboard built without one, where `/api/tasks` answers an empty list rather than an error:
+    /// "this process cannot see the registry" is not a fact a page needs to draw.
+    pub task_root: Option<std::path::PathBuf>,
     /// One writer at a time to `config_path` (`#399`). A setting is a read-edit-write over the
     /// whole file, so two overlapping writes both read the old text and the later one silently
     /// drops the earlier one — the value the user saw confirmed is simply gone. Held inside the
@@ -562,6 +585,7 @@ impl AppState {
             config_explicit: false,
             profiles_root: None,
             cron_root: None,
+            task_root: None,
             config_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
             ticking: Mutex::default(),
@@ -651,6 +675,12 @@ impl AppState {
     /// Where cron state lives, for the health check.
     pub fn with_cron_root(mut self, root: std::path::PathBuf) -> Self {
         self.cron_root = Some(root);
+        self
+    }
+
+    /// Where `/api/tasks` reads the background registry from (`#713`).
+    pub fn with_task_root(mut self, root: std::path::PathBuf) -> Self {
+        self.task_root = Some(root);
         self
     }
 
@@ -777,6 +807,8 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // answer from the same two store calls) and one write — "stop asking", the same flag
         // `eclipse flares cancel` sets. Nothing here starts a run: a fan-out is the model calling
         // the tool, and a page that could launch one would be a second scheduler.
+        .route("/api/tasks", get(list_tasks))
+        .route("/api/tasks/:session/kill", post(stop_task))
         .route("/api/flares", get(list_flares))
         .route("/api/flares/:run", get(read_flare))
         .route("/api/flares/:run/cancel", post(cancel_flare))
@@ -1481,6 +1513,15 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
     // not by a CSS rule someone has to remember. One row and `LIMIT 1`, because the page never
     // needs the count (the pane's own listing says it) and a dashboard with no flares must cost a
     // person nothing for the feature.
+    // `#713`: how many background runs the registry holds right now, so the sidebar line carries the
+    // count at the moment the page was served. The client keeps it current; this is what a page
+    // opened on an empty registry shows, which is a button that is not there.
+    let task_count = match st.task_root.clone() {
+        Some(root) => blocking(move || eclipse_core::tasks::Registry::new(root).rows().len())
+            .await
+            .unwrap_or(0),
+        None => 0,
+    };
     let probe = st.store.clone();
     let has_flares = matches!(
         blocking(move || probe.flare_runs(1)).await,
@@ -1566,6 +1607,24 @@ title=\"the flare runs this install has started — one task split across N read
                 "FLARES_PANE",
                 if has_flares { FLARES_PANE } else { "" }.to_string(),
             ),
+            // `#713`: the button is in the document either way and says `hidden` while the registry
+            // is empty — a run can start while the page is open, so a button that had to be written
+            // into existence would leave the first run invisible until a reload. The count is the
+            // server's, at the moment of the request; the client refreshes it.
+            (
+                "TASKS_BUTTON",
+                if task_count == 0 {
+                    "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" hidden \
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background</button>"
+                        .to_string()
+                } else {
+                    format!(
+                        "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" \
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background ({task_count})</button>"
+                    )
+                },
+            ),
+            ("TASKS_PANE", TASKS_PANE.to_string()),
         ],
     );
     Html(page)
@@ -2068,6 +2127,72 @@ fn flare_job_json(job: &FlareJobRow) -> serde_json::Value {
 #[derive(Deserialize)]
 struct FlaresQuery {
     limit: Option<usize>,
+}
+
+/// `GET /api/tasks` — the background runs, as every surface draws them (`#713`).
+///
+/// The rows come from `Registry::rows`, the same call the interface's panel and the REPL's table
+/// make, so the page cannot name a different state for the same entry. The registry is read on the
+/// blocking pool: it is a directory of small files on a network filesystem, and a resolve must not
+/// stall the runtime that serves every other request.
+async fn list_tasks(State(st): State<Shared>) -> Response {
+    let Some(root) = st.task_root.clone() else {
+        return Json(json!([])).into_response();
+    };
+    match blocking(move || eclipse_core::tasks::Registry::new(root).rows()).await {
+        Some(rows) => Json(json!(rows)).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the registry did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/tasks/<session>/kill` — the stop control on a row (`#713`).
+///
+/// The path says `kill` and not `stop` because `stop` is a command (`/stop` cancels the turn the
+/// page is running), and the page must not spell a command name: #282's rule, and the reason the
+/// two verbs are different things. It sends `SIGTERM`, the same signal `kill <pid>` sends.
+///
+/// It sends `SIGTERM` and answers with the row as it now stands. The row still reads what the child
+/// last wrote: it says `stopped` when the child writes that, not when the button was clicked, which
+/// is why the answer is the registry's own state and not an optimistic `stopped`. A signal the
+/// kernel refused is a **409** carrying the reason, because that is a fact the person needs.
+async fn stop_task(State(st): State<Shared>, Path(session): Path<String>) -> Response {
+    let Some(root) = st.task_root.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "no task registry here").into_response();
+    };
+    let wanted = session.clone();
+    let outcome = blocking(move || {
+        let registry = eclipse_core::tasks::Registry::new(root);
+        let stopped = registry.stop(&wanted);
+        (stopped, registry.rows())
+    })
+    .await;
+    let Some((stopped, rows)) = outcome else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the registry did not answer",
+        )
+        .into_response();
+    };
+    let row = rows.into_iter().find(|r| r.session == session);
+    match stopped {
+        eclipse_core::tasks::Stopped::Unknown => {
+            error(StatusCode::NOT_FOUND, format!("no task `{session}`")).into_response()
+        }
+        eclipse_core::tasks::Stopped::Refused(why) => {
+            error(StatusCode::CONFLICT, why).into_response()
+        }
+        eclipse_core::tasks::Stopped::Signalled { pid } => {
+            Json(json!({ "signalled": pid, "task": row })).into_response()
+        }
+        // Already finished: nothing to signal, and the row says what really happened.
+        eclipse_core::tasks::Stopped::AlreadySettled => {
+            Json(json!({ "signalled": null, "task": row })).into_response()
+        }
+    }
 }
 
 /// `GET /api/flares` — the Flares tab's listing (`#171`).
@@ -6522,15 +6647,16 @@ mod tests {
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
         // settings, the context files, approval, chat, cancel, steer, sign-out, the session writes
-        // (rename, pin, delete), the bot writes (`#509`), the flare cancel (`#171`) and the answer
-        // to a question (`#714`) — one helper, so another verb cannot be the one request that
+        // (rename, pin, delete), the bot writes (`#509`), the flare cancel (`#171`), the task
+        // kill (`#713`) and the answer to a question (`#714`) — one helper, so another verb cannot be the one request that
         // forgot the token. The flare *reads* are `fetch` and do not count: a GET that changes
         // nothing needs no proof, and the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            13,
+            14,
             "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
-             session writes, the bot writes, the flare cancel and the question answer"
+             session writes, the bot writes, the flare cancel, the question answer and the \
+             task kill"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -13897,5 +14023,102 @@ adapter = "telegram"
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let said = text(resp).await;
         assert!(said.contains("invalid session id"), "{said}");
+    }
+
+    /// `#713`: the dashboard lists the runs the registry holds, and the stop control signals the
+    /// process — asserted against a real child, not against a rendered word.
+    #[tokio::test]
+    async fn the_dashboard_lists_background_runs_and_stops_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let registry = eclipse_core::tasks::Registry::new(&state_dir);
+        let mut child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let mut live = eclipse_core::tasks::Task::spawned("900-1-0", pid, "watch the build");
+        live.state = eclipse_core::tasks::State::Running;
+        registry.write(&live).unwrap();
+
+        let st = Arc::new(
+            authed(
+                None,
+                SessionStore::new(dir.path().join("sessions")),
+                "m",
+                None,
+            )
+            .with_task_root(state_dir),
+        );
+        let app = router(st);
+
+        let v: serde_json::Value = serde_json::from_str(
+            &text(
+                app.clone()
+                    .oneshot(get_req("/api/tasks", "127.0.0.1:8787"))
+                    .await
+                    .unwrap(),
+            )
+            .await,
+        )
+        .unwrap();
+        let rows = v.as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "{v}");
+        assert_eq!(rows[0]["session"], json!("900-1-0"));
+        assert_eq!(rows[0]["state"], json!("running"));
+        assert_eq!(rows[0]["alive"], json!(true));
+        assert_eq!(rows[0]["prompt"], json!("watch the build"));
+
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/tasks/900-1-0/kill")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", text(r).await);
+        child.wait().expect("reap");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the signalled process is gone from the process table"
+        );
+    }
+
+    /// `#713`: the sidebar line is in the page at zero and says `hidden`; with a run it carries the
+    /// count. Asserted on the bytes, which is the only place the rule can be checked before a
+    /// browser is involved.
+    #[tokio::test]
+    async fn the_background_button_is_hidden_at_zero_and_counts_when_there_are_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            authed(
+                None,
+                SessionStore::new(dir.path().join("sessions")),
+                "m",
+                None,
+            )
+            .with_task_root(dir.path().to_path_buf()),
+        );
+        let page = text(
+            router(st)
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(page.contains("id=\"tasks\""), "the line is in the sidebar");
+        assert!(
+            page.contains("id=\"tasks\" type=\"button\" aria-expanded=\"false\" hidden"),
+            "and it is hidden while the registry is empty"
+        );
+        assert!(
+            page.contains("id=\"taskspane\""),
+            "the pane is in the document"
+        );
     }
 }

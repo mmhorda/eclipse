@@ -54,9 +54,14 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     // same place, every frame — and a `plan` call that printed its list would scroll away and grow
     // a second copy of itself on the next read.
     let panel = plan_lines(app, area.width as usize);
+    // `#713`: a background run gets a row above the plan, and none at all when the registry is
+    // empty — the same rule the plan keeps. It is a read-out, so it is laid out here rather than
+    // printed into the transcript, which would scroll the count away exactly when it changed.
+    let tasks_panel = task_lines(app, area.width as usize);
     let rows = Layout::vertical([
         Constraint::Length(badge_row),
         Constraint::Min(0), // the running turn, as far as it fits
+        Constraint::Length(tasks_panel.len() as u16), // the background runs, when there are any
         Constraint::Length(panel.len() as u16), // the plan, when the session has one
         Constraint::Length(1), // rule
         Constraint::Length(1), // composer
@@ -68,12 +73,15 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
         badge(f, app, rows[0]);
     }
     transcript(f, app, rows[1], committed, room);
-    if !panel.is_empty() {
-        f.render_widget(Paragraph::new(panel), rows[2]);
+    if !tasks_panel.is_empty() {
+        f.render_widget(Paragraph::new(tasks_panel), rows[2]);
     }
-    rule(f, rows[3]);
-    composer(f, app, rows[4]);
-    readout(f, app, rows[5]);
+    if !panel.is_empty() {
+        f.render_widget(Paragraph::new(panel), rows[3]);
+    }
+    rule(f, rows[4]);
+    composer(f, app, rows[5]);
+    readout(f, app, rows[6]);
 
     if let Some(a) = &app.asking {
         // `#714`: the question takes the frame before the picker and the approval, because it is
@@ -86,6 +94,58 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     } else if let Some(m) = &app.menu {
         menu(f, area, rows[4], m);
     }
+}
+
+/// `#713`: the background runs, as the rows they occupy above the prompt.
+///
+/// Collapsed it is one line — `▸ 2 background · 1 running · 1 died` — because a run someone
+/// started and forgot is a fact, not a pane. `/tasks` expands it to one row per run; the words in
+/// those rows are `Registry::rows`'s, the same ones the REPL's table and the dashboard's table
+/// print, so no two surfaces can name a different state for the same entry.
+///
+/// Nothing at all when the registry is empty: an install that has never used `/bg` must not gain
+/// a line above its prompt.
+fn task_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    if app.tasks.is_empty() {
+        return Vec::new();
+    }
+    let running = app.tasks.iter().filter(|t| t.alive).count();
+    let died = app.tasks.iter().filter(|t| t.state == "died").count();
+    let mut counts = format!("{} background · {} running", app.tasks.len(), running);
+    if died > 0 {
+        counts.push_str(&format!(" · {died} died"));
+    }
+    let room = width.saturating_sub(5);
+    let mut out = vec![Line::from(vec![
+        Span::styled(" ▸ ", Style::default().fg(ACCENT)),
+        Span::styled(truncate(&counts, room), Style::default().fg(DIM)),
+    ])];
+    if !app.tasks_open {
+        return out;
+    }
+    for t in &app.tasks {
+        let state_style = if t.state == "died" || t.state == "failed" {
+            Style::default().fg(BAD)
+        } else if t.alive {
+            Style::default().fg(ACCENT)
+        } else {
+            Style::default().fg(DIM)
+        };
+        out.push(Line::from(vec![
+            Span::raw("   "),
+            Span::styled(
+                format!("{:12}  ", truncate(&t.session, 12)),
+                Style::default().fg(DIM),
+            ),
+            Span::styled(format!("{:9}  ", t.state), state_style),
+            Span::styled(format!("{:5}  ", t.age), Style::default().fg(DIM)),
+            Span::styled(
+                truncate(&t.last, room.saturating_sub(4)),
+                Style::default().fg(DIM),
+            ),
+        ]));
+    }
+    out
 }
 
 /// How many steps the panel lists before the count takes over. Two lines of list and the summary
@@ -3008,6 +3068,75 @@ mod tests {
         assert!(
             screen.contains("model-0"),
             "and the rows are still there: {screen}"
+        );
+    }
+
+    /// `#713`: the background panel is nothing at zero, one line when collapsed, and one row per
+    /// run when opened — drawn from the same rows the REPL's table and the dashboard's table print.
+    #[test]
+    fn the_background_panel_is_nothing_at_zero_and_one_line_collapsed() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let mut term =
+            ratatui::Terminal::new(TestBackend::new(80, crate::tui::LIVE_HEIGHT)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        assert!(
+            !rows_of(&term).join("\n").contains("background"),
+            "an install that never used /bg gains no line"
+        );
+
+        app.set_task_rows(vec![
+            eclipse_core::tasks::Row {
+                session: "111-1-0".into(),
+                state: "running",
+                alive: true,
+                pid: 42,
+                age: "2m".into(),
+                last: "tool shell".into(),
+                prompt: "watch the build".into(),
+                detail: String::new(),
+            },
+            eclipse_core::tasks::Row {
+                session: "222-2-0".into(),
+                state: "died",
+                alive: false,
+                pid: 43,
+                age: "1h".into(),
+                last: "replied".into(),
+                prompt: "an old run".into(),
+                detail: String::new(),
+            },
+        ]);
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let screen = rows_of(&term).join("\n");
+        assert!(
+            screen.contains("2 background · 1 running · 1 died"),
+            "the collapsed line counts what it holds: {screen}"
+        );
+        assert!(
+            !screen.contains("111-1-0"),
+            "collapsed is one line, not the rows: {screen}"
+        );
+
+        app.tasks_open = true;
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let screen = rows_of(&term).join("\n");
+        assert!(
+            screen.contains("111-1-0"),
+            "opened, the row is there: {screen}"
+        );
+        assert!(
+            screen.contains("running") && screen.contains("died"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("tool shell"),
+            "and what it last did: {screen}"
         );
     }
 

@@ -254,6 +254,44 @@ fn pid_live(pid: u32, _since: Option<u64>) -> bool {
     pid != 0
 }
 
+/// One row of the task list, as every surface draws it (`#713`).
+///
+/// Built by [`Registry::rows`] and by nothing else: the interface's panel, the REPL's table and the
+/// dashboard's table are three renderings of this value, so they cannot disagree about the state
+/// word, the age or the last line of the same entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Row {
+    pub session: String,
+    /// `starting`, `running`, `done`, `failed`, `stopped`, `waiting`, or the derived `died`.
+    pub state: &'static str,
+    /// True only while a process is behind the row.
+    pub alive: bool,
+    /// The process doing the work: the handle `stop` signals while the row is alive.
+    pub pid: u32,
+    /// `2m`, `6h` — the column, with the " ago" taken off.
+    pub age: String,
+    /// The last thing it did, with `detail` folded in when there is one.
+    pub last: String,
+    /// The question it was given, cut to something a row can hold.
+    pub prompt: String,
+    /// Why it ended, when ending needs a reason.
+    pub detail: String,
+}
+
+/// What asking a task to stop did (`#713`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stopped {
+    /// `SIGTERM` went to a live process. The row still reads what the child last wrote: it says
+    /// `stopped` once the child has written that, not when the button was clicked.
+    Signalled { pid: u32 },
+    /// There was no process left to signal.
+    AlreadySettled,
+    /// No such task.
+    Unknown,
+    /// The kernel refused the signal, with its reason.
+    Refused(String),
+}
+
 /// The registry: one directory, one file per task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registry {
@@ -385,20 +423,57 @@ impl Registry {
     /// The rows `/tasks` prints: a header, then one line per task, or one line saying there are
     /// none. Shared by both front ends so the REPL and the interface cannot disagree about what a
     /// task is called.
+    /// The rows every surface draws (`#713`).
+    ///
+    /// One function computes the state word, the age and the `last` line, and the terminal's table,
+    /// the interface's panel and the dashboard's table all render what it returns. That is the
+    /// whole point: three surfaces reading one registry can still disagree if each computes its
+    /// own "2m ago", and a row that says `running` about a recycled pid is the stale claim this
+    /// module exists to avoid.
+    ///
+    /// `ago` has its " ago" stripped because it sits in a column; `last` already folds the detail
+    /// in, the way the table prints `replied (turn 3 · 4.1K tok)`.
+    pub fn rows(&self) -> Vec<Row> {
+        self.list()
+            .into_iter()
+            .map(|t| {
+                let state = t.state_now();
+                let age = ago_words(t.updated_ms);
+                let age = age.strip_suffix(" ago").map(str::to_string).unwrap_or(age);
+                let last = if t.detail.is_empty() {
+                    t.last.clone()
+                } else {
+                    format!("{} ({})", t.last, t.detail)
+                };
+                Row {
+                    alive: state.alive_only(),
+                    state: state.word(),
+                    session: t.session,
+                    pid: t.pid,
+                    age,
+                    last,
+                    prompt: t.prompt,
+                    detail: t.detail,
+                }
+            })
+            .collect()
+    }
+
+    /// The table `/tasks` prints, from [`Registry::rows`] and nothing else.
     pub fn report(&self) -> String {
-        let tasks = self.list();
-        if tasks.is_empty() {
+        let rows = self.rows();
+        if rows.is_empty() {
             return "no background tasks — `/bg <prompt>` starts one".to_string();
         }
-        let id_width = tasks
+        let id_width = rows
             .iter()
-            .map(|t| t.session.len())
+            .map(|r| r.session.len())
             .max()
             .unwrap_or(0)
             .max("id".len());
-        let state_width = tasks
+        let state_width = rows
             .iter()
-            .map(|t| t.state_now().word().len())
+            .map(|r| r.state.len())
             .max()
             .unwrap_or(0)
             .max("state".len());
@@ -406,28 +481,20 @@ impl Registry {
             "{:<id_width$}  {:<state_width$}  {:<7}  {}",
             "id", "state", "age", "last"
         )];
-        for t in &tasks {
-            let state = t.state_now();
-            let age = ago_words(t.updated_ms);
-            let age = age.strip_suffix(" ago").map(str::to_string).unwrap_or(age);
-            let last = if t.detail.is_empty() {
-                t.last.clone()
-            } else {
-                format!("{} ({})", t.last, t.detail)
-            };
+        for r in &rows {
             lines.push(format!(
                 "{:<id_width$}  {:<state_width$}  {:<7}  {}",
-                t.session,
-                state.word(),
-                age,
-                clip_words(&last, 70)
+                r.session,
+                r.state,
+                r.age,
+                clip_words(&r.last, 70)
             ));
-            // The pid is printed while it means something: it is the handle for stopping a run
-            // (`kill <pid>`), and once the task is finished the number may belong to anything.
-            let under = if t.settled() {
-                t.prompt.clone()
+            // The pid is printed while it means something: it is the handle for stopping a run,
+            // and once the task is finished the number may belong to anything.
+            let under = if r.alive {
+                format!("pid {} · {}", r.pid, r.prompt)
             } else {
-                format!("pid {} · {}", t.pid, t.prompt)
+                r.prompt.clone()
             };
             lines.push(format!(
                 "{:<id_width$}  {:<state_width$}  {:<7}  {}",
@@ -438,6 +505,30 @@ impl Registry {
             ));
         }
         lines.join("\n")
+    }
+
+    /// Ask one task to stop (`#713`).
+    ///
+    /// `SIGTERM`, not `SIGKILL`: the child is a run loop that cancels at its next boundary and
+    /// writes `stopped` on the way out, which is what makes the row's word a fact rather than a
+    /// guess about a button. A pid the registry has already seen die — or a start time that no
+    /// longer matches the one stored — is left alone, because the number may by now be somebody
+    /// else's process.
+    pub fn stop(&self, id: &str) -> Stopped {
+        let Some(task) = self.load(id) else {
+            return Stopped::Unknown;
+        };
+        if task.settled() {
+            return Stopped::AlreadySettled;
+        }
+        // SAFETY: a plain signal to a pid this registry has just checked is alive, and whose start
+        // time still matches the one recorded when it was spawned.
+        let refused = unsafe { libc::kill(task.pid as libc::pid_t, libc::SIGTERM) };
+        if refused == 0 {
+            Stopped::Signalled { pid: task.pid }
+        } else {
+            Stopped::Refused(std::io::Error::last_os_error().to_string())
+        }
     }
 }
 
@@ -579,6 +670,90 @@ mod tests {
         assert_eq!(registry.load("100-1-0"), Some(older));
         assert_eq!(registry.load("nope"), None);
         assert!(!registry.is_empty());
+    }
+
+    /// `#713`: stopping is a signal to a live process, and it says so honestly — a settled task is
+    /// not signalled, and an unknown id is not a task at all.
+    #[test]
+    fn stopping_a_live_task_signals_it_and_leaves_the_settled_ones_alone() {
+        let (_dir, registry) = scratch();
+        let mut child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let mut live = Task::spawned("500-5-0", pid, "a long one");
+        live.state = State::Running;
+        registry.write(&live).unwrap();
+
+        assert_eq!(registry.stop("500-5-0"), Stopped::Signalled { pid });
+        // The child is a plain `sleep`, so it exits on the signal; wait so nothing is left behind.
+        child.wait().expect("reap");
+        assert!(pid_since(pid).is_none(), "the process is gone");
+
+        // Nothing left to signal, and no such task.
+        let mut done = task("600-6-0", State::Done);
+        done.updated_ms = 0;
+        registry.write(&done).unwrap();
+        assert_eq!(registry.stop("600-6-0"), Stopped::AlreadySettled);
+        assert_eq!(registry.stop("nope"), Stopped::Unknown);
+        // And a `running` row whose pid is already gone is not signalled either.
+        assert_eq!(registry.stop("500-5-0"), Stopped::AlreadySettled);
+    }
+
+    /// `#713`: the table and the rows are one value. Every surface draws `rows()`; if `report` ever
+    /// computes its own age or state again, this fixture says so.
+    #[test]
+    fn the_table_and_the_rows_agree_line_for_line() {
+        let (_dir, registry) = scratch();
+        let mut alive = Task::spawned("111-1-0", std::process::id(), "count the files");
+        alive.state = State::Running;
+        alive.last = "tool shell".into();
+        alive.detail = String::new();
+        alive.updated_ms = 0;
+        let mut done = task("222-2-0", State::Done);
+        done.last = "replied".into();
+        done.detail = "turn 3 · 4.1K tok".into();
+        done.updated_ms = 0;
+        registry.write(&alive).unwrap();
+        registry.write(&done).unwrap();
+
+        let rows = registry.rows();
+        assert_eq!(rows.len(), 2, "one row per entry");
+        // The first row is the live one: the pid is printed while it means something.
+        let live = rows
+            .iter()
+            .find(|r| r.session == "111-1-0")
+            .expect("the live row");
+        assert!(live.alive);
+        assert_eq!(live.state, "running");
+        assert_eq!(live.pid, std::process::id());
+        // The finished one folds its detail into the last line, which is what the table prints.
+        let settled = rows
+            .iter()
+            .find(|r| r.session == "222-2-0")
+            .expect("the row");
+        assert!(!settled.alive);
+        assert_eq!(settled.state, "done");
+        assert_eq!(settled.last, "replied (turn 3 · 4.1K tok)");
+
+        // And the table is those very values, laid out — no second computation.
+        let table = registry.report();
+        for row in &rows {
+            assert!(
+                table.contains(&row.session) && table.contains(row.state),
+                "the table carries this row's own values: {table}"
+            );
+            assert!(
+                table.contains(&row.age),
+                "the age is the row's, not a fresh reading of the clock: {table}"
+            );
+        }
+        assert!(
+            table.contains("pid "),
+            "the live row carries its handle: {table}"
+        );
+        assert!(table.contains("replied (turn 3 · 4.1K tok)"), "{table}");
     }
 
     #[test]

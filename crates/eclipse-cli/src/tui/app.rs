@@ -396,6 +396,15 @@ pub struct App {
     /// rather than in it: the panel above the prompt is drawn from this, and the `plan` call's own
     /// row stays the one line every tool call gets.
     pub plan: Option<eclipse_core::plans::Plan>,
+    /// `#713`: the background runs, as the panel above the prompt draws them. Read from the
+    /// registry once a second rather than only when `/tasks` is typed — "was it still alive when I
+    /// asked" is the question a background run makes people ask, and a read-out that only moves
+    /// when you poke it is not an answer.
+    pub tasks: Vec<eclipse_core::tasks::Row>,
+    /// Whether that panel is expanded to one row per run. It starts collapsed, and `/tasks` opens
+    /// it — the same word that lists them, because a second verb for the same list is a verb
+    /// somebody has to learn.
+    pub tasks_open: bool,
 }
 
 /// A paste held aside. `chip` is what the composer shows, and is what the line is searched for
@@ -841,6 +850,8 @@ impl App {
             update: None,
             update_watch: None,
             plan: None,
+            tasks: Vec::new(),
+            tasks_open: false,
         }
     }
 
@@ -1068,6 +1079,18 @@ impl App {
     /// `#657`: put the list the store answered with above the prompt. `None` — a session with no
     /// plan, or one whose plan was just cleared — draws no panel at all, which is what "nothing to
     /// show" has to look like on a surface that is reprinted every frame.
+    /// `#713`: the rows the panel draws, refreshed from the registry on the clock.
+    ///
+    /// A separate setter from `set_tasks`, which opens the picker: the panel is a read-out and
+    /// updates on its own, while the picker is something a person asked for. Nothing here touches
+    /// the note line, so a run that starts while you are typing does not interrupt you.
+    pub fn set_task_rows(&mut self, rows: Vec<eclipse_core::tasks::Row>) {
+        if self.tasks_open && rows.is_empty() {
+            self.tasks_open = false;
+        }
+        self.tasks = rows;
+    }
+
     pub fn set_plan(&mut self, plan: Option<eclipse_core::plans::Plan>) {
         self.plan = plan;
     }

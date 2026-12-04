@@ -116,7 +116,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, questions (`#714`: `question_request` / `question_resolved`, answered through `POST /api/questions/<id>` with the label), concurrency semaphore. |
 | `loops_gateway` | `/loop` in the dashboard (`#173`): a sweeper started with the server that reads the records every five seconds and fires what is due, one task per tick; `Unattended`, the approver a tick runs under (a call that needs a card is refused with a reason, because there is no browser listening to a tick's stream); `manage`, which is `loops::manage` with `Owner::Gateway`. See *`/loop`*. |
 | `verb` | The composer's slash commands, executed on the server (`#254`): one `notice` per line, no turn. A verb that changes something calls the same `apply_model` / `apply_reasoning` / `apply_setting` its API route calls, so a line and a click cannot disagree. |
-| `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. The settings window (`#267`) is a `<dialog>` drawn entirely from `GET /api/settings`: the control from `kind`, a select's options from `choices`, the sentence from `about`, and `reset` from `is_default`. Its second pane (`#268`) is the three context files from `GET /api/context`: a textarea over the file as stored, a meter against the budget it is judged by (`own_budget` for `MEMORY.md`, `max_chars` otherwise), and a save that names an id. Its views are classes on `<main>` (`cron`, `mcp`, `problems`, `bots`, `flares`) toggled by one `setView`, and the two whose markup the server may omit — the Bots tab and the Flares tab (`#171`) — are guarded so a page without them is the dashboard it was. The Flares pane reads the run ledger (`/api/flares`, `/api/flares/<run>`) and expands a run in place; a child with a session is opened by the *same* `loadSession` every session uses. |
+| `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. The settings window (`#267`) is a `<dialog>` drawn entirely from `GET /api/settings`: the control from `kind`, a select's options from `choices`, the sentence from `about`, and `reset` from `is_default`. Its second pane (`#268`) is the three context files from `GET /api/context`: a textarea over the file as stored, a meter against the budget it is judged by (`own_budget` for `MEMORY.md`, `max_chars` otherwise), and a save that names an id. Its views are classes on `<main>` (`cron`, `mcp`, `problems`, `bots`, `flares`, `tasks`) toggled by one `setView`, and the ones whose markup the server may omit — the Bots tab and the Flares tab (`#171`) — are guarded so a page without them is the dashboard it was. The `tasks` view (`#713`) is the exception: its button is always in the document and carries `hidden` while the registry is empty, because the set of background runs changes under an open page and a button fetched into existence would leave the first run invisible until a reload; the rows are redrawn from `/api/tasks` on the event stream the page already holds. The Flares pane reads the run ledger (`/api/flares`, `/api/flares/<run>`) and expands a run in place; a child with a session is opened by the *same* `loadSession` every session uses. |
 
 ## Data flow
 
@@ -552,10 +552,11 @@ same for the variables, and a source scan
 literal appears in no list.
 
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
-`CONFIG_VERSION` is stamped as `config_version = 2` at the top of the file — the shape of the file,
+`CONFIG_VERSION` is stamped as `config_version = 3` at the top of the file — the shape of the file,
 not the release, and metadata rather than a setting (`config set` refuses it). It moved to 2 when
-0.16.0 added `[search]`; `tests/config_shape.rs` freezes the shipped key list per version, so a key
-added without the bump fails the suite instead of shipping as a `1 -> 1` no-op (`#702`).
+0.16.0 added `[search]`, and to 3 when `#509` slice 3 added `[gateway] telegram_poll_timeout_secs`;
+`tests/config_shape.rs` freezes the shipped key list per version, so a key
+added without the bump fails the suite instead of shipping as a no-op (`#702`).
 `plan(ours, base, theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
 
 - a key *theirs* sets that *ours* does not → added at the shipped value;
@@ -3006,19 +3007,36 @@ mitigated and not tested.
   after half a second is abandoned: what was read is returned with a sentence saying so, and the
   reader is dropped, which closes our end. Under `shell_isolate = "process"` the namespace usually
   ends the holder first, which is why the stall only showed where bubblewrap was missing.
-- `[tools] shell_isolate` decides what a command can touch: `off` (a plain process), `process`
-  (the default — a private PID namespace, filesystem unchanged) or `fs` (the same namespace plus
-  `/` read-only, a fresh `/tmp`, the workspace and scripts directory writable, `shell_isolate_hide`
-  emptied — or, for a file, bound over with `/dev/null` — and the network optional — bubblewrap,
-  refused if it is missing). Hides are resolved before they are compared with the workspace, so a
-  symlinked home cannot make a hide erase it, and a hide that cannot be applied is reported rather
-  than dropped in silence (#552). It is a partial
-  sandbox in both modes, not a complete one: no resource limits (CPU, memory,
-  processes), and a daemon that double-forks is reparented to init and survives the kill. One
-  `Sandbox` value is built per registry and handed to every tool that starts a process — `shell`,
-  `script` and `execute_code` — so `plan()` is the only place the wrap is decided and `refusal()`
-  the only place `fs`-without-bwrap is refused; a tool that built its own command would be a
-  policy the mode does not reach (#550).
+- `[tools] shell_isolate` decides what a command can touch and consume: `off` (a plain process,
+  no cgroup), `process` (the default — a private PID namespace plus a per-call cgroup v2,
+  filesystem unchanged) or `fs` (the same namespace and cgroup plus `/` read-only, a fresh `/tmp`,
+  the workspace and scripts directory writable, `shell_isolate_hide` emptied — or, for a file,
+  bound over with `/dev/null` — and the network optional — bubblewrap, refused if it is missing).
+  Hides are resolved before they are compared with the workspace, so a symlinked home cannot make
+  a hide erase it, and a hide that cannot be applied is reported rather than dropped in silence
+  (#552).
+- **Per-call cgroups v2 (`cgroup.rs`, `#242`)**: probed once at startup inside `Sandbox::new`
+  (checking `/sys/fs/cgroup/cgroup.controllers`, `/proc/self/cgroup`, writable `cgroup.procs` at
+  the LCA, delegated `memory` and `pids`, and a temporary leaf with writable `memory.max`,
+  `pids.max`, `cgroup.kill` and `cgroup.procs`). When available, each `shell`, `script`,
+  `execute_code` and `!command` invocation creates a leaf directory (`eclipse-call-<pid>-<seq>`),
+  writes `memory.max` (`[tools] shell_memory_max_mb`, default 4096 MiB, clamped to the current
+  scope's own `memory.max` when placed under a shared ancestor), `memory.swap.max = 0`
+  (best-effort so swap cannot mask OOM), `memory.oom.group = 1` (best-effort so the whole call
+  cgroup dies atomically), and `pids.max` (`[tools] shell_pids_max`, default 512, clamped the
+  same way). A `pre_exec` hook writes `"0"` to the already-opened `O_CLOEXEC` `cgroup.procs`
+  descriptor before `execve`, so ceilings hold from the first instruction with no spawn race. On
+  exit, `Running::finish` reads `memory.events` (`oom_kill`, `oom_group_kill`) and `pids.events`
+  (`max`) before writing `"1"` to `cgroup.kill`, waiting for `cgroup.events` `populated 0`, and
+  removing the leaf directory — so any double-forked daemon reparented to init is gone by PID
+  before the call returns, and any hit ceiling is named in the tool result. Timeouts and dropped
+  futures likewise stop the call with `cgroup.kill` instead of walking `/proc`. Without a
+  writable cgroup v2 hierarchy (or on non-Linux hosts), execution falls back to the process-group
+  and `/proc` descendant walk, no memory/pids ceilings are enforced, and the result carries one
+  sentence naming the missing mechanism. Still not a complete sandbox: there is no CPU quota or
+  seccomp filter. One `Sandbox` value is built per registry and handed to every tool that starts a
+  process — `shell`, `script` and `execute_code` — so `plan()`, `refusal()` and `enter_cgroup()`
+  live in one place (#550).
 
 ### `fetch` and SSRF classification
 
@@ -3433,6 +3451,52 @@ not run (`#395`). The alternative is a run whose row is created by the loop's ow
 ordinary conversation — out of the sweep's reach and indistinguishable from one a person had. Note
 that a *uniformly* broken store fails both statements, so the leak needs the failure to clear between
 them; the guard is what makes the invariant hold in that window.
+
+### Telegram bot adapter (`crates/eclipse-gateway/src/telegram.rs`, `#509` slice 3)
+
+The Telegram adapter runs inside `eclipse-gateway` alongside the dashboard and `/v1`, driven by
+`[bots.<name>]` (`adapter = "telegram"`, `token_env = "<VAR>"`). No second runtime and no second
+session store: every matched message runs on the bot's existing `Arc<Agent>` from `AppState::bots`
+and reuses `SessionStore::bot_session(<name>)` (`origin = "bot:<name>"`).
+
+**Secrets stay in `.env`.** `Config::validate_bots` rejects a literal `token` key in `config.toml`
+and requires `token_env` to match `[A-Za-z_][A-Za-z0-9_]*`, never echoing the rejected value.
+`Config::bot_token` resolves `token_env` from the process environment first and `cfg.dotenv` second
+(matching `auth::Credentials` and `mcp::Spec::token`). Because Telegram's Bot API puts the bot token
+in the URL path (`/bot<TOKEN>/getUpdates`), every error passes through `reqwest::Error::without_url()`
+and `sanitize(text, token)` before reaching stderr or `LaneStatus`.
+
+**Lanes and the single-lead rule.** `build_lanes` groups declared `adapter = "telegram"` bots by
+their resolved token into one `LaneSpec` per distinct token — one poller thread and one `getUpdates`
+offset, avoiding Telegram's HTTP 409 conflict when two bots share a token. Single-lead routing
+(`select_lead`) is owned by the lane and returns `Option<(String, String)>`, making it impossible by
+construction for two bots on one lane to both answer a single message: a solo lane routes all
+messages to its lone bot, whereas a shared lane routes only when addressed (leading `/name`,
+`@name`, `name:`, `name,`, or earliest word-bounded inline `@name`) and stays silent otherwise.
+
+**The thread and timeout model — why a wedged poll cannot take the dashboard down.**
+
+1. **Dedicated OS thread + private runtime per lane.** `spawn_lanes` spawns one named OS thread
+   (`tg-lane-N`) per lane, outside the multi-threaded Tokio worker pool serving Axum. Each thread
+   builds its own `current_thread` Tokio runtime and `reqwest::Client` (connect timeout 10 s,
+   redirects disabled) solely for Telegram HTTP I/O. Even if a TCP socket stalls in the kernel or a
+   poll wedges, zero gateway Tokio workers are occupied.
+2. **Two-layer bounded timeout + immediate shutdown.** `PollTimings::from_config` clamps
+   `[gateway] telegram_poll_timeout_secs` to `1..=50` (default `25`) and sets `http_timeout =
+   poll_timeout_secs + 10s`. Every `getUpdates` request carries both `.timeout(http_timeout)` on the
+   request and an outer `tokio::time::timeout(http_timeout + 250ms, ...)` raced against a
+   `tokio::sync::watch` shutdown channel via `tokio::select!`. A hanging listener (accepts TCP,
+   never writes a byte) trips the timeout, increments `wedged_polls`, logs a sanitized line, backs
+   off exponentially (1 s → 30 s), and retries — and gateway shutdown aborts the poll immediately.
+3. **No locks or chat slots held while polling.** The poller holds no `AppState` mutex, no
+   `SessionStore` lock, and no `chat_slots` permit during `getUpdates`. Only after an update selects
+   a lead does the lane dispatch `run_bot_turn` onto the gateway's Tokio runtime (`main_handle.spawn`
+   with a `oneshot` reply channel), where `try_chat_slot()` is acquired for the turn and released on
+   completion. `/api/chat` and the dashboard remain responsive within bounded time even while every
+   Telegram lane is wedged.
+4. **Panic isolation.** Each lane thread body runs inside `std::panic::catch_unwind`, so an
+   unexpected panic exits only that lane thread and records an error without crashing the gateway
+   process serving the web UI.
 
 **Where the CLI fits.** `eclipse gateway install|run|stop|uninstall|status` lives in
 `crates/eclipse-cli/src/gateway_cli.rs`; `run` execs the sibling `eclipse-gateway` binary, and
@@ -3977,9 +4041,9 @@ Both are covered by tests.
 
 Deliberately not implemented (the authoritative list is the README TODO):
 
-- Multi-channel gateways (email, messaging apps): only CLI and web. A **bot** (#509) is a
-  declaration plus a session (`origin = "bot:<name>"`), not a long-running process and not a
-  second store; `adapter` is read, validated and shown, and no adapter drives a lane yet.
+- Multi-channel gateways beyond Telegram (email, Slack, Discord, Matrix): CLI and web remain the
+  core surfaces; a **bot** (#509) is a declaration plus a session (`origin = "bot:<name>"`), with
+  Telegram wired as the first long-running gateway adapter (`crates/eclipse-gateway/src/telegram.rs`).
 - Native non-OpenAI-compatible provider APIs.
 - Any plugin execution model other than "run a command" — no WASM, no in-process scripting. MCP is
   the one other kind (`kind = "mcp"`, stdio JSON-RPC only — no HTTP/SSE transport, resources,
@@ -3993,10 +4057,13 @@ Deliberately not implemented (the authoritative list is the README TODO):
   plus `SHA256SUMS` on a tag, and `v0.1.0` through `v0.13.2` are public with both attached.
 - A complete `shell` sandbox: `[tools] shell_isolate` names a private process view (`process`) or
   a read-only root with a hidden-path list and an optional network switch (`fs`), both under
-  bubblewrap — but no resource limits. The kill
-  walks `/proc` for descendants, so a child that leaves the process group dies *while it is
-  still a child of something visible*; a daemon that double-forks and is reparented to init
-  survives, and on non-Unix only the direct child is killed.
+  bubblewrap, paired with per-call cgroups v2 (`memory.max` via `[tools] shell_memory_max_mb`,
+  `pids.max` via `[tools] shell_pids_max`, and `cgroup.kill` on exit/timeout/cancel so even a
+  double-forked daemon reparented to init dies with the call). What is still not bounded: there is
+  no CPU quota (`cpu.max`), no I/O limit, and no seccomp filter; and on hosts without a writable
+  cgroup v2 hierarchy (or non-Linux targets) the call degrades with a note in the result to the
+  `/proc` descendant walk (where a double-forked daemon reparented to init survives if `bwrap` is
+  also absent, and on non-Unix only the direct child is killed).
 - TLS and multi-user auth (the dashboard stays loopback-only, single shared token).
 
 Other honest limits found while documenting:
@@ -4089,7 +4156,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | `/reasoning` | `eclipse-core/src/reasoning.rs` (18), `provider.rs` (5), `runtime.rs` (the dial), `plugins.rs` (`ProfileDef.reasoning`, per-model entries), `eclipse-cli/src/reasoning_cli.rs` (9), `main.rs`, `tui/mod.rs`, `tui/app.rs`, `tui/view.rs`, `plugins/provider-profile-*` | the clamp goes down and never up (`xhigh`→`high`, `max`→`high`, a floor of `medium` for `low`), a declared `map` beats the ladder (`medium`→`high`, `xhigh`→`max`), `none` is never a clamp target and a wire with no off switch refuses it by name; a bool-valued field sends `true`/`false` and never a level; an off-only model refuses an enabled ask as `NoLevels` rather than sending a level it ignores; a bespoke level a custom wire lists passes through; **the effort is read per request**: one provider, `low` → `high` between two identical bodies with no rebuild; ollama-cloud's `xhigh`→`max`, `minimal`→`low`, `none`→`none`, and never `think`; gemma's off-only entry sends no field for `high` and `none` for `none`; the shipped llama.cpp/manifest defaults resolve the same way as the built-in policy; the report is silent about a level that matches the file and says `xhigh → sends high` when the wire clamps; `/status` gains the effort line only while a session override is in force; **the screen dial is tested where it draws** — folded preview with a count, `full` showing the tail, `hide` contributing no lines at all, and `clamp 40` with exactly one ellipsis |
 | `/gateway`, `/platforms` | `eclipse-cli/src/gateway_view.rs` (15), `gateway_cli.rs` (`unit_path`), `main.rs`, `tui/mod.rs`, `eclipse-cli/tests/cli.rs` | a `Host` fake drives a running unit, a stopped one and one installed for another profile; the age is `uptime − ActiveEnterTimestampMonotonic/1e6` (`2 h 42 m`), a start ahead of the boot clock is `unknown` rather than negative, and `0` means never; down says `down` in all three rows (state, age, port) with `eclipse gateway start`, a missing unit says `not installed` with `install`; **a port nothing listens on is answered in under 500 ms, asserted on the elapsed time as well as the text**; a port that answers under an inactive unit says so instead of printing "down" beside "answers"; another profile is reported as another profile, the same profile over a different file says which file this session read, and a session with no config file declines to compare; an unparseable `jobs.toml` is reported instead of counted as zero, and a job started-but-unfinished is `running`; `/platforms` says `none` with the columns a row would have and `PLATFORMS` is empty; the config, the unit and the jobs file are byte-identical afterwards and the session store is never created; the end-to-end binary test runs `/gateway` and `/platforms` in a `--plain` session with a stand-in `systemctl` on `PATH` and a scratch `HOME`, and asserts the unit's pid, the port from the unit's config, `newest run brief: ok`, `not this session's`, and the jobs file unchanged |
 | `/retry` | `eclipse-cli/src/retry.rs`, `main.rs`, `tui/mod.rs` | the last **user** row is found under the debris of a failed turn; a run parked on a tool call is refused and named; no session and no question are two different refusals; and the end-to-end test drives a 502 then an answer and asserts on the store that the question is stored once with one answer against it |
-| `/bg` and `/tasks` | `eclipse-core/src/tasks.rs` (13), `eclipse-cli/src/bg.rs` (3), `main.rs`, `cron_cli.rs`, `doctor.rs`, `tui/app.rs`, `tui/mod.rs`, `tui/view.rs`, `eclipse-web/src/app.rs`, `eclipse-gateway/src/api.rs`, `eclipse-cli/tests/cli.rs` | the registry round trip (write, list newest-first, load, a rejected id, a file that does not parse skipped, a temp file ignored); the pid rule in three cases — a stored `running` whose process has exited is `died`, a recycled pid with a different start time is not the same task, and the live process is; `Tracker` writing each distinct line once and finishing with a reason; the report (empty, a running row with its state/age/last, and the prompt); `/bg` as a word rather than a prefix; the refusal sentence; a prompt cut on a word boundary; `choose` by row number, full id and unambiguous prefix (and refusing an ambiguous one); the end-to-end binary tests: **`/bg` returns before the run finishes** (`/tasks` on the very next line prints a live state, the entry does not settle, and the run then completes on its own into a stored session that `sessions list` names), `kill -9` leaving an entry that reads `died` while the file still says `running`, `SIGTERM` cancelling the turn so the entry says `stopped` and the session keeps the question with no answer, a run/cron job/gateway refusing `/bg` (and the refused job not being written), and `/tasks` with no registry printing one line without creating the directory; `doctor` naming a died entry with a repair that removes the entry and not the transcript, staying quiet when no task was ever started, and reporting a live task as healthy |
+| `/bg` and `/tasks` | `eclipse-core/src/tasks.rs` (16), `eclipse-cli/src/bg.rs` (3), `main.rs`, `cron_cli.rs`, `doctor.rs`, `tui/app.rs`, `tui/mod.rs`, `tui/view.rs`, `eclipse-web/src/app.rs`, `eclipse-gateway/src/api.rs`, `eclipse-cli/tests/cli.rs` | the registry round trip (write, list newest-first, load, a rejected id, a file that does not parse skipped, a temp file ignored); the pid rule in three cases — a stored `running` whose process has exited is `died`, a recycled pid with a different start time is not the same task, and the live process is; `Tracker` writing each distinct line once and finishing with a reason; the report (empty, a running row with its state/age/last, and the prompt); `/bg` as a word rather than a prefix; the refusal sentence; a prompt cut on a word boundary; `choose` by row number, full id and unambiguous prefix (and refusing an ambiguous one); the end-to-end binary tests: **`/bg` returns before the run finishes** (`/tasks` on the very next line prints a live state, the entry does not settle, and the run then completes on its own into a stored session that `sessions list` names), `kill -9` leaving an entry that reads `died` while the file still says `running`, `SIGTERM` cancelling the turn so the entry says `stopped` and the session keeps the question with no answer, a run/cron job/gateway refusing `/bg` (and the refused job not being written), and `/tasks` with no registry printing one line without creating the directory; `doctor` naming a died entry with a repair that removes the entry and not the transcript, staying quiet when no task was ever started, and reporting a live task as healthy; and `#713`'s surface: `Registry::rows` and the printed table agreeing line for line from one fixture (the words, the age, the `last` line with its detail folded in), `stop` signalling a live child and reaping it, refusing a settled one and an unknown id, the dashboard's `GET /api/tasks` answering those same rows, `POST /api/tasks/<session>/kill` sending `SIGTERM` to a real child, and the sidebar line being `hidden` at zero and carrying the count when a run exists |
 | Command table | `eclipse-core/src/commands.rs`, `tui/view.rs` | `Args::{None,Shown,Unshown}` separates "takes an argument" from "the table spells it": `/model 3` still parses and still completes with a space, and `/help` says `pick a model (↑↓, enter)` instead of `[number|name]`; `/new something` is still an unknown command and `/set <key> <value>` still spells its arguments |
 | Launch hints | `eclipse-cli/src/tui/view.rs` | the row names `!command` in full at the widest tier, `!command runs a shell` at the next, `! shell` as the floor — each tier fits the width that selected it, and the pane carries it (a feature nobody advertises does not exist) |
 | Transcript printing | `eclipse-cli/src/tui/mod.rs`, `tui/view.rs`, `tui/app.rs` | the watermark is a block boundary: unfolding a printed block prints nothing and loses nothing (the printed part keeps the height it was printed at, whatever `^T` does), a toggle still opens the block that has not been printed, a reflow moves the printed part without reprinting it, a block is only finished once it stops changing, and `/clear`, `Ctrl+L`, `/new` and `/resume` reset the watermark so the next transcript starts on screen |
