@@ -944,6 +944,12 @@ pub struct ToolsConfig {
     /// Whether `fs` mode keeps the network. `true` by default: a build needs it, and a task
     /// that only edits files can turn it off.
     pub shell_isolate_network: bool,
+    /// Hard memory ceiling (`memory.max`) for one `shell`, `script` or `execute_code` call under
+    /// cgroup v2, in MiB. `4096` (4 GiB) by default; refused below 16 MiB or above 1 TiB.
+    pub shell_memory_max_mb: u64,
+    /// Hard process/thread ceiling (`pids.max`) for one `shell`, `script` or `execute_code` call
+    /// under cgroup v2. `512` by default; refused below 4 or above 1 048 576.
+    pub shell_pids_max: u64,
     pub fetch_timeout_secs: u64,
     /// `text` (default) converts HTML responses to plain text; `raw` returns the source.
     /// The model can override per call with `{"raw": true|false}`.
@@ -1014,6 +1020,38 @@ fn default_rewrite_guard() -> usize {
     32 * 1024
 }
 
+pub const DEFAULT_SHELL_MEMORY_MAX_MB: u64 = 4096;
+pub const SHELL_MEMORY_MIN_MB: u64 = 16;
+pub const SHELL_MEMORY_MAX_MB: u64 = 1024 * 1024;
+pub const DEFAULT_SHELL_PIDS_MAX: u64 = 512;
+pub const SHELL_PIDS_MIN: u64 = 4;
+pub const SHELL_PIDS_MAX: u64 = 1_048_576;
+
+impl ToolsConfig {
+    /// Reject absurd cgroup ceilings at load time rather than discovering mid-run that the kernel
+    /// OOM-kills `sh` on startup or refuses every fork (`#242`).
+    pub fn validate(&self) -> Result<()> {
+        if self.shell_memory_max_mb < SHELL_MEMORY_MIN_MB
+            || self.shell_memory_max_mb > SHELL_MEMORY_MAX_MB
+        {
+            return Err(Error::Config(format!(
+                "tools.shell_memory_max_mb: {} MiB is out of range; use between \
+                 {SHELL_MEMORY_MIN_MB} and {SHELL_MEMORY_MAX_MB} MiB \
+                 ({DEFAULT_SHELL_MEMORY_MAX_MB} is the default)",
+                self.shell_memory_max_mb
+            )));
+        }
+        if self.shell_pids_max < SHELL_PIDS_MIN || self.shell_pids_max > SHELL_PIDS_MAX {
+            return Err(Error::Config(format!(
+                "tools.shell_pids_max: {} is out of range; use between {SHELL_PIDS_MIN} and \
+                 {SHELL_PIDS_MAX} ({DEFAULT_SHELL_PIDS_MAX} is the default)",
+                self.shell_pids_max
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
@@ -1043,6 +1081,8 @@ impl Default for ToolsConfig {
             shell_isolate_writable: Vec::new(),
             shell_isolate_hide: default_hidden_paths(),
             shell_isolate_network: true,
+            shell_memory_max_mb: DEFAULT_SHELL_MEMORY_MAX_MB,
+            shell_pids_max: DEFAULT_SHELL_PIDS_MAX,
             fetch_timeout_secs: 20,
             fetch_html: FetchHtml::Text,
             max_output_bytes: 32 * 1024,
@@ -1142,10 +1182,19 @@ pub struct GatewayConfig {
     /// hours, so a script polling the endpoint cannot fill the store. `0` keeps them forever.
     #[serde(default = "default_api_session_ttl_hours")]
     pub api_session_ttl_hours: u64,
+    /// Long-poll timeout in seconds for the Telegram bot adapter's `getUpdates` calls (`#509`).
+    /// Clamped to `1..=50` (Telegram's own ceiling); the hard client-side HTTP timeout is 10 s
+    /// higher so a wedged poll always resets instead of hanging forever.
+    #[serde(default = "default_telegram_poll_timeout_secs")]
+    pub telegram_poll_timeout_secs: u64,
 }
 
 pub fn default_api_session_ttl_hours() -> u64 {
     24
+}
+
+pub fn default_telegram_poll_timeout_secs() -> u64 {
+    25
 }
 
 impl Default for GatewayConfig {
@@ -1153,6 +1202,7 @@ impl Default for GatewayConfig {
         Self {
             check_interval_hours: 6,
             api_session_ttl_hours: default_api_session_ttl_hours(),
+            telegram_poll_timeout_secs: default_telegram_poll_timeout_secs(),
         }
     }
 }
@@ -1590,15 +1640,25 @@ pub struct BotConfig {
     /// Unset means `<profile>/memory/bots/<name>/MEMORY.md`, so a bot's memory is its own file
     /// whether or not anyone said where.
     pub memory: Option<String>,
-    /// The lane that reaches this bot. Unset means web only; `telegram` is slice 3 and is not
-    /// wired yet, so naming it is refused at startup rather than silently ignored.
+    /// The lane that reaches this bot. Unset means web only; `telegram` is driven by the
+    /// gateway's Telegram adapter (`#509` slice 3).
+    #[serde(deserialize_with = "empty_is_none")]
     pub adapter: Option<String>,
+    /// Name of the `.env` / environment variable holding this bot's adapter token — never the
+    /// token itself. Required when `adapter = "telegram"`. Two bots whose `token_env` resolves to
+    /// the same token share one Telegram lane under the single-lead rule.
+    #[serde(deserialize_with = "empty_is_none")]
+    pub token_env: Option<String>,
+    /// Deliberately rejected by [`Config::validate_bots`]: bot tokens live in `.env` only, never
+    /// in `config.toml`.
+    #[serde(default, skip_serializing)]
+    pub(crate) token: Option<String>,
 }
 
-/// The adapters this build can actually drive (`#509`). Slice 3 adds `telegram`; a name that is
-/// not here is reported by `problems` rather than refused, because the declaration is still
-/// worth writing down today — the bot answers on the web and the lane arrives with slice 3.
-pub const BOT_ADAPTERS: &[&str] = &[];
+/// The adapters this build can actually drive (`#509`). A name that is not here is reported by
+/// `problems` rather than refused at load, so a typo or future adapter cannot lock someone out of
+/// their dashboard.
+pub const BOT_ADAPTERS: &[&str] = &["telegram"];
 
 /// `[context]`: how a request that no longer fits is shortened. The head (first turn) and
 /// the tail (newest turns) stay verbatim; what pays is the middle.
@@ -1899,6 +1959,7 @@ impl Config {
         cfg.validate_routes()?;
         cfg.context.validate()?;
         cfg.audio.validate()?;
+        cfg.tools.validate()?;
         // `#509`: a bot name is parsed back out of `origin` and spelled into a URL, so a name
         // that cannot survive either is a startup error rather than a tab that never lists it.
         cfg.validate_bots()?;
@@ -2300,7 +2361,7 @@ impl Config {
     /// Lowercase letters, digits, `-` and `_`, one to thirty-two of them: the same rule a profile
     /// name follows, because it is the same kind of thing (a word a person types, and a path).
     pub fn validate_bots(&self) -> Result<()> {
-        for name in self.bots.keys() {
+        for (name, bot) in &self.bots {
             let ok = !name.is_empty()
                 && name.len() <= 32
                 && name
@@ -2312,8 +2373,48 @@ impl Config {
                      32 of them — it becomes part of a session's `origin` and a URL"
                 )));
             }
+            // `#509`: bot tokens live in `.env` only, never in `config.toml`. Refusing a literal
+            // `token` key (and never echoing its value) stops a secret from landing in config.
+            if bot.token.is_some() {
+                return Err(Error::Config(format!(
+                    "bots.{name}.token: a bot token belongs in `.env`, never in `config.toml`; \
+                     put the token in `.env` and set `token_env = \"<VAR_NAME>\"` here"
+                )));
+            }
+            if let Some(var) = bot.token_env.as_deref() {
+                let mut chars = var.chars();
+                let valid_var = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !valid_var {
+                    // Never echo `var`: someone may have pasted a real bot token here.
+                    return Err(Error::Config(format!(
+                        "bots.{name}.token_env: must be an environment variable name (letters, \
+                         digits and `_`), never the token itself — put the token in `.env` and \
+                         name the variable here"
+                    )));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Resolve a bot's adapter token from the variable named by `token_env` (`#509`).
+    ///
+    /// Checks `env` first and the loaded `.env` second — the same order `auth::Credentials` and
+    /// `mcp::Spec::token` use — and treats empty values as absent. Never reads a literal secret
+    /// from `config.toml`.
+    pub fn bot_token(&self, env: EnvFn<'_>, bot: &BotConfig) -> Option<String> {
+        let var = bot.token_env.as_deref()?.trim();
+        if var.is_empty() {
+            return None;
+        }
+        env(var).filter(|v| !v.is_empty()).or_else(|| {
+            self.dotenv
+                .values
+                .get(var)
+                .filter(|v| !v.is_empty())
+                .cloned()
+        })
     }
 
     /// A path from a bot's declaration (`instructions`, `memory`): `~` expanded, and a relative
@@ -3994,6 +4095,101 @@ total_iterations = 2
             !path.starts_with("/srv/notes"),
             "the absolute path is not a bot's memory: {}",
             path.display()
+        );
+    }
+
+    #[test]
+    fn a_bot_token_must_live_in_dotenv_and_never_in_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let env = |k: &str| (k == "HOME").then(|| home.display().to_string());
+
+        // A literal `token` key in config.toml is refused, and the secret is never echoed.
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken = \"123456:secret-value\"\n",
+        )
+        .unwrap();
+        let err = Config::load_with_profile(Some(&cfg_path), None, &env)
+            .expect_err("a literal token in config.toml must be refused")
+            .to_string();
+        assert!(
+            err.contains("token_env") && err.contains(".env"),
+            "error should direct the operator to .env + token_env: {err}"
+        );
+        assert!(
+            !err.contains("123456:secret-value"),
+            "the pasted secret must never appear in the error: {err}"
+        );
+
+        // Pasting a literal token into `token_env` is refused too, without echoing it.
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"123456:secret-value\"\n",
+        )
+        .unwrap();
+        let err = Config::load_with_profile(Some(&cfg_path), None, &env)
+            .expect_err("a literal token inside token_env must be refused")
+            .to_string();
+        assert!(
+            err.contains("token_env") && err.contains(".env"),
+            "error should explain token_env holds a variable name: {err}"
+        );
+        assert!(
+            !err.contains("123456:secret-value"),
+            "the pasted secret must never appear in the error: {err}"
+        );
+
+        // `telegram` is a supported adapter in this build.
+        assert!(
+            BOT_ADAPTERS.contains(&"telegram"),
+            "slice 3 wires telegram into BOT_ADAPTERS"
+        );
+    }
+
+    #[test]
+    fn a_bot_token_resolves_from_dotenv_with_environment_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\n",
+        )
+        .unwrap();
+        std::fs::write(cfg_dir.join(".env"), "NOX_TG_TOKEN=111:from-dotenv\n").unwrap();
+
+        let home_only = |k: &str| (k == "HOME").then(|| home.display().to_string());
+        let cfg = Config::load_with_profile(Some(&cfg_path), None, &home_only).unwrap();
+        let bot = &cfg.bots["nox"];
+        assert_eq!(
+            cfg.bot_token(&home_only, bot).as_deref(),
+            Some("111:from-dotenv")
+        );
+
+        let with_env = |k: &str| match k {
+            "HOME" => Some(home.display().to_string()),
+            "NOX_TG_TOKEN" => Some("222:from-env".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            cfg.bot_token(&with_env, bot).as_deref(),
+            Some("222:from-env")
+        );
+
+        let shown = cfg.to_toml_redacted().unwrap();
+        assert!(
+            shown.contains("token_env = \"NOX_TG_TOKEN\""),
+            "variable name stays visible: {shown}"
+        );
+        assert!(
+            !shown.contains("from-dotenv"),
+            "the secret never appears in config output: {shown}"
         );
     }
 
@@ -6532,6 +6728,44 @@ policy = "allow"
             out.contains("policy = \"allow\"\n\n[[mcp]]\nname = \"third\""),
             "{out}"
         );
+    }
+
+    #[test]
+    fn absurd_shell_memory_and_pids_ceilings_are_refused_by_the_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let empty_env = |_: &str| None;
+
+        for bad in [
+            "[tools]\nshell_memory_max_mb = 0\n",
+            "[tools]\nshell_memory_max_mb = 1\n",
+            "[tools]\nshell_memory_max_mb = 15\n",
+            "[tools]\nshell_memory_max_mb = 2000000\n",
+            "[tools]\nshell_pids_max = 0\n",
+            "[tools]\nshell_pids_max = 1\n",
+            "[tools]\nshell_pids_max = 3\n",
+            "[tools]\nshell_pids_max = 2000000\n",
+        ] {
+            std::fs::write(&cfg_path, bad).unwrap();
+            let err = match Config::load_with(Some(&cfg_path), &empty_env) {
+                Ok(cfg) => panic!("must refuse absurd ceiling ({bad}): {cfg:?}"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                err.contains("tools.shell_memory_max_mb") || err.contains("tools.shell_pids_max"),
+                "error should name the offending key: {err}"
+            );
+        }
+
+        for good in [
+            "[tools]\nshell_memory_max_mb = 16\nshell_pids_max = 4\n",
+            "[tools]\nshell_memory_max_mb = 4096\nshell_pids_max = 512\n",
+            "[tools]\nshell_memory_max_mb = 1048576\nshell_pids_max = 1048576\n",
+        ] {
+            std::fs::write(&cfg_path, good).unwrap();
+            Config::load_with(Some(&cfg_path), &empty_env)
+                .unwrap_or_else(|e| panic!("valid ceiling refused ({good}): {e}"));
+        }
     }
 
     /// `#641`: a second endpoint is appended, and every line above it survives byte for byte — the

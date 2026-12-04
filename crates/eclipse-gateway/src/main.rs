@@ -7,6 +7,7 @@
 
 mod api;
 mod schedule;
+mod telegram;
 
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
@@ -82,12 +83,15 @@ async fn main() -> anyhow::Result<()> {
         schedule::spawn_upgrade_check(prepared.cfg.clone(), dir);
     }
     schedule::spawn_session_prune(state.clone(), prepared.cfg.clone());
-    startup::serve(
+    let telegram_adapters = telegram::spawn_from_config(state.clone(), &prepared.cfg);
+    let served = startup::serve(
         prepared,
         gateway_router(state),
         &format!("eclipse gateway on http://{addr} — dashboard, /v1/chat/completions, health"),
     )
-    .await
+    .await;
+    telegram_adapters.shutdown();
+    served
 }
 
 #[cfg(test)]

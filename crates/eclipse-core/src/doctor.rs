@@ -1133,6 +1133,42 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         }
     }
 
+    // Report cgroups v2 status alongside bubblewrap so `doctor` says out loud whether memory/pids
+    // ceilings and `cgroup.kill` are active on this host (`#242`).
+    if cfg.tools.shell_isolate != ShellIsolate::Off {
+        match sandbox.cgroup_probe() {
+            Some(crate::cgroup::CgroupProbe::Available(root)) => {
+                let limits = sandbox.cgroup_limits();
+                found.push(Finding::ok(
+                    "shell",
+                    format!(
+                        "cgroups v2 at {} (memory.max {} MiB, pids.max {})",
+                        root.parent().display(),
+                        limits.memory_max_mb,
+                        limits.pids_max
+                    ),
+                ));
+            }
+            Some(crate::cgroup::CgroupProbe::Unavailable(why)) => {
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "shell",
+                        format!(
+                            "cgroups v2 is unavailable ({why}): commands run without memory/pids \
+                             limits"
+                        ),
+                    )
+                    .fix(
+                        "run inside a delegated cgroup v2 user slice with memory and pids \
+                         controllers, or set [tools] shell_isolate = \"off\" to stop the warning",
+                    ),
+                );
+            }
+            None => {}
+        }
+    }
+
     // `#552`: a hide the run cannot apply is the difference between a file withheld and a file
     // readable inside the sandbox, and nothing used to say which. Only `fs` hides anything, so
     // only `fs` is asked — in the other modes the list is inert by design, not by mistake.
@@ -1672,6 +1708,34 @@ mod tests {
                 .iter()
                 .any(|f| f.detail.contains("shell_isolate_hide")),
             "{findings:#?}"
+        );
+    }
+
+    #[test]
+    fn doctor_reports_cgroup_status_for_shell_isolation() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        let cfg = Config::default();
+        let findings = check(&cfg, &env);
+        let cgroup_finding = areas(&findings, "shell")
+            .into_iter()
+            .find(|f| f.detail.contains("cgroups v2"))
+            .unwrap_or_else(|| panic!("expected cgroups v2 finding in {findings:#?}"));
+        assert!(
+            matches!(cgroup_finding.level, Level::Ok | Level::Warn),
+            "{cgroup_finding:?}"
+        );
+
+        // With `shell_isolate = "off"`, cgroups are off by request and not warned about.
+        let mut off = Config::default();
+        off.tools.shell_isolate = crate::config::ShellIsolate::Off;
+        let off_findings = check(&off, &env);
+        assert!(
+            !areas(&off_findings, "shell")
+                .iter()
+                .any(|f| f.detail.contains("cgroups v2")),
+            "{off_findings:#?}"
         );
     }
 

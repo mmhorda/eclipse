@@ -7,6 +7,7 @@ pub mod audio;
 pub mod auth;
 pub mod cancel;
 pub mod cassette;
+pub mod cgroup;
 pub mod commands;
 pub mod compact;
 pub mod config;

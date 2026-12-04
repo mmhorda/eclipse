@@ -35,6 +35,7 @@ flares.total_iterations
 flares.total_tokens
 gateway.api_session_ttl_hours
 gateway.check_interval_hours
+gateway.telegram_poll_timeout_secs
 hooks.order
 hooks.redact-secrets.allow
 plugins.dir
@@ -99,6 +100,8 @@ tools.shell_isolate
 tools.shell_isolate_hide
 tools.shell_isolate_network
 tools.shell_isolate_writable
+tools.shell_memory_max_mb
+tools.shell_pids_max
 tools.shell_timeout_secs
 tools.tool_call
 tools.tool_describe
