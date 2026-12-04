@@ -1536,6 +1536,10 @@ eclipse -y run "list the TODOs in src/" # -y approves every ask-tool (see below)
 eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, not 10
 ```
 
+- **`run` has no keyboard, so it has nothing to steer.** The runtime carries the same channel the
+  interface and the dashboard fill — a message typed mid-run joins the run's next request — and
+  this front simply never opens it: one prompt, one process, and no keystroke to arrive between
+  the requests. `cron` and the gateway's API turns are the same.
 - An empty or whitespace-only prompt fails with `error: empty prompt`.
 - `--max-iterations N` gives **this run** a different turn budget than
   `[agent] max_iterations`: the loop stops after `N` model <-> tool round-trips and the
@@ -2044,7 +2048,7 @@ you> ...
 | `/help` | list the commands |
 | `/new` | start a new session on the next message |
 | `/retry` | send the last question again — one question, another answer, nothing stored twice |
-| `/stop` | stop the run in flight — the turn ends where it is, and the transcript says `[cancelled]` |
+| `/stop` | stop the run in flight — the turn ends where it is, the transcript says `[cancelled]`, and anything you queued for it is dropped |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
@@ -4081,7 +4085,7 @@ different thing from being offered a list.
 | `/status` | tokens, cache, timings for this process |
 | `/archive` | file this session away: out of the list, still in `sessions search` (`/archive list` shows what is filed away, `/archive off` puts this one back) |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |
-| `/stop` | stop the run in flight (`esc` and `⌃C` do the same in the full-screen interface) |
+| `/stop` | stop the run in flight (`esc` and `⌃C` do the same in the full-screen interface), dropping anything queued for it |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
 | `/tasks` | the background runs: state, age and what each last did (↑↓, enter opens one) |
 | `/clear` | clear the transcript |
@@ -4169,6 +4173,35 @@ reasoning at 100 tokens/s is working, not hung, and is no longer cut off at the 
 with an error blaming the server. If an endpoint really does stop talking, the error says
 `the endpoint sent nothing for 120 s` — which is a different sentence from "the connection dropped
 mid-reply", and now means it.
+
+### Typing while it works
+
+Press enter while a turn is running and the words do not wait for it: they **join it**. The run reads
+them at its next step — after the tool result it just got, before the next model request — so an
+instruction that arrives while the model is reading a file, running a test or halfway through an
+answer actually changes what it does next instead of arriving after the wall.
+
+```
+❯ make the parser accept the new format
+  ⏺ read_file  src/parser.rs
+❯ actually use serde for the tags
+  ✓ read_file  src/parser.rs
+  ⏺ patch  src/parser.rs
+```
+
+The bubble is printed where you typed it, because that is where it arrived; the model reads it at
+the next boundary, which is why the answer continues *below* it. Nothing is spliced into a reply that
+is already streaming — a half-written answer is never rewritten — and a message typed during the
+last request of a capped run is delivered before that request goes out rather than held for a turn
+that will not come.
+
+The bar says `· 1 message queued for this run` while the words are waiting, and stops saying it when
+the run has read them. Up to eight messages of four thousand characters each are held; past that the
+message is **refused with a sentence naming the cap** rather than dropped quietly, and no bubble is
+printed for a message nobody took. `esc`, `⌃C` and `/stop` still stop the run, and stopping drops
+whatever was queued for it — a stopped run has no next step to deliver at, and the note says how many
+went. A message that arrives after the turn has settled becomes the next turn, and the transcript
+says so.
 
 ### Scrolling, and pasting something long
 
@@ -4277,6 +4310,24 @@ On start it prints `eclipse dashboard on http://127.0.0.1:8787 (…)`, and the b
 door this install has: `sign in with web.auth_token from your config` until you set a password,
 `sign in with the user and password from .env` afterwards. Open that address in a browser on the
 same machine. Ctrl-C shuts it down gracefully.
+
+### Typing while a run is in progress
+
+The composer does not lock while a turn runs. Type, press **Send**, and the message joins the run
+that is already working: it is echoed in the transcript at once with a `· queued for this run` mark,
+and the run reads it at its next step — after the tool call it is in the middle of, before the next
+model request — so the mark disappears exactly when the model has seen the words. Nothing is lost
+and nothing arrives too late to matter.
+
+**Stop is its own button**, next to Send, and it appears only while there is something to stop. Send
+never turns into Stop: a control that changes what it does is how "I have another thought" became
+unexpressible in the first place.
+
+The same bounds as the interface: eight messages of four thousand characters each, a message past
+that is refused in the transcript with the number in it, and a message that arrives after the run
+settled is sent as the next turn — the page says `the run had finished — that message starts the
+next turn` rather than dropping it. Stop and `/stop` drop what was queued, and the transcript names
+the count.
 
 ### Reading while a run is in progress
 

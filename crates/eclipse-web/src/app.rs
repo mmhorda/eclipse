@@ -176,10 +176,12 @@ struct RunScope {
     token: String,
 }
 
-/// One live dashboard run: the session it belongs to and the flag that ends it.
+/// One live dashboard run: the session it belongs to, the flag that ends it, and the queue a
+/// message typed into the composer joins while it works (`#646`).
 struct LiveRun {
     session: String,
     cancel: Cancel,
+    steer: eclipse_core::steer::Steer,
 }
 
 impl Drop for RunScope {
@@ -715,6 +717,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        .route("/api/runs/:id/steer", post(steer_run))
         // The mark and the tab's icon. No login: a favicon request carries no cookie the browser
         // will use, and a sign-in page with a blank icon is exactly what #247 set out to fix.
         .route("/logo.svg", get(logo))
@@ -3796,6 +3799,13 @@ struct ChatRequest {
     attachments: Vec<Attachment>,
 }
 
+/// `POST /api/runs/:id/steer` (`#646`): the words typed while the run is working.
+#[derive(Debug, Deserialize)]
+struct SteerRequest {
+    #[serde(default)]
+    message: String,
+}
+
 /// One thing the composer attached to a turn (`#239`).
 ///
 /// Three kinds travel, and none of them makes this process read a file. `text` is a file the page
@@ -3988,28 +3998,87 @@ async fn cancel_run(State(st): State<Shared>, Path(id): Path<String>) -> Respons
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
         .map(|run| run.cancel.clone());
+    let dropped = st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .map(|run| run.steer.clear())
+        .unwrap_or(0);
     match cancel {
         Some(cancel) => {
             cancel.cancel();
-            Json(json!({"cancelled": true})).into_response()
+            // `#646`: a stopped run has no next boundary, so words waiting for one would never be
+            // read. Dropped here rather than left for a run that will not come.
+            Json(json!({"cancelled": true, "steer_dropped": dropped})).into_response()
         }
         None => error(StatusCode::NOT_FOUND, "no such run").into_response(),
     }
 }
 
-/// Cancel every live dashboard run on `session`, answering how many were stopped.
+/// `POST /api/runs/:id/steer` `{"message": "..."}` — hold words for a run that is already working
+/// (`#646`).
+///
+/// The queue is drained by the run itself at its next iteration boundary, so the page can answer
+/// the person immediately and paint the bubble without waiting for the model. A run that has
+/// settled is answered as such: the page then sends the words as the next turn, and says so. That
+/// is the difference between a message that was late and a message that was lost.
+async fn steer_run(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(req): Json<SteerRequest>,
+) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid run id").into_response();
+    }
+    let steer = st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .map(|run| run.steer.clone());
+    let Some(steer) = steer else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "that run has settled — the message was not queued, so send it as the next turn",
+        )
+        .into_response();
+    };
+    match steer.push(req.message) {
+        eclipse_core::steer::SteerPush::Queued { pending } => {
+            Json(json!({"queued": pending})).into_response()
+        }
+        // A full queue and an over-long message are both a refusal the person has to read: the
+        // sentence says which, and the page shows it in the transcript.
+        eclipse_core::steer::SteerPush::Refused(sentence) => {
+            error(StatusCode::CONFLICT, sentence).into_response()
+        }
+    }
+}
+
+/// Cancel every live dashboard run on `session`, answering how many were stopped and how many
+/// queued steers went with them.
 ///
 /// `/stop` reaches the same `Cancel` the run's own stream holds, so a word typed into the composer
 /// ends the turn exactly where `POST /api/runs/:id/cancel` ends it (`#645`). A session with nothing
-/// in flight is not an error: the caller says so in the transcript.
-pub(crate) fn cancel_session_runs(st: &AppState, session: &str) -> usize {
+/// in flight is not an error: the caller says so in the transcript. `#646`: a stopped run has no
+/// next boundary, so its steer queue is dropped here rather than left for a turn nobody will run.
+pub(crate) fn cancel_session_runs(st: &AppState, session: &str) -> Stopped {
     let runs = st.cancels.lock().unwrap_or_else(|e| e.into_inner());
-    let mut stopped = 0;
+    let mut stopped = Stopped::default();
     for run in runs.values().filter(|run| run.session == session) {
         run.cancel.cancel();
-        stopped += 1;
+        stopped.runs += 1;
+        stopped.steers += run.steer.clear();
     }
     stopped
+}
+
+/// What `/stop` did: the runs it ended and the queued messages that went with them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Stopped {
+    pub runs: usize,
+    pub steers: usize,
 }
 
 /// `POST /api/approvals/:id` `{"approved": bool}` answers a pending `approval_request`.
@@ -4193,11 +4262,15 @@ async fn chat(
     let run_id = eclipse_core::token::random_hex(16)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cancel = Cancel::new();
+    // `#646`: one queue per run, handed to the run and kept here so a POST that arrives while the
+    // page is streaming can reach it. A turn with no keyboard never fills it.
+    let steer = eclipse_core::steer::Steer::new();
     st.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(
         run_id.clone(),
         LiveRun {
             session: session_id.clone(),
             cancel: cancel.clone(),
+            steer: steer.clone(),
         },
     );
     let run_token = run_id.clone();
@@ -4219,6 +4292,8 @@ async fn chat(
         // `#346`: the pictures ride on the user message the run stores, so the transcript still
         // shows them and `[vision]` decides what the model is sent.
         images: pictures,
+        // The queue `POST /api/runs/:id/steer` fills while this turn is streaming (`#646`).
+        steer,
     };
     // `#264`: the denominator and the tripwire are facts about the run, not about a turn, so they
     // are read once, here — before the agent is moved into the task. Each `stats` event then hands
@@ -4359,6 +4434,12 @@ async fn chat(
                 "schema_rejected",
                 json!({ "error": error, "retrying": retrying }),
             ),
+            // `#646`: the run read the words at its iteration boundary. The bubble the page
+            // already drew is marked read here rather than drawn again — the message is one row,
+            // and a second one would make the transcript disagree with the store.
+            Out::Event(AgentEvent::Steered { text, pending }) => {
+                sse("steered", json!({ "text": text, "pending": pending }))
+            }
             Out::Event(AgentEvent::ContextTrimmed {
                 turns,
                 messages,
@@ -5990,16 +6071,16 @@ mod tests {
             "the meta tag the script reads"
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
-        // settings, the context files, approval, chat, cancel, sign-out, the session writes
+        // settings, the context files, approval, chat, cancel, steer, sign-out, the session writes
         // (rename, pin, delete), the bot writes (`#509`) and the flare cancel (`#171`) — one
         // helper, so another verb cannot be the one request that forgot the token. The flare
         // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and
         // the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            11,
-            "model, reasoning, settings, context, approval, chat, cancel, logout, the session \
-             writes, the bot writes and the flare cancel"
+            12,
+            "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
+             session writes, the bot writes and the flare cancel"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -6171,6 +6252,15 @@ mod tests {
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn steer_req(run_id: &str, message: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::post(format!("/api/runs/{run_id}/steer"))
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "message": message }).to_string()))
             .unwrap()
     }
 
@@ -7478,9 +7568,11 @@ mod tests {
         );
     }
 
-    /// `#236`: one control for one job — Send while idle, Stop while a turn runs, small.
+    /// `#646`: two controls for two verbs — Send is never the stop control, and Stop exists only
+    /// while there is something to stop. The one-button relabelling is what made "I have another
+    /// thought while it works" unexpressible.
     #[tokio::test]
-    async fn the_composer_has_one_control_with_two_states() {
+    async fn the_composer_sends_and_stops_with_two_controls() {
         let dir = tempfile::tempdir().unwrap();
         let html = text(
             router(state(dir.path(), true))
@@ -7495,15 +7587,19 @@ mod tests {
             .and_then(|rest| rest.split("</form>").next())
             .expect("the composer form");
 
-        // One *send* control with two states (#262) — not one button in the form: `#239` put the
-        // `+` menu in there, and its rows are buttons too. What this test is for is that sending
-        // and stopping are the same element, and that is `class="go"`.
+        // One send control and one stop control, both buttons of the composer.
         assert_eq!(form.matches("class=\"go\"").count(), 1, "{form}");
+        assert_eq!(form.matches("class=\"stop\"").count(), 1, "{form}");
         assert!(form.contains("id=\"go\""), "{form}");
-        assert!(!html.contains("id=\"send\""), "the second button is gone");
-        assert!(!html.contains("id=\"stop\""), "not hidden, removed");
+        assert!(form.contains("id=\"stop\""), "{form}");
+        // Stop starts hidden: with nothing running there is nothing to stop.
+        assert!(
+            form.contains("id=\"stop\" type=\"button\" hidden"),
+            "stop is hidden until a run is in flight: {form}"
+        );
+        assert!(!html.contains("id=\"send\""), "one send control, not two");
 
-        // It is a button, not an edge of the textarea.
+        // Both are buttons, not edges of the textarea.
         let styles = html.split("</style>").next().unwrap_or_default();
         let go = styles
             .split("button.go {")
@@ -7512,27 +7608,54 @@ mod tests {
             .unwrap_or_default();
         assert!(go.contains("align-self:center"), "{go}");
         assert!(go.contains("height:34px"), "{go}");
+        let stop = styles
+            .split("button.stop {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .unwrap_or_default();
+        assert!(stop.contains("align-self:center"), "{stop}");
 
-        // Both states say what they are, and the stop state reaches the cancel route.
+        // Send is Send in every state; the press is acknowledged, and the control comes back.
         assert!(
             html.contains("setGo('starting')"),
             "the press is acknowledged"
         );
-        assert!(
-            html.contains("setGo('stop')"),
-            "a run with an id can be stopped"
-        );
         assert!(html.contains("setGo('idle')"), "and the control comes back");
         assert!(
-            html.contains("'Stop the run in flight'"),
-            "the accessible name changes with the state"
+            !html.contains("setGo('stop')"),
+            "Send is never relabelled as Stop — that is the bug this change removes"
+        );
+        // Stop is its own control, reaching the route the server already has; Send reaches the
+        // steer route, which is what makes a press during a run a message rather than a cancel.
+        assert!(
+            html.contains("stop.addEventListener('click', cancelRun)"),
+            "stop is wired to the cancel route"
         );
         assert!(
             html.contains("/cancel"),
-            "the Stop state posts the route the server has"
+            "and posts the route the server has"
+        );
+        assert!(html.contains("/steer"), "Send joins the run in flight");
+        // A run that names itself hands Send back: leaving the state at `starting` greyed out the
+        // only send control for the rest of the run, which the browser check caught.
+        let shown = html.find("paintStop(true)").expect("stop is painted");
+        assert!(
+            html[..shown].ends_with("setGo('idle');\n          "),
+            "the run's id brings Send back before Stop appears: {}",
+            &html[shown.saturating_sub(120)..shown]
+        );
+        // The bubble is drawn before the request that queues it: the transcript says the words
+        // were heard while the server is still being told, and a refusal takes it back out.
+        let draws = html
+            .find("const bubble = userMessage(said)")
+            .expect("the bubble");
+        let posts = html.find("'/steer'").expect("the steer route");
+        assert!(
+            draws < posts,
+            "the echo comes before the POST, not after it"
         );
         assert!(
-            html.contains("nothing to cancel yet"),
+            html.contains("nothing to steer or stop yet"),
             "a press in the gap says so instead of doing nothing"
         );
     }
@@ -10660,6 +10783,188 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let again = router(st).oneshot(cancel_req(&run_id)).await.unwrap();
         assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `#646`: a message POSTed to a live run's steer route is read by that run's *next* request,
+    /// and the request that was already streaming is not rewritten. The page's own contract is
+    /// the `steered` event: it says the words were read, so a bubble that said "queued" stops
+    /// saying it.
+    #[tokio::test]
+    async fn a_steer_posted_while_a_run_streams_reaches_its_next_request() {
+        use eclipse_core::message::{FunctionCall, ToolCall};
+        use futures_util::StreamExt;
+
+        /// Holds its first request open until the test says the page has posted, answers with a
+        /// tool call so the run reaches a boundary, then answers the second request.
+        struct TwoBodies {
+            seen: Arc<Mutex<Vec<Vec<Message>>>>,
+            calls: AtomicU64,
+            entered: Arc<std::sync::atomic::AtomicBool>,
+            proceed: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl ChatProvider for TwoBodies {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+                unreachable!()
+            }
+
+            async fn chat_stream_patched(
+                &self,
+                messages: &[Message],
+                _: &[ToolSpec],
+                _: eclipse_core::stream::DeltaFn<'_>,
+                _: &eclipse_core::hooks::RequestPatch,
+            ) -> CoreResult<(Message, Option<TurnUsage>)> {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(messages.to_vec());
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    // The first request is in flight from here, and its body is already recorded.
+                    self.entered.store(true, Ordering::SeqCst);
+                    while !self.proceed.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    return Ok((
+                        Message::assistant_tool_calls(
+                            None,
+                            vec![ToolCall {
+                                id: "c1".into(),
+                                kind: "function".into(),
+                                function: FunctionCall {
+                                    name: "no_such_tool".into(),
+                                    arguments: "{}".into(),
+                                },
+                            }],
+                        ),
+                        None,
+                    ));
+                }
+                Ok((Message::assistant("small it is"), None))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let seen: Arc<Mutex<Vec<Vec<Message>>>> = Arc::default();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let proceed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = TwoBodies {
+            seen: seen.clone(),
+            calls: AtomicU64::new(0),
+            entered: entered.clone(),
+            proceed: proceed.clone(),
+        };
+        // The provider's own bodies are read through the Arc the test holds.
+        let agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            4,
+        );
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+
+        let resp = router(st.clone())
+            .oneshot(chat_req(json!({"message": "read the big file"})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body().into_data_stream();
+        let first = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+        let run_id = first
+            .split("run_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no run_id in {first}"))
+            .to_string();
+
+        // The page posts while the first request is still open — and only once it is, or the words
+        // would join turn zero and the test would prove the opposite of the rule.
+        assert!(
+            wait_for(&entered, 5000).await,
+            "the first request never started"
+        );
+        let r = router(st.clone())
+            .oneshot(steer_req(&run_id, json!("use the smaller file")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(text(r).await.contains("\"queued\":1"));
+        proceed.store(true, Ordering::SeqCst);
+
+        let mut all = String::new();
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_secs(10), body.next()).await
+        {
+            all.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(all.contains("event: steered"), "{all}");
+        assert!(all.contains("use the smaller file"), "{all}");
+
+        let (first_body, second_body) = {
+            let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(seen.len(), 2, "one run, two requests");
+            (seen[0].clone(), seen[1].clone())
+        };
+        let steered = |body: &[Message]| {
+            body.iter()
+                .filter(|m| m.content.as_deref() == Some("use the smaller file"))
+                .count()
+        };
+        assert_eq!(
+            steered(&first_body),
+            0,
+            "the streaming request is not rewritten"
+        );
+        assert_eq!(steered(&second_body), 1, "the next one carries the words");
+
+        // The route answers a settled run as settled, which is what lets the page turn it into the
+        // next turn rather than dropping it.
+        let gone = router(st)
+            .oneshot(steer_req(&run_id, json!("too late")))
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert!(text(gone).await.contains("has settled"));
+    }
+
+    /// `#646`: the queue is bounded, and the refusal names the cap in the page's own words.
+    #[tokio::test]
+    async fn a_full_steer_queue_refuses_in_a_sentence_the_page_can_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let steer = eclipse_core::steer::Steer::new();
+        st.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            "abc123".to_string(),
+            LiveRun {
+                session: "s1".into(),
+                cancel: Cancel::new(),
+                steer: steer.clone(),
+            },
+        );
+        let app = router(st);
+        for i in 0..eclipse_core::steer::STEER_CAP {
+            let r = app
+                .clone()
+                .oneshot(steer_req("abc123", json!(format!("message {i}"))))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let r = app
+            .oneshot(steer_req("abc123", json!("one too many")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert!(
+            text(r)
+                .await
+                .contains(&eclipse_core::steer::STEER_CAP.to_string()),
+            "the sentence has to name the cap"
+        );
     }
 
     /// `#645`: the word reaches the run by the session the composer is holding, because a page has

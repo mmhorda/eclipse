@@ -11,7 +11,7 @@
 //! test cannot see, so the `other` arm says so instead of guessing. **A refusal is a row too.**
 //! `/resume` in the browser says where it lives rather than becoming a question about resuming.
 
-use crate::app::{apply_model, apply_reasoning, apply_setting, AppState};
+use crate::app::{apply_model, apply_reasoning, apply_setting, AppState, Stopped};
 use eclipse_core::commands::{self, Command, Front};
 
 /// What a served command answers with: the row, whether it is a refusal, and whether the page
@@ -258,11 +258,22 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
         "/stop" => {
             let stopped = session
                 .filter(|id| !id.is_empty())
-                .map_or(0, |id| crate::app::cancel_session_runs(st, id));
-            match stopped {
+                .map_or(Stopped::default(), |id| {
+                    crate::app::cancel_session_runs(st, id)
+                });
+            // `#646`: queued words go with the run they were queued for — a stopped run has no
+            // next boundary, and saying so is the difference between "dropped" and "lost".
+            let queued = match stopped.steers {
+                0 => String::new(),
+                1 => ", and the 1 message queued for it was dropped".to_string(),
+                n => format!(", and the {n} messages queued for it were dropped"),
+            };
+            match stopped.runs {
                 0 => Answer::said("nothing is running"),
-                1 => Answer::said("stopping the run in flight — the turn ends where it is"),
-                n => Answer::said(format!("stopping {n} runs in flight")),
+                1 => Answer::said(format!(
+                    "stopping the run in flight — the turn ends where it is{queued}"
+                )),
+                n => Answer::said(format!("stopping {n} runs in flight{queued}")),
             }
         }
         // Unreachable while the table and this module agree: `Front::Web` is only marked on names

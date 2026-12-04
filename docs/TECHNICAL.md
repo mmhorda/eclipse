@@ -1272,13 +1272,52 @@ cancel the run: the run belongs to the gateway, and a reload mid-run leaves it t
 turn to the end — the store keeps the rows it wrote (`#643`).
 
 **`/stop` is the word for that token** (`#645`), and each front end reaches the *same* handle its
-gesture does rather than growing a second path. The full-screen interface holds the run's `Cancel`
-in `running_cancel` — the one `esc` and the Stop key cancel — so `/stop` sets that flag and the
-turn's own end is what reports it. The dashboard cannot name a run id, so `AppState::cancels` keys
-each live run by run id *and* records its session; `/stop` cancels every entry whose session is the
-open one, which is the same `Cancel` `POST /api/runs/:id/cancel` takes off the same map. The table
-marks the word for `Tui` and `Web` only: the plain REPL reads no input while a turn runs, so a
-`/stop` typed there could only ever answer "nothing is running" — `^C` is that front's gesture.
+gesture does rather than growing a second path. The full-screen interface holds the run in
+`Running { cancel, steer }` — the one `esc` and the Stop key cancel, and the queue Enter fills
+(`#646`) — so `/stop` sets that flag and the turn's own end is what reports it. The dashboard cannot
+name a run id, so `AppState::cancels` keys each live run by run id *and* records its session;
+`/stop` cancels every entry whose session is the open one, which is the same `Cancel`
+`POST /api/runs/:id/cancel` takes off the same map. The table marks the word for `Tui` and `Web`
+only: the plain REPL reads no input while a turn runs, so a `/stop` typed there could only ever
+answer "nothing is running" — `^C` is that front's gesture.
+
+### Typing during a run: `Steer` (`#646`)
+
+`Steer` (`eclipse-core/src/steer.rs`) is a cloneable, bounded queue of user messages. The front that
+owns the run keeps one handle and passes a clone in `RunOptions::steer`; the run drains it **at the
+iteration boundary** — the top of the loop, after the previous turn's tool results are committed and
+before the next request is assembled. That is the only point where the conversation can gain a
+message without rewriting a request that is already streaming, and it is the same boundary
+`completion_call` and `model_turn_finished` fire on, so a hook and a steer see the same turn counter.
+
+Draining there, and not once before the loop, is also what makes the last request honest: a capped
+run whose final iteration is next drains before *that* request, instead of holding the words for a
+turn the budget will not spend. A message that arrives after the last request has nothing to join;
+it stays in the queue and the front turns it into the next turn, which is why the queue is a handle
+the front keeps rather than state the run consumes.
+
+A drained message is an ordinary `user` row: `store.append_seq` gives it a sequence number, the
+history the request is built from gets it, and every surface that reads the store afterwards draws
+it where it arrived. There is no steering pseudo-role and no hidden injected document — a message
+the model read has to be a message the transcript has. `AgentEvent::Steered { text, pending }` is
+emitted per message so a surface can mark the bubble it echoed as read and paint how many are still
+waiting.
+
+Bounds are in the queue, not in each front: `STEER_CAP` messages of `STEER_MAX_CHARS` characters,
+and a push past either returns `SteerPush::Refused` with a sentence naming the number. A refused
+steer draws nothing — a bubble for a message nobody held is a transcript claiming the model was
+told something it never read.
+
+Cancel and steer are joined where the run is held. The interface's `Running { cancel, steer }` and
+the dashboard's `LiveRun { session, cancel, steer }` are what `esc`, `/stop`,
+`cancel_session_runs` and `POST /api/runs/:id/cancel` take both halves from, so a stopped run drops
+its queue in the same call that ends it: a run that will never reach a boundary must not leave text
+looking like a pending turn.
+
+Fronts: the interface turns Enter while busy into a push (`tui/mod.rs`, `steer`); the dashboard posts
+`POST /api/runs/:id/steer`, echoes the bubble, and on `404` — the run settled between the press and
+the request — sends the words as the next turn; `eclipse run`, cron and the gateway's API turns
+never fill the queue they were given.
 
 ## Context management
 
