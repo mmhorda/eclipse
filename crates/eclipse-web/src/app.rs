@@ -195,18 +195,6 @@ impl Drop for RunScope {
     }
 }
 
-/// Cancels a run when the browser connection that started it goes away. Only a cancel
-/// token is held: if the run already finished, setting it does nothing.
-struct DisconnectGuard {
-    cancel: Cancel,
-}
-
-impl Drop for DisconnectGuard {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Approved,
@@ -693,6 +681,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/healthz", get(health))
         .route("/api/update", get(update_state))
         .route("/api/sessions", get(list_sessions))
+        // `#643`: what the dashboard opens on boot — a URL id, the newest row, or a blank one.
+        // Asked once at the start of the page, before the list is read, and the order is the
+        // store's own: `store.list()` is the one ordering rule the sidebar draws.
+        .route("/api/boot", get(boot_page))
         // `#509`: the Bots tab. Reading lists the declarations; the three writes act on a bot's
         // live conversation, never on its identity — that is `[bots]` and belongs to the file.
         .route("/api/bots", get(list_bots))
@@ -708,11 +700,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/flares/:run", get(read_flare))
         .route("/api/flares/:run/cancel", post(cancel_flare))
         .route("/api/sessions/:id", get(get_session))
-        .route("/api/sessions/:id/plan", get(get_plan))
         .route("/api/sessions/:id/rename", post(rename_session))
         .route("/api/sessions/:id/pin", post(pin_session))
         .route("/api/sessions/:id/archive", post(archive_session))
         .route("/api/sessions/:id/delete", post(delete_session))
+        // `#657`: the plan above the composer, for a session opened from the sidebar or reloaded
+        // in a tab. The live run is handed the same object by the `tool_result` event.
+        .route("/api/sessions/:id/plan", get(get_plan))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -1654,6 +1648,64 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
 #[derive(Deserialize)]
 struct ListQuery {
     archived: Option<u8>,
+}
+
+/// `GET /api/boot?session=<id>` — what the dashboard opens on a fresh boot (`#643`).
+///
+/// The order is the same one the sidebar draws, because a page that opened the newest session
+/// and then painted a different first row would contradict the order it claims to follow:
+///
+/// 1. A URL naming a session opens it. An archived one is still replayed — the URL is a
+///    bookmark to that session, not a filter on the list.
+/// 2. A URL naming a session that is gone (deleted, pruned, never existed) is answered with
+///    the newest row and `stale: true`, so the page can say so once instead of showing a blank.
+/// 3. No `session` at all is a fresh visit: the newest row, or a blank one when the store has
+///    none. The blank one is what `+ New session` leaves behind, so a reload after starting a
+///    new session lands on the same blank pane instead of jumping to a session the reader
+///    just left.
+async fn boot_page(State(st): State<Shared>, Query(q): Query<BootQuery>) -> Response {
+    let store = st.store.clone();
+    let asked = q.session.as_deref().map(str::trim).map(str::to_string);
+    let Some(decided) = blocking(
+        move || -> Result<(Option<String>, bool), eclipse_core::Error> {
+            let decided = match asked {
+                Some(id) if !id.is_empty() => {
+                    if store.exists(&id) {
+                        (Some(id), false)
+                    } else {
+                        (store.list()?.first().map(|s| s.id.clone()), true)
+                    }
+                }
+                // An empty value is the blank one `+ New session` leaves behind — not a stale one.
+                Some(_) => (None, false),
+                None => (store.list()?.first().map(|s| s.id.clone()), false),
+            };
+            Ok(decided)
+        },
+    )
+    .await
+    else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response();
+    };
+    match decided {
+        Ok((session_id, stale)) => Json(json!({
+            "session_id": session_id,
+            "stale": stale,
+        }))
+        .into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// The boot query string: `session` absent is a fresh visit, `session=` empty is the blank one,
+/// anything else names a session.
+#[derive(Deserialize)]
+struct BootQuery {
+    session: Option<String>,
 }
 
 /// `GET /api/bots` — the Bots tab (`#509`).
@@ -2807,10 +2859,6 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
-/// `#657`: the plan as the page draws it — the same shape the live frame carries, because a
-/// reloaded session's panel has to equal the one a run painted, including which single step is
-/// `in_progress`. Computed from the store's rows, never parsed out of the prose the tool result
-/// carries: that text is for the model, and a page that read it back would be guessing.
 fn plan_json(plan: Option<&eclipse_core::plans::Plan>) -> serde_json::Value {
     let Some(plan) = plan else {
         return serde_json::Value::Null;
@@ -4264,11 +4312,6 @@ async fn chat(
 
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let sid = session_id.clone();
-    // `#657`: the live frame needs the plan after a `plan` call, and the store is how it is read —
-    // the same call `/api/sessions/:id/plan` answers with, so the live panel and a reloaded one are
-    // one shape from one source. Cloned here because the run below owns `st`.
-    let plan_store = st.store.clone();
-    let plan_session = session_id.clone();
     let run = st.approvals.next_run.fetch_add(1, Ordering::Relaxed);
     // The browser gets this id in the first SSE event and stops the run with
     // `POST /api/runs/<run_id>/cancel`.
@@ -4287,7 +4330,6 @@ async fn chat(
         },
     );
     let run_token = run_id.clone();
-    let guard_cancel = cancel.clone();
     // The budget this run gets, decided once: the body's override, else the agent's own.
     // It is reported in the `session` event so the dashboard never has to guess.
     let budget = req.max_iterations.unwrap_or_else(|| agent.max_iterations());
@@ -4315,6 +4357,11 @@ async fn chat(
     // percentage computed in JavaScript from whatever number the event happened to carry.
     let rail = agent.context_reading(None);
     let report = agent.reasoning_report();
+    // `#657`: the stream reads the plan from the store after a `plan` result, so the page is handed
+    // the list rather than a sentence it would have to parse. Taken here because the spawn below
+    // moves `st`.
+    let plan_store = st.store.clone();
+    let plan_session = sid.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let _scope = RunScope {
@@ -4352,20 +4399,17 @@ async fn chat(
             json!({"session_id": session_id, "run_id": run_id, "max_iterations": budget}),
         ))
     });
-
-    // Dropping the response (the browser closed the tab, reloaded or navigated away) drops
-    // this stream and with it the guard, which cancels the run instead of leaving it to
-    // finish in the background.
-    let guard = DisconnectGuard {
-        cancel: guard_cancel,
-    };
+    // Closing the response (the browser went away, reloaded or navigated) drops this stream and
+    // with it `rx` — the events stop reaching the page, but the run is not cancelled: the
+    // gateway carries the turn to the end, and the store keeps the rows it wrote. The page has no
+    // run id after a reload, so nothing here can name what to stop.
     // Both ride in the stream's own state rather than in the closure's captures: `unfold` hands its
     // state back to itself, so the reading costs no clone per event and the body below keeps the
     // indentation it had.
-    let state = (rx, guard, rail, report, plan_store, plan_session);
+    let state = (rx, rail, report, plan_store, plan_session);
     let rest = stream::unfold(
         state,
-        |(mut rx, guard, rail, report, plan_store, plan_session)| async move {
+        |(mut rx, rail, report, plan_store, plan_session)| async move {
             let item = rx.recv().await?;
             let ev = match item {
                 Out::Event(AgentEvent::ToolCall {
@@ -4393,10 +4437,10 @@ async fn chat(
                     is_error,
                 }) => {
                     // `#657`: a `plan` result is the list changing, so the page is handed the list —
-                    // the same JSON `/api/sessions/:id/plan` answers with. A row's prose output is
-                    // for the toggle and for the model; a panel that parsed it would be a second
-                    // reading of the same text, and the two could disagree.
-                    let plan = if name == "plan" {
+                    // the same JSON `/api/sessions/:id/plan` answers with. A panel that parsed the
+                    // prose output would be a second reading of the same text, and the two could
+                    // disagree about which step is in progress.
+                    let plan = if name == "plan" && !plan_session.is_empty() {
                         let store = plan_store.clone();
                         let session = plan_session.clone();
                         blocking(move || store.plan(&session))
@@ -4532,7 +4576,7 @@ async fn chat(
             };
             Some((
                 Ok::<_, Infallible>(ev),
-                (rx, guard, rail, report, plan_store, plan_session),
+                (rx, rail, report, plan_store, plan_session),
             ))
         },
     );
@@ -4673,6 +4717,29 @@ mod tests {
             let _dropped = MarkDropped(self.dropped.clone());
             tokio::time::sleep(Duration::from_secs(600)).await;
             Ok(Message::assistant("too late"))
+        }
+    }
+
+    /// Answers after a moment, so a test can prove a run is in flight when the connection goes
+    /// away and then carries it to the end. `entered` is set when the model call starts.
+    struct Slow {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ChatProvider for Slow {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            _: eclipse_core::stream::DeltaFn<'_>,
+        ) -> CoreResult<Message> {
+            self.entered.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(Message::assistant("slow reply"))
         }
     }
 
@@ -7474,7 +7541,8 @@ mod tests {
         );
 
         // `#391`: a malformed event is a row, not the end of the run, and the stream is closed on
-        // every way out so the server's disconnect guard cancels what the page can no longer show.
+        // every way out so this tab stops reading a run it can no longer show. Closing the reader
+        // does not cancel the turn — the server carries it to the end.
         assert!(
             html.contains("try { handle(event, JSON.parse(data)); }"),
             "one bad event is contained where it happens"
@@ -7890,6 +7958,114 @@ mod tests {
         assert!(
             mark.contains("isConnected"),
             "a row that is not in the DOM marks its heading instead: {mark}"
+        );
+    }
+
+    /// `#643`: the URL is the address of the session on screen — the boot order is asked of the
+    /// server, the pane replays what it gets, and the URL follows the pane on every open and on
+    /// every blank.
+    #[tokio::test]
+    async fn the_url_names_the_session_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // The page reads and writes the URL the same way every time: one function per direction.
+        let reader = function_body(&html, "urlSessionId").expect("the URL reader");
+        assert!(
+            reader.contains("URLSearchParams") && reader.contains("params.has('session')"),
+            "the reader keeps the param's presence distinct from its value: {reader}"
+        );
+        let writer = function_body(&html, "writeUrl").expect("the URL writer");
+        assert!(
+            writer.contains("history.replaceState"),
+            "the writer is a replace, not a navigation: {writer}"
+        );
+
+        // The boot asks the server for the decision, once, before the list is read back — the
+        // page replays the answer rather than re-deriving the order.
+        let boot = function_body(&html, "bootSession").expect("the boot");
+        for bit in [
+            "fetch('/api/boot",
+            "urlSessionId()",
+            "loadSession(id)",
+            "writeUrl(null)",
+            "That session is gone",
+        ] {
+            assert!(boot.contains(bit), "the boot carries {bit}: {boot}");
+        }
+        let tail = html
+            .split("// The server-rendered rows carry no actions")
+            .nth(1)
+            .map(|rest| rest.split("})();").next().unwrap_or(""))
+            .expect("the boot tail");
+        let boot_at = tail.find("bootSession()").expect("bootSession runs");
+        let list_at = tail
+            .find("refreshSessions()")
+            .expect("the list is read too");
+        assert!(
+            boot_at < list_at,
+            "the pane opens before the sidebar is read: {tail}"
+        );
+
+        // Every path that opens a session writes the URL; every path that blanks the pane
+        // clears it. The one carried risk is the writer itself — a URL must never outlive the
+        // pane it names.
+        let session = function_body(&html, "loadSession").expect("loadSession");
+        assert!(
+            session.contains("writeUrl(id)"),
+            "opening a session writes the URL: {session}"
+        );
+        let new_handler = html
+            .split("getElementById('new').addEventListener")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  });").next())
+            .expect("the + New session handler");
+        assert!(
+            new_handler.contains("writeUrl(null)"),
+            "New clears the URL: {new_handler}"
+        );
+        assert!(
+            new_handler.contains("clearLog()"),
+            "New clears the pane: {new_handler}"
+        );
+
+        // Deleting the session that is open, and a `/new` answered by the server, are the two
+        // other ways the pane stops naming a session.
+        let delete_branch = html
+            .split("if (act === 'delete')")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .expect("the delete branch");
+        assert!(
+            delete_branch.contains("writeUrl(null)"),
+            "a deleted session leaves the URL blank: {delete_branch}"
+        );
+        let cleared = html
+            .split("if (data.clear_session)")
+            .nth(1)
+            .and_then(|rest| rest.split("\n").next())
+            .expect("the clear_session line");
+        assert!(
+            cleared.contains("writeUrl(null)"),
+            "`/new` in the run leaves the URL blank: {cleared}"
+        );
+
+        // A blank pane says it is new, in the place the open bar lives — the same bar that
+        // names a session, so the two states cannot be confused.
+        let open = function_body(&html, "showOpen").expect("showOpen");
+        assert!(
+            open.contains("'New session'"),
+            "a blank pane names itself: {open}"
+        );
+        assert!(
+            !open.contains("openbar.hidden = !sessionId"),
+            "the bar is not hidden on a blank pane: {open}"
         );
     }
 
@@ -11033,11 +11209,25 @@ mod tests {
         assert!(st.store.list().unwrap().is_empty(), "no turn was written");
     }
 
+    /// `#643`: a reload mid-run does not cancel the run — the run belongs to the gateway, not to
+    /// the tab that happened to ask for it. The browser drops its body mid-turn and the store
+    /// still ends up with the user row and the answer: the turn completes server-side.
     #[tokio::test]
-    async fn closing_the_connection_cancels_the_run() {
+    async fn a_closed_connection_leaves_the_run_to_finish() {
         use futures_util::StreamExt;
         let dir = tempfile::tempdir().unwrap();
-        let (st, entered, dropped) = hanging_state(dir.path());
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agent = Agent::new(
+            Arc::new(Slow {
+                entered: entered.clone(),
+            }),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
         let resp = router(st.clone())
             .oneshot(chat_req(json!({"message": "hang"})))
             .await
@@ -11048,18 +11238,37 @@ mod tests {
             wait_for(&entered, 2000).await,
             "the model call never started"
         );
-        assert!(
-            !dropped.load(Ordering::SeqCst),
-            "the run must still be in flight"
-        );
-        // The browser closes the tab: the response body goes away.
+        // The browser reloads: the response body goes away mid-run.
         drop(body);
-        assert!(
-            wait_for(&dropped, 3000).await,
-            "a closed connection must cancel the run, not leave it running"
+        // The run is the gateway's, not this tab's: it finishes and the store keeps both rows.
+        let mut stored = 0usize;
+        for _ in 0..100 {
+            stored = st
+                .store
+                .list()
+                .unwrap()
+                .first()
+                .map(|s| s.messages)
+                .unwrap_or(0);
+            if stored >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            stored, 2,
+            "the run must finish server-side after the connection drops"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(st.store.list().unwrap()[0].messages, 1);
+        let id = st.store.list().unwrap().first().unwrap().id.clone();
+        let msgs = st.store.load(&id).unwrap();
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert_eq!(msgs[0].role, eclipse_core::message::Role::User, "{msgs:?}");
+        assert_eq!(
+            msgs[1].role,
+            eclipse_core::message::Role::Assistant,
+            "{msgs:?}"
+        );
+        assert_eq!(msgs[1].content.as_deref(), Some("slow reply"), "{msgs:?}");
     }
 
     #[tokio::test]
@@ -11434,6 +11643,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `#643`: the boot order is the sidebar's own ordering rule — a URL id opens the session it
+    /// names, a stale id is answered with the newest row and `stale: true`, and no `session` at
+    /// all is a fresh visit (the newest row, or a blank one when the store is empty). A blank URL
+    /// value is the blank one `+ New session` leaves behind, so a reload after starting a new
+    /// session lands on the same blank pane.
+    #[tokio::test]
+    async fn the_boot_order_is_url_id_then_newest_then_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let older = store.new_id();
+        store
+            .append(&older, &Message::user("the older one"))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let newer = store.new_id();
+        store
+            .append(&newer, &Message::user("the newer one"))
+            .unwrap();
+        let app = router(st);
+
+        async fn boot(app: axum::Router, uri: &str) -> serde_json::Value {
+            let body = body_text(
+                app.clone()
+                    .oneshot(get_req(uri, "127.0.0.1:8787"))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            serde_json::from_str(&body).unwrap()
+        }
+
+        // A URL naming a session opens it — the older one, not the newest.
+        let body = boot(app.clone(), &format!("/api/boot?session={older}")).await;
+        assert_eq!(body["session_id"], json!(older), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
+
+        // A URL naming a session that is gone is answered with the newest row and says so.
+        let body = boot(app.clone(), "/api/boot?session=gone").await;
+        assert_eq!(body["session_id"], json!(newer), "{body}");
+        assert_eq!(body["stale"], json!(true), "{body}");
+
+        // No `session` at all is a fresh visit: the newest non-archived row.
+        let body = boot(app.clone(), "/api/boot").await;
+        assert_eq!(body["session_id"], json!(newer), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
+
+        // An empty value is the blank one `+ New session` leaves behind — not the newest, and
+        // not a stale one.
+        let body = boot(app.clone(), "/api/boot?session=").await;
+        assert_eq!(body["session_id"], json!(null), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
+
+        // An empty store is blank, whatever the URL says — a dangling bookmark in an empty
+        // store lands on the same blank pane a fresh visit does.
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let ghost = store.new_id();
+        store.append(&ghost, &Message::user("doomed")).unwrap();
+        store.delete(&ghost).unwrap();
+        let app = router(st);
+        let body = boot(app.clone(), &format!("/api/boot?session={ghost}")).await;
+        assert_eq!(body["session_id"], json!(null), "{body}");
+        assert_eq!(body["stale"], json!(true), "{body}");
+    }
+
+    /// `#643`: the order the boot follows is the order the sidebar draws, so a URL that names a
+    /// session the sidebar does not show (pinned past the date buckets, or parked in a closed
+    /// section) is still replayed — the URL is a bookmark, not a filter on the list.
+    #[tokio::test]
+    async fn the_boot_replays_a_url_naming_an_archived_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("the zfs pool was rebuilt"))
+            .unwrap();
+        store.set_archived(&id, true).unwrap();
+        let app = router(st);
+
+        let body = body_text(
+            app.clone()
+                .oneshot(get_req(
+                    &format!("/api/boot?session={id}"),
+                    "127.0.0.1:8787",
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["session_id"], json!(id), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
+
+        // A fresh visit with the same store is still the blank case, not the archived one: the
+        // boot order never falls into a session the sidebar does not show.
+        let body = body_text(
+            app.clone()
+                .oneshot(get_req("/api/boot", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["session_id"], json!(null), "{body}");
+        assert_eq!(body["stale"], json!(false), "{body}");
     }
 
     #[tokio::test]

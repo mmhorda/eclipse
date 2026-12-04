@@ -4797,7 +4797,8 @@ the top of this file).
   the composer and the bubble the press drew is taken away, because nothing ran and so nothing was
   said (`#389`). A `/command` that never landed is no longer echoed above the next answer either
   (`#390`), and an event the page cannot parse is a row rather than the end of the transcript — the
-  connection is closed on the way out, which is what cancels the run (`#391`).
+  connection is closed on the way out, which stops the page from reading the rest of a stream it
+  no longer wants, not the turn itself (`#391`).
 - **The header is the CLI's header.** The mark (a dark disc in an amber ring, the same one the
   sidebar has always needed), the word `eclipse` in the accent, and the version faint beside it —
   the three things the terminal's own header line carries, so the two surfaces are recognisably one
@@ -4837,10 +4838,25 @@ the top of this file).
   is a block (the panel fill and the blue left rule); the model's answer, its reasoning fold and
   its tool rows sit on the page background with no box, the way the terminal prints them. An
   approval card and an error keep their frame: they are a question and a verdict, not a turn.
-- **Closing the page stops the run.** If the browser goes away (tab closed, reloaded,
-  navigated off) the connection closes and the server cancels that run — it does not keep
-  working on an answer nobody will read. That is newer than the old behaviour and is
-  covered by a test.
+- **Closing the page does not stop the run.** If the browser goes away (tab closed, reloaded,
+  navigated off) the connection closes, the page stops reading the stream — and the run goes on
+  in the server, which is where the run was always going: it carries the turn to the end and the
+  store keeps the rows it wrote, so a reopened session shows the full transcript. This is the
+  issue's (`#643`) rule, and it is covered by a test. The page has no `runId` after a reload and
+  therefore offers no Stop for a run it cannot name; the gateway is the one that can stop it,
+  through `POST /api/runs/<run_id>/cancel` with the id from the first SSE event — but with no id
+  in hand, the honest version is that the run is not this tab's and leaves it alone.
+- **The URL is the address of the session on screen.** Opening a session, or starting a new
+  one, writes the session into the address bar (`?session=<id>`) with `history.replaceState`, so
+  a reload, a bookmark and a second tab all land on the same transcript instead of a blank page.
+  What a boot opens is decided server-side by `GET /api/boot`, in one order: a URL naming a
+  session reopens that session (filed away or not — a bookmark is not a filter on the sidebar);
+  a URL naming a session that is gone opens the newest one, with a sentence saying the session it
+  named is gone; no URL at all opens the newest; and an empty value is the blank one, so a reload
+  after `+ New session` lands on the same blank pane rather than jumping to a session the reader
+  just left. The blank pane names itself in the bar — `New session`, never a session title — and
+  starting a new session clears the URL. The run is not re-traced by a reload: the page has no run
+  id once it loads, and nothing in it can stop one.
 - **One run per session at a time.** Runs on the same session are serialised inside the
   server, and the session is locked across processes: if the CLI is running a turn on a
   session, a dashboard message on that session waits up to `sessions.lock_wait_secs`
