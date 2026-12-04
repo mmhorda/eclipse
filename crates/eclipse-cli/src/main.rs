@@ -2925,9 +2925,35 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
     // Which profile is in force, first: the key walk below says whether the file is read, and this
     // says what it will do.
     let report = provider_report::report(cfg);
+    // A route whose key is not anywhere is a warning here and in `doctor` (#642): the same
+    // sentence, said before the first turn rather than as a 401 that reads as a wrong model.
+    let key_warnings = eclipse_core::doctor::key_warnings(cfg, &process_env);
     if !json {
         for line in report.lines(style) {
             println!("{line}");
+        }
+        for warning in &key_warnings {
+            println!("{} {}", style.yellow("warn:"), warning.detail);
+            if let Some(fix) = &warning.fix {
+                println!("  {} {fix}", style.dim("fix:"));
+            }
+        }
+        // `#641`: `llamacpp` is the old spelling of `custom`. Both load, so this is a note about
+        // the word — never a failure, because a rename that breaks every existing config is a
+        // rename nobody installs twice.
+        for (who, profile) in std::iter::once(("`[provider]`", cfg.provider.profile.clone())).chain(
+            cfg.provider
+                .route
+                .iter()
+                .map(|r| ("a route", r.config.profile.clone())),
+        ) {
+            if profile.as_deref() == Some("llamacpp") {
+                println!(
+                    "{} {who} names `llamacpp`, the pre-0.19.0 spelling of `custom`; both load the \
+                     same wire",
+                    style.dim("note:")
+                );
+            }
         }
         // `#244`: which standing blocks this model is actually sent, by name. A block that is not
         // in force is the one thing a reader cannot see anywhere else — the file says `auto`.
@@ -3025,7 +3051,13 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
         );
     }
 
-    Ok(if strict && !found.is_empty() { 1 } else { 0 })
+    Ok(
+        if strict && !(found.is_empty() && key_warnings.is_empty()) {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 /// The session `--continue` should reopen: the most recently touched one for this profile.

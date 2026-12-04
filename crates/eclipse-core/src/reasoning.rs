@@ -227,14 +227,15 @@ impl Policy {
         }
     }
 
-    /// What a llama.cpp server was measured to take on this fleet: a graded dial on some models,
-    /// `none` as the off switch everywhere, `minimal` silently meaning "no thinking", and nothing
-    /// above `high`. A model that ignores the graded levels overrides this in a manifest.
+    /// What a `custom` server (llama.cpp, llama-swap, vLLM, LM Studio) was measured to take on this
+    /// fleet: a graded dial on some models, `none` as the off switch everywhere, `minimal` silently
+    /// meaning "no thinking", and nothing above `high`. A model that ignores the graded levels
+    /// overrides this in a manifest.
     ///
     /// `default = medium` for the reason `openai` declares it; a per-model entry that declares no
     /// default (the off-only gemma shape) sends nothing, which is what a graded level would be
     /// there: a level the server ignores, reported as if it had worked.
-    pub fn llamacpp() -> Self {
+    pub fn custom() -> Self {
         let mut map = BTreeMap::new();
         map.insert("minimal".to_string(), "low".to_string());
         map.insert("xhigh".to_string(), "high".to_string());
@@ -245,6 +246,26 @@ impl Policy {
             off: Some("none".into()),
             ollama_off: None,
             levels: vec!["low".into(), "medium".into(), "high".into()],
+            map,
+            default: Some(SHIPPED_DEFAULT.into()),
+        }
+    }
+
+    /// What Ollama Cloud's OpenAI-compatible wire was measured to take: `xhigh` is `max` (its own
+    /// top rung, undocumented but real), `minimal` is `low` (`minimal` is a 400 there), thinking
+    /// defaults on and the only off switch is a top-level `reasoning_effort: "none"`. A local
+    /// server on the same profile sends `think: false` instead — the native flag, which the cloud
+    /// ignores — and the host matcher decides which of the two is in force.
+    pub fn ollama_cloud() -> Self {
+        let mut map = BTreeMap::new();
+        map.insert("minimal".to_string(), "low".to_string());
+        map.insert("xhigh".to_string(), "max".to_string());
+        Self {
+            field: "reasoning_effort".into(),
+            kind: Kind::Level,
+            off: Some("none".into()),
+            ollama_off: Some(OffSwitch::Body(serde_json::json!({ "think": false }))),
+            levels: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
             map,
             default: Some(SHIPPED_DEFAULT.into()),
         }
@@ -805,7 +826,7 @@ mod tests {
     /// is sent — and the sentence says it was a decision, not an absence.
     #[test]
     fn the_omit_sentinel_is_answered_before_the_ladder_and_says_so() {
-        for policy in [Policy::openai(), Policy::llamacpp()] {
+        for policy in [Policy::openai(), Policy::custom()] {
             assert_eq!(
                 policy.resolve(Some(OMIT)),
                 Wire::Omit(Omitted::AskedToOmit),
@@ -827,7 +848,7 @@ mod tests {
         assert!(!is_level(OMIT));
         assert!(is_omit("  OMIT "));
         assert!(!is_omit("none"));
-        for policy in [Policy::openai(), Policy::llamacpp()] {
+        for policy in [Policy::openai(), Policy::custom()] {
             assert!(!policy.vocabulary().iter().any(|w| w == OMIT), "{policy:?}");
         }
     }
@@ -884,7 +905,7 @@ mod tests {
             "four rungs, no off switch to offer"
         );
         assert_eq!(
-            Policy::llamacpp().vocabulary(),
+            Policy::custom().vocabulary(),
             vec!["low", "medium", "high", "none"],
             "its three rungs, then the word its off switch is asked for by"
         );
@@ -894,7 +915,7 @@ mod tests {
         );
         // Every word offered resolves to something that goes on the wire: a menu row that cannot
         // be clicked is the bug this exists to prevent.
-        for policy in [Policy::openai(), Policy::llamacpp()] {
+        for policy in [Policy::openai(), Policy::custom()] {
             for level in policy.vocabulary() {
                 assert!(
                     !matches!(policy.resolve(Some(&level)), Wire::Omit(_)),
@@ -1009,7 +1030,7 @@ mod tests {
     /// prevent: a file that says `medium` over a resolver that says nothing.
     #[test]
     fn the_shipped_profiles_and_the_starter_file_agree_on_the_default() {
-        for policy in [Policy::openai(), Policy::llamacpp()] {
+        for policy in [Policy::openai(), Policy::custom()] {
             assert_eq!(
                 policy.default_effort(),
                 Some(SHIPPED_DEFAULT),

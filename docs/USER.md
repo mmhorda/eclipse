@@ -339,10 +339,10 @@ order:
 
 | Question | What it sets |
 |---|---|
-| Model server URL | `provider.base_url` — anything OpenAI-compatible, up to the `/v1` |
-| API key | written to `.env` as `ECLIPSE_API_KEY`; the config only names the variable. Empty for a local server that wants none |
+| Where the model lives | a preset: `server` (type the URL), `ollama` (a local Ollama at `127.0.0.1:11434/v1`) or `ollama-cloud`. A preset writes the address and the wire profile for you; only `server` asks for a URL |
+| API key | written to `.env` as `ECLIPSE_API_KEY` — or `OLLAMA_API_KEY` for the Ollama Cloud preset, so a second provider's key cannot overwrite it. The config only names the variable. Empty for a local server that wants none, and a probe that fails is reported, never a reason to write nothing |
 | Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
-| Wire profile | `provider.profile` — `openai` for almost everything, `llamacpp` for llama.cpp's quirks |
+| Wire profile | `provider.profile` — `openai` for almost everything, `custom` for any local OpenAI-compatible server (llama.cpp, llama-swap, vLLM). It was called `llamacpp` before 0.19.0 and that spelling still works. A preset fills this in and does not ask |
 | Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the four policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Picking a preset writes all four |
 | SearXNG URL | `search.url`, and with it the `web_search` tool. The wizard probes `GET <url>/search?q=test&format=json`; a URL that does not answer is said plainly and left unwritten, because a search pointed at nothing fails on every call. Empty means no search tool at all |
 | Dashboard | whether the wizard sets up and tells you about `eclipse-web`. The login token goes to `.env` either way, because the starter config refers to it |
@@ -369,6 +369,29 @@ $EDITOR "$(eclipse config path)"    # set provider.base_url and provider.model
 eclipse config show                 # what will actually be used (secrets redacted)
 eclipse run "Summarise the files in this directory"
 ```
+
+### Ollama Cloud, in four lines
+
+Ollama Cloud speaks an OpenAI-compatible wire at `https://ollama.com/v1`, and this build knows
+it:
+
+```sh
+eclipse setup          # "Where does the model live?" → 3 (ollama-cloud), paste the token
+eclipse run "hi"       # the token is in .env as OLLAMA_API_KEY
+```
+
+The wizard writes `base_url`, `profile = "ollama-cloud"` and `api_key_env = "OLLAMA_API_KEY"`;
+the token itself only ever lands in `.env` (0600). A probe that fails — a typo, or the cloud not
+answering yet — is printed and the config is still written. `eclipse doctor` warns when a route
+on `ollama.com` carries that profile and no key can be found, naming the variable and the
+`.env` file, because the alternative is a 401 in the middle of a turn that reads as "wrong
+model". Two cloud routes keep two variables: the default route reads `OLLAMA_API_KEY`, and a
+`[[provider.route]]` can name its own with `api_key_env`.
+
+The profile's rules are the measured ones: `minimal` is an HTTP 400 on this wire and arrives as
+`low`, `xhigh` arrives as `max`, and thinking is turned off with a top-level
+`reasoning_effort = "none"` — the native `think: false` belongs to an Ollama server on its own
+port, and the host decides which one is sent.
 
 `config init` writes the starter file, prints `wrote <path>` and a reminder to set
 `provider.base_url` and `provider.model`, seeds the three context files (`memory/AGENT.md`,
@@ -941,7 +964,7 @@ deleting the line is "let the backend decide" rather than "stop reasoning"; writ
 the override, and `/reasoning` moves it for one session without touching the file.
 `tool_choice` takes `auto`, `none`, `required`, or a bare tool name
 (`tool_choice = "read_file"`); leaving
-it unset keeps the profile's own default (`auto` for `openai`, nothing for `llamacpp`), and
+it unset keeps the profile's own default (`auto` for `openai`, nothing for `custom`), and
 setting it explicitly has your decision override the profile. Anything these fields do not
 cover goes in `extra_body`, a JSON blob merged into every request body (`chat_template_kwargs`
 and the like). A `top_p` outside 0 to 1 is refused when the config is read, with a message
@@ -1045,8 +1068,25 @@ is where a session starts.
 onto another route, then pick a model from that route's list. The choice lasts for the session;
 the configuration file is not touched. The context budget and the judgement setting come from the first route; a hop to a
 route with a smaller context window will be refused by that server with a 400, which fails
-the run and names the route. The web dashboard uses the configured chain but does not show
-hops yet; that is deliberately left for later.
+the run and names the route.
+
+The dashboard's model menu puts up the same provider step before the model list — the same
+names, in the same order, from the same `GET /api/providers` read the terminal uses — and the
+stats row under a turn names the route in force, so a session moved onto `local` says `local`
+and not the endpoint in the file. The dashboard still does not print hops; that is deliberately
+left for later.
+
+**Adding a second machine without editing the file.** `eclipse setup` ends with one optional
+question: *add another machine as a named provider?* Answer `y` and it asks for a name, a URL and
+a key, probes that URL for its models the same way the first endpoint was probed, and appends a
+`[[provider.route]]` block at the end of `config.toml`. The key goes to `.env` under a variable
+derived from the route's name (`aux` → `AUX_API_KEY`) and `api_key_env` names it in the block, so
+two servers never share one variable. Nothing above the new block changes — comments, order and
+every line you wrote by hand survive — and a probe that fails writes the route anyway, with a
+sentence saying so: a machine you have not switched on is not a configuration error. Pressing
+Enter at that last question writes nothing and finishes the wizard as before, which is why the
+question is last: an install with one server is one keystroke away from done.
+
 
 ### Auxiliary route: `aux`
 
@@ -2392,9 +2432,11 @@ effort now: xhigh
 sends: low → low · medium → medium · high → high · minimal → low · xhigh → max · max → max · off → none
 ```
 
-`install.sh` writes two of these to `~/.eclipse/plugins/` — `provider-profile-llamacpp` and
+`install.sh` writes two of these to `~/.eclipse/plugins/` — `provider-profile-custom` and
 `provider-profile-ollama-cloud` — and never overwrites one you have edited. Point a provider at one
-with `profile = "llamacpp"` (or `"ollama-cloud"`). A manifest that declares nothing but provider
+with `profile = "custom"` (or `"ollama-cloud"`). Before 0.19.0 the first was called
+`provider-profile-llamacpp`; an install that still has that directory keeps working (`custom` and
+`llamacpp` are the same profile, field for field) and `doctor` says so, once. A manifest that declares nothing but provider
 profiles is loaded without being listed in `[plugins] enabled`: it cannot run anything, and one that
 is silently not loaded is a `/reasoning` that reports "no control" about a backend somebody already
 described. "Loaded" is not "enabled" there, and the difference is visible: a plugin loaded for its
@@ -2448,8 +2490,36 @@ transcript it has written so far.
 running is `died` however long its entry says `running`, and the age column is when it was last
 seen. `eclipse doctor` reports the same entries, so a stale one is a finding rather than a mystery.
 
+**The panel above the prompt.** The full-screen interface draws the same list as a read-out, one
+line while nothing needs you —
+
+```text
+ ▸ 2 background · 1 running · 1 died
+```
+
+— and the rows themselves once you type `/tasks`:
+
+```text
+ ▸ 2 background · 1 running · 1 died
+   1795859530123-40  running    8s     tool read_file
+   1795859530111-39  died       1h     replied
+```
+
+It refreshes once a second from the registry, not only when you type the word: "was it still alive
+when I asked" is the question a background run makes people ask, so the answer cannot be a value
+that waits for you to poke it. With no tasks at all the line is not drawn — an install that has
+never used `/bg` gains nothing above its prompt.
+
+**In the browser.** The dashboard has the same list as a section in the sidebar, under
+`background`, with the count of live runs and the state, age, prompt and last line of each. It is
+absent while there is nothing to show, and it keeps itself current on the event stream the page
+already holds rather than on a timer of its own. Each running row has a **stop** that sends the
+same `SIGTERM` `kill <pid>` sends; the row then says `stopped` because the child wrote that, not
+because a button was pressed — a task killed with `kill -9` still reads `died`.
+
 **Stopping one.** A task is a detached process, so it is stopped the way any process is:
-`kill <pid>`, with the pid on the row while it is still running. `SIGTERM` is a request, not an
+`kill <pid>`, with the pid on the row while it is still running — or the **stop** control on the
+row in the interface's panel and in the dashboard, which sends the same signal. `SIGTERM` is a request, not an
 instruction — the turn is cancelled the way `esc` cancels one, the entry says `stopped`, and the
 question stays in the session. `kill -9` cannot be caught, which is what `died` is for.
 
@@ -2464,6 +2534,13 @@ sessions.
 **Refused where there is no keyboard.** `eclipse run`, `eclipse cron add` and the gateway (the
 `/v1` endpoint and the dashboard's composer) all refuse a line starting with `/bg`, with the reason:
 `/bg` returns to a prompt, and a job that spawns background jobs is a fork bomb with a schedule.
+
+The dashboard could start one — it has a prompt to return to and a registry to write — and this
+build does not, on purpose. A task is a *conversation you leave*: the page's composer is bound to
+the transcript on screen, and a run started there would either hijack that transcript or need a
+second id the page never shows you. Watching and stopping a run is what the browser is for; starting
+one is a keystroke in the terminal you are already in. If that changes, the pane grows a `+ new
+task` and this paragraph changes with it.
 
 ## Where everything lives
 
@@ -3742,7 +3819,7 @@ text = "The workspace is a git repository."
 # or: file = "prompts/notes.md"
 
 [[provider_profile]]
-name = "llamacpp"                             # a built-in's name replaces that built-in
+name = "custom"                               # a built-in's name replaces that built-in
 tool_choice = false
 stream_usage = false
 max_tokens_field = "max_tokens"
