@@ -105,7 +105,7 @@ impl Spawner {
             .spawn()
             .map_err(|e| anyhow::anyhow!("cannot start {} ({e})", self.exe.display()))?;
         let task = Task::spawned(&id, child.id(), prompt);
-        if let Err(e) = self.registry.write(&task) {
+        if let Err(e) = self.registry.write_new(&task) {
             // No registry entry means no `/tasks` row and no honest state for a process that is
             // already running: stop it rather than leave a run nobody can find.
             let _ = child.kill();
@@ -115,6 +115,12 @@ impl Spawner {
                 e
             ));
         }
+        // `#585`: reap it. A `Child` that is simply dropped leaves the process as a zombie of this
+        // long-lived TUI, and `kill(pid, 0)` goes on reporting a finished task as alive. One thread
+        // per task, asleep in `wait`, ends when the child does.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         Ok(id)
     }
 }
@@ -294,6 +300,27 @@ mod tests {
         assert!(
             spawner.registry.list().is_empty(),
             "nothing was started, so nothing was registered"
+        );
+    }
+
+    /// `#585`: the child announces itself the moment it starts, which can be before the parent
+    /// gets its entry on disk. The parent's `starting` must not go over a row the child wrote.
+    #[test]
+    fn a_parent_does_not_put_starting_back_over_a_task_that_has_already_begun() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path());
+        let mut fast = Task::begun("100-1-0", "a question");
+        fast.state = State::Done;
+        registry.write(&fast).unwrap();
+
+        registry
+            .write_new(&Task::spawned("100-1-0", std::process::id(), "a question"))
+            .unwrap();
+
+        assert_eq!(
+            registry.load("100-1-0").unwrap().state,
+            State::Done,
+            "the child's own row stands: it had already finished"
         );
     }
 
