@@ -1698,6 +1698,13 @@ pub struct BotConfig {
     /// the same token share one Telegram lane under the single-lead rule.
     #[serde(deserialize_with = "empty_is_none")]
     pub token_env: Option<String>,
+    /// The Telegram chats this bot answers, by numeric chat id (`#754`).
+    ///
+    /// Required for `adapter = "telegram"`: a bot with no list refuses to poll. The token is a
+    /// secret, but the bot's `@name` is public — without this, any account that messaged it spent
+    /// the owner's model budget and ran the bot's allow-policy tools. A bot that answers in a
+    /// group needs that group's (negative) id here as well.
+    pub allowed_chats: Vec<i64>,
     /// Deliberately rejected by [`Config::validate_bots`]: bot tokens live in `.env` only, never
     /// in `config.toml`.
     #[serde(default, skip_serializing)]

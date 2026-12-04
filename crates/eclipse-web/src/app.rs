@@ -3500,8 +3500,29 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
     if let Some(refusal) = session_id_ok(&id, &st) {
         return refusal.into_response();
     }
+    // A session with a live run is not deletable (#751). `store.delete` refuses too, by holding the
+    // lock, but that only covers a run in another process: a dashboard run is in this one and
+    // unlinks nothing, so the run's next `append_seq` re-created the row as a headless `native`
+    // session holding the rest of the turn, and the sidebar showed a session the user had deleted.
+    let live = st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|run| run.session == id);
+    if live || st.store.is_busy(&id) {
+        return error(
+            StatusCode::CONFLICT,
+            format!("{id} has a run in progress; stop it before deleting the session"),
+        )
+        .into_response();
+    }
     match st.store.delete(&id) {
         Ok(()) => Json(json!({ "id": id, "deleted": true })).into_response(),
+        // Lost the race between the check above and the delete: another process took the lock.
+        Err(e) if e.to_string().contains("is in use") => {
+            error(StatusCode::CONFLICT, e.to_string()).into_response()
+        }
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -12711,6 +12732,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_session_a_run_holds_is_refused_with_409() {
+        // The dashboard's delete had no busy guard at all (#751): the row went, the run's next
+        // `append_seq` put it back as a headless `native` session holding the rest of the turn.
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("still running")).unwrap();
+        let held = store.try_lock(&id).unwrap().expect("fresh session is free");
+        let app = router(st);
+
+        let r = app
+            .clone()
+            .oneshot(write_session(&id, "delete", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{}", body_text(r).await);
+        assert!(
+            store.exists(&id),
+            "the session a live run holds was deleted under it"
+        );
+
+        drop(held);
+        let r = app
+            .oneshot(write_session(&id, "delete", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+        assert!(!store.exists(&id), "a free session still deletes");
     }
 
     /// `#643`: the boot order is the sidebar's own ordering rule — a URL id opens the session it
