@@ -8,6 +8,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **A message typed during a run is read by that run** (`#646`). Both surfaces used to make a
+  person choose between stopping the turn and losing its work, or waiting and saying it too late:
+  the full-screen interface swallowed Enter while a turn ran, and the dashboard refused the press —
+  its Send button had relabelled itself Stop, so the only send control on screen was the cancel
+  control. Now `Agent` carries one channel (`Steer`, a bounded queue in `RunOptions::steer`) that
+  the loop drains at its iteration boundary — after a tool result, before the next model request —
+  and appends as ordinary `user` rows: stored, drawn where they arrived, present in the model's
+  next request. Nothing is spliced into a reply that is streaming, and a capped run's last request
+  still carries what arrived before it went out. The interface's Enter steers and echoes the
+  bubble; the dashboard's Send appends to the queue and Stop is its own control. Eight messages of
+  four thousand characters, a refusal that names the cap, a readout that shows what is waiting,
+  and a message that lands after the run settled becomes the next turn instead of disappearing.
+  `/stop` and `esc` drop the queue, and say so. `eclipse run`, cron and the gateway's API turns
+  carry the same channel and never fill it — a front with no keyboard has nothing to steer.
+
 - **`/stop` is a command** (`#645`). Stopping a run had three spellings and all of them were
   gestures: `esc` in the full-screen interface, `⌃C` in the terminal, and a Send button in the
   dashboard that relabels itself Stop while a turn is in flight — which is also why the dashboard

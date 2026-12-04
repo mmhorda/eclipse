@@ -261,6 +261,14 @@ impl EventPrinter {
             // Reasoning and tool-call argument fragments are for the TUI; the REPL reply
             // is prose, and printing fragments here would garble it.
             AgentEvent::ReasoningDelta(_) | AgentEvent::ToolCallDelta { .. } => {}
+            // `#646`: a message typed into a `eclipse run` — a front with no keyboard never fills
+            // the queue, so this can only be a surface that added one. It is printed as the thing
+            // it is: what the person said, in the middle of the answer it interrupted.
+            AgentEvent::Steered { text, .. } => {
+                state.close_line(out);
+                *state = PrintState::default();
+                let _ = writeln!(err, "{}", style.dim(&format!("[you] {text}")));
+            }
             // The status line owns this: printing here would fight with the prompt.
             AgentEvent::TurnStats { .. } => {}
             AgentEvent::ToolResult {
