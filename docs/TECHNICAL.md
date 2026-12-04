@@ -551,10 +551,11 @@ same for the variables, and a source scan
 literal appears in no list.
 
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
-`CONFIG_VERSION` is stamped as `config_version = 2` at the top of the file — the shape of the file,
+`CONFIG_VERSION` is stamped as `config_version = 3` at the top of the file — the shape of the file,
 not the release, and metadata rather than a setting (`config set` refuses it). It moved to 2 when
-0.16.0 added `[search]`; `tests/config_shape.rs` freezes the shipped key list per version, so a key
-added without the bump fails the suite instead of shipping as a `1 -> 1` no-op (`#702`).
+0.16.0 added `[search]`, and to 3 when `#509` slice 3 added `[gateway] telegram_poll_timeout_secs`;
+`tests/config_shape.rs` freezes the shipped key list per version, so a key
+added without the bump fails the suite instead of shipping as a no-op (`#702`).
 `plan(ours, base, theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
 
 - a key *theirs* sets that *ours* does not → added at the shipped value;
@@ -3433,6 +3434,52 @@ ordinary conversation — out of the sweep's reach and indistinguishable from on
 that a *uniformly* broken store fails both statements, so the leak needs the failure to clear between
 them; the guard is what makes the invariant hold in that window.
 
+### Telegram bot adapter (`crates/eclipse-gateway/src/telegram.rs`, `#509` slice 3)
+
+The Telegram adapter runs inside `eclipse-gateway` alongside the dashboard and `/v1`, driven by
+`[bots.<name>]` (`adapter = "telegram"`, `token_env = "<VAR>"`). No second runtime and no second
+session store: every matched message runs on the bot's existing `Arc<Agent>` from `AppState::bots`
+and reuses `SessionStore::bot_session(<name>)` (`origin = "bot:<name>"`).
+
+**Secrets stay in `.env`.** `Config::validate_bots` rejects a literal `token` key in `config.toml`
+and requires `token_env` to match `[A-Za-z_][A-Za-z0-9_]*`, never echoing the rejected value.
+`Config::bot_token` resolves `token_env` from the process environment first and `cfg.dotenv` second
+(matching `auth::Credentials` and `mcp::Spec::token`). Because Telegram's Bot API puts the bot token
+in the URL path (`/bot<TOKEN>/getUpdates`), every error passes through `reqwest::Error::without_url()`
+and `sanitize(text, token)` before reaching stderr or `LaneStatus`.
+
+**Lanes and the single-lead rule.** `build_lanes` groups declared `adapter = "telegram"` bots by
+their resolved token into one `LaneSpec` per distinct token — one poller thread and one `getUpdates`
+offset, avoiding Telegram's HTTP 409 conflict when two bots share a token. Single-lead routing
+(`select_lead`) is owned by the lane and returns `Option<(String, String)>`, making it impossible by
+construction for two bots on one lane to both answer a single message: a solo lane routes all
+messages to its lone bot, whereas a shared lane routes only when addressed (leading `/name`,
+`@name`, `name:`, `name,`, or earliest word-bounded inline `@name`) and stays silent otherwise.
+
+**The thread and timeout model — why a wedged poll cannot take the dashboard down.**
+
+1. **Dedicated OS thread + private runtime per lane.** `spawn_lanes` spawns one named OS thread
+   (`tg-lane-N`) per lane, outside the multi-threaded Tokio worker pool serving Axum. Each thread
+   builds its own `current_thread` Tokio runtime and `reqwest::Client` (connect timeout 10 s,
+   redirects disabled) solely for Telegram HTTP I/O. Even if a TCP socket stalls in the kernel or a
+   poll wedges, zero gateway Tokio workers are occupied.
+2. **Two-layer bounded timeout + immediate shutdown.** `PollTimings::from_config` clamps
+   `[gateway] telegram_poll_timeout_secs` to `1..=50` (default `25`) and sets `http_timeout =
+   poll_timeout_secs + 10s`. Every `getUpdates` request carries both `.timeout(http_timeout)` on the
+   request and an outer `tokio::time::timeout(http_timeout + 250ms, ...)` raced against a
+   `tokio::sync::watch` shutdown channel via `tokio::select!`. A hanging listener (accepts TCP,
+   never writes a byte) trips the timeout, increments `wedged_polls`, logs a sanitized line, backs
+   off exponentially (1 s → 30 s), and retries — and gateway shutdown aborts the poll immediately.
+3. **No locks or chat slots held while polling.** The poller holds no `AppState` mutex, no
+   `SessionStore` lock, and no `chat_slots` permit during `getUpdates`. Only after an update selects
+   a lead does the lane dispatch `run_bot_turn` onto the gateway's Tokio runtime (`main_handle.spawn`
+   with a `oneshot` reply channel), where `try_chat_slot()` is acquired for the turn and released on
+   completion. `/api/chat` and the dashboard remain responsive within bounded time even while every
+   Telegram lane is wedged.
+4. **Panic isolation.** Each lane thread body runs inside `std::panic::catch_unwind`, so an
+   unexpected panic exits only that lane thread and records an error without crashing the gateway
+   process serving the web UI.
+
 **Where the CLI fits.** `eclipse gateway install|run|stop|uninstall|status` lives in
 `crates/eclipse-cli/src/gateway_cli.rs`; `run` execs the sibling `eclipse-gateway` binary, and
 `install` points the unit at that sibling. Both go through `service_env`: `--profile` and `--config`
@@ -3976,9 +4023,9 @@ Both are covered by tests.
 
 Deliberately not implemented (the authoritative list is the README TODO):
 
-- Multi-channel gateways (email, messaging apps): only CLI and web. A **bot** (#509) is a
-  declaration plus a session (`origin = "bot:<name>"`), not a long-running process and not a
-  second store; `adapter` is read, validated and shown, and no adapter drives a lane yet.
+- Multi-channel gateways beyond Telegram (email, Slack, Discord, Matrix): CLI and web remain the
+  core surfaces; a **bot** (#509) is a declaration plus a session (`origin = "bot:<name>"`), with
+  Telegram wired as the first long-running gateway adapter (`crates/eclipse-gateway/src/telegram.rs`).
 - Native non-OpenAI-compatible provider APIs.
 - Any plugin execution model other than "run a command" — no WASM, no in-process scripting. MCP is
   the one other kind (`kind = "mcp"`, stdio JSON-RPC only — no HTTP/SSE transport, resources,
