@@ -2339,17 +2339,23 @@ Rules, and an answer that breaks them is thrown away whole:
         now_ms: i64,
         result: std::result::Result<Option<String>, String>,
     ) -> crate::Result<()> {
-        let reply = match result {
+        let (reply, ran) = match result {
             Ok(reply) => {
                 state.record(now_ms, crate::loops::Outcome::Ran);
-                reply
+                (reply, true)
             }
             Err(why) => {
                 state.record(now_ms, crate::loops::Outcome::Failed(why));
-                None
+                (None, false)
             }
         };
         crate::loops::save(root, state)?;
+        // A tick that never ran says nothing about the condition (#742). Asking the judge anyway
+        // spent an aux call on "(the turn produced no text)" and could end the loop as "its
+        // condition was met" after a tick that failed to happen at all.
+        if !ran {
+            return Ok(());
+        }
         if let Some(condition) = state.until.clone() {
             if state.status == crate::loops::Status::Running {
                 match self.until_reached(&condition, reply.as_deref()).await {

@@ -58,7 +58,11 @@ async fn sweep(st: &Shared) {
 async fn sweep_goals(st: &Shared) {
     let live = match st.store.live_goals() {
         Ok(live) => live,
-        Err(_) => return,
+        // Swallowed, this looked like "no goals are due" for the life of the process (#752).
+        Err(why) => {
+            eprintln!("goal sweep: could not list goals: {why}");
+            return;
+        }
     };
     for goal in live {
         if !goal.wants_turn() {
@@ -95,7 +99,28 @@ async fn goal_turn(st: Shared, session: &str, prompt: &str) {
             return;
         }
     };
-    let _ = run_turn(&st, &agent, session, prompt).await;
+    if let Err(why) = run_turn(&st, &agent, session, prompt).await {
+        eprintln!("goal turn for `{session}` failed: {why}");
+        record_goal_failure(&st, session, &why);
+    }
+}
+
+/// A goal turn that failed is a turn the goal spent.
+///
+/// It used to change nothing: the row stayed `Active` with its `turns` untouched, so `wants_turn()`
+/// stayed true and the sweeper claimed the session again five seconds later — a failing model
+/// request every five seconds, per goal, for as long as the process lived (#752). Counting the
+/// failure against the budget bounds it, and the note says why it is not progressing.
+fn record_goal_failure(st: &Shared, session: &str, why: &str) {
+    let Ok(Some(mut goal)) = st.store.goal(session) else {
+        return;
+    };
+    goal.turns = goal.turns.saturating_add(1);
+    goal.note = Some(format!("the turn failed: {why}"));
+    goal.updated_ms = eclipse_core::session::now_ms() as i64;
+    if let Err(err) = st.store.set_goal(&goal) {
+        eprintln!("goal `{session}`: could not record a failed turn: {err}");
+    }
 }
 
 /// `#173`: every loop record whose next tick has passed.
@@ -106,7 +131,10 @@ async fn sweep_loops(st: &Shared) {
     let now = eclipse_core::session::now_ms() as i64;
     let found = match loops::all(&root) {
         Ok(found) => found,
-        Err(_) => return,
+        Err(why) => {
+            eprintln!("loop sweep: could not read the loop records: {why}");
+            return;
+        }
     };
     for state in found {
         if state.owner != Owner::Gateway || state.status != Status::Running || !state.due(now) {
@@ -147,11 +175,18 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
             // Busy: the record already says so, and the next tick still fires on schedule.
             return;
         }
-        Err(_) => return,
+        // Swallowed, a failure here left `next_due_ms` unchanged, so the same loop fired again on
+        // the very next sweep, every five seconds (#752).
+        Err(why) => {
+            eprintln!("loop tick for {session} could not start: {why}");
+            return;
+        }
     }
     let prompt = state.prompt.clone();
     let result = run_turn(&st, &agent, &session, &prompt).await;
-    let _ = agent.loop_tick_end(&root, &mut state, now, result).await;
+    if let Err(why) = agent.loop_tick_end(&root, &mut state, now, result).await {
+        eprintln!("loop tick for {session} ran but could not be recorded: {why}");
+    }
 }
 
 /// One turn, quiet: no SSE stream to feed, and an approver that refuses rather than waits.
