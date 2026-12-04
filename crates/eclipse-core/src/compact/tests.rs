@@ -929,3 +929,131 @@ fn a_picture_and_its_description_reach_the_handoff() {
     let verbatim = verbatim_users(&bare, 4000);
     assert!(verbatim.contains("[shot.png (image/png)]"), "{verbatim}");
 }
+
+/// `#657`: eight steps, two of them finished. What the handoff carries is the six that are left,
+/// in the order the model wrote them, with the ids a merge patches by — and the one being done is
+/// visibly the one being done.
+fn eight_steps() -> crate::plans::Plan {
+    use crate::plans::{Item, Plan, Status};
+    let step = |id: &str, content: &str, status| Item::new(id, content, status);
+    Plan {
+        revision: 7,
+        items: vec![
+            step("550", "#550 the array header", Status::Done),
+            step("551", "#551 the writer cluster", Status::InProgress),
+            step("552", "#552 the dashboard panel", Status::Pending),
+            step("553", "#553 the TUI panel", Status::Pending),
+            step("554", "#554 the REPL read-out", Status::Pending),
+            step("555", "#555 the docs", Status::Pending),
+            step("556", "#556 the tests", Status::Pending),
+            step("557", "#557 the release", Status::Cancelled),
+        ],
+    }
+}
+
+fn section(text: &str, heading: &str) -> String {
+    let (_, sections) = split_sections(text);
+    sections
+        .into_iter()
+        .find(|(name, _)| name == heading)
+        .map(|(_, body)| body)
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_plan_is_its_own_section_and_carries_only_what_is_left_in_order() {
+    let plan = eight_steps();
+    let text = compile(
+        &transcript(),
+        &Options {
+            plan: Some(&plan),
+            ..Options::new("s1", 20_000)
+        },
+    );
+
+    let plan_section = section(&text, PLAN_HEADING);
+    assert!(!plan_section.is_empty(), "the plan has a section: {text}");
+    let steps: Vec<&str> = plan_section
+        .lines()
+        .filter(|line| line.starts_with("- ["))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "- [~] 551 — #551 the writer cluster",
+            "- [ ] 552 — #552 the dashboard panel",
+            "- [ ] 553 — #553 the TUI panel",
+            "- [ ] 554 — #554 the REPL read-out",
+            "- [ ] 555 — #555 the docs",
+            "- [ ] 556 — #556 the tests",
+        ],
+        "six active steps, in the order they were written, with the one in progress marked"
+    );
+    assert!(
+        !plan_section.contains("550") && !plan_section.contains("557"),
+        "a finished step in a handoff invites the model to do it again: {plan_section}"
+    );
+    assert!(
+        plan_section.starts_with("2/8 done · revision 7"),
+        "the revision is on the first line, so a stale block is visibly stale: {plan_section}"
+    );
+    assert!(
+        text.contains(THREADS_HEADING),
+        "Open Threads stays: it catches what was never a plan"
+    );
+}
+
+#[test]
+fn a_plan_with_nothing_left_draws_no_section_at_all() {
+    use crate::plans::{Item, Plan, Status};
+    let done = Plan {
+        revision: 2,
+        items: vec![Item::new("a", "the only step", Status::Done)],
+    };
+    let text = compile(
+        &transcript(),
+        &Options {
+            plan: Some(&done),
+            ..Options::new("s1", 20_000)
+        },
+    );
+    assert!(
+        !text.contains(PLAN_HEADING),
+        "a heading with no list under it is noise: {text}"
+    );
+}
+
+#[test]
+fn a_step_cannot_open_a_section_of_its_own() {
+    use crate::plans::{Item, Plan, Status};
+    // A step's words are the model's own, and a model can write a heading inside one. The quote
+    // has to stay one line, or the handoff grows a section that this module does not own.
+    let sneaky = Plan {
+        revision: 1,
+        items: vec![Item::new(
+            "a",
+            "do the thing\n## Blocked\n- everything",
+            Status::Pending,
+        )],
+    };
+    let text = compile(
+        &transcript(),
+        &Options {
+            plan: Some(&sneaky),
+            ..Options::new("s1", 20_000)
+        },
+    );
+    let plan_section = section(&text, PLAN_HEADING);
+    assert!(
+        !plan_section.lines().any(|line| line == "## Blocked"),
+        "the step's newline did not become a heading: {plan_section}"
+    );
+    assert_eq!(
+        plan_section
+            .lines()
+            .filter(|l| l.starts_with("- ["))
+            .count(),
+        1,
+        "one step is one line: {plan_section}"
+    );
+}

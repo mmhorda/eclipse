@@ -704,6 +704,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/sessions/:id/pin", post(pin_session))
         .route("/api/sessions/:id/archive", post(archive_session))
         .route("/api/sessions/:id/delete", post(delete_session))
+        // `#657`: the plan above the composer, for a session opened from the sidebar or reloaded
+        // in a tab. The live run is handed the same object by the `tool_result` event.
+        .route("/api/sessions/:id/plan", get(get_plan))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -2856,6 +2859,59 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
+fn plan_json(plan: Option<&eclipse_core::plans::Plan>) -> serde_json::Value {
+    let Some(plan) = plan else {
+        return serde_json::Value::Null;
+    };
+    let counts = plan.counts();
+    let (finished, total) = plan.progress();
+    json!({
+        "revision": plan.revision,
+        // `Plan::summary` is the one line the terminal's status line and the full-screen panel
+        // print, so the three surfaces cannot name a different step as the one in progress.
+        "summary": plan.summary(),
+        "done": finished,
+        "total": total,
+        "counts": {
+            "pending": counts.pending,
+            "in_progress": counts.in_progress,
+            "done": counts.done,
+            "cancelled": counts.cancelled,
+        },
+        "items": plan.items.iter().map(|item| json!({
+            "id": item.id,
+            "label": item.label(),
+            "content": item.content,
+            "status": item.status.as_str(),
+            "parent": item.parent,
+            // Which one is being done: the list is the whole read-out, and a page that knew it
+            // only by position would be a page that breaks when the model reorders its work.
+            "current": plan.current().map(|c| c.id == item.id).unwrap_or(false),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `GET /api/sessions/:id/plan` — the panel above the composer, for a session opened from the
+/// sidebar or reloaded in a tab. `null` when the session has no plan, which the page draws as no
+/// panel at all rather than as an empty list.
+async fn get_plan(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+    if eclipse_core::session::validate_id(&id).is_err() {
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
+    }
+    let store = st.store.clone();
+    let Some(found) = blocking(move || store.plan(&id)).await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response();
+    };
+    match found {
+        Ok(plan) => Json(plan_json(plan.as_ref())).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 /// The four writes the dashboard makes on a session, all through the store method the CLI
 /// calls: a rename here is the rename `eclipse sessions rename` performs, and there is no
 /// second code path that could drift from it. A pinned one sorts first in every listing and no
@@ -4301,6 +4357,11 @@ async fn chat(
     // percentage computed in JavaScript from whatever number the event happened to carry.
     let rail = agent.context_reading(None);
     let report = agent.reasoning_report();
+    // `#657`: the stream reads the plan from the store after a `plan` result, so the page is handed
+    // the list rather than a sentence it would have to parse. Taken here because the spawn below
+    // moves `st`.
+    let plan_store = st.store.clone();
+    let plan_session = sid.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let _scope = RunScope {
@@ -4345,153 +4406,180 @@ async fn chat(
     // Both ride in the stream's own state rather than in the closure's captures: `unfold` hands its
     // state back to itself, so the reading costs no clone per event and the body below keeps the
     // indentation it had.
-    let state = (rx, rail, report);
-    let rest = stream::unfold(state, |(mut rx, rail, report)| async move {
-        let item = rx.recv().await?;
-        let ev = match item {
-            Out::Event(AgentEvent::ToolCall {
-                call_id,
-                name,
-                arguments,
-            }) => {
-                // The row the page draws is one line, and the line is decided here so it can be
-                // tested; `arguments` still travels whole for the toggle.
-                let summary = calls::statement(&name, &arguments);
-                sse(
-                    "tool_call",
-                    json!({
+    let state = (rx, rail, report, plan_store, plan_session);
+    let rest = stream::unfold(
+        state,
+        |(mut rx, rail, report, plan_store, plan_session)| async move {
+            let item = rx.recv().await?;
+            let ev = match item {
+                Out::Event(AgentEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                }) => {
+                    // The row the page draws is one line, and the line is decided here so it can be
+                    // tested; `arguments` still travels whole for the toggle.
+                    let summary = calls::statement(&name, &arguments);
+                    sse(
+                        "tool_call",
+                        json!({
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": arguments,
+                            "summary": summary,
+                        }),
+                    )
+                }
+                Out::Event(AgentEvent::ToolResult {
+                    call_id,
+                    name,
+                    output,
+                    is_error,
+                }) => {
+                    // `#657`: a `plan` result is the list changing, so the page is handed the list —
+                    // the same JSON `/api/sessions/:id/plan` answers with. A panel that parsed the
+                    // prose output would be a second reading of the same text, and the two could
+                    // disagree about which step is in progress.
+                    let plan = if name == "plan" && !plan_session.is_empty() {
+                        let store = plan_store.clone();
+                        let session = plan_session.clone();
+                        blocking(move || store.plan(&session))
+                            .await
+                            .and_then(Result::ok)
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let mut body = json!({
                         "call_id": call_id,
                         "name": name,
-                        "arguments": arguments,
-                        "summary": summary,
-                    }),
-                )
-            }
-            Out::Event(AgentEvent::ToolResult {
-                call_id,
-                name,
-                output,
-                is_error,
-            }) => sse(
-                "tool_result",
-                json!({
-                    "call_id": call_id,
-                    "name": name,
-                    // The verdict is the server's, so a live row and the same row replayed from
-                    // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
-                    // call that worked. The output travels for the row's toggle, not for the page.
-                    "state": calls::outcome(&output, Some(is_error)).as_str(),
-                    // `#656`: the parse, so the live row and the reloaded row draw the same
-                    // rows. `null` for a result that is not an edit.
-                    "change": calls::change(&name, &output),
-                    "output": output,
-                    "is_error": is_error,
-                }),
-            ),
-            Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
-            Out::Event(AgentEvent::ReasoningDelta(text)) => sse("reasoning", json!({"text": text})),
-            Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
-                sse("tool_call_delta", json!({"index": index, "json": json}))
-            }
-            Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
-            Out::Event(AgentEvent::TurnStats {
-                usage,
-                context_tokens,
-                budget_tokens,
-            }) => sse(
-                "stats",
-                json!({
-                    "prompt_tokens": usage.prompt_tokens,
-                    "completion_tokens": usage.completion_tokens,
-                    "total_tokens": usage.total_tokens,
-                    "cached_tokens": usage.cached_tokens,
-                    "prompt_ms": usage.prompt_ms,
-                    "completion_ms": usage.completion_ms,
-                    "latency_ms": usage.latency_ms,
-                    "ttft_ms": usage.ttft_ms,
-                    "tokens_per_sec": usage.tokens_per_sec(),
-                    "context_tokens": context_tokens,
-                    "budget_tokens": budget_tokens,
-                    "window_tokens": rail.denominator,
-                    // The prompt the server counted, else the runtime's estimate — the CLI's
-                    // preference, in the CLI's own function.
-                    "ctx": Reading::new(
-                        usage
-                            .prompt_tokens
-                            .or((context_tokens > 0).then_some(context_tokens as u64)),
-                        rail.denominator,
-                        rail.marker,
-                        )
-                        .text(12),
-                        "effort": report.label.clone(),
-                        "effort_detail": report.sentence(),
-                        "effort_session": report.session,
-                }),
-            ),
-            // The dashboard reports the refusal so a run that took two turns says why it did.
-            // There is no schema input here yet, so this can only arrive from a config default.
-            Out::Event(AgentEvent::SchemaRejected { error, retrying }) => sse(
-                "schema_rejected",
-                json!({ "error": error, "retrying": retrying }),
-            ),
-            // `#646`: the run read the words at its iteration boundary. The bubble the page
-            // already drew is marked read here rather than drawn again — the message is one row,
-            // and a second one would make the transcript disagree with the store.
-            Out::Event(AgentEvent::Steered { text, pending }) => {
-                sse("steered", json!({ "text": text, "pending": pending }))
-            }
-            Out::Event(AgentEvent::ContextTrimmed {
-                turns,
-                messages,
-                memory,
-                judgement,
-            }) => {
-                let (memory, memory_error) = match memory {
-                    eclipse_core::MemoryStatus::NotUsed => ("not_used", None),
-                    eclipse_core::MemoryStatus::Reused => ("reused", None),
-                    eclipse_core::MemoryStatus::Saved => ("saved", None),
-                    eclipse_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
-                };
-                // The judgement pass is the one part of a trim that a model wrote, so the
-                // dashboard says whether it ran, how much of it survived, and why not.
-                let (judgement, judgement_bullets, judgement_error) = match judgement {
-                    eclipse_core::JudgementStatus::Off => ("off", 0, None),
-                    eclipse_core::JudgementStatus::Used { bullets } => ("used", bullets, None),
-                    eclipse_core::JudgementStatus::Rejected(e) => ("rejected", 0, Some(e)),
-                    eclipse_core::JudgementStatus::Failed(e) => ("failed", 0, Some(e)),
-                };
-                sse(
-                    "context_trimmed",
+                        // The verdict is the server's, so a live row and the same row replayed from
+                        // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
+                        // call that worked. The output travels for the row's toggle, not for the page.
+                        "state": calls::outcome(&output, Some(is_error)).as_str(),
+                        // `#656`: the parse, so the live row and the reloaded row draw the same
+                        // rows. `null` for a result that is not an edit.
+                        "change": calls::change(&name, &output),
+                        "output": output,
+                        "is_error": is_error,
+                    });
+                    // The key exists only on a `plan` result: a `null` on every other tool would be a
+                    // page that cleared its panel whenever the model read a file.
+                    if name == "plan" {
+                        body["plan"] = plan_json(plan.as_ref());
+                    }
+                    sse("tool_result", body)
+                }
+                Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
+                Out::Event(AgentEvent::ReasoningDelta(text)) => {
+                    sse("reasoning", json!({"text": text}))
+                }
+                Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
+                    sse("tool_call_delta", json!({"index": index, "json": json}))
+                }
+                Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
+                Out::Event(AgentEvent::TurnStats {
+                    usage,
+                    context_tokens,
+                    budget_tokens,
+                }) => sse(
+                    "stats",
                     json!({
-                        "turns": turns,
-                        "messages": messages,
-                        "memory": memory,
-                        "memory_error": memory_error,
-                        "judgement": judgement,
-                        "judgement_bullets": judgement_bullets,
-                        "judgement_error": judgement_error,
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                        "total_tokens": usage.total_tokens,
+                        "cached_tokens": usage.cached_tokens,
+                        "prompt_ms": usage.prompt_ms,
+                        "completion_ms": usage.completion_ms,
+                        "latency_ms": usage.latency_ms,
+                        "ttft_ms": usage.ttft_ms,
+                        "tokens_per_sec": usage.tokens_per_sec(),
+                        "context_tokens": context_tokens,
+                        "budget_tokens": budget_tokens,
+                        "window_tokens": rail.denominator,
+                        // The prompt the server counted, else the runtime's estimate — the CLI's
+                        // preference, in the CLI's own function.
+                        "ctx": Reading::new(
+                            usage
+                                .prompt_tokens
+                                .or((context_tokens > 0).then_some(context_tokens as u64)),
+                            rail.denominator,
+                            rail.marker,
+                            )
+                            .text(12),
+                            "effort": report.label.clone(),
+                            "effort_detail": report.sentence(),
+                            "effort_session": report.session,
                     }),
-                )
-            }
-            Out::ApprovalRequest {
-                id,
-                tool,
-                summary,
-                timeout_secs,
-            } => sse(
-                "approval_request",
-                json!({"id": id, "tool": tool, "summary": summary, "timeout_secs": timeout_secs}),
-            ),
-            Out::ApprovalResolved { id, verdict } => sse(
-                "approval_resolved",
-                json!({"id": id, "outcome": verdict.as_str()}),
-            ),
-            Out::Cancelled => sse("cancelled", json!({})),
-            Out::Failed(message) => sse("error", json!({"message": message})),
-            Out::Done => sse("done", json!({})),
-        };
-        Some((Ok::<_, Infallible>(ev), (rx, rail, report)))
-    });
+                ),
+                // The dashboard reports the refusal so a run that took two turns says why it did.
+                // There is no schema input here yet, so this can only arrive from a config default.
+                Out::Event(AgentEvent::SchemaRejected { error, retrying }) => sse(
+                    "schema_rejected",
+                    json!({ "error": error, "retrying": retrying }),
+                ),
+                // `#646`: the run read the words at its iteration boundary. The bubble the page
+                // already drew is marked read here rather than drawn again — the message is one row,
+                // and a second one would make the transcript disagree with the store.
+                Out::Event(AgentEvent::Steered { text, pending }) => {
+                    sse("steered", json!({ "text": text, "pending": pending }))
+                }
+                Out::Event(AgentEvent::ContextTrimmed {
+                    turns,
+                    messages,
+                    memory,
+                    judgement,
+                }) => {
+                    let (memory, memory_error) = match memory {
+                        eclipse_core::MemoryStatus::NotUsed => ("not_used", None),
+                        eclipse_core::MemoryStatus::Reused => ("reused", None),
+                        eclipse_core::MemoryStatus::Saved => ("saved", None),
+                        eclipse_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
+                    };
+                    // The judgement pass is the one part of a trim that a model wrote, so the
+                    // dashboard says whether it ran, how much of it survived, and why not.
+                    let (judgement, judgement_bullets, judgement_error) = match judgement {
+                        eclipse_core::JudgementStatus::Off => ("off", 0, None),
+                        eclipse_core::JudgementStatus::Used { bullets } => ("used", bullets, None),
+                        eclipse_core::JudgementStatus::Rejected(e) => ("rejected", 0, Some(e)),
+                        eclipse_core::JudgementStatus::Failed(e) => ("failed", 0, Some(e)),
+                    };
+                    sse(
+                        "context_trimmed",
+                        json!({
+                            "turns": turns,
+                            "messages": messages,
+                            "memory": memory,
+                            "memory_error": memory_error,
+                            "judgement": judgement,
+                            "judgement_bullets": judgement_bullets,
+                            "judgement_error": judgement_error,
+                        }),
+                    )
+                }
+                Out::ApprovalRequest {
+                    id,
+                    tool,
+                    summary,
+                    timeout_secs,
+                } => sse(
+                    "approval_request",
+                    json!({"id": id, "tool": tool, "summary": summary, "timeout_secs": timeout_secs}),
+                ),
+                Out::ApprovalResolved { id, verdict } => sse(
+                    "approval_resolved",
+                    json!({"id": id, "outcome": verdict.as_str()}),
+                ),
+                Out::Cancelled => sse("cancelled", json!({})),
+                Out::Failed(message) => sse("error", json!({"message": message})),
+                Out::Done => sse("done", json!({})),
+            };
+            Some((
+                Ok::<_, Infallible>(ev),
+                (rx, rail, report, plan_store, plan_session),
+            ))
+        },
+    );
     Ok(Sse::new(first.chain(rest).boxed()).keep_alive(KeepAlive::default()))
 }
 
@@ -4934,6 +5022,90 @@ mod tests {
             "and the arguments are exactly what the store holds, for the toggle"
         );
         assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
+    }
+
+    /// `#657`: a reloaded session's panel equals the live run's, because both are one function —
+    /// [`plan_json`] — applied to the same rows. This pins the endpoint to that function: the page
+    /// gets the summary line the terminal prints, the revision, and which single step is in
+    /// progress. A second `in_progress` cannot reach it: the store's writer normalises the list.
+    #[tokio::test]
+    async fn a_reloaded_sessions_plan_is_the_json_a_live_plan_result_carries() {
+        use eclipse_core::plans::{Item, Status as Step};
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), false);
+        let store = st.store.clone();
+        let id = store.new_id();
+        store
+            .set_plan(
+                &id,
+                &[
+                    Item::new("550", "#550 the header", Step::Done),
+                    Item::new("551", "#551 the writer", Step::InProgress),
+                    Item::new("552", "#552 the panel", Step::Pending),
+                ],
+            )
+            .unwrap();
+        let stored = store.plan(&id).unwrap().unwrap();
+
+        let r = router(st)
+            .oneshot(get_req(
+                &format!("/api/sessions/{id}/plan"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(
+            body,
+            plan_json(Some(&stored)),
+            "the endpoint and the live frame are one shape from one function"
+        );
+        assert_eq!(body["summary"], "plan 1/3 \u{00b7} next #551");
+        assert_eq!(body["revision"], 1);
+        assert_eq!(body["done"], 1);
+        assert_eq!(body["total"], 3);
+        let reading: Vec<&str> = body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["current"] == true)
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reading,
+            ["551"],
+            "exactly one step is in progress, and it is the one the live run coloured"
+        );
+        assert_eq!(
+            body["items"][1]["label"], "#551",
+            "an issue-number id is shown as a person would type it"
+        );
+        assert_eq!(body["items"][1]["status"], "in_progress");
+    }
+
+    /// A session that has never had a plan answers `null`, which the page draws as no panel:
+    /// `plan 0/0` above the composer would be a list the model never wrote.
+    #[tokio::test]
+    async fn a_session_with_no_plan_answers_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), false);
+        let id = st.store.new_id();
+        st.store.append(&id, &Message::user("hello")).unwrap();
+        let r = router(st)
+            .oneshot(get_req(
+                &format!("/api/sessions/{id}/plan"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert!(
+            body.is_null(),
+            "no plan is a null, not an empty list: {body}"
+        );
     }
 
     /// `#656`: an edit's rows travel beside the stored output, parsed once in core. The page does

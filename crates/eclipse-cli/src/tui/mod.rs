@@ -341,6 +341,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     app.update = app.update_watch.as_ref().and_then(|w| w.read());
     app.session = session;
     app.status.session = app.session.clone();
+    // `#657`: a session named on the command line (`-s`, `-c`) arrives with its transcript
+    // already loaded, before the loop exists — the `Resumed` event that the `/resume` picker
+    // sends is never sent on this path, so the plan panel would be empty for the one way of
+    // opening a session that a reload is most likely to use.
+    if let Some(id) = app.session.as_deref() {
+        app.set_plan(agent.store().plan(id).ok().flatten());
+    }
     app.config_path = config_path;
     app.place = place;
     // The readout reads the switch, not a value copied from it: `/yolo` has to be able to change
@@ -453,7 +460,16 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = redraw || app.busy() || app.approval.is_some();
             }
             Ok(UiEvent::Agent(e)) => {
+                // `#657`: a `plan` result is the list changing, so the panel above the prompt is
+                // refilled from the store the moment it lands. The call's own row is drawn like
+                // every other tool's — one line, its output only in the log — because the list is
+                // the panel's job, not a paragraph in the conversation.
+                let wrote_plan =
+                    matches!(&e, AgentEvent::ToolResult { name, .. } if name == "plan");
                 app.on_event(e);
+                if wrote_plan {
+                    refresh_plan(&l, &mut app);
+                }
                 redraw = true;
             }
             Ok(UiEvent::Routed(hops)) => {
@@ -553,6 +569,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             }
             Ok(UiEvent::Resumed(Ok((id, blocks, interrupted)))) => {
                 app.apply_session(id, blocks, interrupted);
+                // `#657`: the plan belongs to the session that was opened. Read here rather than
+                // in `apply_session`, which has no store — and cleared inside it, so a session
+                // that has none cannot inherit the last one's list.
+                refresh_plan(&l, &mut app);
                 redraw = true;
             }
             Ok(UiEvent::Resumed(Err(why))) => {
@@ -885,6 +905,17 @@ struct Loop {
     /// `/bg` starts a process; `/tasks` reads what those processes wrote. One struct holds both,
     /// because the registry and the spawner must be the same directory.
     spawner: Option<crate::bg::Spawner>,
+}
+
+/// `#657`: read the session's plan into the panel. A session with no plan — or a plan just
+/// cleared — draws nothing above the prompt, so `None` is the honest answer here too. A failed
+/// read is not worth a line: the panel is a read-out, and a missing read-out says nothing.
+fn refresh_plan(l: &Loop, app: &mut App) {
+    let plan = app
+        .session
+        .as_deref()
+        .and_then(|id| l.agent.store().plan(id).ok().flatten());
+    app.set_plan(plan);
 }
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.
@@ -1857,6 +1888,50 @@ fn command(app: &mut App, cmd: &str) -> Command {
         // this front adds is a timer that keeps ticking while nobody is typing.
         "/loop" => return Command::Loop(arg.to_string()),
         "/goal" => return Command::Goal(arg.to_string()),
+        // `#657`: the list the panel draws three lines of, in full. Read from the store rather
+        // than from `app.plan`, so `/plan` is the whole list even on the frame before a panel is
+        // painted, and `--all` is the one thing the panel never shows.
+        "/plan" => {
+            let all = match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+                [] => false,
+                ["--all"] => true,
+                other => {
+                    app.note(
+                        NoteKind::Warn,
+                        format!("/plan takes `--all` or nothing, not {}", other.join(" ")),
+                    );
+                    return Command::Keep;
+                }
+            };
+            match (
+                app.place.as_ref().and_then(|p| p.sessions.clone()),
+                app.session.clone(),
+            ) {
+                (None, _) => app.note(
+                    NoteKind::Warn,
+                    "this session has no state directory, so there is no plan to read",
+                ),
+                (_, None) => app.note(
+                    NoteKind::Warn,
+                    "no session is open yet: the next message opens one, and the model writes the \
+                     plan",
+                ),
+                (Some(dir), Some(id)) => match eclipse_core::session::SessionStore::new(dir)
+                    .plan(&id)
+                {
+                    Ok(Some(plan)) => {
+                        app.note(NoteKind::Info, plan.render_text(all));
+                        app.set_plan(Some(plan));
+                    }
+                    Ok(None) => app.note(
+                        NoteKind::Info,
+                        "no plan in this session yet — the model writes one with the `plan` tool",
+                    ),
+                    Err(why) => app.note(NoteKind::Warn, why.to_string()),
+                },
+            }
+            return Command::Keep;
+        }
         "/clear" => app.clear_transcript(),
         "/retry" => return Command::Retry,
         "/stop" => return Command::Stop,
@@ -2468,6 +2543,68 @@ mod tests {
         assert_eq!(command(&mut a, "/sessions"), Command::Sessions);
     }
 
+    /// `#657`: `/plan` prints the list the panel summarises, from the store rather than from a copy
+    /// of the last frame — and `--all` is the one argument it takes, because everything else about a
+    /// plan is the model's to write.
+    #[test]
+    fn plan_prints_the_list_and_only_takes_all() {
+        use eclipse_core::plans::{Item, Status as Step};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let id = store.new_id();
+        store
+            .set_plan(
+                &id,
+                &[
+                    Item::new("550", "#550 the header", Step::Done),
+                    Item::new("551", "#551 the writer", Step::InProgress),
+                ],
+            )
+            .unwrap();
+
+        let mut a = app();
+        a.session = Some(id.clone());
+        a.place = Some(eclipse_core::config::Where {
+            profile: None,
+            config: None,
+            overlay: None,
+            home: None,
+            sessions: Some(dir.path().join("sessions")),
+        });
+
+        assert_eq!(command(&mut a, "/plan"), Command::Keep);
+        let Some(app::Block::Note { kind, text }) = a.blocks.last() else {
+            panic!("`/plan` did not say anything");
+        };
+        assert_eq!(*kind, app::NoteKind::Info);
+        assert!(text.contains("plan 1/2 \u{00b7} next #551"), "{text}");
+        assert!(text.contains("#551 the writer"), "{text}");
+        assert!(
+            !text.contains("#550 the header"),
+            "the finished step is left out until asked for: {text}"
+        );
+        assert_eq!(
+            a.plan.as_ref().map(|p| p.revision),
+            Some(1),
+            "the panel is filled"
+        );
+
+        assert_eq!(command(&mut a, "/plan --all"), Command::Keep);
+        let Some(app::Block::Note { text, .. }) = a.blocks.last() else {
+            panic!("`/plan --all` did not say anything");
+        };
+        assert!(text.contains("#550 the header"), "{text}");
+
+        // Anything else is refused by name rather than quietly ignored.
+        assert_eq!(command(&mut a, "/plan everything"), Command::Keep);
+        let Some(app::Block::Note { kind, text }) = a.blocks.last() else {
+            panic!("the refusal said nothing");
+        };
+        assert_eq!(*kind, app::NoteKind::Warn);
+        assert!(text.contains("`--all` or nothing"), "{text}");
+    }
+
     fn typed(a: &mut App, text: &str) {
         for ch in text.chars() {
             assert_eq!(act(a, key(KeyCode::Char(ch))), Action::None);
@@ -2499,6 +2636,7 @@ mod tests {
                 "/profile",
                 "/gateway",
                 "/goal",
+                "/plan",
                 "/loop",
                 "/cron",
                 "/reasoning",
@@ -2621,9 +2759,10 @@ mod tests {
             ["/resume", "/stop", "/settings", "/set", "/status"]
         );
         act(&mut a, key(KeyCode::Backspace));
-        // 22 now, not 21: `/stop` joined the table (`#645`), and this asserts the menu shows
-        // every command the interface has rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 23, "back to the bare slash");
+        // 24 now: `/stop` joined the table (`#645`) and `/plan` after it (`#657`), and this
+        // asserts the menu shows every command the interface has rather than a number that happens
+        // to be right.
+        assert_eq!(menu_names(&a).len(), 24, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -2650,7 +2789,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            23,
+            24,
             "and all the way back to everything"
         );
 
@@ -2666,8 +2805,8 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        // 22: `/stop` is in the table now (`#645`).
-        assert_eq!(menu_names(&a).len(), 23);
+        // 24: `/stop` is in the table now (`#645`), and `/plan` with it (`#657`).
+        assert_eq!(menu_names(&a).len(), 24);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

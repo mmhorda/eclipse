@@ -272,6 +272,10 @@ pub struct App {
     /// Where the badge is read from. `None` when there is nothing to watch: `[update] check =
     /// "off"`, no install marker, or no state directory.
     pub update_watch: Option<eclipse_core::update::Watch>,
+    /// `#657`: the steps of the job in hand, as the store holds them. Kept beside the transcript
+    /// rather than in it: the panel above the prompt is drawn from this, and the `plan` call's own
+    /// row stays the one line every tool call gets.
+    pub plan: Option<eclipse_core::plans::Plan>,
 }
 
 /// A paste held aside. `chip` is what the composer shows, and is what the line is searched for
@@ -715,6 +719,7 @@ impl App {
             pastes: Vec::new(),
             update: None,
             update_watch: None,
+            plan: None,
         }
     }
 
@@ -914,6 +919,10 @@ impl App {
         self.blocks = blocks;
         self.session = Some(id.clone());
         self.status.session = Some(id);
+        // `#657`: the plan belongs to the session that was opened, not to the one that was on
+        // screen. The caller reads it and calls `set_plan`; clearing here is what makes a session
+        // with no plan arrive without the previous one's list above the prompt.
+        self.plan = None;
         if interrupted {
             self.note(
                 NoteKind::Warn,
@@ -928,10 +937,18 @@ impl App {
         self.picker = None;
         self.session = None;
         self.status.session = None;
+        self.plan = None;
         self.clear_transcript();
         if let Some(welcome) = welcome {
             self.blocks.push(Block::Welcome(welcome));
         }
+    }
+
+    /// `#657`: put the list the store answered with above the prompt. `None` — a session with no
+    /// plan, or one whose plan was just cleared — draws no panel at all, which is what "nothing to
+    /// show" has to look like on a surface that is reprinted every frame.
+    pub fn set_plan(&mut self, plan: Option<eclipse_core::plans::Plan>) {
+        self.plan = plan;
     }
 
     /// What the endpoint said it serves, kept so `/model 2` means something.

@@ -191,18 +191,32 @@ pub fn measure(
     budget: usize,
     passes: usize,
     with_retention: bool,
+    plan: Option<&crate::plans::Plan>,
 ) -> Measurement {
     let limits = Limits::default();
 
     let started = Instant::now();
-    let first = super::compile(dropped, &Options::new(session, budget));
+    let first = super::compile(
+        dropped,
+        &Options {
+            plan,
+            ..Options::new(session, budget)
+        },
+    );
     let compile_micros = started.elapsed().as_micros();
 
     let mut identical = true;
     for _ in 1..passes.max(1) {
         // A fresh `Options` per pass: nothing carried over from the previous compile can be
         // what made this one agree.
-        if super::compile(dropped, &Options::new(session, budget)) != first {
+        if super::compile(
+            dropped,
+            &Options {
+                plan,
+                ..Options::new(session, budget)
+            },
+        ) != first
+        {
             identical = false;
         }
     }
@@ -232,13 +246,20 @@ pub fn verify(
     session: &str,
     budget: usize,
     passes: usize,
+    plan: Option<&crate::plans::Plan>,
 ) -> Measurement {
-    measure(rows, dropped, session, budget, passes, false)
+    measure(rows, dropped, session, budget, passes, false, plan)
 }
 
 /// The `compare` question: what it cost and what it kept.
-pub fn compare(rows: &[Message], dropped: &[Message], session: &str, budget: usize) -> Measurement {
-    measure(rows, dropped, session, budget, 1, true)
+pub fn compare(
+    rows: &[Message],
+    dropped: &[Message],
+    session: &str,
+    budget: usize,
+    plan: Option<&crate::plans::Plan>,
+) -> Measurement {
+    measure(rows, dropped, session, budget, 1, true, plan)
 }
 
 /// Retention of the four ledgers against the transcript's own facts.

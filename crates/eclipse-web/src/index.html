@@ -54,6 +54,28 @@
   #effort { flex:none; font:11px/1.5 ui-monospace, monospace; color:var(--faint);
     white-space:nowrap; }
   #effort.session { color:var(--accent); }
+  /* `#657`: the plan — the steps of the job in hand, above the composer and beside the row that
+     already says what this turn will do. It is a read-out, not a transcript: the `plan` call's own
+     row stays one line, and this is where the list is drawn. Hidden entirely when the session has
+     no plan, because an empty list is not news. */
+  #plan { flex:none; padding:5px 20px 0; font:12px/1.5 ui-monospace, monospace; }
+  #plan[hidden] { display:none; }
+  #planhead { display:flex; align-items:baseline; gap:8px; color:var(--dim); }
+  #plansummary { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #planall { flex:none; background:transparent; border:1px solid var(--line); border-radius:999px;
+    color:var(--faint); font:11px/1.4 ui-monospace, monospace; padding:0 8px; cursor:pointer; }
+  #planall:hover, #planall[aria-pressed="true"] { color:var(--fg); border-color:var(--accent); }
+  /* Three steps and the counting line: the panel has room for three, like the full-screen one. */
+  #planitems { list-style:none; margin:2px 0 0; padding:0; max-height:6.2em; overflow:hidden; }
+  #planitems li { display:flex; gap:8px; color:var(--dim); white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; }
+  #planitems li .mark { flex:none; color:var(--faint); }
+  #planitems li .what { overflow:hidden; text-overflow:ellipsis; }
+  /* The one step being done is the one the eye should land on — the same rule the full-screen panel
+     and the terminal's status line follow. */
+  #planitems li.current { color:var(--accent); }
+  #planitems li.finished { color:var(--faint); text-decoration:line-through; }
+  #planitems li.more { color:var(--faint); }
   #models { position:absolute; right:20px; bottom:calc(100% + 6px); z-index:20; min-width:280px;
     max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
     border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); }
@@ -817,6 +839,18 @@
     </div>
   </div>
   <div id="status">{{STATUS}}</div>
+  <!-- `#657`: the plan, above the composer and on the row that already carries the effort and the
+       model. Fed by the live frame after a `plan` call and by `/api/sessions/:id/plan` when a
+       session is opened, so a reloaded session's panel equals the one a run painted — including
+       which single step is in progress. The `plan` call's transcript row stays one line. -->
+  <div id="plan" hidden>
+    <div id="planhead">
+      <span id="plansummary"></span>
+      <button id="planall" type="button" aria-pressed="false"
+              title="show the steps that are finished too">all</button>
+    </div>
+    <ul id="planitems"></ul>
+  </div>
   <form id="form" data-paste-limit="{{PASTE_LIMIT}}">
     <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
          one removable element per paste, saying what it is and how much of it there is (#220). -->
@@ -895,6 +929,17 @@
   const EFFORT_DETAIL0 = effortEl.title;
   // The level as last reported, so the picker's head row can name it without parsing the row.
   let effortLabel = EFFORT0;
+  // `#657`: the plan above the composer. `planData` is the last thing the server said — the same
+  // JSON from a live `tool_result` and from `/api/sessions/:id/plan` — and `planAll` is this page's
+  // own display choice, like `/plan --all` in a terminal. Nothing here derives the summary: the
+  // string comes from `Plan::summary`, so all three surfaces print the same words.
+  const planEl = document.getElementById('plan');
+  const planSummary = document.getElementById('plansummary');
+  const planItems = document.getElementById('planitems');
+  const planAllBtn = document.getElementById('planall');
+  let planData = null;
+  let planAll = false;
+  const PLAN_ROWS = 3;
   let sessionId = null;
   let runId = null;   // id of the chat run in flight; the one control cancels it
   // `#643`: the URL names the session that is on screen, so a reload, a bookmark and a second
@@ -1346,6 +1391,68 @@
     paintCost(costOf(sessionId));
   }
 
+  // `#657`: the panel above the composer. `null` — a session with no plan, or one whose plan was
+  // just cleared — takes the whole region away: an empty list is not news, and a panel that stayed
+  // behind would belong to a session that is no longer on screen.
+  function paintPlan(data) {
+    planData = data && data.items ? data : null;
+    planEl.hidden = !planData;
+    if (!planData) { planItems.replaceChildren(); planSummary.textContent = ''; return; }
+    planSummary.textContent = planData.summary;
+    const marks = { pending: '[ ]', in_progress: '[~]', done: '[x]', cancelled: '[-]' };
+    // The three steps the panel has room for, as the full-screen panel draws three: the rest are
+    // counted, never silently dropped. `all` is the page's own choice, like `/plan --all`.
+    const active = planData.items.filter(item => item.status !== 'done' && item.status !== 'cancelled');
+    const shown = planAll ? planData.items : active.slice(0, PLAN_ROWS);
+    planItems.replaceChildren(...shown.map(item => {
+      const li = document.createElement('li');
+      // The one step being done is the server's answer (`current`), not a position this page
+      // recomputes: a list whose order changed must not move the accent to a different step.
+      if (item.current) li.classList.add('current');
+      if (item.status === 'done' || item.status === 'cancelled') li.classList.add('finished');
+      const mark = document.createElement('span');
+      mark.className = 'mark';
+      mark.textContent = marks[item.status] || '[ ]';
+      const what = document.createElement('span');
+      what.className = 'what';
+      what.textContent = item.label + ' ' + item.content;
+      li.append(mark, what);
+      return li;
+    }));
+    // The steps the page is not drawing are counted, never silently dropped — the rule the
+    // handoff and `/plan` follow, and the reason the `all` control exists.
+    const hidden = planData.items.length - shown.length;
+    if (hidden > 0) {
+      const li = document.createElement('li');
+      li.className = 'more';
+      const what = document.createElement('span');
+      what.className = 'what';
+      what.textContent = '(' + hidden + ' more step(s) not shown; `all` shows them)';
+      li.append(what);
+      planItems.appendChild(li);
+    }
+    planAllBtn.setAttribute('aria-pressed', planAll ? 'true' : 'false');
+  }
+
+  planAllBtn.addEventListener('click', () => {
+    planAll = !planAll;
+    paintPlan(planData);
+  });
+
+  // The reload path: what the store holds for this session, in the same shape the live frame
+  // sends. Guarded by `sessionId` because two clicks can be in flight, and a panel for the session
+  // that was on screen a moment ago is exactly the disagreement the revision exists to catch.
+  async function loadPlan(id) {
+    let r;
+    try { r = await fetch('/api/sessions/' + encodeURIComponent(id) + '/plan'); }
+    catch (e) { return; }
+    if (r.status === 401) return location.reload();
+    if (!r.ok) return;
+    const data = await r.json();
+    if (sessionId !== id) return;
+    paintPlan(data);
+  }
+
   // The row being read can be off screen — its section may be closed (#345) — so the mark has two
   // homes: the row when it is in the DOM, and the heading of the section holding it when it is not.
   // Without the second, closing `Today` while reading today's session leaves the sidebar with no
@@ -1657,6 +1764,11 @@
     sessionId = id;
     clearLog();
     clearStats();
+    // `#657`: the panel belongs to the session, not to the pane. Cleared here so a session with no
+    // plan cannot arrive under the last one's list, then read from the store — the same JSON a live
+    // `plan` result carries, so a reload shows what the run painted.
+    paintPlan(null);
+    loadPlan(id);
     // Oldest first, in the order a turn produced them: what the model thought, what it asked
     // for, what it said. The reasoning field is `reasoning_content` on the wire, and `calls`
     // carries the server's statement and verdict for each tool call in `tool_calls`, by index.
@@ -1774,7 +1886,7 @@
   document.getElementById('new').addEventListener('click', () => {
     if (busy) return;
     setView('session');
-    sessionId = null; clearLog(); markActive(); clearStats(); writeUrl(null); input.focus();
+    sessionId = null; clearLog(); markActive(); clearStats(); paintPlan(null); writeUrl(null); input.focus();
   });
 
   // The find box: `store.search` over every transcript, one row per matching message. While a
@@ -2669,6 +2781,9 @@
         // A run that starts a session takes the column, whatever was in it.
         setView('session');
         if (deferredLine) { userMessage(deferredLine); deferredLine = null; }
+        // `#657`: a run in a *new* session has no plan yet, so the panel must not keep the previous
+        // session's list. A run continuing the session already on screen keeps what it shows.
+        if (sessionId !== data.session_id) paintPlan(null);
         sessionId = data.session_id;
         runId = data.run_id || null;
         if (runId && busy) {
@@ -2757,6 +2872,11 @@
         // The row the call already made gains its mark and its output; nothing is printed here.
         // A result with no row (a call from a turn this tab did not see) is shown, because losing
         // it silently would be worse than one line of text.
+        //
+        // `#657`: a `plan` result carries the list, and the panel above the composer is painted
+        // from it — the row itself stays the one line every call gets, which is why the list is
+        // not left to the transcript.
+        if (data.name === 'plan') paintPlan(data.plan);
         const row = callRow(data.call_id, data.name);
         if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
         callState(row, data.state);
@@ -2783,7 +2903,7 @@
         }
         // `/new` is a promise, not a switch: the page stops holding a session and the next
         // message opens one. The URL goes with it, so a reload lands on the same blank pane.
-        if (data.clear_session) { sessionId = null; runId = null; markActive(); writeUrl(null); }
+        if (data.clear_session) { sessionId = null; runId = null; markActive(); paintPlan(null); writeUrl(null); }
         // `#285`: approvals off is a mode with a word on the stats row. It is painted from the
         // server's answer, never from the line that was typed — a refusal must leave it alone.
         if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
