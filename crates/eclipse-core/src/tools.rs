@@ -54,6 +54,19 @@ pub trait Tool: Send + Sync {
     fn needs_approval(&self, _args: &Value) -> bool {
         true
     }
+    /// [`needs_approval`](Self::needs_approval) for a tool whose answer depends on the run it is
+    /// part of — `memory` asks only when the write carries a run of a tool result from *this*
+    /// turn (`#482`), and "this turn" is the run's own buffer (`#549`). The default has no run to
+    /// read, so it keeps the plain answer.
+    fn needs_approval_scoped(&self, args: &Value, _run: &RunScope) -> bool {
+        self.needs_approval(args)
+    }
+    /// [`describe_call`](Self::describe_call) for a tool whose one-liner can say more with the run
+    /// in hand — `memory` names the tool result the write copies from (`#482`), which is the whole
+    /// reason the prompt exists. The default has nothing to add.
+    fn describe_call_scoped(&self, args: &Value, _run: &RunScope) -> String {
+        self.describe_call(args)
+    }
     async fn call(&self, args: Value) -> Result<String, ToolError>;
     /// [`call`](Self::call) for a tool that needs to know which run it is part of: who may be
     /// asked, which session it belongs to, how many children the run has started. Almost no
@@ -73,6 +86,11 @@ pub struct RunScope {
     /// The run's cancellation flag, so a tool that starts *another agent* can give it the same one.
     /// A work that outlives the run that asked for it is exactly what cancellation is about.
     pub cancel: crate::cancel::Cancel,
+    /// Tool results observed during this run, read by [`MemoryTool`](crate::tools_memory::MemoryTool)
+    /// so a write overlapping one of them asks first (`#482`). One buffer per run, not one per
+    /// agent: two runs on the same agent used to clear each other's observations, which approved
+    /// a write of untrusted output without a prompt (`#549`).
+    pub turn_results: Arc<crate::tools_memory::TurnResults>,
 }
 
 impl RunScope {
@@ -81,6 +99,7 @@ impl RunScope {
             session: session.to_string(),
             children: crate::tools_delegate::ChildLedger::default(),
             cancel: crate::cancel::Cancel::new(),
+            turn_results: Arc::default(),
         }
     }
 
@@ -788,13 +807,15 @@ impl ToolRegistry {
 
     /// The one-liner an approval prompt would show for this call, without asking anyone. Used by
     /// the loop when it records a call nobody answered: the row it writes has to read like the
-    /// question a person would have been asked, months later in `eclipse approve --list`.
-    pub fn summary_of(&self, name: &str, raw_args: &str) -> String {
+    /// question a person would have been asked, months later in `eclipse approve --list`. The run
+    /// is passed for the same reason the prompt gets it: `memory` can only name the tool result a
+    /// write copies from while the run that observed it is in hand (`#549`).
+    pub fn summary_of(&self, name: &str, raw_args: &str, run: &RunScope) -> String {
         let Some(entry) = self.tools.get(name) else {
             return format!("{name} {raw_args}");
         };
         let args = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
-        entry.tool.describe_call(&args)
+        entry.tool.describe_call_scoped(&args, run)
     }
 
     /// [`dispatch`](Self::dispatch), telling the plugin hooks which tool call this is. With
@@ -851,8 +872,8 @@ impl ToolRegistry {
                 .after(name, &args, ToolOutcome::err(reason), call_id)
                 .await;
         }
-        if entry.policy == Policy::Ask && entry.tool.needs_approval(&args) {
-            let summary = entry.tool.describe_call(&args);
+        if entry.policy == Policy::Ask && entry.tool.needs_approval_scoped(&args, run) {
+            let summary = entry.tool.describe_call_scoped(&args, run);
             let pending = crate::approvals::Pending::new(
                 call_id.unwrap_or_default(),
                 name,
