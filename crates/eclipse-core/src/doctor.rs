@@ -173,6 +173,10 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_skills(cfg, env, &mut found);
     check_tool_schemas(cfg, env, &mut found);
     check_vision(cfg, env, &mut found);
+    check_provider_keys(cfg, env, &mut found);
+    check_profile_drift(cfg, env, &mut found);
+    check_superseded_profiles(cfg, env, &mut found);
+    check_audio(cfg, &mut found);
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
@@ -879,6 +883,212 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     }
 }
 
+/// A route on Ollama Cloud with no key (#642).
+///
+/// A missing token is today's 401 mid-turn, which reads as "wrong model" — so it is said once, up
+/// front, naming the variable and the file the token belongs in. Only the cloud needs one: the
+/// same profile on a local Ollama port is a token-less server, and `ollama_off` exists for exactly
+/// that. Kept public because `config check` prints the same sentence.
+pub fn key_warnings(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
+    let mut found = Vec::new();
+    check_provider_keys(cfg, env, &mut found);
+    found
+}
+
+fn check_provider_keys(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let file = crate::config::config_dir(env).map(|d| d.join(".env"));
+    let where_ = file
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "the install's `.env`".to_string());
+    for route in cfg.declared_routes() {
+        let c = &route.config;
+        if c.profile.as_deref() != Some("ollama-cloud") {
+            continue;
+        }
+        // The host is the whole rule: `ollama.com` wants a token, `127.0.0.1:11434` does not.
+        if !c.base_url.contains("ollama.com") {
+            continue;
+        }
+        let var = c
+            .api_key_env
+            .clone()
+            .unwrap_or_else(|| "OLLAMA_API_KEY".to_string());
+        let named = env(&var)
+            .or_else(|| cfg.dotenv.values.get(&var).cloned())
+            .is_some_and(|v| !v.is_empty())
+            || c.api_key.as_deref().is_some_and(|v| !v.is_empty());
+        if named {
+            continue;
+        }
+        let who = if route.name == crate::config::DEFAULT_ROUTE {
+            "`[provider]` is on Ollama Cloud".to_string()
+        } else {
+            format!("route `{}` is on Ollama Cloud", route.name)
+        };
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "provider",
+                format!(
+                    "{who} with no `{var}`: a turn there will fail with the endpoint's own 401, \
+                     which reads as a wrong model. Put the token in {where_} as `{var}=…`"
+                ),
+            )
+            .fix(format!(
+                "add `{var}=<token>` to {where_}, or name another variable with \
+                 `api_key_env` on that route"
+            )),
+        );
+    }
+}
+
+/// A shipped profile manifest that disagrees with the built-in of the same name (#642).
+///
+/// The built-in is what `setup` writes and what an install with no plugin directory uses; the
+/// manifest is the measured record `install.sh` copies and a person may edit. The manifest still
+/// wins for a request (the standing rule, so a backend quirk needs no code change), which is why a
+/// disagreement is a note rather than an error — but it is the one thing a reader cannot see
+/// anywhere else, so it is named, field by field.
+fn check_profile_drift(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let plugins = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled);
+    let resolved = plugins.provider_profiles();
+    for plugin in &plugins.plugins {
+        let shipped = plugin
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("provider-profile-"));
+        if !shipped {
+            continue;
+        }
+        for declared in &plugin.manifest.provider_profiles {
+            let Some(builtin) = crate::provider::ProviderProfile::builtin(&declared.name) else {
+                continue;
+            };
+            let Some(installed) = resolved.iter().find(|p| p.name == declared.name) else {
+                continue;
+            };
+            if installed == &builtin {
+                continue;
+            }
+            let mut fields = Vec::new();
+            for (name, differs) in [
+                ("tool_choice", installed.tool_choice != builtin.tool_choice),
+                (
+                    "stream_usage",
+                    installed.stream_usage != builtin.stream_usage,
+                ),
+                (
+                    "max_tokens_field",
+                    installed.max_tokens_field != builtin.max_tokens_field,
+                ),
+                (
+                    "supports_tools",
+                    installed.supports_tools != builtin.supports_tools,
+                ),
+                (
+                    "send_reasoning",
+                    installed.send_reasoning != builtin.send_reasoning,
+                ),
+                ("vision", installed.vision != builtin.vision),
+                ("reasoning", installed.reasoning != builtin.reasoning),
+                ("request", installed.request != builtin.request),
+                ("body", installed.body != builtin.body),
+            ] {
+                if differs {
+                    fields.push(name);
+                }
+            }
+            let dir = plugin
+                .dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| plugin.name.clone());
+            found.push(Finding::new(
+                Level::Note,
+                "plugins",
+                format!(
+                    "`{dir}` declares `profile = \"{}\"` differently from the built-in ({}); the \
+                     manifest wins for a request, the built-in is what `setup` writes",
+                    declared.name,
+                    fields.join(", ")
+                ),
+            ));
+        }
+    }
+}
+
+/// `[audio]`: offline checks on the configured transcription and speech routes (`#648`).
+///
+/// Silent when neither key is set so installs without audio see no noise.
+fn check_audio(cfg: &Config, found: &mut Vec<Finding>) {
+    let transcribe = cfg.audio.transcribe.trim();
+    let speak = cfg.audio.speak.trim();
+    if transcribe.is_empty() && speak.is_empty() {
+        return;
+    }
+    let warnings = crate::audio::check_routes(cfg);
+    for w in &warnings {
+        found.push(Finding::new(Level::Warn, "audio", w.detail.clone()).fix(w.fix.clone()));
+    }
+    if let Some(route) = crate::audio::AudioRoute::transcribe_from(cfg) {
+        if !warnings.iter().any(|w| w.key == "audio.transcribe") {
+            found.push(Finding::ok(
+                "audio",
+                format!(
+                    "transcribe via `{}` ({}, model {}, max {}s)",
+                    route.route_name, route.base_url, route.model, cfg.audio.max_seconds
+                ),
+            ));
+        }
+    }
+    if let Some(route) = crate::audio::AudioRoute::speak_from(cfg) {
+        if !warnings.iter().any(|w| w.key == "audio.speak") {
+            found.push(Finding::ok(
+                "audio",
+                format!(
+                    "speak via `{}` ({}, model {})",
+                    route.route_name, route.base_url, route.model
+                ),
+            ));
+        }
+    }
+}
+
+/// The profile manifest the rename left behind (#641).
+///
+/// `provider-profile-llamacpp` was renamed to `provider-profile-custom` in 0.19.0. An upgraded
+/// install keeps the old directory on purpose — deleting a file somebody may have tuned is not
+/// `doctor`'s business — and a manifest nothing asks for is inert, not broken. So this is a note
+/// that names the successor, and says plainly that nothing depends on it.
+fn check_superseded_profiles(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let Some(dir) = crate::config::config_dir(env) else {
+        return;
+    };
+    let old = dir.join("plugins/provider-profile-llamacpp");
+    if !old.is_dir() {
+        return;
+    }
+    let asked = cfg.provider.profile.as_deref() == Some("llamacpp")
+        || cfg
+            .provider
+            .route
+            .iter()
+            .any(|r| r.config.profile.as_deref() == Some("llamacpp"));
+    found.push(Finding::new(
+        Level::Note,
+        "plugins",
+        format!(
+            "`{}` is superseded by `provider-profile-custom`: `llamacpp` is the old spelling of \
+             `custom`, both load the same wire, and this directory is only read when a config \
+             still says `profile = \"llamacpp\"` ({})",
+            old.display(),
+            if asked { "one does" } else { "none does" }
+        ),
+    ));
+}
+
 fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     use crate::config::ShellIsolate;
     let sandbox = crate::sandbox::Sandbox::new(&cfg.tools, &cfg.workspace_root(env), None);
@@ -920,6 +1130,42 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     .fix("install bubblewrap (apt install bubblewrap), or set [tools] shell_isolate = \"process\""),
                 );
             }
+        }
+    }
+
+    // Report cgroups v2 status alongside bubblewrap so `doctor` says out loud whether memory/pids
+    // ceilings and `cgroup.kill` are active on this host (`#242`).
+    if cfg.tools.shell_isolate != ShellIsolate::Off {
+        match sandbox.cgroup_probe() {
+            Some(crate::cgroup::CgroupProbe::Available(root)) => {
+                let limits = sandbox.cgroup_limits();
+                found.push(Finding::ok(
+                    "shell",
+                    format!(
+                        "cgroups v2 at {} (memory.max {} MiB, pids.max {})",
+                        root.parent().display(),
+                        limits.memory_max_mb,
+                        limits.pids_max
+                    ),
+                ));
+            }
+            Some(crate::cgroup::CgroupProbe::Unavailable(why)) => {
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "shell",
+                        format!(
+                            "cgroups v2 is unavailable ({why}): commands run without memory/pids \
+                             limits"
+                        ),
+                    )
+                    .fix(
+                        "run inside a delegated cgroup v2 user slice with memory and pids \
+                         controllers, or set [tools] shell_isolate = \"off\" to stop the warning",
+                    ),
+                );
+            }
+            None => {}
         }
     }
 
@@ -994,6 +1240,174 @@ mod tests {
         assert!(found.detail.contains("native"), "{}", found.detail);
         let fix = found.fix.as_deref().expect("a fix");
         assert!(fix.contains("auto"), "{fix}");
+    }
+
+    /// `#642`: a cloud route with no key is today's 401 mid-turn, which reads as a wrong model. The
+    /// warning names the variable and the file, because those are the two things a person can act
+    /// on.
+    #[test]
+    fn an_ollama_cloud_route_with_no_key_names_the_variable_and_the_dotenv() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"https://ollama.com/v1\"\nmodel = \"gpt-oss:120b\"\n\
+             profile = \"ollama-cloud\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let warn = areas(&findings, "provider")
+            .into_iter()
+            .find(|f| f.level == Level::Warn)
+            .expect("a warning");
+        assert!(warn.detail.contains("OLLAMA_API_KEY"), "{}", warn.detail);
+        assert!(warn.detail.contains(".eclipse/.env"), "{}", warn.detail);
+        assert!(
+            warn.fix
+                .as_deref()
+                .is_some_and(|f| f.contains("OLLAMA_API_KEY")),
+            "the fix names the same variable: {warn:?}"
+        );
+
+        // A local server carrying the same profile needs no token: `ollama_off` exists for it.
+        let local = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"m\"\n\
+             profile = \"ollama-cloud\"\n",
+        )
+        .unwrap();
+        let findings = check(&local, &env);
+        assert!(
+            areas(&findings, "provider").is_empty(),
+            "a token-less local Ollama is not a warning: {findings:#?}"
+        );
+    }
+
+    /// Two providers, two variables: each route reads its own, so one key being absent is one
+    /// warning about that route and not a shared failure (#642).
+    #[test]
+    fn two_cloud_routes_read_their_own_key_variables() {
+        let (dir, _) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"https://ollama.com/v1\"\nmodel = \"a\"\n\
+             profile = \"ollama-cloud\"\napi_key_env = \"OLLAMA_API_KEY\"\n\
+             \n[[provider.route]]\nname = \"work\"\nbase_url = \"https://ollama.com/v1\"\n\
+             model = \"b\"\nprofile = \"ollama-cloud\"\napi_key_env = \"WORK_KEY\"\n",
+        )
+        .unwrap();
+        let home = dir.path().display().to_string();
+        let both = move |k: &str| -> Option<String> {
+            match k {
+                "HOME" => Some(home.clone()),
+                "OLLAMA_API_KEY" => Some("one".into()),
+                "WORK_KEY" => Some("two".into()),
+                _ => None,
+            }
+        };
+        let findings = check(&cfg, &both);
+        assert!(
+            areas(&findings, "provider").is_empty(),
+            "both routes have their key: {findings:#?}"
+        );
+
+        let only_one = |k: &str| -> Option<String> {
+            match k {
+                "HOME" => Some(dir.path().display().to_string()),
+                "OLLAMA_API_KEY" => Some("one".into()),
+                _ => None,
+            }
+        };
+        let findings = check(&cfg, &only_one);
+        let warns = areas(&findings, "provider");
+        assert_eq!(warns.len(), 1, "only the route without a key: {warns:#?}");
+        assert!(
+            warns[0].detail.contains("WORK_KEY") && warns[0].detail.contains("route `work`"),
+            "{}",
+            warns[0].detail
+        );
+    }
+
+    /// The built-in and the installed manifest are one pair; a disagreement is named field by
+    /// field, because "the doctor catches drift" is useless if it only says "different".
+    #[test]
+    fn a_shipped_manifest_that_disagrees_with_the_built_in_is_named_field_by_field() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugin = dir
+            .path()
+            .join(".eclipse/plugins/provider-profile-ollama-cloud");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            "name = \"provider-profile-ollama-cloud\"\nversion = \"9.9.9\"\napi = 1\n\
+             description = \"an edited copy\"\n\n[[provider_profile]]\nname = \"ollama-cloud\"\n\
+             tool_choice = false\n",
+        )
+        .unwrap();
+
+        let findings = check(&Config::default(), &env);
+        let note = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("ollama-cloud"))
+            .unwrap_or_else(|| panic!("no drift note: {findings:#?}"));
+        assert_eq!(note.level, Level::Note, "{}", note.detail);
+        assert!(
+            note.detail.contains("tool_choice") && note.detail.contains("reasoning"),
+            "the fields are named: {}",
+            note.detail
+        );
+    }
+
+    /// A plugin whose profile name is not a built-in is the documented extension point, not drift:
+    /// nothing compares it to a compiled copy that does not exist.
+    #[test]
+    fn a_plugin_profile_with_no_built_in_of_that_name_is_not_drift() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugin = dir.path().join(".eclipse/plugins/acme-wire");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            "name = \"acme-wire\"\nversion = \"1.0.0\"\napi = 1\ndescription = \"acme\"\n\n\
+             [[provider_profile]]\nname = \"acme\"\ntool_choice = false\n",
+        )
+        .unwrap();
+        let findings = check(&Config::default(), &env);
+        assert!(
+            !areas(&findings, "plugins")
+                .iter()
+                .any(|f| f.detail.contains("differently from the built-in")),
+            "{findings:#?}"
+        );
+    }
+
+    /// The rename leaves the old manifest directory behind on an upgraded install. It is inert, not
+    /// broken: `doctor` names the successor and says nothing depends on it (#641).
+    #[test]
+    fn the_old_llamacpp_profile_directory_is_reported_as_superseded() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugin = dir
+            .path()
+            .join(".eclipse/plugins/provider-profile-llamacpp");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            "name = \"provider-profile-llamacpp\"\nversion = \"0.2.0\"\napi = 1\n\
+             description = \"the old copy\"\n\n[[provider_profile]]\nname = \"llamacpp\"\n\
+             tool_choice = false\n",
+        )
+        .unwrap();
+        let findings = check(&Config::default(), &env);
+        let note = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("superseded"))
+            .unwrap_or_else(|| panic!("no superseded note: {findings:#?}"));
+        assert_eq!(note.level, Level::Note, "not a problem: {}", note.detail);
+        assert!(
+            note.detail.contains("provider-profile-custom"),
+            "it names the successor: {}",
+            note.detail
+        );
     }
 
     #[test]
@@ -1294,6 +1708,34 @@ mod tests {
                 .iter()
                 .any(|f| f.detail.contains("shell_isolate_hide")),
             "{findings:#?}"
+        );
+    }
+
+    #[test]
+    fn doctor_reports_cgroup_status_for_shell_isolation() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        let cfg = Config::default();
+        let findings = check(&cfg, &env);
+        let cgroup_finding = areas(&findings, "shell")
+            .into_iter()
+            .find(|f| f.detail.contains("cgroups v2"))
+            .unwrap_or_else(|| panic!("expected cgroups v2 finding in {findings:#?}"));
+        assert!(
+            matches!(cgroup_finding.level, Level::Ok | Level::Warn),
+            "{cgroup_finding:?}"
+        );
+
+        // With `shell_isolate = "off"`, cgroups are off by request and not warned about.
+        let mut off = Config::default();
+        off.tools.shell_isolate = crate::config::ShellIsolate::Off;
+        let off_findings = check(&off, &env);
+        assert!(
+            !areas(&off_findings, "shell")
+                .iter()
+                .any(|f| f.detail.contains("cgroups v2")),
+            "{off_findings:#?}"
         );
     }
 

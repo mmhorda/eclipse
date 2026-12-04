@@ -1,9 +1,15 @@
-//! `#171`: a flare run — N read-only sibling agents on one task, and the merge of what they said.
+//! `#171`: a flare run — N sibling agents on one task, and the merge of what they said.
 //!
 //! A **flare** is one child agent: its own session (`origin = "flare:<run>:<n>"`), its own route,
-//! a small iteration budget, and a registry holding **only the readers** ([`READ_TOOLS`]). A
-//! **flare run** is the set of them on one task, plus the merge. The lead is unchanged — it is the
-//! only agent that writes.
+//! a small iteration budget, and by default a registry holding **only the readers**
+//! ([`READ_TOOLS`]). A **flare run** is the set of them on one task, plus the merge.
+//!
+//! When a run explicitly asks for `write: true` (`#171` slice 3), each flare is isolated in its
+//! own git worktree and branch ([`crate::worktree::WorktreeRun`]) and receives `write_file` and
+//! `patch` rooted at that worktree alongside the readers ([`WRITE_TOOLS`]) — still never `shell`,
+//! `execute_code`, `script`, `memory`, `cronjob_manage`, `skill_manage`, plugins or MCP tools.
+//! One merge operation at the end lands all disjoint branches back into the base branch, refusing
+//! when any two flares touch the same file or a branch conflicts with the base branch.
 //!
 //! This is not a second runtime. A flare is what a `delegate` child is, times N, plus a scheduler:
 //! [`DelegateTool::run_child`] builds both, so the preamble, the hooks, the usage capture and the
@@ -20,19 +26,23 @@
 //!
 //! # What keeps a fan-out safe
 //!
-//! Every flare is read-only, and read-only is a property of its registry, not of a policy: it is
-//! narrowed to [`READ_TOOLS`] by [`crate::tools::ToolRegistry::only`], so a `tool_call` bridge
-//! cannot reach anything that is not there. Approvals stay one at a time on purpose (`runtime.rs`'s
-//! gate), and a read-only flare asks nothing at all.
+//! By default every flare is read-only, and read-only is a property of its registry, not of a
+//! policy: it is narrowed to [`READ_TOOLS`] by [`crate::tools::ToolRegistry::only`], so a
+//! `tool_call` bridge cannot reach anything that is not there. Write-capable runs keep that same
+//! allowlist, add only worktree-confined `write_file` and `patch`, refuse up front when worktrees
+//! cannot be created, and never route approvals to the lead's approver: the run is approved once
+//! on the `flares` call itself, never N times from its children.
 
 use crate::cancel::Cancel;
 use crate::config::FlaresConfig;
 use crate::session::{FlareJobRow, SessionStore};
 use crate::tools::{Approver, CallScope, Tool, ToolError, ToolRegistry};
 use crate::tools_delegate::{ChildJob, ChildOrigin, DelegateTool};
+use crate::worktree::{WorktreeError, WorktreeRun};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +68,20 @@ pub const READ_TOOLS: &[&str] = &[
     "session_search",
     "skill_view",
     "skill_search",
+];
+
+/// The tools a write-capable flare holds (`#171` slice 3): [`READ_TOOLS`] plus worktree-confined
+/// `write_file` and `patch`. `shell`, `execute_code`, `script`, `memory`, `cronjob_manage`,
+/// `skill_manage`, plugin tools, MCP tools and `tool_call` are never in the registry.
+pub const WRITE_TOOLS: &[&str] = &[
+    "read_file",
+    "search_files",
+    "fetch",
+    "session_search",
+    "skill_view",
+    "skill_search",
+    "write_file",
+    "patch",
 ];
 
 /// The most jobs one call may name. A model that wants more has not split the task, it has
@@ -196,6 +220,8 @@ pub struct FlareTool {
     store: SessionStore,
     cfg: FlaresConfig,
     routes: Vec<RouteSlot>,
+    workspace: Option<PathBuf>,
+    rewrite_guard_bytes: usize,
     description: String,
 }
 
@@ -207,13 +233,15 @@ impl FlareTool {
         routes: Vec<RouteSlot>,
     ) -> Self {
         let description = format!(
-            "Run several read-only agents on one task at the same time. Name every job: a job is \
-             one prompt and the route it runs on. Each agent gets its own session, its own route \
-             and a small iteration budget, holds only the readers (`read_file`, `search_files`, \
-             `fetch`, `session_search`, `skill_view`, `skill_search`) and cannot write, schedule or \
-             delegate. Use it to read several things at once \
-             and get one answer back; do not use it for work you could do in one turn. At most \
-             {MAX_FLARES_PER_RUN} jobs."
+            "Run several sibling agents on one task at the same time. Name every job: a job is \
+             one prompt and the route it runs on. By default each agent is read-only, holding only \
+             the readers (`read_file`, `search_files`, `fetch`, `session_search`, `skill_view`, \
+             `skill_search`). Pass `write: true` to isolate each agent in its own git worktree \
+             branch with `write_file` and `patch` (still never `shell`, `execute_code`, `script`, \
+             `memory`, `cronjob_manage`, `skill_manage`, plugins or MCP tools) and merge disjoint \
+             edits back once at the end. Refused if worktrees cannot be created. Use it for work \
+             that splits cleanly across disjoint files or areas; do not use it for work you could \
+             do in one turn. At most {MAX_FLARES_PER_RUN} jobs."
         );
         Self {
             tools: Arc::new(runner.flare_registry()),
@@ -221,8 +249,18 @@ impl FlareTool {
             store,
             cfg,
             routes,
+            workspace: None,
+            rewrite_guard_bytes: 0,
             description,
         }
+    }
+
+    /// Attach the workspace path so write-capable flare runs can isolate each flare in its own
+    /// git worktree (`#171` slice 3).
+    pub fn with_workspace(mut self, workspace: PathBuf, rewrite_guard_bytes: usize) -> Self {
+        self.workspace = Some(workspace);
+        self.rewrite_guard_bytes = rewrite_guard_bytes;
+        self
     }
 
     /// The cap this tool's routes give it.
@@ -296,6 +334,10 @@ impl Tool for FlareTool {
                     "type": "string",
                     "enum": ["concat", "lead"],
                     "description": "`concat` (default) joins the answers; `lead` returns them labelled and the lead writes the merge."
+                },
+                "write": {
+                    "type": "boolean",
+                    "description": "Allow each flare to use `write_file` and `patch` inside its own isolated git worktree branch, merged back into the base branch in one operation at the end. Default false (read-only). Refused if worktrees cannot be created."
                 }
             },
             "required": ["jobs"]
@@ -328,7 +370,12 @@ impl Tool for FlareTool {
         } else {
             routes.join(", ")
         };
-        format!("flare run: {jobs} read-only agent(s) on {routes}")
+        let write = args.get("write").and_then(Value::as_bool).unwrap_or(false);
+        if write {
+            format!("flare run: {jobs} write-capable agent(s) on {routes} (isolated worktrees)")
+        } else {
+            format!("flare run: {jobs} read-only agent(s) on {routes}")
+        }
     }
 
     async fn call(&self, _args: Value) -> Result<String, ToolError> {
@@ -357,6 +404,11 @@ impl Tool for FlareTool {
                 ToolError::InvalidArgs(format!("`merge` is `concat` or `lead`, not {s:?}"))
             })?,
             Some(_) => return Err(ToolError::InvalidArgs("`merge` is not a string".into())),
+        };
+        let write = match args.get("write") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(ToolError::InvalidArgs("`write` is not a boolean".into())),
         };
 
         let mut jobs = Vec::with_capacity(raw.len());
@@ -395,6 +447,21 @@ impl Tool for FlareTool {
         }
 
         let run = self.store.new_id();
+        // `#171` slice 3: write-capable flares require isolated git worktrees before anything runs.
+        // If worktrees cannot be created, refuse immediately with the named error — no model calls
+        // and no half-started ledger row.
+        let mut worktrees = if write {
+            let repo = self
+                .workspace
+                .as_deref()
+                .ok_or_else(|| ToolError::Failed(WorktreeError::NoWorkspace.to_string()))?;
+            Some(
+                WorktreeRun::create(repo, &run, jobs.len())
+                    .map_err(|e| ToolError::Failed(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let task = crate::compact::clean(&jobs[0].prompt, 200);
         let routes: Vec<String> = {
             let mut seen: Vec<String> = Vec::new();
@@ -413,15 +480,95 @@ impl Tool for FlareTool {
         // The runtime cancels a run by dropping its future (`tokio::select!`), and then nothing
         // after the `.await` below ever runs — so the row stayed `running`, which this file calls
         // "a run nothing can ever cancel" (`#553`). A guard is the one piece of this that a dropped
-        // future cannot skip.
+        // future cannot skip. `worktrees` also cleans up on Drop if the future is cancelled.
         let mut close = CloseOnDrop {
             store: &self.store,
             run: &run,
             armed: true,
         };
-        let result = self
-            .execute(&run, &jobs, merge, scope.approver, &scope.run.cancel)
+        let mut result = self
+            .execute(&run, &jobs, merge, worktrees.as_ref(), &scope.run.cancel)
             .await;
+
+        if let Some(mut wt_run) = worktrees.take() {
+            let mut committed = Vec::new();
+            for line in &mut result.lines {
+                if line.state != State::Done {
+                    continue;
+                }
+                match wt_run.commit_flare(line.n) {
+                    Ok(change) => committed.push(change),
+                    Err(err) => {
+                        line.state = State::Failed;
+                        line.why = Some(err.to_string());
+                        record_job(&self.store, &run, line);
+                    }
+                }
+            }
+            match wt_run.merge_back(&committed) {
+                Ok(summary) => {
+                    result.merge_note = Some(if summary.landed_files.is_empty() {
+                        format!(
+                            "worktree merge: no file changes to merge into `{}`",
+                            summary.base_branch
+                        )
+                    } else {
+                        format!(
+                            "worktree merge: merged {} flare{} ({} file{}) into `{}`: {}",
+                            summary.landed_flares.len(),
+                            if summary.landed_flares.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            },
+                            summary.landed_files.len(),
+                            if summary.landed_files.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            },
+                            summary.base_branch,
+                            summary.landed_files.join(", "),
+                        )
+                    });
+                }
+                Err(WorktreeError::Collisions(collisions)) => {
+                    let mut by_second: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+                    for c in &collisions {
+                        by_second
+                            .entry(c.second_flare)
+                            .or_default()
+                            .push(c.sentence());
+                    }
+                    for line in &mut result.lines {
+                        if let Some(reasons) = by_second.get(&line.n) {
+                            line.state = State::Failed;
+                            line.why = Some(format!("{}; merge back refused", reasons.join("; ")));
+                            record_job(&self.store, &run, line);
+                        }
+                    }
+                    let summary = WorktreeError::Collisions(collisions).to_string();
+                    result.merge_note = Some(format!("worktree merge refused: {summary}"));
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let active_flares: Vec<usize> = committed
+                        .iter()
+                        .filter(|c| c.commit.is_some())
+                        .map(|c| c.n)
+                        .collect();
+                    for line in &mut result.lines {
+                        if active_flares.contains(&line.n) {
+                            line.state = State::Failed;
+                            line.why = Some(reason.clone());
+                            record_job(&self.store, &run, line);
+                        }
+                    }
+                    result.merge_note = Some(format!("worktree merge refused: {reason}"));
+                }
+            }
+            wt_run.cleanup();
+        }
 
         let merged = result.merge(merge);
         // The ledger closes even when the run failed: a row left `running` is a run nothing can
@@ -470,6 +617,8 @@ impl Drop for CloseOnDrop<'_> {
 pub struct RunResult {
     pub run: String,
     pub lines: Vec<FlareLine>,
+    /// Summary of the worktree merge-back for write-capable runs, when applicable.
+    pub merge_note: Option<String>,
 }
 
 impl RunResult {
@@ -557,11 +706,37 @@ impl RunResult {
             }
             out.push('\n');
         }
+        if let Some(note) = &self.merge_note {
+            out.push_str(note);
+            out.push('\n');
+        }
         out.push('\n');
         out.push_str(merged);
         out
     }
 }
+
+/// Flares never reach the lead's approval prompt (`#171` slice 3): running N children in parallel
+/// behind the runtime's one-at-a-time gate would queue N prompts for one user turn. A
+/// write-capable flare's `write_file` and `patch` run against its own isolated worktree under
+/// `Policy::Allow` (approved once on the `flares` call itself); anything else requiring approval
+/// is declined here without ever waking the lead's approver.
+struct NoChildApprovals;
+
+#[async_trait]
+impl Approver for NoChildApprovals {
+    async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+        crate::approvals::Decision::Deny(format!(
+            "flares cannot prompt for approval (`{}`)",
+            call.tool
+        ))
+    }
+}
+
+const WORKTREE_SYSTEM_NOTE: &str = "You are working in an isolated git worktree branch for this \
+flare run. You may edit files with `write_file` and `patch` inside this worktree; only touch files \
+that belong to your job, because disjoint branches are merged back together once at the end and \
+colliding writes to the same file are refused.";
 
 impl FlareTool {
     /// Start every job, in the lead's order, under the run's caps.
@@ -574,7 +749,7 @@ impl FlareTool {
         run: &str,
         jobs: &[FlareJob],
         _merge: Merge,
-        approver: &dyn Approver,
+        worktrees: Option<&WorktreeRun>,
         cancel: &Cancel,
     ) -> RunResult {
         let slots = self.slots();
@@ -619,12 +794,14 @@ impl FlareTool {
         let lanes = futures_util::future::join_all(lanes.into_iter().map(|(_, queue)| {
             let runner = Arc::clone(&self.runner);
             let tools = Arc::clone(&self.tools);
+            let rewrite_guard_bytes = self.rewrite_guard_bytes;
             let store = self.store.clone();
             let budget = Arc::clone(&budget);
             let spent = Arc::clone(&spent);
             let lines = Arc::clone(&lines);
             let gate = Arc::clone(&gate);
             async move {
+                let no_approvals = NoChildApprovals;
                 for (n, job) in queue {
                     let route = job.route.clone().unwrap_or_default();
                     // Cancelled, out of budget, or over the spend cap: a dropped flare is a row,
@@ -692,19 +869,34 @@ impl FlareTool {
                         store.clone(),
                         run.to_string(),
                     );
+                    let (child_tools, child_system) = match worktrees.and_then(|wt| wt.get(n)) {
+                        Some(wt) => {
+                            let sys = match job.system.as_deref().filter(|s| !s.trim().is_empty()) {
+                                Some(extra) => Some(format!("{WORKTREE_SYSTEM_NOTE}\n\n{extra}")),
+                                None => Some(WORKTREE_SYSTEM_NOTE.to_string()),
+                            };
+                            (
+                                Arc::new(
+                                    runner.flare_write_registry(&wt.workspace, rewrite_guard_bytes),
+                                ),
+                                sys,
+                            )
+                        }
+                        None => (Arc::clone(&tools), job.system.clone()),
+                    };
                     let outcome = gated(
                         &gate,
                         runner.run_child(
-                            Arc::clone(&tools),
+                            child_tools,
                             ChildJob {
                                 session_id: &session_id,
                                 prompt: &job.prompt,
-                                system: job.system.as_deref(),
+                                system: child_system.as_deref(),
                                 route: &route,
                                 budget: take,
                                 origin: ChildOrigin::Flare { run, n },
                             },
-                            approver,
+                            &no_approvals,
                             &job_cancel,
                         ),
                     )
@@ -749,6 +941,7 @@ impl FlareTool {
         RunResult {
             run: run.to_string(),
             lines,
+            merge_note: None,
         }
     }
 }
@@ -793,8 +986,8 @@ fn watch_cancel(
     })
 }
 
-/// Record one child's row and keep it for the merge.
-fn push(lines: &Arc<Mutex<Vec<FlareLine>>>, store: &SessionStore, line: FlareLine, run: &str) {
+/// Record one child's row in the ledger.
+fn record_job(store: &SessionStore, run: &str, line: &FlareLine) {
     let _ = store.flare_job_done(&FlareJobRow {
         run_id: run.to_string(),
         n: line.n,
@@ -806,6 +999,11 @@ fn push(lines: &Arc<Mutex<Vec<FlareLine>>>, store: &SessionStore, line: FlareLin
         iterations: line.iterations,
         why: line.why.clone(),
     });
+}
+
+/// Record one child's row and keep it for the merge.
+fn push(lines: &Arc<Mutex<Vec<FlareLine>>>, store: &SessionStore, line: FlareLine, run: &str) {
+    record_job(store, run, &line);
     if let Ok(mut all) = lines.lock() {
         all.push(line);
     }
@@ -1303,5 +1501,701 @@ mod tests {
         tokio::time::sleep(CANCEL_POLL * 3).await;
         assert!(child.is_cancelled(), "the parent's token");
         watch.abort();
+    }
+
+    /// Provider keyed by each job's user prompt so concurrent flares deterministically execute
+    /// their own sequence of tool calls and final replies.
+    struct ScriptedJobs {
+        /// Map from user prompt text to reversed stack of messages to return on successive turns.
+        plans: Mutex<BTreeMap<String, Vec<Message>>>,
+        offered: Mutex<Vec<Vec<String>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedJobs {
+        fn new(plans: Vec<(&str, Vec<Message>)>) -> Arc<Self> {
+            let mut map = BTreeMap::new();
+            for (prompt, mut msgs) in plans {
+                msgs.reverse();
+                map.insert(prompt.to_string(), msgs);
+            }
+            Arc::new(Self {
+                plans: Mutex::new(map),
+                offered: Mutex::new(Vec::new()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for ScriptedJobs {
+        async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> crate::Result<Message> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.offered
+                .lock()
+                .unwrap()
+                .push(tools.iter().map(|t| t.function.name.clone()).collect());
+            let prompt = messages
+                .iter()
+                .find(|m| m.role == crate::message::Role::User)
+                .and_then(|m| m.content.as_deref())
+                .unwrap_or_default();
+            let mut plans = self.plans.lock().unwrap();
+            let next = plans
+                .get_mut(prompt)
+                .and_then(Vec::pop)
+                .unwrap_or_else(|| Message::assistant("done"));
+            Ok(next)
+        }
+    }
+
+    fn tool_call_msg(id: &str, name: &str, args: Value) -> Message {
+        Message::assistant_tool_calls(
+            None,
+            vec![crate::message::ToolCall {
+                id: id.to_string(),
+                kind: "function".to_string(),
+                function: crate::message::FunctionCall {
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                },
+            }],
+        )
+    }
+
+    struct CountingApprover {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingApprover {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+        fn count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl Approver for CountingApprover {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::approvals::Decision::Allow
+        }
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_COMMON_DIR")
+            .args(args)
+            .output()
+            .expect("git runs in tests");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_temp_git_repo(dir: &std::path::Path, files: &[(&str, &str)]) {
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        git_in(dir, &["config", "user.name", "Test"]);
+        git_in(dir, &["config", "user.email", "test@example.com"]);
+        git_in(dir, &["config", "commit.gpgsign", "false"]);
+        for (rel, body) in files {
+            let full = dir.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, body).unwrap();
+        }
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "initial"]);
+    }
+
+    fn write_harness(
+        store_dir: &std::path::Path,
+        workspace: Option<PathBuf>,
+        provider: Arc<dyn ChatProvider>,
+        tools_cfg: &crate::config::ToolsConfig,
+        parallel: usize,
+    ) -> (FlareTool, SessionStore, Arc<DelegateTool>) {
+        let store = SessionStore::new(store_dir.join("sessions"));
+        let root = workspace.clone().unwrap_or_else(|| store_dir.to_path_buf());
+        let mut registry = ToolRegistry::from_config(tools_cfg, root);
+        // Add forbidden tools across every category (cron, skills, plugins, MCP, shell/exec/script/memory/bridge).
+        registry.register(
+            Arc::new(Named("cronjob_manage")),
+            crate::config::Policy::Allow,
+        );
+        registry.register(
+            Arc::new(Named("skill_manage")),
+            crate::config::Policy::Allow,
+        );
+        registry.register(Arc::new(Named("skill_view")), crate::config::Policy::Allow);
+        registry.register(
+            Arc::new(Named("skill_search")),
+            crate::config::Policy::Allow,
+        );
+        registry.register(
+            Arc::new(Named("session_search")),
+            crate::config::Policy::Allow,
+        );
+        registry.register(
+            Arc::new(Named("execute_code")),
+            crate::config::Policy::Allow,
+        );
+        registry.register(Arc::new(Named("script")), crate::config::Policy::Allow);
+        registry.register(Arc::new(Named("memory")), crate::config::Policy::Allow);
+        registry.register(Arc::new(Named("tool_call")), crate::config::Policy::Allow);
+        registry.register_with_source(
+            Arc::new(Named("skill_deploy_run")),
+            crate::config::Policy::Allow,
+            crate::tools::ToolSource::Skill("deploy".into()),
+        );
+        registry.register_with_source(
+            Arc::new(Named("plugin_publish")),
+            crate::config::Policy::Allow,
+            crate::tools::ToolSource::Plugin("notes".into()),
+        );
+        registry.register_with_source(
+            Arc::new(Named("mcp_create_issue")),
+            crate::config::Policy::Allow,
+            crate::tools::ToolSource::Config("mcp:github".into()),
+        );
+        let routes = Routes {
+            routes: vec![("local".to_string(), provider)],
+            default: "local".to_string(),
+        };
+        let delegate = Arc::new(DelegateTool::new(
+            Arc::new(routes),
+            Arc::new(registry),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 8000,
+                max_malformed_calls: 3,
+                tool_concurrency: 1,
+                lock_wait: std::time::Duration::from_secs(5),
+            },
+        ));
+        let slots = vec![RouteSlot {
+            name: "local".to_string(),
+            parallel,
+            group: None,
+        }];
+        let mut tool = FlareTool::new(
+            Arc::clone(&delegate),
+            store.clone(),
+            FlaresConfig::default(),
+            slots,
+        );
+        if let Some(ws) = workspace {
+            tool = tool.with_workspace(ws, tools_cfg.rewrite_guard_bytes);
+        }
+        (tool, store, delegate)
+    }
+
+    #[test]
+    fn a_write_capable_flare_holds_readers_plus_write_file_and_patch_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt_dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(&["unused"]);
+        let (tool, _store, delegate) = write_harness(
+            dir.path(),
+            Some(wt_dir.path().to_path_buf()),
+            provider,
+            &crate::config::ToolsConfig::default(),
+            2,
+        );
+
+        // Default read-only registry stays read-only: does not hold write_file or patch.
+        let ro_names = tool.tools.names();
+        assert!(!ro_names.iter().any(|n| n == "write_file"));
+        assert!(!ro_names.iter().any(|n| n == "patch"));
+
+        // Write-capable registry holds readers + write_file + patch and NONE of the forbidden tools.
+        let rw = delegate.flare_write_registry(wt_dir.path(), 0);
+        let rw_names = rw.names();
+        assert_eq!(
+            rw_names,
+            [
+                "fetch",
+                "patch",
+                "read_file",
+                "search_files",
+                "session_search",
+                "skill_search",
+                "skill_view",
+                "write_file",
+            ],
+            "a write-capable flare holds readers + write_file + patch and nothing else"
+        );
+        for forbidden in [
+            "shell",
+            "execute_code",
+            "script",
+            "memory",
+            "cronjob_manage",
+            "skill_manage",
+            "skill_deploy_run",
+            "plugin_publish",
+            "mcp_create_issue",
+            "tool_call",
+        ] {
+            assert!(
+                !rw_names.iter().any(|n| n == forbidden),
+                "write-capable flare registry must not hold `{forbidden}`: {rw_names:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_capable_run_refuses_with_a_named_error_when_worktrees_cannot_be_created() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let non_git = tempfile::tempdir().unwrap();
+        let provider = ScriptedJobs::new(vec![("edit a", vec![Message::assistant("ok")])]);
+        let (tool, store, _delegate) = write_harness(
+            store_dir.path(),
+            Some(non_git.path().to_path_buf()),
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            &crate::config::ToolsConfig::default(),
+            2,
+        );
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let err = tool
+            .call_scoped(
+                json!({"write": true, "jobs": [{"prompt": "edit a"}]}),
+                &call,
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("git repository") || msg.contains("worktree"),
+            "expected named worktree refusal, got: {msg}"
+        );
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no flare should run when worktrees cannot be created"
+        );
+        assert!(
+            store.flare_runs(10).unwrap().is_empty(),
+            "refused run must not leave a ledger row"
+        );
+
+        // Missing workspace on FlareTool also refuses with a named error.
+        let (no_ws_tool, _, _) = write_harness(
+            store_dir.path(),
+            None,
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            &crate::config::ToolsConfig::default(),
+            1,
+        );
+        let err = no_ws_tool
+            .call_scoped(
+                json!({"write": true, "jobs": [{"prompt": "edit a"}]}),
+                &call,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no workspace"),
+            "expected NoWorkspace error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_capable_flare_cannot_escape_its_worktree_into_the_base_repo() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        init_temp_git_repo(repo.path(), &[("base.txt", "safe\n")]);
+        let escape_target = repo.path().join("base.txt");
+
+        let provider = ScriptedJobs::new(vec![(
+            "try escape",
+            vec![
+                tool_call_msg(
+                    "c1",
+                    "write_file",
+                    json!({"path": escape_target.to_string_lossy(), "content": "pwned\n"}),
+                ),
+                Message::assistant("attempted escape"),
+            ],
+        )]);
+        let (tool, _store, _delegate) = write_harness(
+            store_dir.path(),
+            Some(repo.path().to_path_buf()),
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            &crate::config::ToolsConfig::default(),
+            1,
+        );
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let _ = tool
+            .call_scoped(
+                json!({"write": true, "jobs": [{"prompt": "try escape"}]}),
+                &call,
+            )
+            .await
+            .unwrap();
+
+        // The base repo file is untouched because write_file is confined to the flare's worktree.
+        assert_eq!(std::fs::read_to_string(&escape_target).unwrap(), "safe\n");
+    }
+
+    #[tokio::test]
+    async fn two_write_capable_flares_writing_different_files_both_land_on_disk() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        init_temp_git_repo(repo.path(), &[("existing.txt", "hello world\n")]);
+
+        let provider = ScriptedJobs::new(vec![
+            (
+                "create alpha",
+                vec![
+                    tool_call_msg(
+                        "c1",
+                        "write_file",
+                        json!({"path": "alpha.txt", "content": "written by flare 1\n"}),
+                    ),
+                    Message::assistant("created alpha.txt"),
+                ],
+            ),
+            (
+                "patch existing",
+                vec![
+                    tool_call_msg(
+                        "c2",
+                        "patch",
+                        json!({"path": "existing.txt", "old_string": "world", "new_string": "flares"}),
+                    ),
+                    Message::assistant("patched existing.txt"),
+                ],
+            ),
+        ]);
+        let (tool, store, _delegate) = write_harness(
+            store_dir.path(),
+            Some(repo.path().to_path_buf()),
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            &crate::config::ToolsConfig::default(),
+            2,
+        );
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let text = tool
+            .call_scoped(
+                json!({
+                    "write": true,
+                    "jobs": [
+                        {"prompt": "create alpha"},
+                        {"prompt": "patch existing"}
+                    ]
+                }),
+                &call,
+            )
+            .await
+            .unwrap();
+
+        assert!(text.contains("2 of 2 finished"), "{text}");
+        let run = &store.flare_runs(10).unwrap()[0];
+        assert_eq!(run.state, "done");
+
+        // Assert real disk state in the base repository.
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("alpha.txt")).unwrap(),
+            "written by flare 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("existing.txt")).unwrap(),
+            "hello flares\n"
+        );
+        assert!(git_in(repo.path(), &["branch", "--list", "eclipse/flare/*"]).is_empty());
+
+        // Offered tools included write_file & patch and excluded shell/cron/skills/plugins/MCP.
+        let offered = provider.offered.lock().unwrap();
+        assert!(!offered.is_empty());
+        for tools in offered.iter() {
+            assert!(tools.iter().any(|t| t == "write_file"));
+            assert!(tools.iter().any(|t| t == "patch"));
+            for forbidden in [
+                "shell",
+                "execute_code",
+                "script",
+                "memory",
+                "cronjob_manage",
+                "skill_manage",
+                "plugin_publish",
+                "mcp_create_issue",
+            ] {
+                assert!(
+                    !tools.iter().any(|t| t == forbidden),
+                    "write flare must never be offered `{forbidden}`: {tools:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn two_write_capable_flares_writing_the_same_file_fail_the_second_naming_the_collision() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        init_temp_git_repo(repo.path(), &[("shared.txt", "original\n")]);
+
+        let provider = ScriptedJobs::new(vec![
+            (
+                "write shared 1",
+                vec![
+                    tool_call_msg(
+                        "c1",
+                        "write_file",
+                        json!({"path": "shared.txt", "content": "flare 1\n"}),
+                    ),
+                    Message::assistant("wrote shared 1"),
+                ],
+            ),
+            (
+                "write shared 2",
+                vec![
+                    tool_call_msg(
+                        "c2",
+                        "write_file",
+                        json!({"path": "shared.txt", "content": "flare 2\n"}),
+                    ),
+                    Message::assistant("wrote shared 2"),
+                ],
+            ),
+        ]);
+        let (tool, store, _delegate) = write_harness(
+            store_dir.path(),
+            Some(repo.path().to_path_buf()),
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            &crate::config::ToolsConfig::default(),
+            2,
+        );
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let text = tool
+            .call_scoped(
+                json!({
+                    "write": true,
+                    "jobs": [
+                        {"prompt": "write shared 1"},
+                        {"prompt": "write shared 2"}
+                    ]
+                }),
+                &call,
+            )
+            .await
+            .unwrap();
+
+        assert!(text.contains("1 of 2 finished"), "{text}");
+        assert!(text.contains("1 failed"), "{text}");
+        assert!(text.contains("collision"), "{text}");
+        assert!(text.contains("shared.txt"), "{text}");
+
+        let run = &store.flare_runs(10).unwrap()[0];
+        assert_eq!(run.state, "failed");
+        let (_, jobs) = store.flare_run(&run.id).unwrap().unwrap();
+        assert_eq!(jobs[0].state, "done");
+        assert_eq!(jobs[1].state, "failed");
+        let why = jobs[1].why.as_deref().unwrap_or_default();
+        assert!(
+            why.contains("collision") && why.contains("shared.txt"),
+            "second flare failure must name the collision: {why:?}"
+        );
+
+        // Disk state in the base repository is untouched — never silent last-writer-wins.
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("shared.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(git_in(repo.path(), &["status", "--porcelain"]).is_empty());
+        assert!(git_in(repo.path(), &["branch", "--list", "eclipse/flare/*"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_capable_flares_never_reach_the_leads_approver_even_under_ask_policy() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        init_temp_git_repo(
+            repo.path(),
+            &[("p1.txt", "before 1\n"), ("p2.txt", "before 2\n")],
+        );
+
+        let provider = ScriptedJobs::new(vec![
+            (
+                "w1",
+                vec![
+                    tool_call_msg(
+                        "c1",
+                        "write_file",
+                        json!({"path": "w1.txt", "content": "one\n"}),
+                    ),
+                    Message::assistant("ok 1"),
+                ],
+            ),
+            (
+                "w2",
+                vec![
+                    tool_call_msg(
+                        "c2",
+                        "write_file",
+                        json!({"path": "w2.txt", "content": "two\n"}),
+                    ),
+                    Message::assistant("ok 2"),
+                ],
+            ),
+            (
+                "p1",
+                vec![
+                    tool_call_msg(
+                        "c3",
+                        "patch",
+                        json!({"path": "p1.txt", "old_string": "before 1", "new_string": "after 1"}),
+                    ),
+                    Message::assistant("ok 3"),
+                ],
+            ),
+            (
+                "p2",
+                vec![
+                    tool_call_msg(
+                        "c4",
+                        "patch",
+                        json!({"path": "p2.txt", "old_string": "before 2", "new_string": "after 2"}),
+                    ),
+                    Message::assistant("ok 4"),
+                ],
+            ),
+        ]);
+
+        // Even when the lead's config puts write_file and patch under Policy::Ask, four
+        // write-capable flares must not queue four prompts on the lead's approver.
+        let tools_cfg = crate::config::ToolsConfig {
+            write_file: crate::config::Policy::Ask,
+            patch: crate::config::Policy::Ask,
+            ..Default::default()
+        };
+        let (tool, _store, _delegate) = write_harness(
+            store_dir.path(),
+            Some(repo.path().to_path_buf()),
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            &tools_cfg,
+            4,
+        );
+        let approver = CountingApprover::new();
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &approver,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let text = tool
+            .call_scoped(
+                json!({
+                    "write": true,
+                    "jobs": [
+                        {"prompt": "w1"},
+                        {"prompt": "w2"},
+                        {"prompt": "p1"},
+                        {"prompt": "p2"}
+                    ]
+                }),
+                &call,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            approver.count(),
+            0,
+            "approvals must never reach the child's path"
+        );
+        assert!(text.contains("4 of 4 finished"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("w1.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("w2.txt")).unwrap(),
+            "two\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("p1.txt")).unwrap(),
+            "after 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("p2.txt")).unwrap(),
+            "after 2\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_without_write_stays_read_only_even_in_a_git_repo() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        init_temp_git_repo(repo.path(), &[("base.txt", "hello\n")]);
+
+        let provider = ScriptedJobs::new(vec![("read only", vec![Message::assistant("read ok")])]);
+        let (tool, _store, _delegate) = write_harness(
+            store_dir.path(),
+            Some(repo.path().to_path_buf()),
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            &crate::config::ToolsConfig::default(),
+            2,
+        );
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let text = tool
+            .call_scoped(json!({"jobs": [{"prompt": "read only"}]}), &call)
+            .await
+            .unwrap();
+        assert!(text.contains("1 of 1 finished"), "{text}");
+
+        let offered = provider.offered.lock().unwrap();
+        assert!(
+            offered
+                .iter()
+                .all(|tools| !tools.iter().any(|t| t == "write_file" || t == "patch")),
+            "default flare run must stay read-only even when a git workspace is attached: {offered:?}"
+        );
     }
 }

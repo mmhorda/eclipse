@@ -98,7 +98,7 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
         "/model" if st.agent.is_none() => Answer::refused(crate::app::unconfigured(st)),
         "/model" => match arg.is_empty() {
             true => Answer::said(model_readout(st)),
-            false => match apply_model(st, Some(arg.to_string())).await {
+            false => match apply_model(st, Some(arg.to_string()), None).await {
                 Ok(answer) => Answer::said(format!(
                     "model: {} (the next turn uses it; config.toml is not touched)",
                     answer["model"].as_str().unwrap_or("?")

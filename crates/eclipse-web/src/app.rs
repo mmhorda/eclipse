@@ -72,6 +72,25 @@ const FLARES_PANE: &str = r#"  <section id="flarespane" hidden aria-label="flare
   </section>
 "#;
 
+/// `#713`: the background runs, as a pane. Always in the document — unlike the bots and flares
+/// panes, the set of tasks changes while the page is open, so the element cannot be written only
+/// when the set is non-empty. It is served hidden, and the rows are drawn client-side from
+/// `GET /api/tasks` on the event stream's clock.
+const TASKS_PANE: &str = r#"  <section id="taskspane" hidden aria-label="background runs">
+    <header>
+      <h2>background runs</h2>
+      <small id="tasksfile"></small>
+      <span class="grow"></span>
+      <button id="tasksrefresh" type="button">refresh</button>
+    </header>
+    <div id="tasksmsg"></div>
+    <table id="taskstable">
+      <thead><tr><th>id</th><th>state</th><th>age</th><th>prompt</th><th>last</th><th></th></tr></thead>
+      <tbody id="taskrows"></tbody>
+    </table>
+  </section>
+"#;
+
 /// The most one chat message may weigh. A paste over this is refused by name rather than by
 /// axum's own 413, which says nothing a person can act on.
 ///
@@ -168,6 +187,40 @@ impl Approvals {
     }
 }
 
+/// `#714`: a question waiting for words, and the run it belongs to.
+struct WaitingQuestion {
+    run: u64,
+    reply: oneshot::Sender<eclipse_core::question::Answer>,
+}
+
+/// Questions waiting for an answer (`#714`).
+///
+/// The same bookkeeping as [`Approvals`], and for the same reason: one entry per open card, removed
+/// when it is answered, when it lapses or when its run ends. It is a second map rather than a
+/// variant in the first because the answer is not a bool — collapsing them would put a `true` where
+/// a label belongs.
+#[derive(Default)]
+struct Questions {
+    pending: Mutex<HashMap<String, WaitingQuestion>>,
+}
+
+impl Questions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, WaitingQuestion>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Deliver an answer. `false` if the id is unknown, already answered or expired.
+    fn resolve(&self, id: &str, answer: eclipse_core::question::Answer) -> bool {
+        match self.lock().remove(id) {
+            Some(p) => {
+                let _ = p.reply.send(answer);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Drops every approval still pending for a run, and the run's cancel handle, when the
 /// run's task ends.
 struct RunScope {
@@ -187,6 +240,9 @@ struct LiveRun {
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
+        // A question whose run has ended is not answerable: its card goes, and nobody is told
+        // anything — the run is over, which the page has already drawn.
+        self.state.questions.lock().retain(|_, q| q.run != self.run);
         self.state
             .cancels
             .lock()
@@ -281,6 +337,47 @@ impl Approver for WebApprover {
             Verdict::Cancelled => Decision::Defer,
             Verdict::Denied => Decision::Deny("declined in the panel".to_string()),
         }
+    }
+
+    /// `#714`: the question, as a card above the composer.
+    ///
+    /// The answer is words, so the card carries a button per option, a line to type into and a
+    /// decline — and the POST carries the label, never a boolean. A card that lapses is
+    /// [`Answer::Deferred`], not a decline: an approval nobody clicked is a "no", but a question
+    /// nobody answered has no answer, and the run must end waiting rather than with option 1.
+    async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
+        use eclipse_core::question::Answer;
+        let Ok(id) = eclipse_core::token::random_hex(16) else {
+            return Answer::Deferred;
+        };
+        let (reply, answer) = oneshot::channel();
+        self.state.questions.lock().insert(
+            id.clone(),
+            WaitingQuestion {
+                run: self.run,
+                reply,
+            },
+        );
+        let request = Out::QuestionRequest {
+            id: id.clone(),
+            question: asked.question.clone(),
+            options: asked.options.clone(),
+            multi: asked.multi,
+            timeout_secs: self.state.approval_timeout.as_secs(),
+        };
+        let outcome = if self.events.send(request).is_err() {
+            Some(Answer::Deferred)
+        } else {
+            tokio::select! {
+                r = answer => Some(r.unwrap_or(Answer::Deferred)),
+                _ = tokio::time::sleep(self.state.approval_timeout) => None,
+                // The browser went away; nobody is left to answer, and the run stops waiting.
+                _ = self.events.closed() => Some(Answer::Deferred),
+            }
+        };
+        self.state.questions.lock().remove(&id);
+        let _ = self.events.send(Out::QuestionResolved { id });
+        outcome.unwrap_or(Answer::Deferred)
     }
 }
 
@@ -381,6 +478,8 @@ pub struct AppState {
     pub config_error: Option<String>,
     chat_slots: Arc<Semaphore>,
     approvals: Approvals,
+    /// `#714`: the questions a run is stopped on.
+    questions: Questions,
     /// Running chats by run id, so `POST /api/runs/:id/cancel` (or a closed browser
     /// connection) can stop one. Removed when the run ends. Each entry carries the session it is
     /// running for, because `/stop` is typed into a transcript and names no run id (`#645`).
@@ -425,6 +524,10 @@ pub struct AppState {
     pub profiles_root: Option<std::path::PathBuf>,
     /// The install root whose cron state is probed by /healthz. `None` in unit tests.
     pub cron_root: Option<std::path::PathBuf>,
+    /// `#713`: the state directory the background registry reads (`~/.eclipse/state`). `None` on a
+    /// dashboard built without one, where `/api/tasks` answers an empty list rather than an error:
+    /// "this process cannot see the registry" is not a fact a page needs to draw.
+    pub task_root: Option<std::path::PathBuf>,
     /// One writer at a time to `config_path` (`#399`). A setting is a read-edit-write over the
     /// whole file, so two overlapping writes both read the old text and the later one silently
     /// drops the earlier one — the value the user saw confirmed is simply gone. Held inside the
@@ -463,6 +566,7 @@ impl AppState {
             config_error,
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
             approvals: Approvals::default(),
+            questions: Questions::default(),
             cancels: Mutex::default(),
             approval_timeout: APPROVAL_TIMEOUT,
             // The dashboard decides its policy per call through `WebApprover`, so it starts at
@@ -481,6 +585,7 @@ impl AppState {
             config_explicit: false,
             profiles_root: None,
             cron_root: None,
+            task_root: None,
             config_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
             ticking: Mutex::default(),
@@ -570,6 +675,12 @@ impl AppState {
     /// Where cron state lives, for the health check.
     pub fn with_cron_root(mut self, root: std::path::PathBuf) -> Self {
         self.cron_root = Some(root);
+        self
+    }
+
+    /// Where `/api/tasks` reads the background registry from (`#713`).
+    pub fn with_task_root(mut self, root: std::path::PathBuf) -> Self {
+        self.task_root = Some(root);
         self
     }
 
@@ -696,6 +807,8 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // answer from the same two store calls) and one write — "stop asking", the same flag
         // `eclipse flares cancel` sets. Nothing here starts a run: a fan-out is the model calling
         // the tool, and a page that could launch one would be a second scheduler.
+        .route("/api/tasks", get(list_tasks))
+        .route("/api/tasks/:session/kill", post(stop_task))
         .route("/api/flares", get(list_flares))
         .route("/api/flares/:run", get(read_flare))
         .route("/api/flares/:run/cancel", post(cancel_flare))
@@ -714,11 +827,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // ids, never a path (#268).
         .route("/api/context", get(list_context).post(write_context))
         .route("/api/models", get(list_models))
+        .route("/api/providers", get(list_providers))
         .route("/api/commands", get(list_commands))
         .route("/api/model", post(choose_model))
         .route("/api/reasoning", get(read_reasoning).post(choose_reasoning))
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
+        .route("/api/questions/:id", post(answer_question))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(steer_run))
         // The mark and the tab's icon. No login: a favicon request carries no cookie the browser
@@ -1398,6 +1513,15 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
     // not by a CSS rule someone has to remember. One row and `LIMIT 1`, because the page never
     // needs the count (the pane's own listing says it) and a dashboard with no flares must cost a
     // person nothing for the feature.
+    // `#713`: how many background runs the registry holds right now, so the sidebar line carries the
+    // count at the moment the page was served. The client keeps it current; this is what a page
+    // opened on an empty registry shows, which is a button that is not there.
+    let task_count = match st.task_root.clone() {
+        Some(root) => blocking(move || eclipse_core::tasks::Registry::new(root).rows().len())
+            .await
+            .unwrap_or(0),
+        None => 0,
+    };
     let probe = st.store.clone();
     let has_flares = matches!(
         blocking(move || probe.flare_runs(1)).await,
@@ -1483,6 +1607,24 @@ title=\"the flare runs this install has started — one task split across N read
                 "FLARES_PANE",
                 if has_flares { FLARES_PANE } else { "" }.to_string(),
             ),
+            // `#713`: the button is in the document either way and says `hidden` while the registry
+            // is empty — a run can start while the page is open, so a button that had to be written
+            // into existence would leave the first run invisible until a reload. The count is the
+            // server's, at the moment of the request; the client refreshes it.
+            (
+                "TASKS_BUTTON",
+                if task_count == 0 {
+                    "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" hidden \
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background</button>"
+                        .to_string()
+                } else {
+                    format!(
+                        "  <button id=\"tasks\" type=\"button\" aria-expanded=\"false\" \
+title=\"background runs: start one with /bg in a terminal, watch it and stop it here\">background ({task_count})</button>"
+                    )
+                },
+            ),
+            ("TASKS_PANE", TASKS_PANE.to_string()),
         ],
     );
     Html(page)
@@ -1987,6 +2129,72 @@ struct FlaresQuery {
     limit: Option<usize>,
 }
 
+/// `GET /api/tasks` — the background runs, as every surface draws them (`#713`).
+///
+/// The rows come from `Registry::rows`, the same call the interface's panel and the REPL's table
+/// make, so the page cannot name a different state for the same entry. The registry is read on the
+/// blocking pool: it is a directory of small files on a network filesystem, and a resolve must not
+/// stall the runtime that serves every other request.
+async fn list_tasks(State(st): State<Shared>) -> Response {
+    let Some(root) = st.task_root.clone() else {
+        return Json(json!([])).into_response();
+    };
+    match blocking(move || eclipse_core::tasks::Registry::new(root).rows()).await {
+        Some(rows) => Json(json!(rows)).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the registry did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/tasks/<session>/kill` — the stop control on a row (`#713`).
+///
+/// The path says `kill` and not `stop` because `stop` is a command (`/stop` cancels the turn the
+/// page is running), and the page must not spell a command name: #282's rule, and the reason the
+/// two verbs are different things. It sends `SIGTERM`, the same signal `kill <pid>` sends.
+///
+/// It sends `SIGTERM` and answers with the row as it now stands. The row still reads what the child
+/// last wrote: it says `stopped` when the child writes that, not when the button was clicked, which
+/// is why the answer is the registry's own state and not an optimistic `stopped`. A signal the
+/// kernel refused is a **409** carrying the reason, because that is a fact the person needs.
+async fn stop_task(State(st): State<Shared>, Path(session): Path<String>) -> Response {
+    let Some(root) = st.task_root.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "no task registry here").into_response();
+    };
+    let wanted = session.clone();
+    let outcome = blocking(move || {
+        let registry = eclipse_core::tasks::Registry::new(root);
+        let stopped = registry.stop(&wanted);
+        (stopped, registry.rows())
+    })
+    .await;
+    let Some((stopped, rows)) = outcome else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the registry did not answer",
+        )
+        .into_response();
+    };
+    let row = rows.into_iter().find(|r| r.session == session);
+    match stopped {
+        eclipse_core::tasks::Stopped::Unknown => {
+            error(StatusCode::NOT_FOUND, format!("no task `{session}`")).into_response()
+        }
+        eclipse_core::tasks::Stopped::Refused(why) => {
+            error(StatusCode::CONFLICT, why).into_response()
+        }
+        eclipse_core::tasks::Stopped::Signalled { pid } => {
+            Json(json!({ "signalled": pid, "task": row })).into_response()
+        }
+        // Already finished: nothing to signal, and the row says what really happened.
+        eclipse_core::tasks::Stopped::AlreadySettled => {
+            Json(json!({ "signalled": null, "task": row })).into_response()
+        }
+    }
+}
+
 /// `GET /api/flares` — the Flares tab's listing (`#171`).
 ///
 /// Newest first, from `flare_runs` — the same call `eclipse flares list` makes, so the pane and the
@@ -2129,16 +2337,87 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
     .into_response()
 }
 
-/// `GET /api/models` — what the endpoint says it serves, for the header's picker.
+/// `GET /api/providers` — the provider step of the dashboard's model menu (`#641`, `#718`).
 ///
-/// The list comes from the provider (`GET <base_url>/models`), not from a config file, because a
-/// name the endpoint does not serve cannot be asked for. `model` is what the next turn would use
-/// (a runtime choice included) and `configured` what the file names, so the page can offer "back
-/// to the configured one" only when the two differ.
-///
-/// An endpoint that answers with nothing usable gives an empty list; one that cannot be reached
-/// gives 502 with the reason, because "no models" and "wrong address" are different problems and
-/// the picker has to say which happened.
+/// One row per *endpoint*: [`eclipse_core::router::providers`] groups the chain by `base_url`, the
+/// same call the interface's own provider step makes, so the two surfaces cannot disagree about
+/// names, count or order. A `fallback` hop on an endpoint that is already listed adds a lane, not
+/// a row — two rows for one box is a step that asks which of two identical answers to use.
+/// `reachable` is a TCP connect with a short bound: the question is whether anything answers on
+/// that address, not whether the key is right, and a dead endpoint is a fact the picker should
+/// show before a turn finds it.
+async fn list_providers(State(st): State<Shared>) -> Response {
+    let Some(agent) = st.agent.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
+    };
+    let listed = agent.providers();
+    let mut rows = Vec::with_capacity(listed.len());
+    for p in &listed {
+        rows.push(json!({
+            "name": p.name,
+            "base_url": p.endpoint,
+            "lanes": p.lanes,
+            "reachable": reachable(&p.endpoint).await,
+        }));
+    }
+    Json(json!({
+        // The lane the next turn starts on — the pin, or the first route while nothing is pinned.
+        // Never a model name: two lanes on one endpoint can serve the same model, and the row that
+        // happens to come first must not wear the word (`#718`).
+        "current": agent
+            .pinned_route()
+            .or_else(|| agent.route_infos().first().map(|r| r.name.clone())),
+        "providers": rows,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ModelsQuery {
+    route: Option<String>,
+}
+
+/// Whether anything answers on the host and port `endpoint` names. The connect runs on the
+/// blocking pool: a `base_url` may be a name that needs DNS, and a resolver must not stall the
+/// runtime that serves every other request.
+async fn reachable(endpoint: &str) -> bool {
+    let Some(addr) = endpoint_addr(endpoint) else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        use std::net::{TcpStream, ToSocketAddrs};
+        let Ok(addrs) = addr.to_socket_addrs() else {
+            return false;
+        };
+        addrs
+            .into_iter()
+            .any(|a| TcpStream::connect_timeout(&a, std::time::Duration::from_millis(400)).is_ok())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// `http://127.0.0.1:8080/v1` → `127.0.0.1:8080`. The port defaults by scheme, because a
+/// `base_url` written as `https://ollama.com/v1` is the common case and means 443.
+fn endpoint_addr(endpoint: &str) -> Option<String> {
+    let (rest, default_port) = if let Some(rest) = endpoint.strip_prefix("http://") {
+        (rest, 80)
+    } else if let Some(rest) = endpoint.strip_prefix("https://") {
+        (rest, 443)
+    } else {
+        (endpoint, 80)
+    };
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return None;
+    }
+    Some(if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    })
+}
+
 /// `GET /api/commands` — the composer's `/` menu, as a render of the table (`#282`).
 ///
 /// The page owns no names: this route and the server's parse read the same `COMMANDS`, so a row the
@@ -2169,11 +2448,22 @@ async fn list_commands() -> Json<serde_json::Value> {
     }))
 }
 
-async fn list_models(State(st): State<Shared>) -> Response {
+/// `GET /api/models` — what the endpoint says it serves, for the header's picker.
+///
+/// The list comes from the provider (`GET <base_url>/models`), not from a config file, because a
+/// name the endpoint does not serve cannot be asked for. `model` is what the next turn would use
+/// (a runtime choice included) and `configured` what the file names, so the page can offer "back
+/// to the configured one" only when the two differ.
+///
+/// An endpoint that answers with nothing usable gives an empty list; one that cannot be reached
+/// gives 502 with the reason, because "no models" and "wrong address" are different problems and
+/// the picker has to say which happened.
+async fn list_models(State(st): State<Shared>, Query(q): Query<ModelsQuery>) -> Response {
     let Some(agent) = st.agent.clone() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
-    match agent.list_models().await {
+    let route = q.route.filter(|r| !r.trim().is_empty());
+    match agent.list_models_for(route.as_deref()).await {
         Ok(models) => Json(json!({
             "model": st.current_model(),
             "configured": st.configured_model(),
@@ -2193,6 +2483,10 @@ struct ModelChoice {
     /// so the field is a double option and `some_option` keeps the null that arrived.
     #[serde(default, deserialize_with = "some_option")]
     model: Option<Option<String>>,
+    /// The route to use for that model (#641). `None` keeps the route in force; a route is chosen
+    /// before the model, because a model name is validated against the endpoint that will serve it.
+    #[serde(default)]
+    route: Option<String>,
 }
 
 /// `Option<String>` in, `Some(Option<String>)` out: a null that is present becomes `Some(None)`,
@@ -2500,14 +2794,15 @@ async fn write_context(State(st): State<Shared>, Json(body): Json<ContextWrite>)
 /// goes back to the configured one. Nothing is written to the config file, and a run already in
 /// flight keeps the provider it started with — the same rule `/model` follows in the terminal.
 async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>) -> Response {
-    let Some(choice) = choice.model else {
+    let ModelChoice { model, route } = choice;
+    let Some(choice) = model else {
         return error(
             StatusCode::BAD_REQUEST,
             "name a model: {\"model\": \"name\"}, or {\"model\": null} to go back to the configured one",
         )
         .into_response();
     };
-    match apply_model(&st, choice).await {
+    match apply_model(&st, choice, route).await {
         Ok(answer) => Json(answer).into_response(),
         Err((code, why)) => error(code, why).into_response(),
     }
@@ -2521,6 +2816,7 @@ async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>)
 pub(crate) async fn apply_model(
     st: &AppState,
     picked: Option<String>,
+    route: Option<String>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let Some(agent) = st.agent.clone() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
@@ -2535,6 +2831,13 @@ pub(crate) async fn apply_model(
         }
         None => None,
     };
+    // The route first: a model name is validated against the endpoint that will serve it, and
+    // setting it the other way round would check the name against the route being left (#641).
+    if let Some(name) = route.as_deref().filter(|n| !n.trim().is_empty()) {
+        if let Err(e) = agent.set_route(Some(name)) {
+            return Err((StatusCode::BAD_REQUEST, e.to_string()));
+        }
+    }
     match agent.set_model(picked) {
         Ok(()) => {
             // The window belongs to the model, not to the process: ask the endpoint again, in the
@@ -2553,6 +2856,9 @@ pub(crate) async fn apply_model(
             Ok(json!({
                 "model": st.current_model(),
                 "configured": st.configured_model(),
+                // The route the next turn will use, so the readout can say which provider answered
+                // rather than only which model was typed (#641).
+                "route": agent.route_infos().first().map(|r| r.name.clone()),
             }))
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
@@ -3872,12 +4178,12 @@ struct SteerRequest {
 ///
 /// `image` travels as the message's own part (`#346`); `audio` and anything else are refused rather
 /// than accepted and quietly dropped, because the wire has no part for them yet (`docs/TODO.md`,
-/// "the auxiliaries") — a sound file would arrive as a filename and the model would answer as if it
-/// had heard something.
+/// `image` travels as the message's own part (`#346`); `audio` is transcribed via
+/// `[audio] transcribe` (`#648`) into a labelled block so the model reads a transcript rather than
+/// pretending it listened, and any unconfigured or unknown kind is refused honestly by name.
 #[derive(Debug, Deserialize)]
 struct Attachment {
-    /// `text`, `path`, `url` or `image`. A row the page disables sends nothing, so a kind outside
-    /// that list is a bug on the page's side and is refused by name.
+    /// `text`, `path`, `url`, `image` or `audio`. Any kind outside that list is refused by name.
     kind: String,
     /// What the chip is labelled with, and what the composed line quotes. Optional for `path` and
     /// `url`, where the value is its own name.
@@ -3975,10 +4281,17 @@ fn compose_attachments(
                 pictures.push(part.clone());
                 format!("--- attached picture: {label} ({}) ---", part.mime)
             }
+            "audio" => {
+                return Err(
+                    "cannot attach audio: `[audio] transcribe` is not set — configure a \
+                     transcription route first"
+                        .to_string(),
+                );
+            }
             other => {
                 return Err(format!(
                     "this page cannot attach {other} yet: the request has no part for one, so it would \
-                     be dropped rather than read. Attach a file, a picture, a path or a link."
+                     be dropped rather than read. Attach a file, a picture, audio, a path or a link."
                 ))
             }
         };
@@ -3992,6 +4305,81 @@ fn compose_attachments(
     }
     // A turn may be attachments alone ("this is the file"), and then there is no sentence to
     // separate them from.
+    let blocks = blocks.join("\n\n");
+    let head = message.trim_end();
+    let text = if head.is_empty() {
+        blocks
+    } else {
+        format!("{head}\n\n{blocks}")
+    };
+    Ok((text, pictures))
+}
+
+/// Async companion to [`compose_attachments`] that transcribes `audio` attachments via
+/// `[audio] transcribe` (`#648`) and folds each labelled transcript block into the turn's text.
+async fn compose_attachments_with_audio(
+    st: &AppState,
+    message: &str,
+    items: &[Attachment],
+) -> Result<(String, Vec<eclipse_core::message::ImagePart>), String> {
+    if !items.iter().any(|item| item.kind == "audio") {
+        return compose_attachments(message, items);
+    }
+    if items.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "at most {MAX_ATTACHMENTS} attachments per turn; this one has {}",
+            items.len()
+        ));
+    }
+    let cfg = st.reload_config().ok();
+    let audio_route = cfg
+        .as_ref()
+        .and_then(eclipse_core::audio::AudioRoute::transcribe_from);
+    let Some(route) = audio_route else {
+        return Err(
+            "cannot attach audio: `[audio] transcribe` is not set — configure a transcription \
+             route first"
+                .to_string(),
+        );
+    };
+    let max_seconds = cfg
+        .as_ref()
+        .map(|c| c.audio.max_seconds)
+        .unwrap_or(eclipse_core::config::DEFAULT_AUDIO_MAX_SECONDS);
+    let max_output_bytes = cfg
+        .as_ref()
+        .map(|c| c.tools.max_output_bytes)
+        .unwrap_or(32 * 1024);
+
+    let mut blocks: Vec<String> = Vec::new();
+    let mut pictures: Vec<eclipse_core::message::ImagePart> = Vec::new();
+    for item in items {
+        if item.kind == "audio" {
+            let (clean_name, _mime, bytes) =
+                eclipse_core::audio::decode_audio_data_url(&item.name, &item.value)?;
+            let transcript = eclipse_core::audio::transcribe_bytes(
+                &route,
+                &clean_name,
+                &bytes,
+                None,
+                eclipse_core::audio::MAX_AUDIO_BYTES,
+                max_seconds,
+                max_output_bytes,
+            )
+            .await?;
+            blocks.push(eclipse_core::audio::transcript_block(
+                &transcript.filename,
+                &transcript.model,
+                &transcript.text,
+            ));
+        } else {
+            let (one_block, mut one_pics) = compose_attachments("", std::slice::from_ref(item))?;
+            if !one_block.is_empty() {
+                blocks.push(one_block);
+            }
+            pictures.append(&mut one_pics);
+        }
+    }
     let blocks = blocks.join("\n\n");
     let head = message.trim_end();
     let text = if head.is_empty() {
@@ -4029,6 +4417,18 @@ enum Out {
     ApprovalResolved {
         id: String,
         verdict: Verdict,
+    },
+    /// `#714`: the model asked a question and a card is up until it is answered.
+    QuestionRequest {
+        id: String,
+        question: String,
+        options: Vec<eclipse_core::question::Offered>,
+        multi: bool,
+        timeout_secs: u64,
+    },
+    /// The card is gone: answered, declined, lapsed, or the run ended.
+    QuestionResolved {
+        id: String,
     },
     /// The run stopped because it was cancelled (the browser's Stop button, or the
     /// connection closing).
@@ -4157,6 +4557,81 @@ async fn decide_approval(
     }
 }
 
+/// What the card POSTs back (`#714`).
+///
+/// `answer` carries the words — a label, a list of labels, or the person's own line. `decline`
+/// carries the reason they said no. Neither is a boolean: an approval is a yes or no, a question
+/// is an answer.
+#[derive(Deserialize)]
+struct AskedBack {
+    #[serde(default)]
+    answer: Option<serde_json::Value>,
+    #[serde(default)]
+    decline: Option<String>,
+}
+
+/// `POST /api/questions/<id>` — the card's answer (`#714`).
+async fn answer_question(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<AskedBack>,
+) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid question id").into_response();
+    }
+    let answer =
+        match (body.answer, body.decline) {
+            (Some(_), Some(_)) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "answer a question or decline it, not both",
+                )
+                .into_response()
+            }
+            (None, Some(reason)) => eclipse_core::question::Answer::Declined(reason),
+            (None, None) => return error(
+                StatusCode::BAD_REQUEST,
+                "the post carries no answer: `answer` with the words, or `decline` with a reason",
+            )
+            .into_response(),
+            (Some(value), None) => match value {
+                serde_json::Value::String(text) => eclipse_core::question::Answer::answered([text]),
+                serde_json::Value::Array(items) => {
+                    let mut words = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            serde_json::Value::String(text) => words.push(text),
+                            _ => {
+                                return error(
+                                    StatusCode::BAD_REQUEST,
+                                    "every entry in `answer` must be a string",
+                                )
+                                .into_response()
+                            }
+                        }
+                    }
+                    eclipse_core::question::Answer::answered(words)
+                }
+                _ => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "`answer` is a string or an array of strings, never an index",
+                    )
+                    .into_response()
+                }
+            },
+        };
+    if st.questions.resolve(&id, answer) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        error(
+            StatusCode::NOT_FOUND,
+            "no such pending question (already answered or expired)",
+        )
+        .into_response()
+    }
+}
+
 fn sse(name: &str, data: serde_json::Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
@@ -4261,7 +4736,8 @@ async fn chat(
     // the chips were in (#239). A refusal here is a sentence — a path that is not one, a file over
     // the cap, a kind the wire has no part for — because every one of them is something the page
     // could have caught and the person should be told about rather than see a 500.
-    let (message, pictures) = compose_attachments(&req.message, &req.attachments)
+    let (message, pictures) = compose_attachments_with_audio(&st, &req.message, &req.attachments)
+        .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
     let Some(_) = st.agent.clone() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
@@ -4570,6 +5046,23 @@ async fn chat(
                     "approval_resolved",
                     json!({"id": id, "outcome": verdict.as_str()}),
                 ),
+                Out::QuestionRequest {
+                    id,
+                    question,
+                    options,
+                    multi,
+                    timeout_secs,
+                } => sse(
+                    "question_request",
+                    json!({
+                        "id": id,
+                        "question": question,
+                        "options": options,
+                        "multi": multi,
+                        "timeout_secs": timeout_secs,
+                    }),
+                ),
+                Out::QuestionResolved { id } => sse("question_resolved", json!({ "id": id })),
                 Out::Cancelled => sse("cancelled", json!({})),
                 Out::Failed(message) => sse("error", json!({"message": message})),
                 Out::Done => sse("done", json!({})),
@@ -6244,15 +6737,16 @@ mod tests {
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
         // settings, the context files, approval, chat, cancel, steer, sign-out, the session writes
-        // (rename, pin, delete), the bot writes (`#509`) and the flare cancel (`#171`) — one
-        // helper, so another verb cannot be the one request that forgot the token. The flare
-        // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and
-        // the count is of writes for exactly that reason.
+        // (rename, pin, delete), the bot writes (`#509`), the flare cancel (`#171`), the task
+        // kill (`#713`) and the answer to a question (`#714`) — one helper, so another verb cannot be the one request that
+        // forgot the token. The flare *reads* are `fetch` and do not count: a GET that changes
+        // nothing needs no proof, and the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            12,
+            14,
             "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
-             session writes, the bot writes and the flare cancel"
+             session writes, the bot writes, the flare cancel, the question answer and the \
+             task kill"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -6749,6 +7243,7 @@ mod tests {
             ("GET", "/api/sessions"),
             ("GET", "/api/sessions/s1"),
             ("GET", "/api/models"),
+            ("GET", "/api/providers"),
             ("GET", "/api/update"),
             ("POST", "/api/model"),
             ("POST", "/api/chat"),
@@ -8879,6 +9374,111 @@ mod tests {
         assert!(r.status().is_client_error());
     }
 
+    /// `#714`, the dashboard's half: the card carries the question and its options, the POST carries
+    /// the label, and the tool result the model reads is that label — never a boolean, never an
+    /// index.
+    #[tokio::test]
+    async fn a_question_reaches_the_page_as_a_card_and_the_answer_is_the_words() {
+        use eclipse_core::question::Answer;
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let app = router(st.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 1,
+            events: tx,
+        };
+        let asked = eclipse_core::question::Asked::parse(&json!({
+            "question": "Which crate owns the retry?",
+            "options": [
+                { "label": "eclipse-core", "description": "the loop's own retries" },
+                { "label": "eclipse-gateway" },
+            ],
+        }))
+        .expect("well-formed");
+        let answering = tokio::spawn(async move { approver.ask(&asked).await });
+
+        let (id, card) = match rx.recv().await.expect("a question request") {
+            Out::QuestionRequest {
+                id,
+                question,
+                options,
+                multi,
+                ..
+            } => {
+                let card = json!({ "question": question, "options": options, "multi": multi });
+                (id, card)
+            }
+            _ => panic!("the approver did not ask the page"),
+        };
+        assert_eq!(card["question"], json!("Which crate owns the retry?"));
+        assert_eq!(card["options"][0]["label"], json!("eclipse-core"));
+        assert_eq!(
+            card["options"][0]["description"],
+            json!("the loop's own retries")
+        );
+        assert_eq!(card["multi"], json!(false));
+
+        // The card's own door: the label, as a string.
+        let r = app
+            .clone()
+            .oneshot(question_req(&id, json!({ "answer": "eclipse-gateway" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            answering.await.unwrap(),
+            Answer::Answered(vec!["eclipse-gateway".to_string()]),
+            "the model reads the words, not a position"
+        );
+
+        // A boolean is not an answer, and neither is an empty post.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 1,
+            events: tx,
+        };
+        let asked = eclipse_core::question::Asked::parse(&json!({
+            "question": "Which?",
+            "options": [{ "label": "a" }, { "label": "b" }],
+        }))
+        .unwrap();
+        let answering = tokio::spawn(async move { approver.ask(&asked).await });
+        let Out::QuestionRequest { id, .. } = rx.recv().await.expect("a request") else {
+            panic!("the approver did not ask the page")
+        };
+        for body in [json!({ "approved": true }), json!({})] {
+            let r = app
+                .clone()
+                .oneshot(question_req(&id, body.clone()))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+        // Declining carries the reason, and the model is told what to do instead.
+        let r = app
+            .clone()
+            .oneshot(question_req(&id, json!({ "decline": "not this one" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            answering.await.unwrap(),
+            Answer::Declined("not this one".to_string())
+        );
+    }
+
+    fn question_req(id: &str, body: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::post(format!("/api/questions/{id}"))
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn chat_validates_input_and_configuration() {
         let dir = tempfile::tempdir().unwrap();
@@ -9083,6 +9683,58 @@ mod tests {
         assert!(hits.as_array().unwrap().len() <= 100, "{body}");
     }
 
+    /// `#718`: the same resolver the terminal uses, on the config the issue was written on — one
+    /// `base_url` and a `fallback` naming a second route on it is **one** provider with two lanes.
+    /// The page used to offer the same model list twice and count it `2`.
+    #[tokio::test]
+    async fn a_lane_on_one_endpoint_is_one_provider_in_the_page_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", None), ("big", None)]).await;
+        let (_, _) = provider_state(dir.path(), &base, "small");
+        let route = |name: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.clone(),
+                model: format!("{name}-model"),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default"), route("pc1"), route("aux")],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let app = router(Arc::new(authed(Some(agent), store, "small", None)));
+        let r = app
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = v["providers"].as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "one address, three lanes: {v}");
+        assert_eq!(rows[0]["name"], json!("default"), "{v}");
+        assert_eq!(rows[0]["lanes"], json!(["default", "pc1", "aux"]), "{v}");
+        assert_eq!(
+            v["current"],
+            json!("default"),
+            "unpinned: the row the next turn goes to"
+        );
+    }
+
     #[tokio::test]
     async fn the_picker_lists_what_the_endpoint_serves_and_names_the_one_in_use() {
         let dir = tempfile::tempdir().unwrap();
@@ -9100,6 +9752,131 @@ mod tests {
         assert_eq!(v["models"], json!(["small", "big"]), "{body}");
         assert_eq!(v["model"], "small", "the one the next turn uses: {body}");
         assert_eq!(v["configured"], "small", "{body}");
+    }
+
+    /// `#641`: the dashboard's provider step and the terminal's are one resolver — the default route
+    /// and every `[[provider.route]]`, in `Agent::route_infos` order — and a pick reaches the wire,
+    /// not only the screen.
+    #[tokio::test]
+    async fn the_provider_step_lists_every_route_and_the_pick_reaches_the_wire() {
+        async fn recorder(seen: Arc<Mutex<Vec<serde_json::Value>>>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        Json(json!({
+                            "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                        }))
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}/v1")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let main_seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let aux_seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let main = recorder(Arc::clone(&main_seen)).await;
+        let aux = recorder(Arc::clone(&aux_seen)).await;
+
+        let route = |name: &str, base: &str, model: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.to_string(),
+                model: model.to_string(),
+                ..Default::default()
+            };
+            let provider = Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap());
+            eclipse_core::runtime::AgentRoute {
+                name: name.to_string(),
+                config: cfg,
+                provider,
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![
+                    route("default", &main, "main-model"),
+                    route("aux", &aux, "aux-model"),
+                ],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let st = Arc::new(authed(Some(agent.clone()), store, "main-model", None));
+        let app = router(st);
+
+        // The step itself: both providers, in the order the terminal's `/model` lists them, with
+        // the endpoint and the model each is on.
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = v["providers"].as_array().expect("a list");
+        let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["default", "aux"], "{v}");
+        assert_eq!(
+            v["current"],
+            json!("default"),
+            "the cursor starts where you are"
+        );
+        assert_eq!(rows[1]["base_url"], json!(aux), "{v}");
+        assert_eq!(
+            rows[1]["lanes"],
+            json!(["aux"]),
+            "one route on that address is one lane: {v}"
+        );
+        assert_eq!(rows[1]["reachable"], json!(true), "the stub answers: {v}");
+        assert_eq!(rows[0]["reachable"], json!(true), "{v}");
+
+        // The pick, through the same endpoint the page posts to.
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({ "model": "aux-model", "route": "aux" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", text(r).await);
+        assert_eq!(
+            agent.route_infos().first().map(|r| r.name.as_str()),
+            Some("aux"),
+            "the route moved, not only the model"
+        );
+
+        // ...and the next turn's request body lands on that endpoint and not the other.
+        agent
+            .run(None, "hi", &eclipse_core::tools::DenyAll, &|_| {})
+            .await
+            .unwrap();
+        assert!(
+            main_seen.lock().unwrap().is_empty(),
+            "the default route was left alone"
+        );
+        assert_eq!(
+            aux_seen.lock().unwrap().len(),
+            1,
+            "the picked provider answered the turn"
+        );
+        assert_eq!(
+            aux_seen.lock().unwrap()[0]["model"],
+            json!("aux-model"),
+            "and the model on the wire is the one from that route"
+        );
     }
 
     #[tokio::test]
@@ -9574,6 +10351,9 @@ mod tests {
             }
             Out::ApprovalResolved { .. } => {
                 panic!("the approval resolved before it was sent")
+            }
+            Out::QuestionRequest { .. } | Out::QuestionResolved { .. } => {
+                panic!("an approval test saw a question")
             }
         };
         assert_eq!(
@@ -10346,6 +11126,22 @@ mod tests {
     fn the_page_has_a_model_picker_wired_to_its_routes() {
         assert!(INDEX_HTML.contains("id=\"model\""), "the label is a button");
         assert!(INDEX_HTML.contains("/api/models"), "asked for the list");
+        // #641: the provider step comes before the list, from the endpoint the terminal reads, and
+        // its pick carries the route as well as the model — a model name alone cannot say where.
+        let providers_at = INDEX_HTML
+            .find("/api/providers")
+            .expect("the page asks which providers there are");
+        let list_at = INDEX_HTML
+            .find("async function loadModels")
+            .expect("and then lists that provider's models");
+        assert!(
+            providers_at < list_at,
+            "the provider step is drawn before the model list"
+        );
+        assert!(
+            INDEX_HTML.contains("body.route = route"),
+            "the pick names the route it came from"
+        );
         assert!(
             INDEX_HTML.contains("'/api/model'"),
             "and tells the server a choice"
@@ -10812,12 +11608,16 @@ mod tests {
                 "the {kind} row exists"
             );
         }
-        // `#346`: the picture row works now — it reads the file here and sends it with the turn —
-        // and audio still says what has to land first. A row that disappears teaches nothing, and
-        // one that works would be a lie.
+        // `#346` and `#648`: both the picture row and the audio row are now wired; the audio row
+        // picks an audio clip, reads it as a data URL, and the server transcribes it via
+        // `[audio] transcribe` (or refuses honestly naming the key if unset).
         assert!(
             INDEX_HTML.contains("accept=\"image/png,image/jpeg,image/webp,image/gif\""),
             "the picture picker exists and is limited to what the wire carries"
+        );
+        assert!(
+            INDEX_HTML.contains("id=\"attachaudio\""),
+            "the audio picker exists"
         );
         assert!(
             INDEX_HTML.contains("readAsDataURL"),
@@ -10827,7 +11627,10 @@ mod tests {
             !INDEX_HTML.contains("data-attach=\"image\" disabled"),
             "the picture row is no longer a disabled row"
         );
-        assert!(INDEX_HTML.contains("needs a transcription endpoint"));
+        assert!(
+            !INDEX_HTML.contains("data-attach=\"audio\" disabled"),
+            "the audio row is no longer a disabled row"
+        );
         // A chip is removable, and the request is built from the chips rather than from anything
         // the page kept aside.
         assert!(INDEX_HTML.contains("function renderAttached()"));
@@ -13373,5 +14176,236 @@ adapter = "telegram"
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let said = text(resp).await;
         assert!(said.contains("invalid session id"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn audio_settings_appear_in_the_settings_api_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, eclipse_core::config::starter_config().unwrap()).unwrap();
+        let mut st = Arc::try_unwrap(state(dir.path(), true)).ok().unwrap();
+        st.config_path = Some(cfg_path);
+        let resp = router(Arc::new(st))
+            .oneshot(
+                HttpRequest::get("/api/settings")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = text(resp).await;
+        for key in [
+            "audio.transcribe",
+            "audio.speak",
+            "audio.allow_cloud",
+            "audio.max_seconds",
+        ] {
+            assert!(body.contains(key), "missing {key} in /api/settings: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attached_audio_clip_is_transcribed_and_persisted_in_the_session_store() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = eclipse_core::audio::silent_wav_one_second();
+        let wav_url = eclipse_core::message::data_url("audio/wav", &wav);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stt_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(idx + 4);
+                        let headers = String::from_utf8_lossy(&raw[..idx]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                    if raw.len() >= hend + clen {
+                        break;
+                    }
+                }
+            }
+            let reply = r#"{"text":"ship release notes before noon"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = tx.send(raw);
+        });
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n\n\
+                 [[provider.route]]\nname = \"aux-audio\"\nbase_url = \"{stt_base}\"\n\
+                 model = \"whisper-large-v3\"\n\n[audio]\ntranscribe = \"aux-audio\"\n"
+            ),
+        )
+        .unwrap();
+
+        let mut st = Arc::try_unwrap(state(dir.path(), true)).ok().unwrap();
+        st.config_path = Some(cfg_path);
+        let store = st.store.clone();
+        let resp = router(Arc::new(st))
+            .oneshot(chat_req(json!({
+                "message": "summarise this memo",
+                "session_id": "web-audio-test",
+                "attachments": [{
+                    "kind": "audio",
+                    "name": "memo.wav",
+                    "value": wav_url
+                }]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _sse = text(resp).await;
+
+        let raw_multipart = rx.await.unwrap();
+        assert!(String::from_utf8_lossy(&raw_multipart).contains("filename=\"memo.wav\""));
+        assert!(raw_multipart
+            .windows(wav.len())
+            .any(|w| w == wav.as_slice()));
+
+        let reloaded = store
+            .load("web-audio-test")
+            .expect("reload session from store");
+        let user_msg = reloaded
+            .iter()
+            .find(|m| m.role == eclipse_core::message::Role::User)
+            .and_then(|m| m.content.as_deref())
+            .expect("persisted user message");
+        assert!(
+            user_msg.contains("transcript of memo.wav, written by whisper-large-v3"),
+            "{user_msg}"
+        );
+        assert!(
+            user_msg.contains("ship release notes before noon"),
+            "{user_msg}"
+        );
+        assert!(!user_msg.to_ascii_lowercase().contains("i heard"));
+    }
+
+    /// `#713`: the dashboard lists the runs the registry holds, and the stop control signals the
+    /// process — asserted against a real child, not against a rendered word.
+    #[tokio::test]
+    async fn the_dashboard_lists_background_runs_and_stops_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let registry = eclipse_core::tasks::Registry::new(&state_dir);
+        let mut child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let mut live = eclipse_core::tasks::Task::spawned("900-1-0", pid, "watch the build");
+        live.state = eclipse_core::tasks::State::Running;
+        registry.write(&live).unwrap();
+
+        let st = Arc::new(
+            authed(
+                None,
+                SessionStore::new(dir.path().join("sessions")),
+                "m",
+                None,
+            )
+            .with_task_root(state_dir),
+        );
+        let app = router(st);
+
+        let v: serde_json::Value = serde_json::from_str(
+            &text(
+                app.clone()
+                    .oneshot(get_req("/api/tasks", "127.0.0.1:8787"))
+                    .await
+                    .unwrap(),
+            )
+            .await,
+        )
+        .unwrap();
+        let rows = v.as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "{v}");
+        assert_eq!(rows[0]["session"], json!("900-1-0"));
+        assert_eq!(rows[0]["state"], json!("running"));
+        assert_eq!(rows[0]["alive"], json!(true));
+        assert_eq!(rows[0]["prompt"], json!("watch the build"));
+
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/tasks/900-1-0/kill")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", text(r).await);
+        child.wait().expect("reap");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the signalled process is gone from the process table"
+        );
+    }
+
+    /// `#713`: the sidebar line is in the page at zero and says `hidden`; with a run it carries the
+    /// count. Asserted on the bytes, which is the only place the rule can be checked before a
+    /// browser is involved.
+    #[tokio::test]
+    async fn the_background_button_is_hidden_at_zero_and_counts_when_there_are_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            authed(
+                None,
+                SessionStore::new(dir.path().join("sessions")),
+                "m",
+                None,
+            )
+            .with_task_root(dir.path().to_path_buf()),
+        );
+        let page = text(
+            router(st)
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(page.contains("id=\"tasks\""), "the line is in the sidebar");
+        assert!(
+            page.contains("id=\"tasks\" type=\"button\" aria-expanded=\"false\" hidden"),
+            "and it is hidden while the registry is empty"
+        );
+        assert!(
+            page.contains("id=\"taskspane\""),
+            "the pane is in the document"
+        );
     }
 }

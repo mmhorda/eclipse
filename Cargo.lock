@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "eclipse-cli"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "eclipse-core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "eclipse-gateway"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -484,6 +484,7 @@ dependencies = [
  "clap",
  "eclipse-core",
  "eclipse-web",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -493,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "eclipse-web"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "async-trait",

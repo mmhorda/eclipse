@@ -473,6 +473,30 @@ pub fn set_in_text(
             )
         })?;
     }
+    if setting.section == "audio" {
+        checked.audio.validate().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+        checked.validate_routes().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
+    // `[tools]` checks `shell_memory_max_mb` and `shell_pids_max` at load (`#242`), so refuse
+    // absurd ceilings here before saving an unloadable file.
+    if setting.section == "tools" {
+        checked.tools.validate().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
         // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
@@ -547,6 +571,7 @@ pub fn about(path: &str) -> &'static str {
         // [gateway]
         ("gateway.api_session_ttl_hours", "How long a session made by `POST /v1/chat/completions` is kept"),
         ("gateway.check_interval_hours", "How often the gateway runs the update check and logs what it found"),
+        ("gateway.telegram_poll_timeout_secs", "Long-poll timeout in seconds for the Telegram bot adapter's `getUpdates` calls (clamped to 1–50; hard HTTP ceiling is 10 s higher)"),
         // [hooks]
         // An unlisted hook does not run at all (`hooks.rs`: it is drawn as "(off)"), which is the
         // opposite of what this sentence used to say — an operator who wrote
@@ -609,6 +634,11 @@ pub fn about(path: &str) -> &'static str {
         ("vision.mode", "A picture goes to the turn's model (`native`), to a route that describes it (`text`), or wherever the model's declared vision allows (`auto`)"),
         ("vision.route", "The route that describes a picture, for `text` and for `auto`'s fallback; empty means there is none"),
         ("vision.allow_cloud", "Let a picture be described by a route that is not on this machine"),
+        // [audio]
+        ("audio.transcribe", "The route used for speech-to-text (`/audio/transcriptions`); empty means no audio input"),
+        ("audio.speak", "The route used for text-to-speech (`/audio/speech`); empty means no audio output"),
+        ("audio.allow_cloud", "Let audio leave this machine to a route that is not local; off by default"),
+        ("audio.max_seconds", "Maximum duration of one audio file accepted for transcription, in seconds"),
         // [flares]
         ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
         ("flares.max_concurrent", "The most flares one run may have in flight, whatever the routes allow"),
@@ -639,6 +669,8 @@ pub fn about(path: &str) -> &'static str {
         ("tools.shell_isolate_hide", "Paths replaced by an empty directory in `fs` mode, so nothing in them can be read"),
         ("tools.shell_isolate_network", "Whether `fs` isolation keeps the network"),
         ("tools.shell_isolate_writable", "Extra paths bound read-write in `fs` mode, beyond the workspace and the scripts directory"),
+        ("tools.shell_memory_max_mb", "Memory ceiling (`memory.max`) per `shell` call under cgroups v2, in MiB (16–1048576)"),
+        ("tools.shell_pids_max", "Process and thread ceiling (`pids.max`) per `shell` call under cgroups v2 (4–1048576)"),
         ("tools.shell_timeout_secs", "Ceiling on one `shell` command"),
         ("tools.tool_call", "Call a tool a search found, without it being described up front"),
         ("tools.tool_describe", "Ask for a deferred tool's full schema"),
@@ -768,7 +800,12 @@ fn names_a_route_path(path: &str) -> bool {
     path.starts_with("provider.route")
         || matches!(
             path,
-            "provider.aux" | "provider.delegate" | "provider.fallback" | "vision.route"
+            "provider.aux"
+                | "provider.delegate"
+                | "provider.fallback"
+                | "vision.route"
+                | "audio.transcribe"
+                | "audio.speak"
         )
 }
 
@@ -1387,5 +1424,26 @@ mod tests {
             Applies::RestartProcess.as_str(),
             "restart the background process"
         );
+    }
+
+    #[test]
+    fn config_set_refuses_absurd_shell_resource_ceilings() {
+        let starter = crate::config::starter_config().unwrap();
+        for (key, bad) in [
+            ("tools.shell_memory_max_mb", "0"),
+            ("tools.shell_memory_max_mb", "4"),
+            ("tools.shell_memory_max_mb", "2000000"),
+            ("tools.shell_pids_max", "0"),
+            ("tools.shell_pids_max", "2"),
+            ("tools.shell_pids_max", "2000000"),
+        ] {
+            let err = match set_in_text(&starter, key, &parse_value(bad)) {
+                Ok(edited) => panic!("must refuse {key} = {bad}: {edited}"),
+                Err(err) => err,
+            };
+            assert!(err.contains(key), "error should name {key}: {err}");
+        }
+        assert!(set_in_text(&starter, "tools.shell_memory_max_mb", &parse_value("256")).is_ok());
+        assert!(set_in_text(&starter, "tools.shell_pids_max", &parse_value("64")).is_ok());
     }
 }

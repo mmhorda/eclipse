@@ -156,6 +156,13 @@ pub const COMMANDS: &[Command] = &[
         fronts: &[Tui, Web],
     },
     Command {
+        name: "/route",
+        aliases: &[],
+        args: Args::Unshown,
+        help: "pin this run to a lane (`/route pc1`), or say which one it is on",
+        fronts: &[Tui],
+    },
+    Command {
         name: "/id",
         aliases: &[],
         args: Args::None,
@@ -572,6 +579,7 @@ mod tests {
                 "/bg",
                 "/tasks",
                 "/model",
+                "/route",
                 "/id",
                 "/profile",
                 "/gateway",
@@ -796,6 +804,9 @@ mod tests {
         // session in the browser is the sidebar rather than a line to type, and `/yolo`, because
         // approvals off has to be *visible* and this surface has nowhere to show it (#285).
         // `/stop` is here because a keyboard is not how that surface says anything (#645).
+        // `/route` is the interface's alone: the page's model menu chooses a route together with a
+        // model, which is the one front where "where the next turn goes" is part of picking what
+        // answers, and the REPL takes `--route` when it starts (`#718`).
         assert_eq!(
             web,
             [
