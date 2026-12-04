@@ -143,6 +143,20 @@ pub trait Approver: Send + Sync {
     /// The yes/no form, for callers that have no third answer to give. A `Defer` reads as "not
     /// approved", which is the fail-closed direction — but a caller that means to pause a run has
     /// to implement [`decide`](Self::decide) itself, because this loses the distinction.
+    /// The question gate (`#714`): words, not a ruling.
+    ///
+    /// The default is a refusal that names what the caller is — an unattended run has nobody to
+    /// ask, and being told you are alone is a different thing from being told the answer is A.
+    /// A front that can put a question to a person overrides this; every other approver inherits
+    /// the sentence, and the model continues on it rather than stopping silently.
+    async fn ask(&self, _asked: &crate::question::Asked) -> crate::question::Answer {
+        crate::question::Answer::Declined(
+            "nothing in this run can put a question to a person: proceed on a stated assumption and \
+             name it, or stop and say what you need"
+                .to_string(),
+        )
+    }
+
     async fn approve(&self, tool: &str, summary: &str) -> bool {
         matches!(
             self.decide(&crate::approvals::Pending::new(
@@ -154,6 +168,70 @@ pub trait Approver: Send + Sync {
             .await,
             crate::approvals::Decision::Allow
         )
+    }
+}
+
+/// `#714`: the tool whose whole job is to stop and ask.
+///
+/// It is not a side effect under a policy — it *is* the gate — so it is registered `Allow` and
+/// never asks for approval of itself. Its one channel back is the scope's approver, which means a
+/// run with no front answers through [`Approver::ask`]'s default: a sentence, not a menu, and not
+/// a silent stop.
+pub struct Question;
+
+#[async_trait]
+impl Tool for Question {
+    fn name(&self) -> &str {
+        crate::question::TOOL
+    }
+
+    fn description(&self) -> &str {
+        "Ask the person one question, with two to nine answers to choose from. Use it when the \
+         instruction is ambiguous and a guess written to disk would be worse than a question: \
+         every front also offers a typed answer and a way to decline. The result is the words \
+         chosen, never an index. In an unattended run (`eclipse run`, cron, the gateway) nobody \
+         can answer, and the result says so — proceed on a stated assumption instead."
+    }
+
+    fn parameters(&self) -> Value {
+        crate::question::Asked::schema()
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        match crate::question::Asked::parse(args) {
+            Ok(asked) => asked.summary(),
+            Err(why) => format!("question: {why}"),
+        }
+    }
+
+    /// Asking is the gate, not a call the gate guards: a prompt above a prompt would be the loop
+    /// asking itself for permission to ask.
+    fn needs_approval(&self, _: &Value) -> bool {
+        false
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        // Reached only by a caller that dispatched without a scope — the one route to this tool is
+        // `dispatch_scoped`, which hands it the approver. Sending it back deferred is honest: the
+        // question is unanswered, not answered with "nobody could ask".
+        let _ = args;
+        Err(ToolError::Deferred(
+            "a question needs the run's gate, and this call did not arrive through it".to_string(),
+        ))
+    }
+
+    async fn call_scoped(&self, args: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
+        // Rule breaks are the model's to fix, so they are `InvalidArgs` (the tool error it reads),
+        // not a menu: a person is never shown a malformed question.
+        let asked = crate::question::Asked::parse(&args).map_err(ToolError::InvalidArgs)?;
+        match scope.approver.ask(&asked).await {
+            answer @ crate::question::Answer::Answered(_) => Ok(answer.result()),
+            answer @ crate::question::Answer::Declined(_) => Ok(answer.result()),
+            crate::question::Answer::Deferred => Err(ToolError::Deferred(format!(
+                "`{}` is waiting for an answer",
+                crate::question::TOOL
+            ))),
+        }
     }
 }
 
@@ -171,6 +249,17 @@ impl Approver for DenyAll {
 impl Approver for AllowAll {
     async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
         crate::approvals::Decision::Allow
+    }
+
+    /// `#714`: `--yes` approves; it does not choose. A question still has no answer, and saying so
+    /// is the whole point of the sentence — a run told "approved" would carry on believing it was
+    /// told something.
+    async fn ask(&self, _: &crate::question::Asked) -> crate::question::Answer {
+        crate::question::Answer::Declined(
+            "`--yes` approves tool calls; it does not pick an answer: proceed on a stated \
+             assumption and name it, or stop and say what you need"
+                .to_string(),
+        )
     }
 }
 
@@ -502,6 +591,10 @@ impl ToolRegistry {
             ),
             cfg.fetch,
         );
+        // `#714`: the question gate. Registered with every set of built-ins because it has no
+        // configuration to be missing and no directory to be pointed at; a run that cannot ask is
+        // a run that guesses.
+        r.register(Arc::new(Question), Policy::Allow);
         r.with_deferral_policies(cfg)
     }
 
@@ -2637,6 +2730,7 @@ mod tests {
             [
                 "fetch",
                 "patch",
+                "question",
                 "read_file",
                 "search_files",
                 "shell",

@@ -168,6 +168,40 @@ impl Approvals {
     }
 }
 
+/// `#714`: a question waiting for words, and the run it belongs to.
+struct WaitingQuestion {
+    run: u64,
+    reply: oneshot::Sender<eclipse_core::question::Answer>,
+}
+
+/// Questions waiting for an answer (`#714`).
+///
+/// The same bookkeeping as [`Approvals`], and for the same reason: one entry per open card, removed
+/// when it is answered, when it lapses or when its run ends. It is a second map rather than a
+/// variant in the first because the answer is not a bool — collapsing them would put a `true` where
+/// a label belongs.
+#[derive(Default)]
+struct Questions {
+    pending: Mutex<HashMap<String, WaitingQuestion>>,
+}
+
+impl Questions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, WaitingQuestion>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Deliver an answer. `false` if the id is unknown, already answered or expired.
+    fn resolve(&self, id: &str, answer: eclipse_core::question::Answer) -> bool {
+        match self.lock().remove(id) {
+            Some(p) => {
+                let _ = p.reply.send(answer);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Drops every approval still pending for a run, and the run's cancel handle, when the
 /// run's task ends.
 struct RunScope {
@@ -187,6 +221,9 @@ struct LiveRun {
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
+        // A question whose run has ended is not answerable: its card goes, and nobody is told
+        // anything — the run is over, which the page has already drawn.
+        self.state.questions.lock().retain(|_, q| q.run != self.run);
         self.state
             .cancels
             .lock()
@@ -281,6 +318,47 @@ impl Approver for WebApprover {
             Verdict::Cancelled => Decision::Defer,
             Verdict::Denied => Decision::Deny("declined in the panel".to_string()),
         }
+    }
+
+    /// `#714`: the question, as a card above the composer.
+    ///
+    /// The answer is words, so the card carries a button per option, a line to type into and a
+    /// decline — and the POST carries the label, never a boolean. A card that lapses is
+    /// [`Answer::Deferred`], not a decline: an approval nobody clicked is a "no", but a question
+    /// nobody answered has no answer, and the run must end waiting rather than with option 1.
+    async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
+        use eclipse_core::question::Answer;
+        let Ok(id) = eclipse_core::token::random_hex(16) else {
+            return Answer::Deferred;
+        };
+        let (reply, answer) = oneshot::channel();
+        self.state.questions.lock().insert(
+            id.clone(),
+            WaitingQuestion {
+                run: self.run,
+                reply,
+            },
+        );
+        let request = Out::QuestionRequest {
+            id: id.clone(),
+            question: asked.question.clone(),
+            options: asked.options.clone(),
+            multi: asked.multi,
+            timeout_secs: self.state.approval_timeout.as_secs(),
+        };
+        let outcome = if self.events.send(request).is_err() {
+            Some(Answer::Deferred)
+        } else {
+            tokio::select! {
+                r = answer => Some(r.unwrap_or(Answer::Deferred)),
+                _ = tokio::time::sleep(self.state.approval_timeout) => None,
+                // The browser went away; nobody is left to answer, and the run stops waiting.
+                _ = self.events.closed() => Some(Answer::Deferred),
+            }
+        };
+        self.state.questions.lock().remove(&id);
+        let _ = self.events.send(Out::QuestionResolved { id });
+        outcome.unwrap_or(Answer::Deferred)
     }
 }
 
@@ -381,6 +459,8 @@ pub struct AppState {
     pub config_error: Option<String>,
     chat_slots: Arc<Semaphore>,
     approvals: Approvals,
+    /// `#714`: the questions a run is stopped on.
+    questions: Questions,
     /// Running chats by run id, so `POST /api/runs/:id/cancel` (or a closed browser
     /// connection) can stop one. Removed when the run ends. Each entry carries the session it is
     /// running for, because `/stop` is typed into a transcript and names no run id (`#645`).
@@ -463,6 +543,7 @@ impl AppState {
             config_error,
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
             approvals: Approvals::default(),
+            questions: Questions::default(),
             cancels: Mutex::default(),
             approval_timeout: APPROVAL_TIMEOUT,
             // The dashboard decides its policy per call through `WebApprover`, so it starts at
@@ -720,6 +801,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/reasoning", get(read_reasoning).post(choose_reasoning))
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
+        .route("/api/questions/:id", post(answer_question))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(steer_run))
         // The mark and the tab's icon. No login: a favicon request carries no cookie the browser
@@ -4122,6 +4204,18 @@ enum Out {
         id: String,
         verdict: Verdict,
     },
+    /// `#714`: the model asked a question and a card is up until it is answered.
+    QuestionRequest {
+        id: String,
+        question: String,
+        options: Vec<eclipse_core::question::Offered>,
+        multi: bool,
+        timeout_secs: u64,
+    },
+    /// The card is gone: answered, declined, lapsed, or the run ended.
+    QuestionResolved {
+        id: String,
+    },
     /// The run stopped because it was cancelled (the browser's Stop button, or the
     /// connection closing).
     Cancelled,
@@ -4244,6 +4338,81 @@ async fn decide_approval(
         error(
             StatusCode::NOT_FOUND,
             "no such pending approval (already answered or expired)",
+        )
+        .into_response()
+    }
+}
+
+/// What the card POSTs back (`#714`).
+///
+/// `answer` carries the words — a label, a list of labels, or the person's own line. `decline`
+/// carries the reason they said no. Neither is a boolean: an approval is a yes or no, a question
+/// is an answer.
+#[derive(Deserialize)]
+struct AskedBack {
+    #[serde(default)]
+    answer: Option<serde_json::Value>,
+    #[serde(default)]
+    decline: Option<String>,
+}
+
+/// `POST /api/questions/<id>` — the card's answer (`#714`).
+async fn answer_question(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<AskedBack>,
+) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid question id").into_response();
+    }
+    let answer =
+        match (body.answer, body.decline) {
+            (Some(_), Some(_)) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "answer a question or decline it, not both",
+                )
+                .into_response()
+            }
+            (None, Some(reason)) => eclipse_core::question::Answer::Declined(reason),
+            (None, None) => return error(
+                StatusCode::BAD_REQUEST,
+                "the post carries no answer: `answer` with the words, or `decline` with a reason",
+            )
+            .into_response(),
+            (Some(value), None) => match value {
+                serde_json::Value::String(text) => eclipse_core::question::Answer::answered([text]),
+                serde_json::Value::Array(items) => {
+                    let mut words = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            serde_json::Value::String(text) => words.push(text),
+                            _ => {
+                                return error(
+                                    StatusCode::BAD_REQUEST,
+                                    "every entry in `answer` must be a string",
+                                )
+                                .into_response()
+                            }
+                        }
+                    }
+                    eclipse_core::question::Answer::answered(words)
+                }
+                _ => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "`answer` is a string or an array of strings, never an index",
+                    )
+                    .into_response()
+                }
+            },
+        };
+    if st.questions.resolve(&id, answer) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        error(
+            StatusCode::NOT_FOUND,
+            "no such pending question (already answered or expired)",
         )
         .into_response()
     }
@@ -4662,6 +4831,23 @@ async fn chat(
                     "approval_resolved",
                     json!({"id": id, "outcome": verdict.as_str()}),
                 ),
+                Out::QuestionRequest {
+                    id,
+                    question,
+                    options,
+                    multi,
+                    timeout_secs,
+                } => sse(
+                    "question_request",
+                    json!({
+                        "id": id,
+                        "question": question,
+                        "options": options,
+                        "multi": multi,
+                        "timeout_secs": timeout_secs,
+                    }),
+                ),
+                Out::QuestionResolved { id } => sse("question_resolved", json!({ "id": id })),
                 Out::Cancelled => sse("cancelled", json!({})),
                 Out::Failed(message) => sse("error", json!({"message": message})),
                 Out::Done => sse("done", json!({})),
@@ -6336,15 +6522,15 @@ mod tests {
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
         // settings, the context files, approval, chat, cancel, steer, sign-out, the session writes
-        // (rename, pin, delete), the bot writes (`#509`) and the flare cancel (`#171`) — one
-        // helper, so another verb cannot be the one request that forgot the token. The flare
-        // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and
-        // the count is of writes for exactly that reason.
+        // (rename, pin, delete), the bot writes (`#509`), the flare cancel (`#171`) and the answer
+        // to a question (`#714`) — one helper, so another verb cannot be the one request that
+        // forgot the token. The flare *reads* are `fetch` and do not count: a GET that changes
+        // nothing needs no proof, and the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            12,
+            13,
             "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
-             session writes, the bot writes and the flare cancel"
+             session writes, the bot writes, the flare cancel and the question answer"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -8972,6 +9158,111 @@ mod tests {
         assert!(r.status().is_client_error());
     }
 
+    /// `#714`, the dashboard's half: the card carries the question and its options, the POST carries
+    /// the label, and the tool result the model reads is that label — never a boolean, never an
+    /// index.
+    #[tokio::test]
+    async fn a_question_reaches_the_page_as_a_card_and_the_answer_is_the_words() {
+        use eclipse_core::question::Answer;
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let app = router(st.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 1,
+            events: tx,
+        };
+        let asked = eclipse_core::question::Asked::parse(&json!({
+            "question": "Which crate owns the retry?",
+            "options": [
+                { "label": "eclipse-core", "description": "the loop's own retries" },
+                { "label": "eclipse-gateway" },
+            ],
+        }))
+        .expect("well-formed");
+        let answering = tokio::spawn(async move { approver.ask(&asked).await });
+
+        let (id, card) = match rx.recv().await.expect("a question request") {
+            Out::QuestionRequest {
+                id,
+                question,
+                options,
+                multi,
+                ..
+            } => {
+                let card = json!({ "question": question, "options": options, "multi": multi });
+                (id, card)
+            }
+            _ => panic!("the approver did not ask the page"),
+        };
+        assert_eq!(card["question"], json!("Which crate owns the retry?"));
+        assert_eq!(card["options"][0]["label"], json!("eclipse-core"));
+        assert_eq!(
+            card["options"][0]["description"],
+            json!("the loop's own retries")
+        );
+        assert_eq!(card["multi"], json!(false));
+
+        // The card's own door: the label, as a string.
+        let r = app
+            .clone()
+            .oneshot(question_req(&id, json!({ "answer": "eclipse-gateway" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            answering.await.unwrap(),
+            Answer::Answered(vec!["eclipse-gateway".to_string()]),
+            "the model reads the words, not a position"
+        );
+
+        // A boolean is not an answer, and neither is an empty post.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 1,
+            events: tx,
+        };
+        let asked = eclipse_core::question::Asked::parse(&json!({
+            "question": "Which?",
+            "options": [{ "label": "a" }, { "label": "b" }],
+        }))
+        .unwrap();
+        let answering = tokio::spawn(async move { approver.ask(&asked).await });
+        let Out::QuestionRequest { id, .. } = rx.recv().await.expect("a request") else {
+            panic!("the approver did not ask the page")
+        };
+        for body in [json!({ "approved": true }), json!({})] {
+            let r = app
+                .clone()
+                .oneshot(question_req(&id, body.clone()))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+        // Declining carries the reason, and the model is told what to do instead.
+        let r = app
+            .clone()
+            .oneshot(question_req(&id, json!({ "decline": "not this one" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            answering.await.unwrap(),
+            Answer::Declined("not this one".to_string())
+        );
+    }
+
+    fn question_req(id: &str, body: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::post(format!("/api/questions/{id}"))
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn chat_validates_input_and_configuration() {
         let dir = tempfile::tempdir().unwrap();
@@ -9788,6 +10079,9 @@ mod tests {
             }
             Out::ApprovalResolved { .. } => {
                 panic!("the approval resolved before it was sent")
+            }
+            Out::QuestionRequest { .. } | Out::QuestionResolved { .. } => {
+                panic!("an approval test saw a question")
             }
         };
         assert_eq!(
