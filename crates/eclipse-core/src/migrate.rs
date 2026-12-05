@@ -110,6 +110,14 @@ fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
+fn is_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+fn is_empty_dir(p: &Path) -> bool {
+    std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none())
+}
+
 /// Work out what to move without touching anything.
 pub fn plan(env: EnvFn) -> Plan {
     let (Some(root), Some(old)) = (home_root(env), legacy(env)) else {
@@ -123,7 +131,10 @@ pub fn plan(env: EnvFn) -> Plan {
         if !exists(&from) {
             return;
         }
-        let skip = if exists(&to) {
+        // A directory somebody created empty (a timer tick, a gateway start) is not "already
+        // there": skipping it left the old sessions orphaned beside a new empty copy.
+        let empty_dir_for_dir = is_dir(&from) && is_dir(&to) && is_empty_dir(&to);
+        let skip = if exists(&to) && !empty_dir_for_dir {
             // Already there. The likeliest reason is that this ran before; the second likeliest
             // is a hand-made install, and neither wants the old copy merged on top.
             Some("already in the new location".to_string())
@@ -189,7 +200,16 @@ pub fn apply(plan: &Plan) -> Vec<String> {
         let prepared = match step.to.parent() {
             Some(parent) => std::fs::create_dir_all(parent),
             None => Ok(()),
-        };
+        }
+        // Only an empty directory can be here: the plan skips anything else, and `remove_dir`
+        // refuses a destination that has filled up since, so nothing is overwritten.
+        .and_then(|()| {
+            if exists(&step.to) {
+                std::fs::remove_dir(&step.to)
+            } else {
+                Ok(())
+            }
+        });
         match prepared.and_then(|()| std::fs::rename(&step.from, &step.to)) {
             Ok(()) => out.push(format!(
                 "  moved {} → {}",
@@ -394,6 +414,52 @@ mod tests {
         assert!(
             said.is_empty(),
             "a plan whose every step is skipped is silent: {said:?}"
+        );
+    }
+
+    /// Anything that creates `state/sessions` first (a timer tick, a gateway start) made the old
+    /// sessions look "already in the new location" and left them orphaned for good.
+    #[test]
+    fn an_empty_destination_directory_does_not_orphan_the_old_data() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path().to_str().unwrap().to_string();
+        let state = home.path().join(".local/state/eclipse");
+        write(&state.join("sessions/sessions.db"), "db");
+        write(&state.join("history"), "not a directory");
+        let root = home.path().join(".eclipse");
+        std::fs::create_dir_all(root.join("state/sessions")).unwrap();
+        // An empty directory does not stand in for a file, and a full one is never touched.
+        std::fs::create_dir_all(root.join("state/history")).unwrap();
+        write(&root.join("state/install.json"), "{}");
+        write(&state.join("install.json"), "{\"old\":1}");
+
+        let m = env_of(&[("HOME", &h)]);
+        let f = |k: &str| m.get(k).cloned();
+        let env: EnvFn = &f;
+        let planned = plan(env);
+        let skip_of = |what: &str| {
+            planned
+                .steps
+                .iter()
+                .find(|s| s.what == what)
+                .unwrap()
+                .skip
+                .clone()
+        };
+        assert_eq!(skip_of("sessions"), None);
+        assert!(skip_of("history").is_some());
+        assert!(skip_of("install.json").is_some());
+
+        let log = apply(&planned).join("\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("state/sessions/sessions.db")).unwrap(),
+            "db",
+            "{log}"
+        );
+        assert!(!state.join("sessions").exists(), "{log}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("state/install.json")).unwrap(),
+            "{}"
         );
     }
 

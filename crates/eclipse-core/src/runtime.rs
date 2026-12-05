@@ -2566,7 +2566,7 @@ Rules, and an answer that breaks them is thrown away whole:
                 (None, false)
             }
         };
-        crate::loops::save(root, state)?;
+        Self::save_tick(root, state)?;
         // A tick that never ran says nothing about the condition (#742). Asking the judge anyway
         // spent an aux call on "(the turn produced no text)" and could end the loop as "its
         // condition was met" after a tick that failed to happen at all.
@@ -2593,10 +2593,28 @@ Rules, and an answer that breaks them is thrown away whole:
                         ));
                     }
                 }
-                crate::loops::save(root, state)?;
+                Self::save_tick(root, state)?;
             }
         }
         Ok(())
+    }
+
+    /// Save a tick's record unless the person has said something about the loop since it was
+    /// loaded. The front holds its copy for the whole turn, which can last minutes, and a
+    /// `/loop stop` or `pause` written meanwhile is the later word: saving the old copy as
+    /// Running brought a stopped loop back. When the stored record is no longer this running
+    /// loop, it replaces the copy in memory and nothing is written.
+    fn save_tick(root: &std::path::Path, state: &mut crate::loops::State) -> crate::Result<()> {
+        match crate::loops::load(root, &state.session)? {
+            Some(stored)
+                if stored.created_ms != state.created_ms
+                    || stored.status != crate::loops::Status::Running =>
+            {
+                *state = stored;
+                Ok(())
+            }
+            _ => crate::loops::save(root, state),
+        }
     }
 
     /// `#172`: judge a finished turn against the session's standing goal, and record it.
@@ -5853,6 +5871,37 @@ mod tests {
                     assert_eq!(g.turns, 0, "the old goal's judgement leaked in");
                 }
             }
+        }
+    }
+
+    /// The front holds the loop record for the whole turn. A `/loop stop` or `pause` written by
+    /// another process meanwhile was replaced by the stale copy, Running again.
+    #[tokio::test]
+    async fn a_loop_stopped_during_the_tick_stays_stopped() {
+        use crate::loops::{self, Owner, Status};
+        for line in ["stop", "pause"] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = agent(Scripted::new(vec![]), dir.path(), 3);
+            let root = dir.path();
+            loops::manage(root, "s", "2m keep going", Owner::Cli, 0).unwrap();
+            let mut held = loops::load(root, "s").unwrap().unwrap();
+
+            loops::manage(root, "s", line, Owner::Cli, 10).unwrap();
+            a.loop_tick_end(root, &mut held, 120_000, Ok(Some("tick".into())))
+                .await
+                .unwrap();
+
+            let stored = loops::load(root, "s").unwrap().unwrap();
+            let want = if line == "stop" {
+                Status::Ended
+            } else {
+                Status::Paused
+            };
+            assert_eq!(stored.status, want, "{line}: the stale copy came back");
+            assert_eq!(
+                held.status, want,
+                "{line}: the front reports what is stored"
+            );
         }
     }
 
