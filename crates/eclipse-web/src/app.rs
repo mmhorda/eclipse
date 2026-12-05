@@ -964,6 +964,11 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // route, session, tokens and whether it failed, read from the store the `delegate` call
         // wrote, so a reopened session lists them too.
         .route("/api/sessions/:id/children", get(get_children))
+        // `#810`: the workspace the agent writes into, read-only. Writes are not here: a page that
+        // writes is a different promise than a page that reads.
+        .route("/api/fs/list", get(crate::fs::list))
+        .route("/api/fs/read-text", get(crate::fs::read_text))
+        .route("/api/fs/download", get(crate::fs::download))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -7574,6 +7579,198 @@ mod tests {
         const AT: &str = "name=\"csrf\" content=\"";
         let start = page.find(AT).expect("the page carries a csrf token") + AT.len();
         page[start..].split('"').next().unwrap_or("").to_string()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#810`: the workspace, read-only — three routes and the four ways out of the tree
+    // ---------------------------------------------------------------------------------------
+
+    /// A workspace on disk, a config that names it, and a dashboard that serves it.
+    fn fs_state(dir: &std::path::Path, workspace: &std::path::Path) -> Shared {
+        let cfg_dir = dir.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[tools]\nworkspace_root = {ws:?}\nshell_isolate_hide = [{secret:?}]\n",
+                ws = workspace,
+                secret = workspace.join("secret"),
+            ),
+        )
+        .unwrap();
+        state_with(dir, true, Some(cfg))
+    }
+
+    async fn get_raw(st: Shared, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let r = router(st)
+            .oneshot(get_req(uri, "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let status = r.status();
+        let headers = r.headers().clone();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn the_file_routes_list_a_workspace_and_refuse_every_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(ws.join("secret")).unwrap();
+        std::fs::write(ws.join("a.txt"), "alpha").unwrap();
+        std::fs::write(ws.join("sub").join("b.txt"), "beta").unwrap();
+        std::fs::write(ws.join(".env"), "TOKEN=secret").unwrap();
+        std::fs::write(ws.join("secret").join("key.txt"), "nope").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", ws.join("out")).unwrap();
+        let st = fs_state(dir.path(), &ws);
+
+        let (status, _, body) = get_raw(Arc::clone(&st), "/api/fs/list?path=.").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let listed = String::from_utf8_lossy(&body);
+        assert!(
+            listed.contains("a.txt") && listed.contains("sub"),
+            "{listed}"
+        );
+        assert!(!listed.contains(".env"), "a secret is not listed: {listed}");
+        assert!(
+            !listed.contains("secret"),
+            "a hidden path is not listed: {listed}"
+        );
+
+        // Four escapes, one per rule: above the root, outside it, through a symlink, and into the
+        // hide list. Each is a sentence, never a 500.
+        for uri in [
+            "/api/fs/list?path=..",
+            "/api/fs/list?path=%2Fetc",
+            "/api/fs/list?path=out",
+            "/api/fs/list?path=secret",
+        ] {
+            let (status, _, body) = get_raw(Arc::clone(&st), uri).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        for uri in [
+            "/api/fs/read-text?path=.env",
+            "/api/fs/download?path=secret%2Fkey.txt",
+        ] {
+            let (status, _, _) = get_raw(Arc::clone(&st), uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_preview_says_binary_and_a_text_one_answers_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("notes.md"), "# hi\nthere").unwrap();
+        std::fs::write(ws.join("blob.bin"), [0u8, 159, 146, 150]).unwrap();
+        let st = fs_state(dir.path(), &ws);
+
+        let (status, _, body) = get_raw(Arc::clone(&st), "/api/fs/read-text?path=notes.md").await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = String::from_utf8_lossy(&body);
+        assert!(
+            seen.contains("\"binary\":false") && seen.contains("# hi"),
+            "{seen}"
+        );
+
+        let (status, _, body) = get_raw(st, "/api/fs/read-text?path=blob.bin").await;
+        assert_eq!(status, StatusCode::OK, "a binary is an answer, not a 500");
+        let seen = String::from_utf8_lossy(&body);
+        assert!(seen.contains("\"binary\":true"), "{seen}");
+        assert!(!seen.contains("text"), "and it carries no mojibake: {seen}");
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_preview_cap_is_refused_naming_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("big.txt"), vec![b'x'; 300 * 1024]).unwrap();
+        let st = fs_state(dir.path(), &ws);
+
+        let (status, _, body) = get_raw(st, "/api/fs/read-text?path=big.txt").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let seen = String::from_utf8_lossy(&body);
+        assert!(
+            seen.contains("307200") && seen.contains("at most"),
+            "{seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_carries_the_bytes_and_a_name_a_browser_can_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // A supported name, not a 500: a space, a quote, two accents.
+        std::fs::write(ws.join("résumé 2 \"final\".txt"), "here it is").unwrap();
+        let st = fs_state(dir.path(), &ws);
+
+        let (status, headers, body) = get_raw(
+            Arc::clone(&st),
+            "/api/fs/download?path=r%C3%A9sum%C3%A9%202%20%22final%22.txt",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body, b"here it is", "the exact bytes on disk");
+        let disp = headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(disp.starts_with("attachment;"), "{disp}");
+        assert!(
+            disp.contains("filename*=UTF-8''r%C3%A9sum%C3%A9%202%20%22final%22.txt"),
+            "{disp}"
+        );
+        assert_eq!(
+            headers.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // A name with a newline in it cannot split the response.
+        std::fs::write(ws.join("a\nb.txt"), "x").unwrap();
+        let (status, headers, _) = get_raw(st, "/api/fs/download?path=a%0Ab.txt").await;
+        assert_eq!(status, StatusCode::OK);
+        let disp = headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(!disp.contains('\n') && !disp.contains('\r'), "{disp:?}");
+    }
+
+    #[tokio::test]
+    async fn the_file_routes_need_the_pages_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let st = fs_state(dir.path(), &ws);
+        let r = router(st)
+            .oneshot(
+                HttpRequest::get("/api/fs/list?path=.")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 
     fn get_req(uri: &str, host: &str) -> HttpRequest<Body> {
