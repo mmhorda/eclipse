@@ -6,6 +6,78 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.19.5] — 2026-12-05
+
+Six of the 0.19.x audit's findings, plus the one a person hits first: a long answer was cropped to the
+window while it streamed and then arrived in a single jump. No config key, command or wire format
+changes here — a cancel that was never registered, disk work on the wrong thread, a window that
+cropped instead of scrolling, and a handful of sentences that named the wrong cause.
+
+### Fixed
+
+- **A streaming answer is followed instead of cropped** (`#837`, PR `#838`). The live region holds
+  the turn being written, and a reply that grew past it was drawn as its last nine rows for the whole
+  run: the screen did not move, the head of the answer could not be reached, and the finished block
+  then arrived in one jump of its full height. The front of a still-growing answer is now handed to
+  the terminal's scrollback as it arrives — `view::tail_chunk` cuts at the line that will start the
+  window, using the same wrapping walk `wrap` uses, and the first chunk carries the rule and the name
+  the block would otherwise never get. The hand-over is measured in characters, so a resize mid-run
+  cannot print a line twice or skip one; a chunk already printed keeps the wrapping it was printed
+  at, which is the bargain a shell's output makes. A short answer never triggers it, and the block
+  still counts as finished only when its remainder is printed, so nothing is printed whole after
+  being printed in part. `docs/TECHNICAL.md` says how the two watermarks coexist; `docs/USER.md` says
+  what a person sees.
+- **A `/loop` or `/goal` tick is cancellable, and the dashboard's IO is off the worker** (`#775`, PR
+  `#838`). A tick ran a real turn with nobody watching and registered its `Cancel` nowhere, so
+  `/stop` and `POST /api/runs/:id/cancel` answered "nothing is running" while a model turn was in
+  flight on that session, and only process exit could end it. A tick now inserts the same `LiveRun`
+  row a chat run does (`TickedRun`, removed on drop), so both cancel paths reach it. The session
+  rename/pin/archive/delete handlers, the three cron writes, and every `reload_config` (settings,
+  context, problems, MCP, attachments) moved off the async worker onto the blocking pool — the store
+  is rusqlite behind a mutex and `reload_config` re-parses the TOML, the overlay and `.env`, and
+  both were stalling a worker the whole server shares. The loop sweeper's `live_goals` and
+  `loops::all` reads go the same way, and a tick's reply now comes from `RunResult` instead of
+  re-reading the session's whole transcript per tick. The audit's other findings in this area were
+  already fixed on `develop` (`/api/providers` probes in parallel, the attachment cap with audio, a
+  failed config load named as one, the store error on the page, the MCP refusal text), and
+  `/api/sessions/:id/plan` and `/children` are kept as the documented API they are.
+- **The API-session prune runs off the worker** (`#776`, PR `#838`). `prune_api_sessions` is a
+  list-and-delete loop under the store mutex, and the hourly tick called it inside `tokio::spawn`
+  with no `spawn_blocking` — so the first tick after downtime stalled every request that needs the
+  store. It is a `spawn_blocking` call now, with the join error reported as itself.
+- **Two edits of one file cannot lose one another, and a refused connection is not a timeout**
+  (`#779`, PR `#838`). `replace_file` wrote one temp name per process, so with
+  `[tools] concurrency > 1` two `patch` calls on one file shared it and one edit vanished while both
+  reported success; the name now carries a counter, and a per-path async mutex (`tools::lock_for_edit`)
+  holds a patch's read-modify-write so the second edit starts from the first one's result. `patch`
+  counts hit line numbers incrementally instead of rescanning from the start of the file for every
+  hit, which was quadratic on a 4 MiB file with `replace_all`. `execute_code` binds the bridge before
+  it writes its script and creates it `0700` at `open`, and `Bridge::bind` makes its directory `0700`
+  at creation and removes it when binding fails. `skill_manage`'s "a script: `shell` can run it"
+  warning normalises `./scripts/x` and `scripts\x` the way `writable` does. `web_search` reports a
+  refused connection or an unknown host as "could not be reached" and keeps "did not answer within
+  N s" for a timeout (`http::get` now carries `HttpError` with `timed_out()`), and a bad
+  `[search] time_range` is refused when the tool is built rather than on the model's every call.
+  The three skill tools walk the library on the blocking pool (`discover_only` re-reads every
+  `SKILL.md`, and `skill_manage` also writes), and `LANGUAGES` loses a third field nothing read.
+- **`/goal` cannot be started by accident, and the budget ends a goal whatever the judge said**
+  (`#787`, PR `#838`). `/goal gate` with no argument fell through to `Start` and began a
+  twelve-turn goal called "gate"; it is now refused with the two things it could have meant
+  (`/goal gate <cmd>`, `/goal gate clear`). `--gate` is taken as the raw tail of the line, so
+  `grep -c 'a  b' f` runs what was typed instead of a re-joined copy, and `unquote` only strips a
+  pair that has no inner quote — `"make a" && "make b"` is two commands, not one quoted one. A goal
+  whose last allowed turn came back `Unreadable` stayed `Active` at `turns == budget` forever, so the
+  read-out said "active 2/2" and no turn was ever owed again; the budget check is now one rule after
+  the verdict rather than a branch in the `Continue` arm. The automatic migration pass stays silent
+  when every step is skipped, so "moved an older install into …" is no longer printed on every
+  command; `eclipse migrate` still prints the kept lines.
+- **A broken store is named, and a unit's `Environment=` value is escaped** (`#789`, PR `#838`).
+  `/profile` printed "no sessions yet" beside a store it could not open, which reads as work lost;
+  it says "sessions unreadable: …" now, and a sessions directory it cannot list is named the same
+  way. `eclipse gateway install` escaped `ExecStart` but not the `Environment=` values, so a config
+  path holding a `"` produced one broken quoted string for systemd to refuse or truncate; both go
+  through `systemd_escaped`.
+
 ## [0.19.4] — 2026-12-05
 
 Three that belong together, found on a live box: the aux lane was reasoning when it was configured
