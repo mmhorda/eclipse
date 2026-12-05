@@ -1215,13 +1215,14 @@ impl OpenAiProvider {
         body: &Value,
         on_delta: DeltaFn<'_>,
     ) -> Result<(Message, TurnUsage)> {
+        // Timed from before the request, so time to first byte is part of the latency.
+        let started = std::time::Instant::now();
         let mut resp = self.send(body).await?;
         let is_sse = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
-        let started = std::time::Instant::now();
         if !is_sse {
             // The server ignored `stream: true` and sent an ordinary reply.
             return Self::read_json_reply_timed(
@@ -1832,6 +1833,48 @@ mod tests {
             reply.1.is_some(),
             "the reply carries what it cost: {:?}",
             reply.1
+        );
+        h.await.ok();
+    }
+
+    /// The reported latency must include the wait for the response: for a local reasoning
+    /// model that wait is most of the turn, and a status line built on a latency that
+    /// excluded it reports a speed the model never had.
+    #[tokio::test]
+    async fn streaming_latency_includes_the_wait_for_the_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut s).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s.write_all(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await
+            .unwrap();
+            let _ = s.flush().await;
+        });
+        let c = cfg(&base);
+        let p = OpenAiProvider::new(&c).unwrap();
+        let reply = p
+            .chat_stream_patched(
+                &[Message::user("hi")],
+                &[],
+                &|_: crate::stream::Delta| {},
+                &crate::hooks::RequestPatch::default(),
+            )
+            .await
+            .unwrap();
+        let latency = reply.1.as_ref().map(|u| u.latency_ms).unwrap_or(0);
+        assert!(
+            latency >= 200,
+            "the wait for the response is part of the latency: {latency} ms"
         );
         h.await.ok();
     }
