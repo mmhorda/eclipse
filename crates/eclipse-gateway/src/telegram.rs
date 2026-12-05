@@ -14,7 +14,6 @@
 //!    `catch_unwind` isolation, and holds no `AppState` lock or chat slot while polling.
 
 use eclipse_core::approvals::{Decider, Decision, Pending};
-use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{Config, EnvFn};
 use eclipse_core::runtime::{AgentEvent, RunOptions};
 use eclipse_core::tools::Approver;
@@ -504,87 +503,65 @@ fn run_lane_thread(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                // `#868`: the turn gets its own task and the poll loop keeps reading. Awaiting the
+                // reply inline froze `getUpdates` for every other chat and every other bot on this
+                // token until the slowest tool run finished, with the offset sitting still and the
+                // updates piling up at Telegram. Two turns in one chat still serialise on the
+                // session lock, which is where that rule already lives.
                 let turn_rx = shutdown_rx.clone();
-                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                main_handle.spawn({
-                    let state = state.clone();
-                    let bot_name = bot_name.clone();
-                    async move {
-                        let outcome = run_bot_turn(state, bot_name, prompt, turn_rx).await;
-                        let _ = reply_tx.send(outcome);
-                    }
-                });
-                let reply = tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            return;
-                        }
-                        continue;
-                    }
-                    res = reply_rx => match res {
-                        Ok(outcome) => outcome,
-                        Err(_) => Err("bot turn task ended before answering".to_string()),
-                    },
-                };
-                match reply {
-                    Ok(reply_text) => {
-                        if reply_text.trim().is_empty() {
-                            continue;
-                        }
-                        for chunk in split_telegram_chunks(&reply_text, TELEGRAM_MAX_MESSAGE_CHARS)
-                        {
-                            let send_fut = send_message(
-                                &client,
-                                &lane,
-                                message.chat.id,
-                                Some(message.message_id),
-                                chunk,
-                                timings.send_timeout,
-                            );
-                            let sent = tokio::select! {
-                                _ = shutdown_rx.changed() => {
-                                    if *shutdown_rx.borrow() {
-                                        return;
-                                    }
-                                    continue;
-                                }
-                                res = send_fut => res,
-                            };
-                            if let Err(err) = sent {
-                                let clean = sanitize(&err, &lane.token);
-                                eprintln!(
-                                    "[telegram] lane ({label}): sendMessage for `{bot_name}` \
-                                     failed: {clean}"
-                                );
-                                record_error(&status, clean, false);
-                                break;
+                let turn_state = state.clone();
+                let turn_bot = bot_name.clone();
+                let turn_status = Arc::clone(&status);
+                let turn_client = client.clone();
+                let turn_base = lane.api_base.clone();
+                let turn_token = lane.token.clone();
+                let turn_label = label.to_string();
+                let send_timeout = timings.send_timeout;
+                let chat_id = message.chat.id;
+                let reply_to = message.message_id;
+                main_handle.spawn(async move {
+                    let outcome = run_bot_turn(turn_state, turn_bot.clone(), prompt, turn_rx).await;
+                    let text = match outcome {
+                        Ok(reply) => {
+                            if reply.trim().is_empty() {
+                                return;
                             }
+                            reply
                         }
-                    }
-                    Err(why) => {
                         // The offset has already moved past this update, so Telegram will not
-                        // redeliver it: a silent failure lost the message and left the lane
-                        // reading healthy (#753). Say it in the chat, and record it the way a
-                        // failed `sendMessage` already does.
-                        let clean = sanitize(&why, &lane.token);
-                        record_error(&status, clean.clone(), false);
-                        eprintln!(
-                            "[telegram] lane ({label}): bot `{bot_name}` turn failed: {clean}"
-                        );
+                        // redeliver it: a silent failure lost the message and left the lane reading
+                        // healthy (#753). Say it in the chat — in chunks, because an error longer
+                        // than 4096 characters is a 400 — and record it as a failed send is.
+                        Err(why) => {
+                            let clean = sanitize(&why, &turn_token);
+                            record_error(&turn_status, clean.clone(), false);
+                            eprintln!(
+                                "[telegram] lane ({turn_label}): bot `{turn_bot}` turn failed: {clean}"
+                            );
+                            format!("I could not answer that turn: {clean}")
+                        }
+                    };
+                    for chunk in split_telegram_chunks(&text, TELEGRAM_MAX_MESSAGE_CHARS) {
                         let sent = send_message(
-                            &client,
-                            &lane,
-                            message.chat.id,
-                            Some(message.message_id),
-                            &clean,
-                            timings.send_timeout,
+                            &turn_client,
+                            &turn_base,
+                            &turn_token,
+                            chat_id,
+                            Some(reply_to),
+                            chunk,
+                            send_timeout,
                         )
                         .await;
                         if let Err(err) = sent {
-                            record_error(&status, sanitize(&err, &lane.token), false);
+                            let clean = sanitize(&err, &turn_token);
+                            eprintln!(
+                                "[telegram] lane ({turn_label}): sendMessage for `{turn_bot}` \
+                                 failed: {clean}"
+                            );
+                            record_error(&turn_status, clean, false);
                         }
                     }
-                }
+                });
             }
         }
     });
@@ -722,32 +699,75 @@ async fn poll_updates(
     Ok(parsed.result.unwrap_or_default())
 }
 
+/// One `sendMessage`, with the retries a chat platform needs (`#868`).
+///
+/// One attempt turned a 429 or a transient 5xx into a lost chunk, and the caller stopped at the
+/// first failure — so a long answer lost its tail while the offset had already moved past the
+/// update. Three attempts, honouring `retry_after`; a 400 on the reply-to is retried without it,
+/// because the usual cause is the person deleting the message being answered.
 async fn send_message(
     client: &reqwest::Client,
-    lane: &LaneSpec,
+    api_base: &str,
+    token: &str,
     chat_id: i64,
     reply_to_message_id: Option<i64>,
     text: &str,
     timeout: Duration,
 ) -> Result<(), String> {
-    let url = format!("{}/bot{}/sendMessage", lane.api_base, lane.token);
-    let payload = SendMessagePayload {
-        chat_id,
-        text,
-        reply_to_message_id,
-    };
-    let resp = client
-        .post(&url)
-        .timeout(timeout)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| sanitize(&e.without_url().to_string(), &lane.token))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("sendMessage answered HTTP {}", status.as_u16()));
+    let url = format!("{api_base}/bot{token}/sendMessage");
+    let mut reply_to = reply_to_message_id;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let payload = SendMessagePayload {
+            chat_id,
+            text,
+            reply_to_message_id: reply_to,
+        };
+        let sent = client
+            .post(&url)
+            .timeout(timeout)
+            .json(&payload)
+            .send()
+            .await;
+        let (wait, said) = match sent {
+            Ok(resp) if resp.status().is_success() => return Ok(()),
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                let detail = sanitize(&resp.text().await.unwrap_or_default(), token);
+                let detail: String = detail.trim().chars().take(300).collect();
+                let said = if detail.is_empty() {
+                    format!("sendMessage answered HTTP {}", status.as_u16())
+                } else {
+                    format!("sendMessage answered HTTP {}: {detail}", status.as_u16())
+                };
+                if status.as_u16() == 400 && reply_to.is_some() {
+                    reply_to = None;
+                    (Duration::from_millis(200), said)
+                } else if status.as_u16() == 429 || status.is_server_error() {
+                    // A ceiling on the server's own instruction: a reply held for an hour is a
+                    // reply the person has stopped waiting for, and the answer is in the store.
+                    let asked = retry_after.unwrap_or(1).clamp(1, 30);
+                    (Duration::from_secs(asked), said)
+                } else {
+                    return Err(said);
+                }
+            }
+            Err(e) => (
+                Duration::from_millis(500 * u64::from(attempt)),
+                sanitize(&e.without_url().to_string(), token),
+            ),
+        };
+        if attempt >= 3 {
+            return Err(said);
+        }
+        tokio::time::sleep(wait).await;
     }
-    Ok(())
 }
 
 /// Split a reply into Telegram-sized chunks (<= `max_chars` Unicode scalar values), preferring
@@ -801,7 +821,10 @@ async fn run_bot_turn(
         .store
         .bot_session(&bot_name)
         .map_err(|e| format!("could not open bot session: {e}"))?;
-    let cancel = Cancel::new();
+    // `#868`: a Telegram turn used to allocate a private `Cancel` watched only by the lane's
+    // shutdown, so `/stop` in a dashboard showing that bot's session answered "nothing is running"
+    // while the turn kept spending. It is registered where every other run is.
+    let (registration, cancel) = eclipse_web::app::ForeignRun::register(&state, &session_id);
     let cancel_watch = cancel.clone();
     let watcher = tokio::spawn(async move {
         if *shutdown_rx.borrow() {
@@ -831,6 +854,7 @@ async fn run_bot_turn(
         )
         .await;
     watcher.abort();
+    drop(registration);
     result.map(|run| run.reply).map_err(|e| format!("{e:#}"))
 }
 

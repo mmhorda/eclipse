@@ -298,6 +298,29 @@ impl Drop for TickedRun {
     }
 }
 
+/// `#868`: a run started outside this crate — a Telegram turn — registered under the same
+/// `LiveRun` row a chat and a tick use, so `/stop` and `POST /api/runs/:id/cancel` can reach it
+/// instead of answering "nothing is running" while it spends tokens.
+///
+/// Held for the run's lifetime; dropping it removes the row, exactly as `TickedRun` does.
+pub struct ForeignRun(TickedRun);
+
+impl ForeignRun {
+    /// Register `session`'s run and hand back its `Cancel`.
+    pub fn register(state: &Shared, session: &str) -> (Self, Cancel) {
+        let (inner, cancel) = TickedRun::register(state, session);
+        (Self(inner), cancel)
+    }
+}
+
+impl Drop for ForeignRun {
+    fn drop(&mut self) {
+        // The row leaves the map when the inner `TickedRun` drops; naming it here is what makes
+        // this type a guard rather than a wrapper the compiler calls dead.
+        std::hint::black_box(&self.0);
+    }
+}
+
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
@@ -1671,10 +1694,10 @@ async fn index(
         .unwrap_or("");
     // `#340`: read per page, not cached at startup — the word on the row must be the mode in
     // force now, and a config edit is exactly the kind of thing a reload is for.
-    let judged = st
-        .reload_config()
-        .map(|c| c.cli.approval == eclipse_core::config::Approval::Smart)
-        .unwrap_or(false);
+    // `#868`: the badge describes the agent that is answering. Reading it from a config reload was
+    // file I/O on a runtime worker for every page load, and a config that stopped parsing read as
+    // "smart approval is off" while the running agent was still judging.
+    let judged = st.agent.as_ref().is_some_and(|a| a.approval_judge());
     let model = st.current_model();
     let model = model.as_deref().unwrap_or("(not configured)");
     // The effort in force is a fact about the process rather than about a turn, so it is rendered
@@ -4763,6 +4786,17 @@ const MAX_ATTACHED_CHARS: usize = 192 * 1024;
 ///
 /// `Err` is a sentence for the operator, not a 500: every refusal here is something the page could
 /// have prevented, and the point of the sentence is that it says which item and why.
+/// A bounded, single-line attachment label (`#868`): `None` when the page sent something that
+/// cannot be a name — empty, over 120 characters, or carrying a control character.
+fn one_line_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 120 || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn compose_attachments(
     message: &str,
     items: &[Attachment],
@@ -4780,11 +4814,19 @@ fn compose_attachments(
     let mut pictures: Vec<eclipse_core::message::ImagePart> = Vec::new();
     let mut added = 0usize;
     for item in items {
-        let name = if item.name.trim().is_empty() {
-            item.value.trim().to_string()
-        } else {
-            item.name.trim().to_string()
-        };
+        // `#868`: the name is the client's and it is quoted twice in the block below and kept in
+        // the transcript, so it is one bounded line. It never falls back to the body — a blank
+        // name on a 64 KB `text` item used to inline that body three more times — and a name with
+        // a newline in it could forge the delimiters the model reads as structure.
+        let name = one_line_name(&item.name).unwrap_or_else(|| {
+            match item.kind.as_str() {
+                // For these two the value is the name; it is validated in its own arm below.
+                "path" | "url" => one_line_name(&item.value).unwrap_or_else(|| "attachment".into()),
+                _ => "attachment".to_string(),
+            }
+        });
+        // The label is part of what the turn adds, so it is part of the cap.
+        added = added.saturating_add(name.chars().count());
         let block = match item.kind.as_str() {
             "text" => {
                 // One trailing newline is the file's, not a second blank line inside the block.

@@ -3514,6 +3514,19 @@
     // A turn may be the attachment alone ("this is the file"), so the words are not required when
     // something is attached (#239).
     if (!text && attached.length === 0) return;
+    // `#868`: a slash command is a command, not words for the model. Typed while a run is
+    // streaming, `/stop` used to go to the steer queue and be sent to the LLM as a follow-up
+    // prompt. It cancels here; every other command waits, because nothing else can be answered
+    // mid-run without a second run on the same session.
+    if (busy && text.startsWith('/')) {
+      if (/^\/stop\b/i.test(text)) {
+        input.value = '';
+        await cancelRun();
+        return;
+      }
+      status.textContent = 'a run is in flight: /stop is the only command it takes';
+      return;
+    }
     // `#646`: a run in flight takes the words as a steer. The press is no longer refused, and the
     // send control no longer turns into the stop control — one button, two verbs was the bug.
     if (busy) {
