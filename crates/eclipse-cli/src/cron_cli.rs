@@ -667,6 +667,18 @@ fn units_dir() -> Result<std::path::PathBuf> {
     units_dir_in(&process_env).ok_or_else(|| anyhow::anyhow!("HOME is not set"))
 }
 
+fn write_units(
+    dir: &Path,
+    service: &str,
+    timer: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let service_path = dir.join(SERVICE_NAME);
+    let timer_path = dir.join(TIMER_NAME);
+    eclipse_core::atomic::write_file_atomically(&service_path, service)?;
+    eclipse_core::atomic::write_file_atomically(&timer_path, timer)?;
+    Ok((service_path, timer_path))
+}
+
 /// `eclipse cron install-timer`: write the units and enable the timer, as the current user.
 ///
 /// No root: these are user units, which is the only kind an agent that lives in `~/.eclipse`
@@ -701,10 +713,7 @@ pub fn install_timer(style: &Style) -> Result<()> {
                  \n\
                  [Install]\n\
                  WantedBy=timers.target\n";
-    let service_path = dir.join(SERVICE_NAME);
-    let timer_path = dir.join(TIMER_NAME);
-    std::fs::write(&service_path, service)?;
-    std::fs::write(&timer_path, timer)?;
+    let (service_path, timer_path) = write_units(&dir, &service, timer)?;
     println!("{} {}", style.green("wrote"), service_path.display());
     println!("{} {}", style.green("wrote"), timer_path.display());
 
@@ -1078,6 +1087,30 @@ pub fn composer(
 mod tests {
     use super::*;
     use eclipse_core::cron::Schedule;
+
+    /// `#877`: the units were written with `fs::write`, which truncates the file in place, so a
+    /// crash between the truncate and the bytes left a half unit that `daemon-reload` then read.
+    /// A replacement is written beside and renamed over: a second name for the old file still
+    /// holds the old unit afterwards, which truncation could not leave.
+    #[test]
+    fn a_systemd_unit_is_replaced_by_rename_not_truncated_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = dir.path().join(SERVICE_NAME);
+        let old = dir.path().join("old.service");
+        std::fs::write(&service, "old unit\n").unwrap();
+        std::fs::hard_link(&service, &old).unwrap();
+
+        let (service_path, timer_path) =
+            write_units(dir.path(), "new unit\n", "new timer\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(service_path).unwrap(), "new unit\n");
+        assert_eq!(std::fs::read_to_string(timer_path).unwrap(), "new timer\n");
+        assert_eq!(
+            std::fs::read_to_string(old).unwrap(),
+            "old unit\n",
+            "the old file was overwritten in place"
+        );
+    }
 
     fn job(workdir: Option<&str>) -> Job {
         Job {
