@@ -6,6 +6,30 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-12-05
+
+The net under every edit. `write_file` and `patch` replaced a file's bytes and kept nothing, and
+`~/.eclipse/config.toml` is not in git: one misread `read_file` window could destroy a live
+configuration with no way back. The runtime now snapshots the project a mutating call touches, and
+`eclipse checkpoints` is the way back. A new `[checkpoints]` section makes this a shape change, so
+`CONFIG_VERSION` moved 6 → 7 and an existing file comes forward with `eclipse config migrate`.
+
+### Added
+
+- **A checkpoint before every edit, and `eclipse checkpoints` to undo it** (`#897`). The snapshot is
+  taken by the runtime, not by the model: there is no tool for it, the model is never told it
+  exists, and it cannot decline one. It fires in the tool dispatcher, after the approval gate and
+  before the tool runs, for `write_file`, `patch`, and a `shell` command the risk classifier calls
+  destructive — so a refused call takes no snapshot and a read takes none. The store is a shadow git
+  repository under `state/checkpoints/store` that never touches the project's own `.git`; one
+  snapshot per project per model round, none when nothing changed, with build output, dependency
+  trees, VCS metadata, media, logs and `.env*` excluded, 10 MB per file, 50,000 files a directory,
+  20 snapshots a project, 500 MB a store and seven days of retention. `eclipse checkpoints list |
+  diff | rollback | prune` restores one; a rollback keeps files edited by hand after the agent
+  wrote them unless `--all` says it meant the tree as it was. `[checkpoints]` is on by default.
+  The `/rollback` slash command for the full-screen interface and the dashboard is not in this
+  release.
+
 ### Added
 
 - **A checkpoint before every edit, and `eclipse checkpoints` to undo it** (`#897`). `write_file`
