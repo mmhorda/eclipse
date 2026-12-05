@@ -2024,7 +2024,10 @@ straight off a camera works, and nothing about it is lost.
   in total. When that fills, the oldest files go first; an attach is only refused if pruning cannot
   make room.
 - `[attachments] dir` puts them somewhere else, and `[attachments] max_total_bytes` raises or
-  lowers the disk budget. `eclipse sessions delete <id>` removes a session's pictures with it.
+  lowers the disk budget. Deleting a session removes its pictures with it, whichever surface did the
+  deleting — `eclipse sessions delete <id>`, the dashboard, or a prune pass.
+- A shrink is given 30 seconds. A helper that has not finished by then is killed and the attach is
+  refused by name, rather than leaving the turn blocked on a process that will never return.
 
 ## A standing goal: `/goal`
 
