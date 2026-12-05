@@ -1079,11 +1079,11 @@ impl Server {
                             break;
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.send(json!({
-                            "eclipse_unparsable": format!("{e}: {}", clip(&line, 200))
-                        }));
-                    }
+                    // `#872`: a launcher that prints a banner or a log line to stdout is common
+                    // (npm and python wrappers both do it) and it is not a protocol error. The line
+                    // is skipped; a server that never answers still fails, on the timeout, with its
+                    // stderr tail — which is the diagnosis that was actually wanted.
+                    Err(_) => continue,
                 }
             }
         });
@@ -1379,7 +1379,8 @@ fn wait_for(
         let left = deadline.saturating_duration_since(Instant::now());
         match pipe.rx.recv_timeout(left) {
             Ok(value) => {
-                eprintln!("[wait_for] got id={:?}", value.get("id"));
+                // `#872`: this printed on every server start and crash-respawn, and inside the TUI's
+                // alternate screen a raw stderr write corrupts the display.
                 if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
                     return Err(format!("the server wrote a line that is not JSON: {why}"));
                 }
