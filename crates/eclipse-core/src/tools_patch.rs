@@ -68,15 +68,25 @@ pub(crate) fn line_count(text: &str) -> usize {
 }
 
 /// Every byte-exact occurrence of `needle`.
+///
+/// The line is counted incrementally (#779): rescanning `hay[..start]` for every hit is quadratic,
+/// and `replace_all` of a short needle on a 4 MiB file is millions of hits — seconds to minutes of
+/// CPU on a worker that the TUI's own event loop shares.
 fn exact_occurrences(hay: &str, needle: &str) -> Vec<Hit> {
-    hay.match_indices(needle)
-        .map(|(start, _)| Hit {
+    let mut out = Vec::new();
+    let mut scanned = 0;
+    let mut line = 1;
+    for (start, _) in hay.match_indices(needle) {
+        line += hay[scanned..start].matches('\n').count();
+        scanned = start;
+        out.push(Hit {
             start,
             end: start + needle.len(),
-            line: hay[..start].matches('\n').count() + 1,
+            line,
             relaxed: false,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 /// Every occurrence where the lines match once indentation and trailing spaces are ignored.
@@ -274,6 +284,9 @@ impl Tool for Patch {
         }
 
         let path = self.files.resolve(path_arg)?;
+        // Held from before the read to after the rename (#779): two concurrent edits of one file
+        // would otherwise both start from the same old content.
+        let _edit = crate::tools::lock_for_edit(&path).await;
         // Stat before reading: `ReadFile` refuses a non-regular file and caps the size up front
         // (#416), and `patch` is the same class of reader. Without this, a FIFO in the workspace
         // blocks the call for ever and a multi-gigabyte file reaches memory before the limit below
@@ -351,7 +364,21 @@ impl Tool for Patch {
         }
 
         let after = splice(&before, &found, new);
-        replace_file(&path, &after)?;
+        // The write is `canonicalize` + a temp file + a rename, all synchronous (#779): on a slow
+        // or network filesystem it used to block a worker for the length of the write, and the
+        // event loop shares that runtime. The edit lock above is still held across it.
+        let target = path.clone();
+        let body = after;
+        let Some(written) = tokio::task::spawn_blocking(move || replace_file(&target, &body))
+            .await
+            .ok()
+        else {
+            return Err(ToolError::Failed(format!(
+                "{}: the write did not run; the blocking pool is gone. Nothing was written",
+                path.display()
+            )));
+        };
+        written?;
 
         let relaxed = found.iter().any(|h| h.relaxed);
         Ok(format!(

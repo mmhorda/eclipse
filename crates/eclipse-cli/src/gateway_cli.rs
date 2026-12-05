@@ -50,7 +50,7 @@ pub(crate) fn units_dir() -> Result<PathBuf> {
 fn unit_text(gateway_bin: &Path, docs: &Path, env: &[(String, String)]) -> String {
     let environment: String = env
         .iter()
-        .map(|(key, value)| format!("Environment=\"{key}={value}\"\n"))
+        .map(|(key, value)| format!("Environment=\"{key}={}\"\n", systemd_escaped(value)))
         .collect();
     format!(
         "[Unit]\n\
@@ -503,16 +503,21 @@ pub fn status(style: &Style) -> Result<()> {
 /// that failed 203/EXEC — and `Restart=always` turned that into a crash loop instead of one clear
 /// failure. Quoting is systemd's own: the whole word in double quotes, with `"` and `\` escaped.
 pub(crate) fn systemd_word(path: &std::path::Path) -> String {
-    let raw = path.display().to_string();
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
+    format!("\"{}\"", systemd_escaped(&path.display().to_string()))
+}
+
+/// The inside of a systemd double-quoted word: `"` and `\` escaped, because that is how systemd
+/// reads them back. Shared with the unit's `Environment=` values (#789): a config path with a
+/// quote in it produced `Environment="ECLIPSE_CONFIG=/odd/pa"th.toml"`, one broken quoted string
+/// that systemd either refuses or truncates.
+fn systemd_escaped(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         if c == '"' || c == '\\' {
             out.push('\\');
         }
         out.push(c);
     }
-    out.push('"');
     out
 }
 
@@ -605,5 +610,29 @@ mod tests {
         let written = Path::new(&env[0].1);
         assert!(written.is_absolute(), "{}", env[0].1);
         assert!(written.ends_with("conf/eclipse.toml"), "{}", env[0].1);
+    }
+
+    /// #789: `Environment=` is one quoted systemd value, exactly like `ExecStart`, so a config path
+    /// holding a `"` or a `\` has to be escaped inside it. Unescaped, the unit carries a string
+    /// systemd reads as two — and the service starts on the wrong config path or none.
+    #[test]
+    fn an_env_value_with_a_quote_or_a_backslash_is_escaped() {
+        let path = Path::new("/usr/local/bin/eclipse-gateway");
+        let docs = Path::new("/home/x/.eclipse/docs/USER.md");
+        let env = vec![(
+            "ECLIPSE_CONFIG".to_string(),
+            "/tmp/pa\"th\\dir/work.toml".to_string(),
+        )];
+        let text = unit_text(path, docs, &env);
+        assert!(
+            text.contains("Environment=\"ECLIPSE_CONFIG=/tmp/pa\\\"th\\\\dir/work.toml\"\n"),
+            "the value is one quoted word: {text}"
+        );
+        assert_eq!(systemd_escaped("a\"b\\c"), "a\\\"b\\\\c");
+        // And a plain value gains nothing but its place in the quotes.
+        assert_eq!(
+            systemd_escaped("/srv/eclipse/work.toml"),
+            "/srv/eclipse/work.toml"
+        );
     }
 }

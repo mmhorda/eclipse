@@ -23,7 +23,7 @@ use eclipse_core::approvals::Decision;
 use eclipse_core::loops::{self, Owner, State, Status};
 use eclipse_core::runtime::{AgentEvent, RunOptions};
 use eclipse_core::tools::Approver;
-use eclipse_core::{approvals::Pending, cancel::Cancel, Agent};
+use eclipse_core::{approvals::Pending, Agent};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -56,7 +56,18 @@ async fn sweep(st: &Shared) {
 
 /// `#172`: every active goal that owes a turn gets one.
 async fn sweep_goals(st: &Shared) {
-    let live = match st.store.live_goals() {
+    // `#775`: `live_goals` is a SQLite query behind the store mutex, and the sweep runs every five
+    // seconds for the life of the process — on a runtime worker that the whole server shares. It
+    // goes to the blocking pool, as every other store call in the dashboard does.
+    let store = st.store.clone();
+    let Some(read) = tokio::task::spawn_blocking(move || store.live_goals())
+        .await
+        .ok()
+    else {
+        eprintln!("goal sweep: the blocking pool is gone, so nothing was listed");
+        return;
+    };
+    let live = match read {
         Ok(live) => live,
         // Swallowed, this looked like "no goals are due" for the life of the process (#752).
         Err(why) => {
@@ -101,7 +112,7 @@ async fn goal_turn(st: Shared, session: &str, prompt: &str) {
     };
     if let Err(why) = run_turn(&st, &agent, session, prompt).await {
         eprintln!("goal turn for `{session}` failed: {why}");
-        record_goal_failure(&st, session, &why);
+        record_goal_failure(&st, session, why).await;
     }
 }
 
@@ -111,14 +122,25 @@ async fn goal_turn(st: Shared, session: &str, prompt: &str) {
 /// stayed true and the sweeper claimed the session again five seconds later — a failing model
 /// request every five seconds, per goal, for as long as the process lived (#752). Counting the
 /// failure against the budget bounds it, and the note says why it is not progressing.
-fn record_goal_failure(st: &Shared, session: &str, why: &str) {
-    let Ok(Some(mut goal)) = st.store.goal(session) else {
+async fn record_goal_failure(st: &Shared, session: &str, why: String) {
+    // The read and the write are both SQLite (`#775`): counted on a worker, this ran on the same
+    // pool the sweep had just been moved off.
+    let store = st.store.clone();
+    let session = session.to_string();
+    let Some(done) = tokio::task::spawn_blocking(move || {
+        let Ok(Some(mut goal)) = store.goal(&session) else {
+            return None;
+        };
+        goal.turns = goal.turns.saturating_add(1);
+        goal.note = Some(format!("the turn failed: {why}"));
+        goal.updated_ms = eclipse_core::session::now_ms() as i64;
+        Some((session, store.set_goal(&goal)))
+    })
+    .await
+    .ok() else {
         return;
     };
-    goal.turns = goal.turns.saturating_add(1);
-    goal.note = Some(format!("the turn failed: {why}"));
-    goal.updated_ms = eclipse_core::session::now_ms() as i64;
-    if let Err(err) = st.store.set_goal(&goal) {
+    if let Some((session, Err(err))) = done {
         eprintln!("goal `{session}`: could not record a failed turn: {err}");
     }
 }
@@ -129,7 +151,17 @@ async fn sweep_loops(st: &Shared) {
         return;
     };
     let now = eclipse_core::session::now_ms() as i64;
-    let found = match loops::all(&root) {
+    // `#775`: `loops::all` reads every loop record off the disk, every five seconds, for the life
+    // of the process. Same reason as the store read above.
+    let reader = root.clone();
+    let Some(read) = tokio::task::spawn_blocking(move || loops::all(&reader))
+        .await
+        .ok()
+    else {
+        eprintln!("loop sweep: the blocking pool is gone, so nothing was listed");
+        return;
+    };
+    let found = match read {
         Ok(found) => found,
         Err(why) => {
             eprintln!("loop sweep: could not read the loop records: {why}");
@@ -199,7 +231,9 @@ async fn run_turn(
     let Some(_permit) = st.try_chat_slot() else {
         return Err("every chat slot was busy".to_string());
     };
-    let cancel = Cancel::new();
+    // `#775`: the row `/stop` walks. Without it a tick was invisible to every cancel path, and
+    // the dashboard answered "nothing is running" while this turn was running.
+    let (_registered, cancel) = crate::app::TickedRun::register(st, session);
     let sink = |_: AgentEvent| {};
     let opts = RunOptions {
         resume: false,
@@ -211,21 +245,12 @@ async fn run_turn(
         .run_cancellable_with(Some(session), prompt, &Unattended, &sink, &cancel, &opts)
         .await
     {
-        Ok(_) => Ok(last_reply(agent, session)),
+        // `#775`: the reply comes back with the run. `last_reply` used to `load_records` the whole
+        // session — O(messages) per tick, on a worker — to find the same text.
+        Ok(result) => Ok(Some(result.reply)),
         Err(eclipse_core::Error::Cancelled) => Err("the tick was cancelled".to_string()),
         Err(e) => Err(format!("{e:#}")),
     }
-}
-
-/// The reply the check reads. The transcript is the place it still exists once the sink has been
-/// dropped, and it is the same text the page will show.
-fn last_reply(agent: &Agent, session: &str) -> Option<String> {
-    let records = agent.store().load_records(session).ok()?;
-    records.iter().rev().find_map(|record| {
-        let text = record.message.content.clone().unwrap_or_default();
-        (record.message.role == eclipse_core::message::Role::Assistant && !text.trim().is_empty())
-            .then_some(text)
-    })
 }
 
 /// The approver a tick runs under: every call that would have needed a card is refused.

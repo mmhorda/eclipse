@@ -2811,6 +2811,23 @@ with the next frame — and `paint` prints everything between `line_offset_of(pr
 there are no scroll keys left: the transcript above the composer is the terminal's, and its own keys
 move through it. ↑/↓ are the **prompt history** again, which is what they were before any of this.
 
+**A long answer is handed over while it streams** (`#837`). A reply is the one block that can grow
+past the region: reasoning is folded to a preview and a count, and a tool call is a handful of lines.
+It used to stay whole in the region until it finished, which meant a thirty-line answer was cropped to
+the window's last nine rows for the whole run — the screen did not move, the head of the answer could
+not be reached, and the moment the turn ended the finished block arrived in one jump. Now `paint`
+gives the front of the still-growing answer to the scrollback as it arrives: `view::tail_chunk` cuts
+the text at the line that will start the window (`view::wrap_spans`, the same walk `wrap` uses, so a
+cut cannot disagree with the wrapping), prints it with the rule and the name in the first chunk only,
+and records how many characters went. The region draws `text[tail_chars..]` and no head. When the
+reply finishes, what is left of it is printed and only then does the block count as finished, so the
+ordinary range starts after it.
+
+The hand-over is measured in **characters**, not lines, and that is what makes it safe next to the
+block watermark: characters survive a resize, and the printed chunk keeps the wrapping it was printed
+at — the same bargain a shell's output makes. A short answer never triggers it (nothing is printed
+part-way and then again whole), and `App::forget_tail` clears the count wherever the watermark moves.
+
 **The watermark is a block count, not a line count** (`App::printed`), and that is the difference
 between a place and a number. Two things change the height of what is already in the scrollback: `^T`
 and a resize. A line count then points into a transcript rearranged around it — the printer starts

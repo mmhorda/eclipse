@@ -245,6 +245,59 @@ struct LiveRun {
     steer: eclipse_core::steer::Steer,
 }
 
+/// `#775`: a `/loop` or `/goal` tick runs a real turn with no browser attached, so nothing
+/// registered its `Cancel` — `/stop` answered "nothing is running" while a model turn was running
+/// on that session, and a tick could only be interrupted by exiting the process.
+///
+/// The row is the same `LiveRun` a chat inserts, under a token the page never sees, and it is
+/// removed when the tick ends exactly as `RunScope` removes a chat run's.
+pub(crate) struct TickedRun {
+    state: Shared,
+    token: String,
+}
+
+impl TickedRun {
+    /// Register the tick's cancel and steer queue for `session`, for as long as the guard lives.
+    pub(crate) fn register(state: &Shared, session: &str) -> (Self, Cancel) {
+        let cancel = Cancel::new();
+        let steer = eclipse_core::steer::Steer::new();
+        // One id per tick, from the same counter the chat routes take theirs from: two ticks of
+        // one session overlap only when they are on different sessions, but the row is keyed by id
+        // and a repeated key would replace a live handle.
+        let serial = state.approvals.next_run.fetch_add(1, Ordering::Relaxed);
+        let token = format!("tick-{serial}");
+        state
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                token.clone(),
+                LiveRun {
+                    session: session.to_string(),
+                    cancel: cancel.clone(),
+                    steer,
+                },
+            );
+        (
+            Self {
+                state: state.clone(),
+                token,
+            },
+            cancel,
+        )
+    }
+}
+
+impl Drop for TickedRun {
+    fn drop(&mut self) {
+        self.state
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+    }
+}
+
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
@@ -1456,6 +1509,20 @@ where
     tokio::task::spawn_blocking(work).await.ok()
 }
 
+/// The config, re-read on the blocking pool (`#775`).
+///
+/// `reload_config` re-parses the TOML, the profile overlay and `.env` on every call — that is
+/// deliberate, so a fix is visible without a restart — but the settings, problems, context, MCP and
+/// attachment handlers each did that parse on an async worker the whole server shares. One request
+/// slot held across a disk read and a TOML parse is the same stall the store calls were moved off.
+async fn config_now(st: &Shared) -> Result<eclipse_core::config::Config, String> {
+    let st = st.clone();
+    match blocking(move || st.reload_config()).await {
+        Some(result) => result,
+        None => Err("the config could not be read: the blocking pool is gone".to_string()),
+    }
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -2620,7 +2687,7 @@ where
 /// Read from the file on each request, not from a copy taken at startup: the point of the page is
 /// to change the file, and a page that shows yesterday's answer to that is worse than none.
 async fn list_settings(State(st): State<Shared>) -> Response {
-    match st.reload_config() {
+    match config_now(&st).await {
         Ok(cfg) => Json(json!({
             "profile": cfg.profile_name(),
             "settings": cfg.settings().iter().map(setting_json).collect::<Vec<_>>(),
@@ -2827,7 +2894,7 @@ fn short_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String 
 
 /// `GET /api/context` — the three files, with their paths, their sizes and their budgets.
 async fn list_context(State(st): State<Shared>) -> Response {
-    let cfg = match st.reload_config() {
+    let cfg = match config_now(&st).await {
         Ok(cfg) => cfg,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
@@ -2875,7 +2942,7 @@ async fn write_context(State(st): State<Shared>, Json(body): Json<ContextWrite>)
         )
         .into_response();
     };
-    let cfg = match st.reload_config() {
+    let cfg = match config_now(&st).await {
         Ok(cfg) => cfg,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
@@ -3515,7 +3582,20 @@ async fn rename_session(
     if let Some(refusal) = session_id_ok(&id, &st) {
         return refusal.into_response();
     }
-    match st.store.rename(&id, &body.title) {
+    // `#775`: the store is rusqlite behind a mutex, and a rename is a transaction on it. On a
+    // worker that head-of-line-blocks every other request in the process, so it runs on the
+    // blocking pool like every other store call in this file.
+    let store = st.store.clone();
+    let target = id.clone();
+    let title = body.title.clone();
+    let Some(written) = blocking(move || store.rename(&target, &title)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not take the write; try again",
+        )
+        .into_response();
+    };
+    match written {
         Ok(()) => Json(json!({ "id": id, "title": body.title.trim() })).into_response(),
         // An empty title, one that is too long or one with control characters is the store's
         // rule, so it is reported in the store's words rather than restated here.
@@ -3536,8 +3616,19 @@ async fn pin_session(
     if let Some(refusal) = session_id_ok(&id, &st) {
         return refusal.into_response();
     }
-    match st.store.set_pinned(&id, body.pinned) {
-        Ok(()) => Json(json!({ "id": id, "pinned": body.pinned })).into_response(),
+    // A store write, so it goes to the blocking pool (`#775`) for the reason `rename_session` says.
+    let store = st.store.clone();
+    let pinned = body.pinned;
+    let target = id.clone();
+    let Some(written) = blocking(move || store.set_pinned(&target, pinned)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not take the write; try again",
+        )
+        .into_response();
+    };
+    match written {
+        Ok(()) => Json(json!({ "id": id, "pinned": pinned })).into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -3555,8 +3646,19 @@ async fn archive_session(
     if let Some(refusal) = session_id_ok(&id, &st) {
         return refusal.into_response();
     }
-    match st.store.set_archived(&id, body.archived) {
-        Ok(()) => Json(json!({ "id": id, "archived": body.archived })).into_response(),
+    // A store write: the blocking pool (`#775`), as `rename_session` says.
+    let store = st.store.clone();
+    let archived = body.archived;
+    let target = id.clone();
+    let Some(written) = blocking(move || store.set_archived(&target, archived)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not take the write; try again",
+        )
+        .into_response();
+    };
+    match written {
+        Ok(()) => Json(json!({ "id": id, "archived": archived })).into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -3582,7 +3684,18 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
         )
         .into_response();
     }
-    match st.store.delete(&id) {
+    // `#775`: `delete` is a transaction plus the FTS deletes, behind the store mutex. It goes to
+    // the blocking pool; `is_busy` above is a single indexed read and stays where it is.
+    let store = st.store.clone();
+    let target = id.clone();
+    let Some(deleted) = blocking(move || store.delete(&target)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the store did not take the delete; try again",
+        )
+        .into_response();
+    };
+    match deleted {
         Ok(()) => Json(json!({ "id": id, "deleted": true })).into_response(),
         // Lost the race between the check above and the delete: another process took the lock.
         Err(e) if e.to_string().contains("is in use") => {
@@ -3680,7 +3793,17 @@ async fn create_cron(
         // The parser's own sentence, so the page and `cron add` refuse in the same words.
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    let existing = match eclipse_core::cron::load(&root) {
+    // `#775`: the jobs file and the run logs behind it are disk reads. `list_cron` already moved
+    // `views` off the worker (#425); the three writes here are the same work and go the same way.
+    let reader = root.clone();
+    let Some(loaded) = blocking(move || eclipse_core::cron::load(&reader)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be read: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    let existing = match loaded {
         Ok(jobs) => jobs,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
@@ -3691,14 +3814,36 @@ async fn create_cron(
         )
         .into_response();
     }
-    if let Err(e) = eclipse_core::cron::append_job(&root, &job) {
+    let writer = root.clone();
+    let written = job.clone();
+    let Some(appended) = blocking(move || eclipse_core::cron::append_job(&writer, &written)).await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be written: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    if let Err(e) = appended {
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     // Loading it back is the check that what was written is what this build reads.
     let now = eclipse_core::session::now_ms() as i64;
-    match eclipse_core::cron::views(&root, now)
-        .map(|all| all.into_iter().find(|v| v.name == job.name))
-    {
+    let reader = root.clone();
+    let wanted = job.name.clone();
+    let Some(read_back) = blocking(move || {
+        eclipse_core::cron::views(&reader, now)
+            .map(|all| all.into_iter().find(|v| v.name == wanted))
+    })
+    .await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be read back: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    match read_back {
         Ok(Some(view)) => (StatusCode::CREATED, Json(view)).into_response(),
         Ok(None) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3730,19 +3875,52 @@ async fn update_cron(
         )
         .into_response();
     }
-    if let Err((status, why)) = cron_job(&root, &name) {
+    // Every one of these is a disk read or write (`#775`), so all of them run off the worker.
+    let reader = root.clone();
+    let wanted = name.clone();
+    let Some(exists) = blocking(move || cron_job(&reader, &wanted)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be read: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    if let Err((status, why)) = exists {
         return error(status, why).into_response();
     }
     let job = match draft.to_job() {
         Ok(job) => job,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    if let Err(e) = eclipse_core::cron::replace_job(&root, &job) {
+    let writer = root.clone();
+    let written = job.clone();
+    let Some(replaced) = blocking(move || eclipse_core::cron::replace_job(&writer, &written)).await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be written: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    if let Err(e) = replaced {
         return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     let now = eclipse_core::session::now_ms() as i64;
-    match eclipse_core::cron::views(&root, now).map(|all| all.into_iter().find(|v| v.name == name))
-    {
+    let reader = root.clone();
+    let wanted = name.clone();
+    let Some(read_back) = blocking(move || {
+        eclipse_core::cron::views(&reader, now)
+            .map(|all| all.into_iter().find(|v| v.name == wanted))
+    })
+    .await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be read back: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    match read_back {
         Ok(Some(view)) => Json(view).into_response(),
         Ok(None) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3789,7 +3967,18 @@ async fn delete_cron(State(st): State<Shared>, Path(name): Path<String>) -> Resp
         Ok(root) => root,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    match eclipse_core::cron::remove_job(&root, &name) {
+    // A read-modify-write of the jobs file (`#775`): off the worker, like the rest of cron.
+    let writer = root.clone();
+    let wanted = name.clone();
+    let Some(removed) = blocking(move || eclipse_core::cron::remove_job(&writer, &wanted)).await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be written: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    match removed {
         Ok(true) => Json(json!({ "name": name, "removed": true })).into_response(),
         Ok(false) => error(StatusCode::NOT_FOUND, format!("no job named `{name}`")).into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -4085,7 +4274,7 @@ async fn list_problems(State(st): State<Shared>) -> Response {
     // A config this process cannot load is answered rather than refused, and it is the first thing
     // the answer says: the loaders below it did not really run, and a 500 with a bare sentence would
     // hide the one fact worth showing. The pane puts that line above the table for the same reason.
-    let cfg = match st.reload_config() {
+    let cfg = match config_now(&st).await {
         Ok(cfg) => cfg,
         Err(e) => {
             return Json(json!({
@@ -4137,7 +4326,7 @@ async fn list_mcp(State(st): State<Shared>) -> Response {
         Ok(path) => path,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    let cfg = match st.reload_config() {
+    let cfg = match config_now(&st).await {
         Ok(cfg) => cfg,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
@@ -4399,7 +4588,7 @@ async fn test_mcp(State(st): State<Shared>, Path(name): Path<String>) -> Respons
     if let Err((status, why)) = mcp_config_path(&st) {
         return error(status, why).into_response();
     }
-    let cfg = match st.reload_config() {
+    let cfg = match config_now(&st).await {
         Ok(cfg) => cfg,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
@@ -4607,7 +4796,7 @@ fn compose_attachments(
 /// Async companion to [`compose_attachments`] that transcribes `audio` attachments via
 /// `[audio] transcribe` (`#648`) and folds each labelled transcript block into the turn's text.
 async fn compose_attachments_with_audio(
-    st: &AppState,
+    st: &Shared,
     message: &str,
     items: &[Attachment],
 ) -> Result<(String, Vec<eclipse_core::message::ImagePart>), String> {
@@ -4623,7 +4812,7 @@ async fn compose_attachments_with_audio(
     // A config that will not parse is that error, not "`[audio] transcribe` is not set" (`#775`):
     // `.ok()` dropped the reason, and the person then edited the audio settings instead of the
     // broken file.
-    let cfg = match st.reload_config() {
+    let cfg = match config_now(st).await {
         Ok(cfg) => cfg,
         Err(e) => return Err(format!("cannot attach audio: {e}")),
     };

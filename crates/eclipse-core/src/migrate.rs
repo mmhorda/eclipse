@@ -205,12 +205,14 @@ pub fn apply(plan: &Plan) -> Vec<String> {
 /// Plan, apply and tidy in one call: what the automatic pass and `eclipse migrate` both run, so
 /// there is one implementation of "what migrating means" and the two cannot drift.
 ///
-/// Returns the lines to print. Empty only when there is nothing at all to say — a fresh install,
-/// or one already moved. A plan whose every step is skipped still reports: "kept, because the
-/// destination exists" is the line a person needs, and it is the one an early return used to eat.
+/// Returns the lines to print. Empty when there is nothing to move — a fresh install, one already
+/// moved, or one whose every step was skipped because the destination is there (#787). The kept
+/// lines are the `eclipse migrate` verb's answer, printed from `Plan::report`; the automatic pass
+/// that runs before every other command must stay silent, or a person who never migrated anything
+/// reads "moved an older install into …" on every start, forever, until they delete a directory.
 pub fn run(env: EnvFn) -> Vec<String> {
     let plan = plan(env);
-    if plan.steps.is_empty() {
+    if plan.is_empty() {
         return Vec::new();
     }
     let mut out = apply(&plan);
@@ -385,6 +387,14 @@ mod tests {
         );
         let report = planned.report(&home.path().join(".eclipse")).join("\n");
         assert!(report.contains("kept"), "{report}");
+
+        // #787: and the automatic pass says nothing at all. `run` used to report the kept lines
+        // too, so every command printed "moved an older install into …" while nothing had moved.
+        let said = run(env);
+        assert!(
+            said.is_empty(),
+            "a plan whose every step is skipped is silent: {said:?}"
+        );
     }
 
     #[test]

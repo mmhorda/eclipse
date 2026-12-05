@@ -19,6 +19,49 @@ pub enum Reach {
     Anywhere,
 }
 
+/// Why a `GET` never produced a response (`#779`).
+///
+/// The distinction a reader needs is *timeout* versus everything else: a refused connection, an
+/// unknown host and a bad certificate all mean "the address is wrong or nothing is there", and
+/// calling them "did not answer within 20 s" sends a person to the timeout setting instead.
+/// `reqwest` knows which it was; this keeps that fact instead of flattening it into a string.
+#[derive(Debug, Clone)]
+pub struct HttpError {
+    detail: String,
+    timeout: bool,
+}
+
+impl HttpError {
+    /// Whether the request ran out of time rather than failing outright.
+    pub fn timed_out(&self) -> bool {
+        self.timeout
+    }
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl From<String> for HttpError {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            timeout: false,
+        }
+    }
+}
+
+impl From<reqwest::Error> for HttpError {
+    fn from(e: reqwest::Error) -> Self {
+        Self {
+            detail: e.to_string(),
+            timeout: e.is_timeout(),
+        }
+    }
+}
+
 /// Send one `GET` and return the response head and body reader. Redirects are not followed:
 /// whoever approved or configured this URL did not approve its redirect target.
 ///
@@ -28,9 +71,9 @@ pub async fn get(
     timeout: Duration,
     reach: Reach,
     headers: &[(&str, &str)],
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, HttpError> {
     if !matches!(url.scheme(), "http" | "https") {
-        return Err("only http(s) URLs are allowed".into());
+        return Err(HttpError::from("only http(s) URLs are allowed".to_string()));
     }
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
@@ -53,12 +96,12 @@ pub async fn get(
         // A proxy decides where the bytes go; vetting a name locally says nothing about it.
         builder = builder.no_proxy();
     }
-    let client = builder.build().map_err(|e| e.to_string())?;
+    let client = builder.build()?;
     let mut request = client.get(url.clone());
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    request.send().await.map_err(|e| e.to_string())
+    Ok(request.send().await?)
 }
 
 /// Stream one `GET` into a file, refusing anything over `cap` bytes.
