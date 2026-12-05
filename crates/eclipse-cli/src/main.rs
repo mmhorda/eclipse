@@ -1644,6 +1644,9 @@ async fn repl(
             &|level| agent.describe_effort(level),
             &|| agent.reasoning_report(),
         );
+        // `/new` clears the session; `status` is otherwise only refreshed after a turn, so a
+        // `/status` or the farewell line right after `/new` would name the session just left.
+        clear_status_for_new(&mut status, &session);
         match step {
             None => {}
             Some(ReplStep::Quit) => break,
@@ -1803,6 +1806,30 @@ async fn repl(
         &farewell::line(&status),
     );
     Ok(())
+}
+
+/// `xdg-open` on Linux, `open` on macOS. A browser that cannot be started is reported, never
+/// swallowed — `--open` is a promise that the page came up, and a silent no-op is not one.
+fn open_page(path: &std::path::Path) {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    if let Err(e) = std::process::Command::new(program).arg(path).spawn() {
+        eprintln!(
+            "{} could not open {} ({e})",
+            Style::for_stderr().yellow("note:"),
+            path.display()
+        );
+    }
+}
+
+/// `/new` clears the session; the status line must not outlive it.
+fn clear_status_for_new(status: &mut status::Status, session: &Option<String>) {
+    if session.is_none() {
+        status.session = None;
+    }
 }
 
 /// Load the config for the profile this invocation selected.
@@ -2755,10 +2782,32 @@ fn doctor_command(
                     .map(|()| said_now)
                     .map_err(|e| format!("{}: {e}", p.display())),
                 Repair::ClearLocks(ref paths) => {
+                    // The probe that found these stale was taken before the online checks
+                    // (seconds ago), so a lock a run took since then is not stale any more.
+                    // Re-probe before unlinking and skip the ones now held; a failure to
+                    // unlink one of many must not stop the rest.
                     let mut failure = None;
+                    let held: std::collections::HashSet<String> = paths
+                        .first()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                        .map(|dir| {
+                            eclipse_core::session::held_locks(&dir)
+                                .into_iter()
+                                .map(|h| h.id)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     for p in paths {
-                        // A lock a run took between the probe and here is no longer stale; a
-                        // failure to unlink one of many must not stop the rest.
+                        let id = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .and_then(|n| n.strip_suffix(".lock"))
+                            .map(|s| s.to_string());
+                        if let Some(id) = id {
+                            if held.contains(&id) {
+                                continue;
+                            }
+                        }
                         if let Err(e) = std::fs::remove_file(p) {
                             failure.get_or_insert(format!("{}: {e}", p.display()));
                         }
@@ -2769,24 +2818,30 @@ fn doctor_command(
                     }
                 }
                 Repair::DisablePlugin(ref name) => {
-                    let text = read_config_text(&path)?;
-                    let cfg = eclipse_core::config::parse_text(&text)?;
-                    let remaining: Vec<String> = cfg
-                        .plugins
-                        .enabled
-                        .iter()
-                        .filter(|p| *p != name)
-                        .cloned()
-                        .collect();
-                    let edited = eclipse_core::config::set_list_in_text(
-                        &text,
-                        "plugins.enabled",
-                        &remaining,
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    config::save_config_text(&path, &edited)
-                        .map(|()| said_now)
-                        .map_err(|e| e.to_string())
+                    // A broken config must not abort the rest of the repairs: the plugin it is
+                    // meant to fix is one of several, and the others are still worth applying.
+                    let result: Result<String, String> = (|| {
+                        let text = read_config_text(&path)
+                            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+                        let cfg =
+                            eclipse_core::config::parse_text(&text).map_err(|e| e.to_string())?;
+                        let remaining: Vec<String> = cfg
+                            .plugins
+                            .enabled
+                            .iter()
+                            .filter(|p| *p != name)
+                            .cloned()
+                            .collect();
+                        let edited = eclipse_core::config::set_list_in_text(
+                            &text,
+                            "plugins.enabled",
+                            &remaining,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        config::save_config_text(&path, &edited).map_err(|e| e.to_string())?;
+                        Ok(said_now)
+                    })();
+                    result
                 }
             };
             match applied {
@@ -3445,13 +3500,9 @@ async fn real_main() -> Result<()> {
                 }
                 Err(e) => {
                     // A server that will not answer is a different problem from one that
-                    // answers with nothing, and the message says which.
-                    eprintln!(
-                        "{} could not list models at {}: {e}",
-                        style.red("error:"),
-                        base_url
-                    );
-                    return Err(e.into());
+                    // answers with nothing, and the message says which. `main` prints the one
+                    // `error:` line, so this arm says only the endpoint, once.
+                    return Err(anyhow::anyhow!("could not list models at {base_url}: {e}"));
                 }
             }
         }
@@ -3680,48 +3731,71 @@ async fn real_main() -> Result<()> {
                 let cfg = load_config(&cli)?;
                 let version = env!("CARGO_PKG_VERSION");
                 let config_path = config_target(&cli)?;
-                match format.as_str() {
-                    "json" => print!("{}", docs_cli::json(&cfg)),
-                    "text" => print!("{}", docs_cli::text(&cfg)),
-                    _ => {
-                        let page = if let Some(target) = out.as_deref().filter(|t| *t != "-") {
+                if format != "html" {
+                    // `--out` is honored for every format, not only the html default: a flag that
+                    // parses and is ignored is a lie about the outcome.
+                    let text = if format == "json" {
+                        docs_cli::json(&cfg)
+                    } else {
+                        docs_cli::text(&cfg)
+                    };
+                    match out.as_deref() {
+                        None | Some("-") => print!("{text}"),
+                        Some(target) => {
                             let path = std::path::PathBuf::from(target);
                             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                                 std::fs::create_dir_all(dir)
                                     .with_context(|| format!("creating {}", dir.display()))?;
                             }
-                            std::fs::write(&path, docs_cli::html(&cfg, version))
+                            std::fs::write(&path, &text)
                                 .with_context(|| format!("writing {}", path.display()))?;
-                            path
-                        } else if out.as_deref() == Some("-") {
-                            print!("{}", docs_cli::html(&cfg, version));
-                            std::path::PathBuf::new()
-                        } else {
-                            docs_cli::write_page(&config_path, &cfg, version).with_context(
-                                || format!("writing the manual beside {}", config_path.display()),
-                            )?
-                        };
-                        if !page.as_os_str().is_empty() {
-                            println!("{} {}", style.green("wrote"), page.display());
-                            // Only the default destination is twinned: `--out <path>` wrote exactly
-                            // the file that was asked for, and claiming a second one would be a lie.
-                            if out.is_none() {
-                                println!(
-                                    "{} {}",
-                                    style.green("wrote"),
-                                    docs_cli::text_path(&config_path).display()
-                                );
-                            }
-                            println!(
-                                "{}",
-                                style.dim(
-                                    "the html is for a person, the .txt for an agent; `--format json` for a program, `--format text` for a pipe"
-                                )
-                            );
-                            if *open {
-                                let _ = std::process::Command::new("xdg-open").arg(&page).spawn();
-                            }
+                            println!("{} {}", style.green("wrote"), path.display());
                         }
+                    }
+                    if *open {
+                        eprintln!(
+                            "{} `--open` only applies to `--format html`",
+                            style.yellow("note:")
+                        );
+                    }
+                    return Ok(());
+                }
+                let page = if let Some(target) = out.as_deref().filter(|t| *t != "-") {
+                    let path = std::path::PathBuf::from(target);
+                    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(dir)
+                            .with_context(|| format!("creating {}", dir.display()))?;
+                    }
+                    std::fs::write(&path, docs_cli::html(&cfg, version))
+                        .with_context(|| format!("writing {}", path.display()))?;
+                    path
+                } else if out.as_deref() == Some("-") {
+                    print!("{}", docs_cli::html(&cfg, version));
+                    std::path::PathBuf::new()
+                } else {
+                    docs_cli::write_page(&config_path, &cfg, version).with_context(|| {
+                        format!("writing the manual beside {}", config_path.display())
+                    })?
+                };
+                if !page.as_os_str().is_empty() {
+                    println!("{} {}", style.green("wrote"), page.display());
+                    // Only the default destination is twinned: `--out <path>` wrote exactly
+                    // the file that was asked for, and claiming a second one would be a lie.
+                    if out.is_none() {
+                        println!(
+                            "{} {}",
+                            style.green("wrote"),
+                            docs_cli::text_path(&config_path).display()
+                        );
+                    }
+                    println!(
+                        "{}",
+                        style.dim(
+                            "the html is for a person, the .txt for an agent; `--format json` for a program, `--format text` for a pipe"
+                        )
+                    );
+                    if *open {
+                        open_page(&page);
                     }
                 }
             }
@@ -3729,7 +3803,7 @@ async fn real_main() -> Result<()> {
                 let cfg = load_config(&cli)?;
                 match docs_cli::explain(&cfg, key) {
                     Ok(text) => print!("{text}"),
-                    Err(message) => eprintln!("{message}"),
+                    Err(message) => bail!("{message}"),
                 }
             }
             ConfigCmd::Migrate { dry_run, json } => {
@@ -5245,53 +5319,123 @@ async fn main() {
 
 /// One JSON object per change, for a script: `{"kind","key","from","to"}`.
 fn migration_json(plan: &config::Plan) -> String {
-    let mut out = String::from("{\n");
-    out.push_str(&format!(
-        "  \"from\":{},\n  \"to\":{},\n",
-        plan.from, plan.to
-    ));
-    out.push_str(&format!(
-        "  \"baseline_missing\":{},\n  \"changes\":[\n",
-        plan.baseline_missing
-    ));
-    for (index, change) in plan.changes.iter().enumerate() {
-        let (kind, key, from, to) = match change {
-            config::Change::Added { key, value } => ("added", key, None, Some(value.clone())),
-            config::Change::Commented { key } => ("commented", key, None, None),
-            config::Change::DefaultMoved { key, from, to } => {
-                ("default_moved", key, Some(from.clone()), Some(to.clone()))
-            }
-            config::Change::Renamed { from, to, value } => {
-                ("renamed", to, Some(from.clone()), Some(value.clone()))
-            }
-            config::Change::Kept { key } => ("kept", key, None, None),
-        };
-        out.push_str(&format!(
-            "    {{\"kind\":\"{kind}\",\"key\":\"{}\",\"from\":{},\"to\":{}}}{}\n",
-            key.replace('"', "\\\""),
-            from.map_or("null".to_string(), |v| format!(
-                "\"{}\"",
-                v.replace('"', "\\\"")
-            )),
-            to.map_or("null".to_string(), |v| format!(
-                "\"{}\"",
-                v.replace('"', "\\\"")
-            )),
-            if index + 1 == plan.changes.len() {
-                ""
-            } else {
-                ","
-            }
-        ));
-    }
-    out.push_str("  ]\n}\n");
-    out
+    let changes: Vec<serde_json::Value> = plan
+        .changes
+        .iter()
+        .map(|change| {
+            let (kind, key, from, to) = match change {
+                config::Change::Added { key, value } => {
+                    ("added", key, Option::<String>::None, Some(value.clone()))
+                }
+                config::Change::Commented { key } => ("commented", key, None, None),
+                config::Change::DefaultMoved { key, from, to } => {
+                    ("default_moved", key, Some(from.clone()), Some(to.clone()))
+                }
+                config::Change::Renamed { from, to, value } => {
+                    ("renamed", to, Some(from.clone()), Some(value.clone()))
+                }
+                config::Change::Kept { key } => ("kept", key, None, None),
+            };
+            serde_json::json!({
+                "kind": kind,
+                "key": key,
+                "from": from,
+                "to": to,
+            })
+        })
+        .collect();
+    let document = serde_json::json!({
+        "from": plan.from,
+        "to": plan.to,
+        "baseline_missing": plan.baseline_missing,
+        "changes": changes,
+    });
+    serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// A value with a backslash, a newline, a tab or a quote must round-trip through the
+    /// machine-readable output. Previously only `"` was escaped, so the JSON did not parse.
+    #[test]
+    fn migration_json_escapes_values_with_backslashes_newlines_tabs_and_quotes() {
+        let plan = config::Plan {
+            from: 1,
+            to: 2,
+            baseline_missing: false,
+            changes: vec![
+                config::Change::Added {
+                    key: "provider.model".to_string(),
+                    value: "a\\b\"c\nd\te".to_string(),
+                },
+                config::Change::Renamed {
+                    from: "old\\name".to_string(),
+                    to: "new".to_string(),
+                    value: "v\nvalue".to_string(),
+                },
+                config::Change::Kept {
+                    key: "kept\"key".to_string(),
+                },
+            ],
+            text: String::new(),
+        };
+        let json = migration_json(&plan);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("migration_json output parses");
+        assert_eq!(parsed["from"], 1);
+        assert_eq!(parsed["to"], 2);
+        assert_eq!(parsed["baseline_missing"], false);
+        let changes = parsed["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0]["kind"], "added");
+        assert_eq!(changes[0]["key"], "provider.model");
+        assert_eq!(changes[0]["from"], serde_json::Value::Null);
+        assert_eq!(changes[0]["to"], "a\\b\"c\nd\te");
+        assert_eq!(changes[1]["kind"], "renamed");
+        assert_eq!(changes[1]["key"], "new");
+        assert_eq!(changes[1]["from"], "old\\name");
+        assert_eq!(changes[1]["to"], "v\nvalue");
+        assert_eq!(changes[2]["kind"], "kept");
+        assert_eq!(changes[2]["key"], "kept\"key");
+    }
+
+    /// `/new` clears the session, so `/status` and the farewell line cannot name the previous one.
+    #[test]
+    fn new_command_clears_the_session() {
+        let status = repl_status();
+        let mut session = Some("s1".to_string());
+        let got = repl_command(
+            "/new",
+            &mut session,
+            &status,
+            &Style::plain(),
+            &yolo::Yolo::new(false),
+            None,
+            None,
+            None,
+            &mut reasoning_for_tests(),
+            &no_backend,
+            &no_effort,
+        );
+        assert!(matches!(got, Some(ReplStep::Say(_))));
+        assert_eq!(session, None, "/new must clear the session");
+    }
+
+    /// After `/new`, the status line and the farewell must not name the session just left.
+    #[test]
+    fn clearing_the_session_clears_the_status_the_same_way() {
+        let mut status = repl_status();
+        status.session = Some("old".to_string());
+        clear_status_for_new(&mut status, &None);
+        assert_eq!(status.session, None);
+        let mut status = repl_status();
+        status.session = Some("s1".to_string());
+        clear_status_for_new(&mut status, &Some("s1".to_string()));
+        assert_eq!(status.session, Some("s1".to_string()));
+    }
 
     #[test]
     fn cli_definition_is_valid() {

@@ -334,17 +334,9 @@ pub async fn run(
                 None => Ok(()),
             }
             .and_then(|()| {
-                let text = if failed {
-                    format!(
-                        "# {} failed at {}\n\n{}\n",
-                        job.name,
-                        iso_local(started),
-                        body
-                    )
-                } else {
-                    body.clone()
-                };
-                std::fs::write(&target, text)
+                // One header, not two: a failed job's body already starts with
+                // `# {job} — failed`, so wrapping it in a second one printed the outcome twice.
+                std::fs::write(&target, body.clone())
                     .map_err(|e| format!("writing {}: {e}", target.display()))
             });
             if let Err(e) = written {
@@ -370,6 +362,10 @@ pub async fn run(
                 }
             }
         }
+        // A failed run is not only the model path; a run whose log or delivery could not be
+        // written is a failed run, and recording "ok" here would show a clean `cron list`
+        // and an `"ok": true` for a job that broke its delivery.
+        let failed = failed || !problems.is_empty();
         let finished = now_ms() as i64;
         {
             let entry = state.jobs.entry(job.name.clone()).or_default();
@@ -464,7 +460,6 @@ async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
     // the answer; earlier ones are the model saying what it was about to do, which is worth
     // keeping in the log rather than dropping.
     let turns = std::sync::Mutex::new(Vec::<String>::new());
-    let hop_line = std::sync::Mutex::new(None::<String>);
     let sink = |event: AgentEvent| {
         if let AgentEvent::Message(text) = event {
             if let Ok(mut v) = turns.lock() {
@@ -489,7 +484,6 @@ async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
             shape.as_ref().map(|s| &*s.check),
         )
         .await?;
-    drop(hop_line);
     let hops = eclipse_core::router::describe_hops(&run.hops);
     let text = turns
         .into_inner()
