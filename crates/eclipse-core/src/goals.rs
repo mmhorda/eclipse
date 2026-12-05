@@ -169,6 +169,16 @@ pub fn parse(arg: &str) -> Result<Request> {
             return Ok(request);
         }
     }
+    // `gate` on its own used to fall through to `Start` and make a twelve-turn goal called "gate"
+    // (#787). It is not a clear either — that is `/goal gate clear` — so it is refused with the two
+    // things it could have meant, rather than starting a loop against a goal nobody wrote.
+    if text.eq_ignore_ascii_case("gate") {
+        return Err(Error::Config(
+            "`/goal gate` needs a command: `/goal gate make smoke`, or `/goal gate clear` to \
+             remove one"
+                .into(),
+        ));
+    }
     if let Some(rest) = text.strip_prefix("gate ") {
         let rest = unquote(rest);
         if rest.is_empty()
@@ -194,21 +204,24 @@ pub fn parse(arg: &str) -> Result<Request> {
         }
         None => text,
     };
-    let mut words: Vec<&str> = Vec::new();
+    let mut goal_words: Vec<&str> = Vec::new();
     let mut gate: Option<String> = None;
     let mut budget: Option<u32> = None;
-    let mut iter = rest.split_whitespace().peekable();
-    while let Some(word) = iter.next() {
-        match word {
+    // The gate is a command, so it is taken as the raw text between two words rather than as
+    // re-joined words (#787): `--gate grep -c 'a  b' f` used to collapse the double space and run
+    // a different command from the one typed. The words carry their byte offset for that.
+    let words = words_with_offsets(rest);
+    let mut i = 0;
+    while i < words.len() {
+        match words[i].1 {
             "--gate" => {
-                let mut command: Vec<&str> = Vec::new();
-                while let Some(next) = iter.peek() {
-                    if *next == "--budget" || *next == "--turns" {
-                        break;
-                    }
-                    command.push(iter.next().expect("peeked"));
+                let from = words.get(i + 1).map_or(rest.len(), |(at, _)| *at);
+                let mut end = i + 1;
+                while end < words.len() && words[end].1 != "--budget" && words[end].1 != "--turns" {
+                    end += 1;
                 }
-                let command = unquote(&command.join(" "));
+                let to = words.get(end).map_or(rest.len(), |(at, _)| *at);
+                let command = unquote(rest[from..to].trim());
                 if command.is_empty() {
                     return Err(Error::Config(
                         "`--gate` needs a command: `/goal finish the deploy --gate make smoke`"
@@ -216,9 +229,10 @@ pub fn parse(arg: &str) -> Result<Request> {
                     ));
                 }
                 gate = Some(command);
+                i = end;
             }
             "--budget" | "--turns" => {
-                let raw = iter.next().ok_or_else(|| {
+                let raw = words.get(i + 1).map(|(_, word)| *word).ok_or_else(|| {
                     Error::Config("`--budget` needs a number of turns".to_string())
                 })?;
                 let n: u32 = raw.parse().map_err(|_| {
@@ -235,11 +249,15 @@ pub fn parse(arg: &str) -> Result<Request> {
                     )));
                 }
                 budget = Some(n);
+                i += 2;
             }
-            other => words.push(other),
+            word => {
+                goal_words.push(word);
+                i += 1;
+            }
         }
     }
-    let text = unquote(&words.join(" "));
+    let text = unquote(&goal_words.join(" "));
     if text.is_empty() {
         return Err(Error::Config(
             "a goal needs a sentence: `/goal get the release out`".into(),
@@ -250,12 +268,35 @@ pub fn parse(arg: &str) -> Result<Request> {
 
 fn unquote(text: &str) -> String {
     let t = text.trim();
+    // A pair is a pair only when nothing inside it is the same quote (#787): `"make a" && "make
+    // b"` starts and ends with a `"` and is two commands, not one quoted one, so stripping the
+    // outer characters used to hand the gate a string nobody typed.
     for q in ['"', '\''] {
-        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
+        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) && !t[1..t.len() - 1].contains(q) {
             return t[1..t.len() - 1].trim().to_string();
         }
     }
     t.to_string()
+}
+
+/// The words of `text`, each with the byte it starts at, so that a slice between two of them is
+/// the text that was typed — spaces, quotes and all.
+fn words_with_offsets(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() {
+            if let Some(from) = start.take() {
+                out.push((from, &text[from..i]));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(from) = start {
+        out.push((from, &text[from..]));
+    }
+    out
 }
 
 impl Goal {
@@ -511,13 +552,6 @@ pub fn apply(goal: &mut Goal, verdict: Verdict, why: Option<String>, now_ms: i64
         }
         Verdict::Continue => {
             goal.note = note.map(|w| format!("continuing: {w}"));
-            if goal.turns >= goal.budget {
-                goal.state = State::Done;
-                goal.note = Some(format!(
-                    "the turn budget ran out after {} turn(s); it did not finish",
-                    goal.turns
-                ));
-            }
         }
         Verdict::Unreadable => {
             goal.note = Some(match note {
@@ -536,6 +570,17 @@ pub fn apply(goal: &mut Goal, verdict: Verdict, why: Option<String>, now_ms: i64
                 goal.garbage = true;
             }
         }
+    }
+    // The budget ends it whatever the judge said (#787). Only the `Continue` arm used to move the
+    // state, so an `Unreadable` turn that happened to be the last one the budget allowed left the
+    // goal `Active` at `turns == budget`: no turn owed, and a read-out saying "active N/N" for the
+    // rest of the session. One rule here covers every verdict.
+    if goal.state == State::Active && goal.turns >= goal.budget {
+        goal.state = State::Done;
+        goal.note = Some(format!(
+            "the turn budget ran out after {} turn(s); it did not finish",
+            goal.turns
+        ));
     }
 }
 
@@ -666,6 +711,60 @@ mod tests {
         assert_eq!(g.state, State::Done);
         assert!(!g.wants_turn());
         assert!(g.note.as_deref().unwrap().contains("budget ran out"));
+    }
+
+    /// #787: the budget is the budget whatever the judge's last answer was. An `Unreadable` turn
+    /// that was also the last allowed one left the goal `Active` at `turns == budget`, so the
+    /// read-out said "active 2/2" for the rest of the session and nothing was ever owed again.
+    #[test]
+    fn the_budget_ends_it_even_when_the_last_answer_was_unreadable() {
+        let mut g = Goal::new("s1", "ship it", None, Some(2), 0);
+        apply(&mut g, Verdict::Continue, None, 1);
+        apply(&mut g, Verdict::Unreadable, Some("maybe later".into()), 2);
+        assert_eq!(g.state, State::Done);
+        assert!(!g.wants_turn());
+        assert!(
+            g.note.as_deref().unwrap().contains("budget ran out"),
+            "{:?}",
+            g.note
+        );
+    }
+
+    /// #787: the gate is the line that was typed. Re-joining words collapsed a double space and
+    /// `unquote` stripped a pair that was two commands, so the check that decides "done" ran
+    /// something nobody asked for.
+    #[test]
+    fn the_gate_is_the_line_that_was_typed() {
+        let gate_of = |line: &str| match parse(line).unwrap() {
+            Request::Start { gate, .. } => gate,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            gate_of("ship it --gate grep -c 'a  b' f").as_deref(),
+            Some("grep -c 'a  b' f"),
+            "the double space is part of the command"
+        );
+        assert_eq!(
+            gate_of("ship it --gate \"make a\" && \"make b\"").as_deref(),
+            Some("\"make a\" && \"make b\""),
+            "two quoted commands are two commands, not one quoted one"
+        );
+        assert_eq!(
+            gate_of("ship it --gate \"make smoke\"").as_deref(),
+            Some("make smoke"),
+            "a real pair is still one command without its quotes"
+        );
+    }
+
+    /// #787: `/goal gate` alone used to fall through to `Start` and begin a twelve-turn goal
+    /// called "gate". It is neither a goal nor a clear, so it is refused and says the two things
+    /// it could have meant.
+    #[test]
+    fn a_bare_gate_does_not_become_a_goal_called_gate() {
+        for line in ["gate", "GATE", " gate "] {
+            let said = parse(line).unwrap_err().to_string();
+            assert!(said.contains("gate clear"), "{said}");
+        }
     }
 
     #[test]

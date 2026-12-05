@@ -83,13 +83,36 @@ impl Bridge {
     pub fn bind() -> Result<Self, ToolError> {
         let base = std::env::temp_dir();
         let dir = base.join(format!("eclipse-bridge-{}-{}", std::process::id(), nonce()));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| ToolError::Failed(format!("cannot create {}: {e}", dir.display())))?;
+        // Mode at creation, and the failure is not swallowed (#779): `create_dir_all` + a `chmod`
+        // whose error was dropped left the socket's directory at the umask's mode whenever the
+        // chmod failed, and this type's promise — "the socket is only as private as the directory"
+        // — was then quietly false.
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let made = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+        };
+        #[cfg(not(unix))]
+        let made = std::fs::create_dir_all(&dir);
+        made.map_err(|e| ToolError::Failed(format!("cannot create {}: {e}", dir.display())))?;
+
+        // Every later failure removes it (#779): a failed bind used to leave one
+        // `eclipse-bridge-<pid>-<nonce>` directory in $TMPDIR per call that could not run, because
+        // `Drop` only exists on a constructed `Bridge`.
+        match Self::bind_in(dir.clone()) {
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e)
+            }
+            ok => ok,
         }
+    }
+
+    /// The socket itself, in a directory that already exists.
+    fn bind_in(dir: PathBuf) -> Result<Self, ToolError> {
         let path = dir.join("tools.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path)
             .map_err(|e| ToolError::Failed(format!("cannot bind {}: {e}", path.display())))?;

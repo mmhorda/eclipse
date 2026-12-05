@@ -132,11 +132,14 @@ fn shown(path: Option<&std::path::Path>, missing: &str) -> String {
 /// counting `.jsonl` files only for an install that has not been opened since the store moved to
 /// a database (opening it here would import them, and a report that writes is not a report).
 fn sessions(dir: &std::path::Path) -> String {
+    // `Err` is not zero (#789): a locked, corrupt or unreadable database used to print
+    // "no sessions yet" beside sessions that exist on disk, which is the one answer that sends a
+    // person looking for lost work instead of at the store.
     let count = if eclipse_core::session::db_path(dir).exists() {
         eclipse_core::session::SessionStore::new(dir)
             .list()
             .map(|all| all.len())
-            .unwrap_or(0)
+            .map_err(|e| e.to_string())
     } else {
         std::fs::read_dir(dir)
             .map(|entries| {
@@ -145,12 +148,13 @@ fn sessions(dir: &std::path::Path) -> String {
                     .filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl"))
                     .count()
             })
-            .unwrap_or(0)
+            .map_err(|e| e.to_string())
     };
     match count {
-        0 => "no sessions yet".to_string(),
-        1 => "1 session".to_string(),
-        n => format!("{n} sessions"),
+        Ok(0) => "no sessions yet".to_string(),
+        Ok(1) => "1 session".to_string(),
+        Ok(n) => format!("{n} sessions"),
+        Err(e) => format!("sessions unreadable: {e}"),
     }
 }
 
@@ -376,6 +380,24 @@ mod tests {
         assert!(
             !said.contains("/profile lab:"),
             "it is the reason, not the input"
+        );
+    }
+
+    /// #789: a store that will not open is not a profile with no sessions. `unwrap_or(0)` printed
+    /// "no sessions yet" beside a full sessions directory, and the person went looking for work
+    /// that was never lost.
+    #[test]
+    fn a_store_that_will_not_open_says_so_instead_of_counting_zero() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The database path exists, so the count goes through the store; the bytes are not a
+        // database, so opening it fails.
+        std::fs::write(eclipse_core::session::db_path(&dir), b"not a database").unwrap();
+        let said = sessions(&dir);
+        assert!(
+            said.starts_with("sessions unreadable:"),
+            "a broken store is named as one: {said}"
         );
     }
 }

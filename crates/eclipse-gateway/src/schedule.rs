@@ -142,9 +142,16 @@ pub fn spawn_session_prune(state: Shared, cfg: Config) {
         loop {
             interval.tick().await;
             let cutoff = eclipse_core::session::now_ms().saturating_sub(hours_as_ms(ttl));
-            match agent.store().prune_api_sessions(cutoff) {
-                Ok(0) => {}
-                Ok(n) => eprintln!("[sessions] pruned {n} API session(s) older than {ttl}h"),
+            // `prune_api_sessions` is synchronous SQLite behind the store mutex (#776): after
+            // downtime, or a week of a script polling `/v1`, thousands of sessions are due, and
+            // running it on a worker stalls the store for every request that waits on that mutex.
+            let store = agent.store().clone();
+            let pruned =
+                tokio::task::spawn_blocking(move || store.prune_api_sessions(cutoff)).await;
+            match pruned {
+                Ok(Ok(0)) => {}
+                Ok(Ok(n)) => eprintln!("[sessions] pruned {n} API session(s) older than {ttl}h"),
+                Ok(Err(e)) => eprintln!("[sessions] could not prune API sessions: {e}"),
                 Err(e) => eprintln!("[sessions] could not prune API sessions: {e}"),
             }
         }

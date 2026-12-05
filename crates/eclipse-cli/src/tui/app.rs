@@ -308,6 +308,19 @@ pub struct App {
     /// resize both change the height of what was already printed, and a number that meant "line
     /// 412" would then point into a transcript rearranged around it. Block boundaries do not move.
     pub printed: usize,
+    /// How many **characters** of the reply block at [`App::printed`] have already been handed to
+    /// the scrollback (`#837`).
+    ///
+    /// A character count, not a line count: a streaming answer is printed while it grows, and a
+    /// resize re-wraps what has not been printed yet. Characters survive that; a line number would
+    /// point into a rendering rearranged around it and print a line twice or skip one. What has
+    /// been printed keeps the wrapping it was printed with — the same bargain every program that
+    /// writes while it runs makes with a terminal.
+    pub tail_chars: usize,
+    /// Whether the rule and the name of the block at [`App::printed`] went out with the first chunk
+    /// of that hand-over. True means the live region draws only the rest of the text: the head is
+    /// already above it.
+    pub tail_header: bool,
     /// The fold state each printed block was rendered at — `None` until it is printed. A block in
     /// the scrollback cannot be folded or unfolded (a terminal has no way to rewrite it), so it
     /// keeps rendering as it was printed, and `^T` governs the tail. Without this, unfolding a
@@ -837,6 +850,8 @@ impl App {
             cursor: 0,
             history: History::default(),
             printed: 0,
+            tail_chars: 0,
+            tail_header: false,
             fold: Vec::new(),
             echo: None,
             show_thinking: false,
@@ -1081,6 +1096,15 @@ impl App {
         self.printed = 0;
         self.fold.clear();
         self.echo = None;
+        self.forget_tail();
+    }
+
+    /// The block the printer was inside is finished: the hand-over state starts again for the next
+    /// one (`#837`). Called wherever the watermark moves, so a stale character count can never be
+    /// read as an offset into a different block.
+    pub fn forget_tail(&mut self) {
+        self.tail_chars = 0;
+        self.tail_header = false;
     }
 
     /// Replace the transcript with a loaded session. The welcome pane goes: it describes a
@@ -1847,6 +1871,7 @@ impl App {
             }
         }
         self.printed = upto;
+        self.forget_tail();
     }
 }
 

@@ -1113,6 +1113,34 @@ pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolErr
         .ok_or_else(|| ToolError::InvalidArgs(format!("missing string field `{key}`")))
 }
 
+/// One lock per file, so two edits of the same path cannot interleave (#779).
+///
+/// `[tools] concurrency > 1` lets one turn emit two `patch` calls on one file in a single
+/// response — or a main run and a delegate do it — and both read the old content before either
+/// writes, so the second write clobbers the first. A unique temp name stops the two from sharing a
+/// file, not from sharing a stale read; this is the other half.
+///
+/// The table keeps one `Arc` per path this process has edited and never shrinks: bounded by the
+/// number of files a session touches, and cheaper than a lifetime dance around the guard.
+static EDIT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Take the edit lock for `path`; hold the guard across the read-modify-write.
+pub(crate) async fn lock_for_edit(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let lock = {
+        // A panic while the table was locked is not a reason to refuse every later edit: nothing
+        // in it can be left half-built (an entry is one `Arc`).
+        let mut table = EDIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .entry(key)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    lock.lock_owned().await
+}
+
 /// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
 /// one and a crash leaves no half-written file. `patch` and `skill_manage` both edit in place;
 /// one implementation, so neither can be the one that truncates on a full disk.
@@ -1132,7 +1160,12 @@ pub(crate) fn replace_file(path: &Path, content: &str) -> Result<(), ToolError> 
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mode = std::fs::metadata(&target).ok().map(|m| m.permissions());
     let mut tmp = target.as_os_str().to_owned();
-    tmp.push(format!(".tmp{}", std::process::id()));
+    // A counter, not just the pid (#779): `[tools] concurrency > 1` lets two `patch` calls on one
+    // file run at once, and both wrote `file.tmp<pid>` — each rename moved whichever content was
+    // in the shared file, so one edit silently vanished while both calls reported success.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tmp.push(format!(".tmp{}-{serial}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let wrote = std::fs::write(&tmp, content);
     let wrote = match (wrote, mode) {
@@ -2267,7 +2300,7 @@ impl Tool for Fetch {
         // target is reported and the model must ask (and be approved) again.
         let mut resp = crate::http::get(&url, self.timeout, self.reach(), &[])
             .await
-            .map_err(ToolError::Failed)?;
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
         let status = resp.status();
         let location = resp
             .headers()

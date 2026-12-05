@@ -390,7 +390,8 @@ async fn get_body(
             reach,
             &[("Accept", accept), ("User-Agent", &user_agent)],
         )
-        .await?;
+        .await
+        .map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
             return Err(format!("{url} answered {}", resp.status()));
         }
