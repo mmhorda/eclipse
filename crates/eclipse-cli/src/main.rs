@@ -3382,6 +3382,20 @@ async fn real_main() -> Result<()> {
                 );
                 return Ok(());
             }
+            // `run` is silent when nothing moves (#787), which is right for the automatic pass and
+            // wrong for this verb: a person who asked to migrate deserves the lines that say why
+            // their file stayed where it is.
+            if !moving {
+                header(&format!("already in one directory: {}", root.display()));
+                for line in plan.report(&root) {
+                    println!("{line}");
+                }
+                println!(
+                    "{}",
+                    style.dim("  nothing has been changed, and nothing needs to be")
+                );
+                return Ok(());
+            }
             header(&format!("moving into {}:", root.display()));
             for line in eclipse_core::migrate::run(&env) {
                 println!("{line}");
