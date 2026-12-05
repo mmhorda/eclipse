@@ -1463,9 +1463,20 @@ async fn index(
     let store = st.store.clone();
     // `list()` on purpose: the page opens with the list a person reads, and the `show archived`
     // filter asks the server for the rest (`#240`).
-    let sessions = blocking(move || store.list().unwrap_or_default())
-        .await
-        .unwrap_or_default()
+    // A store that cannot be read is that sentence on the page (`#775`): `unwrap_or_default()`
+    // turned a locked or corrupt store into "no sessions", which reads as "everything is gone".
+    let (listed, store_error) = match blocking(move || store.list()).await {
+        Some(Ok(list)) => (list, None),
+        Some(Err(e)) => (
+            Vec::new(),
+            Some(format!("the session store could not be read: {e}")),
+        ),
+        None => (
+            Vec::new(),
+            Some("the session store could not be read: the blocking pool is gone".to_string()),
+        ),
+    };
+    let sessions = listed
         .into_iter()
         .map(|s| {
             // `data-updated` is what the page groups by: Today, Yesterday, and so on are the
@@ -1491,7 +1502,10 @@ async fn index(
             )
         })
         .collect::<String>();
-    let status = st.config_error.as_deref().unwrap_or("");
+    let status = store_error
+        .as_deref()
+        .or(st.config_error.as_deref())
+        .unwrap_or("");
     // `#340`: read per page, not cached at startup — the word on the row must be the mode in
     // force now, and a config edit is exactly the kind of thing a reload is for.
     let judged = st
@@ -2401,8 +2415,12 @@ async fn list_providers(State(st): State<Shared>) -> Response {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
     let listed = agent.providers();
+    // One 400 ms probe per dead endpoint, one after another, is what the menu waited for (`#775`).
+    // They do not depend on each other, so they are asked together and zipped back in order.
+    let reached: Vec<bool> =
+        futures_util::future::join_all(listed.iter().map(|p| reachable(&p.endpoint))).await;
     let mut rows = Vec::with_capacity(listed.len());
-    for p in &listed {
+    for (p, up) in listed.iter().zip(reached) {
         rows.push(json!({
             // `name` is what a click sends; `label` is what the row says (`#735`). They are the
             // same word until `[provider] name` gives the first route another one.
@@ -2410,7 +2428,7 @@ async fn list_providers(State(st): State<Shared>) -> Response {
             "label": p.label,
             "base_url": p.endpoint,
             "lanes": p.lanes,
-            "reachable": reachable(&p.endpoint).await,
+            "reachable": up,
         }));
     }
     Json(json!({
@@ -4250,7 +4268,8 @@ async fn update_mcp(
             return error(
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "this is the entry for `{name}`, and an edit does not rename it — remove it                      and add `{named}` instead"
+                    "this is the entry for `{name}`, and an edit does not rename it — \
+                     remove it and add `{named}` instead"
                 ),
             )
             .into_response();
@@ -4555,10 +4574,14 @@ async fn compose_attachments_with_audio(
             items.len()
         ));
     }
-    let cfg = st.reload_config().ok();
-    let audio_route = cfg
-        .as_ref()
-        .and_then(eclipse_core::audio::AudioRoute::transcribe_from);
+    // A config that will not parse is that error, not "`[audio] transcribe` is not set" (`#775`):
+    // `.ok()` dropped the reason, and the person then edited the audio settings instead of the
+    // broken file.
+    let cfg = match st.reload_config() {
+        Ok(cfg) => cfg,
+        Err(e) => return Err(format!("cannot attach audio: {e}")),
+    };
+    let audio_route = Some(&cfg).and_then(eclipse_core::audio::AudioRoute::transcribe_from);
     let Some(route) = audio_route else {
         return Err(
             "cannot attach audio: `[audio] transcribe` is not set — configure a transcription \
@@ -4566,17 +4589,15 @@ async fn compose_attachments_with_audio(
                 .to_string(),
         );
     };
-    let max_seconds = cfg
-        .as_ref()
-        .map(|c| c.audio.max_seconds)
-        .unwrap_or(eclipse_core::config::DEFAULT_AUDIO_MAX_SECONDS);
-    let max_output_bytes = cfg
-        .as_ref()
-        .map(|c| c.tools.max_output_bytes)
-        .unwrap_or(32 * 1024);
+    let max_seconds = cfg.audio.max_seconds;
+    let max_output_bytes = cfg.tools.max_output_bytes;
 
     let mut blocks: Vec<String> = Vec::new();
     let mut pictures: Vec<eclipse_core::message::ImagePart> = Vec::new();
+    // The cap is per turn, not per item (`#775`). Composing one item at a time reset the running
+    // total, so a turn with one audio chip and eight 64 KB text files carried 512 KB of pasted text
+    // that the same turn without audio refused.
+    let mut added = 0usize;
     for item in items {
         if item.kind == "audio" {
             let (clean_name, _mime, bytes) =
@@ -4598,6 +4619,13 @@ async fn compose_attachments_with_audio(
             ));
         } else {
             let (one_block, mut one_pics) = compose_attachments("", std::slice::from_ref(item))?;
+            added = added.saturating_add(one_block.chars().count());
+            if added > MAX_ATTACHED_CHARS {
+                return Err(format!(
+                    "the attachments add {added} characters and the limit is {MAX_ATTACHED_CHARS}: \
+                     attach a file as a path and let the agent read the part it needs"
+                ));
+            }
             if !one_block.is_empty() {
                 blocks.push(one_block);
             }
