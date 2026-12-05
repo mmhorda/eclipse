@@ -6,7 +6,7 @@
 
 use eclipse_core::config::Config;
 use eclipse_core::error::{Error, ProviderFailure};
-use eclipse_core::tools::AllowAll;
+use eclipse_core::tools::{AllowAll, Approver};
 use eclipse_core::Agent;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -486,7 +486,7 @@ async fn the_judgement_pass_goes_to_the_aux_route_while_the_turn_goes_to_the_def
     );
     let fx = Fixture::new(&toml, &[]);
     let agent = fx.agent();
-    assert_eq!(agent.roles()[0].to_string(), "judgement \u{2192} cheap");
+    assert_eq!(agent.roles()[2].to_string(), "judgement \u{2192} cheap");
     let (sid, events) = four_long_turns(&agent).await;
 
     let main_bodies = main_seen.lock().unwrap().clone();
@@ -584,6 +584,80 @@ async fn the_judgement_pass_goes_to_the_aux_route_while_the_turn_goes_to_the_def
     }));
 }
 
+/// A gate that can ask, and says yes: the shape a person answering a card has, without a terminal.
+struct SaysYes;
+
+#[async_trait::async_trait]
+impl Approver for SaysYes {
+    async fn decide(
+        &self,
+        _: &eclipse_core::approvals::Pending,
+    ) -> eclipse_core::approvals::Decision {
+        eclipse_core::approvals::Decision::Allow
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_goes_to_the_approver_route_and_not_to_aux() {
+    // `#799`: before the keys existed, pointing `aux` at a bigger model for better verdicts also
+    // moved every title and every compaction summary there. Here `aux` is one server and
+    // `approver` another, and the verdict has to land on the second.
+    // A gated tool that leaves nothing behind: `script` asks for anything but a listing, and a
+    // name that does not exist fails harmlessly once the gate lets it through.
+    const WRITE: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"script","arguments":"{\"name\":\"no-such-script\"}"}}]}}]}"#;
+    // Answer by what the body is, not by request number: the agent may ask the endpoint what it
+    // serves before the first turn, and a counter would hand that answer to the wrong request.
+    let main_seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&main_seen);
+    let main = spawn_with(move |_, req| {
+        log.lock().unwrap().push(req.to_string());
+        if req.contains("\"role\":\"tool\"") {
+            ("200 OK", OK_BODY.to_string())
+        } else {
+            ("200 OK", WRITE.to_string())
+        }
+    })
+    .await;
+    let (approver, approver_seen) =
+        serve_recording(r#"{"choices":[{"message":{"role":"assistant","content":"allow"}}]}"#)
+            .await;
+    let (aux, aux_seen) = serve_recording(OK_BODY).await;
+    let toml = format!(
+        "[provider]\nbase_url = \"{main}\"\nmodel = \"main-model\"\naux = \"cheap\"\n\
+         approver = \"big\"\n\
+         {}{}\
+         [cli]\napproval = \"smart\"\n",
+        route("cheap", &aux),
+        route("big", &approver)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    assert_eq!(agent.roles()[0].to_string(), "approver \u{2192} big");
+    assert_eq!(agent.roles()[2].to_string(), "judgement \u{2192} cheap");
+
+    agent
+        .run(Some("s1"), "write one.txt", &SaysYes, &|_| {})
+        .await
+        .expect("the run finishes");
+
+    let asked = approver_seen.lock().unwrap().clone();
+    assert_eq!(
+        asked.len(),
+        1,
+        "one verdict, and it went to `approver`; main saw {:#?}",
+        main_seen.lock().unwrap()
+    );
+    assert!(
+        asked[0].contains("You decide whether an autonomous"),
+        "the approver route was asked a verdict: {}",
+        asked[0]
+    );
+    assert!(
+        aux_seen.lock().unwrap().is_empty(),
+        "the housekeeping route was not asked anything"
+    );
+}
+
 #[tokio::test]
 async fn with_no_aux_the_judgement_pass_goes_to_the_route_the_run_is_on() {
     let (local, local_seen) = serve_recording(JUDGE_BODY).await;
@@ -596,7 +670,7 @@ async fn with_no_aux_the_judgement_pass_goes_to_the_route_the_run_is_on() {
     let fx = Fixture::new(&toml, &[]);
     let agent = fx.agent();
     assert_eq!(
-        agent.roles()[0].to_string(),
+        agent.roles()[2].to_string(),
         "judgement \u{2192} local (no aux route set)"
     );
     four_long_turns(&agent).await;

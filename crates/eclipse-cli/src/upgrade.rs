@@ -857,7 +857,14 @@ mod tests {
     /// the release channel never rewrote it at all.
     #[test]
     fn the_manual_is_written_by_the_binary_that_was_just_installed() {
-        let dir = std::env::temp_dir().join(format!("eclipse-manual-{}", std::process::id()));
+        // A directory named by the process id collides across the tests that share one process —
+        // the trap the release tests already paid for once. The stamp is what makes it this test's.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("eclipse-manual-{}-{stamp}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let said = dir.join("args.txt");

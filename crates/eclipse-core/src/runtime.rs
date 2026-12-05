@@ -296,6 +296,15 @@ pub struct Agent {
     aux: Arc<dyn ChatProvider>,
     /// The route `aux` came from; `None` when it is the selected route's own provider.
     aux_name: Option<String>,
+    /// `#799`: the route each housekeeping job was given of its own, when the config named one.
+    /// `None` means the `aux` provider, which is what a config that sets only `[provider] aux`
+    /// has always meant — so nothing changes for a file that does not use the new keys.
+    approver_aux: Option<Arc<dyn ChatProvider>>,
+    approver_name: Option<String>,
+    title_aux: Option<Arc<dyn ChatProvider>>,
+    title_name: Option<String>,
+    judge_aux: Option<Arc<dyn ChatProvider>>,
+    judge_name: Option<String>,
     /// `[vision]`: what happens to a picture on a turn (`#346`). Defaulted, so an agent built by
     /// hand keeps its old behaviour exactly — pictures pass through untouched.
     vision: crate::config::VisionConfig,
@@ -798,6 +807,12 @@ impl Agent {
             route_dials: Vec::new(),
             aux: Arc::clone(&provider),
             aux_name: None,
+            approver_aux: None,
+            approver_name: None,
+            title_aux: None,
+            title_name: None,
+            judge_aux: None,
+            judge_name: None,
             vision: crate::config::VisionConfig::default(),
             sight: None,
             sight_describe: None,
@@ -1297,6 +1312,42 @@ impl Agent {
         agent
     }
 
+    /// `#799`: send the smart-approval verdicts to this route, whatever `aux` names.
+    pub fn with_approver_route(mut self, route: AgentRoute) -> Self {
+        self.approver_name = Some(route.name);
+        self.approver_aux = Some(route.provider);
+        self
+    }
+
+    /// `#799`: send the session-title rewrite to this route.
+    pub fn with_title_route(mut self, route: AgentRoute) -> Self {
+        self.title_name = Some(route.name);
+        self.title_aux = Some(route.provider);
+        self
+    }
+
+    /// `#799`: send the judgement questions (compaction, `/goal`, `/loop --until`) here.
+    pub fn with_judge_route(mut self, route: AgentRoute) -> Self {
+        self.judge_name = Some(route.name);
+        self.judge_aux = Some(route.provider);
+        self
+    }
+
+    /// What answers a smart-approval verdict: `[provider] approver`, else `aux`.
+    pub fn approver_provider(&self) -> &Arc<dyn ChatProvider> {
+        self.approver_aux.as_ref().unwrap_or(&self.aux)
+    }
+
+    /// What rewrites a session's title: `[provider] title`, else `aux`.
+    pub fn title_provider(&self) -> &Arc<dyn ChatProvider> {
+        self.title_aux.as_ref().unwrap_or(&self.aux)
+    }
+
+    /// What answers a judgement question: `[provider] judge`, else `aux`.
+    pub fn judge_provider(&self) -> &Arc<dyn ChatProvider> {
+        self.judge_aux.as_ref().unwrap_or(&self.aux)
+    }
+
     /// Which route each role uses: [`crate::router::role_table`] over what this agent holds.
     pub fn roles(&self) -> Vec<crate::router::RoleRoute> {
         let selected = self
@@ -1307,6 +1358,9 @@ impl Agent {
         crate::router::role_table(
             self.aux_name.as_deref(),
             self.delegate_name.as_deref(),
+            self.approver_name.as_deref(),
+            self.title_name.as_deref(),
+            self.judge_name.as_deref(),
             selected,
             self.chain_source == crate::config::ChainSource::Pinned,
         )
@@ -1895,31 +1949,37 @@ impl Agent {
             .first()
             .map(|r| Arc::clone(&r.provider))
             .ok_or_else(|| Error::Config("no provider route is configured".into()))?;
-        // A provider of its own, so the aux request never shares a usage slot with the turn.
-        let aux = match &chain.aux {
-            Some(route) => {
-                let provider = OpenAiProvider::with_dial(
-                    &route.config,
-                    &loaded.provider_profiles(),
-                    // `#830`: the aux route's own level, not the top-level one. This is the dial the
-                    // title upgrade, the compaction judgement and the smart-approval judge read.
-                    Some(std::sync::Arc::new(
-                        reasoning_session.dial(route.config.reasoning_effort.clone()),
-                    )),
-                )
-                .map_err(|e| match e {
-                    Error::Config(m) => Error::Config(format!("aux route `{}`: {m}", route.name)),
-                    e => e,
-                })?;
-                Some(AgentRoute {
-                    name: route.name.clone(),
-                    label: route.label.clone(),
-                    config: route.config.clone(),
-                    provider: Arc::new(provider),
-                })
-            }
-            None => None,
+        // A provider of its own per role, so a housekeeping request never shares a usage slot
+        // with the turn or with another role (`#558`), and so each role sends *its* route's
+        // `reasoning_effort`, `timeout_secs` and `max_retries` (`#830`, `#799`).
+        let role_route = |route: &Option<crate::config::NamedRoute>,
+                          role: &str|
+         -> Result<Option<AgentRoute>> {
+            let Some(route) = route.as_ref() else {
+                return Ok(None);
+            };
+            let provider = OpenAiProvider::with_dial(
+                &route.config,
+                &loaded.provider_profiles(),
+                Some(std::sync::Arc::new(
+                    reasoning_session.dial(route.config.reasoning_effort.clone()),
+                )),
+            )
+            .map_err(|e| match e {
+                Error::Config(m) => Error::Config(format!("{role} route `{}`: {m}", route.name)),
+                e => e,
+            })?;
+            Ok(Some(AgentRoute {
+                name: route.name.clone(),
+                label: route.label.clone(),
+                config: route.config.clone(),
+                provider: Arc::new(provider),
+            }))
         };
+        let aux = role_route(&chain.aux, "aux")?;
+        let approver_route = role_route(&chain.approver, "approver")?;
+        let title_route = role_route(&chain.title, "title")?;
+        let judge_route = role_route(&chain.judge, "judge")?;
         // `[vision] route`: the provider that describes a picture when the turn's model cannot see
         // it (`#346`). Built here with the aux route, for the same reason — a misconfigured route
         // is a startup error, not something found by attaching a screenshot at 1am.
@@ -2008,8 +2068,22 @@ impl Agent {
         .with_route_dials(route_dials)
         .with_trace_content(cfg.agent.trace_content)
         .with_sight(cfg.vision.clone(), sight);
-        Ok(match aux {
+        // `#799`: each role's provider, when the config named one. An unset key leaves the field
+        // `None`, and the accessors then answer with `aux` — the behaviour every existing file has.
+        let agent = match aux {
             Some(aux) => agent.with_aux_route(aux),
+            None => agent,
+        };
+        let agent = match approver_route {
+            Some(route) => agent.with_approver_route(route),
+            None => agent,
+        };
+        let agent = match title_route {
+            Some(route) => agent.with_title_route(route),
+            None => agent,
+        };
+        Ok(match judge_route {
+            Some(route) => agent.with_judge_route(route),
             None => agent,
         })
     }
@@ -2331,7 +2405,7 @@ Rules, and an answer that breaks them is thrown away whole:
             }
         }
         tokio::spawn(Self::upgrade_title(
-            Arc::clone(&self.aux),
+            Arc::clone(self.title_provider()),
             self.store.clone(),
             session_id.to_string(),
             opening.to_string(),
@@ -2412,17 +2486,21 @@ Rules, and an answer that breaks them is thrown away whole:
             Message::system(Self::JUDGEMENT_PROMPT),
             Message::user(format!("DIGEST:\n{digest}")),
         ];
-        let reply =
-            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
-                Err(_) => {
-                    return Err(format!(
-                        "the judgement call did not answer within {}s",
-                        self.judge_timeout.as_secs()
-                    ))
-                }
-                Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
-                Ok(Ok(reply)) => reply,
-            };
+        let reply = match tokio::time::timeout(
+            self.judge_timeout,
+            self.judge_provider().chat(&request, &[]),
+        )
+        .await
+        {
+            Err(_) => {
+                return Err(format!(
+                    "the judgement call did not answer within {}s",
+                    self.judge_timeout.as_secs()
+                ))
+            }
+            Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
+            Ok(Ok(reply)) => reply,
+        };
         crate::compact::clean_judgement(reply.content.as_deref().unwrap_or_default(), &digest)
     }
 
@@ -2540,7 +2618,7 @@ Rules, and an answer that breaks them is thrown away whole:
         // of the work. Stopping here leaves the goal as it was; the next turn judges again.
         let judged = tokio::select! {
             _ = cancel.cancelled() => return Ok(None),
-            judged = tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])) => judged,
+            judged = tokio::time::timeout(self.judge_timeout, self.judge_provider().chat(&request, &[])) => judged,
         };
         let (mut verdict, mut why) = match judged {
             Err(_) => (
@@ -2727,17 +2805,21 @@ Rules, and an answer that breaks them is thrown away whole:
     ) -> std::result::Result<crate::loops::Verdict, String> {
         let reply = last_reply.map(|text| crate::redact::redact(text, &[]).text);
         let request = crate::loops::until_prompt(condition, reply.as_deref());
-        let answer =
-            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
-                Err(_) => {
-                    return Err(format!(
-                        "the `--until` call did not answer within {}s",
-                        self.judge_timeout.as_secs()
-                    ))
-                }
-                Ok(Err(e)) => return Err(format!("the `--until` call failed: {e}")),
-                Ok(Ok(answer)) => answer,
-            };
+        let answer = match tokio::time::timeout(
+            self.judge_timeout,
+            self.judge_provider().chat(&request, &[]),
+        )
+        .await
+        {
+            Err(_) => {
+                return Err(format!(
+                    "the `--until` call did not answer within {}s",
+                    self.judge_timeout.as_secs()
+                ))
+            }
+            Ok(Err(e)) => return Err(format!("the `--until` call failed: {e}")),
+            Ok(Ok(answer)) => answer,
+        };
         Ok(crate::loops::verdict(
             answer.content.as_deref().unwrap_or_default(),
         ))
@@ -3072,9 +3154,13 @@ Rules, and an answer that breaks them is thrown away whole:
                     crate::approvals::DECIDED_BY_JUDGE,
                 );
             });
-            judgement =
-                crate::judge::Judge::new(self.aux_provider(), prompt, self.judge_timeout, &logged)
-                    .with_log(log);
+            judgement = crate::judge::Judge::new(
+                self.approver_provider(),
+                prompt,
+                self.judge_timeout,
+                &logged,
+            )
+            .with_log(log);
             &judgement as &dyn Approver
         } else {
             &logged as &dyn Approver

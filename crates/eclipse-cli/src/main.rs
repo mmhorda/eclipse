@@ -3138,6 +3138,15 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
                 "reaches": format!("--route {name}"),
             }));
         }
+        if let Some(aux) = cfg.aux_is_shadowed() {
+            rows.push(serde_json::json!({
+                "kind": "unread-key",
+                "table": "provider",
+                "key": "aux",
+                "value": aux,
+                "hint": "approver, title and judge all name a route, so nothing falls back to aux",
+            }));
+        }
         println!("{}", serde_json::Value::Array(rows));
     } else if found.is_empty() {
         let what = match files.len() {
@@ -3178,6 +3187,15 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
             println!(
                 "{} route `{name}` is declared but `[provider] fallback` does not name it — it is \
                  reachable only with `--route {name}`",
+                style.dim("note:")
+            );
+        }
+        // `#799`: a key that changes nothing. `aux` is the fallback for the three jobs that can
+        // name a route of their own, so with all three set it is never read.
+        if let Some(aux) = cfg.aux_is_shadowed() {
+            println!(
+                "{} `[provider] aux = \"{aux}\"` is not read: `approver`, `title` and `judge` \
+                 each name a route, so nothing falls back to it",
                 style.dim("note:")
             );
         }
