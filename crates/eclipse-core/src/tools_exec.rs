@@ -414,6 +414,30 @@ mod tests {
         assert!(out.contains("exit code: 0"), "{out}");
     }
 
+    /// `#842`: `execute_code` builds its own command over the scripts directory, so it had its own
+    /// copy of the environment rules. It uses the shared one now, and `env` in generated code
+    /// prints the allowlist rather than this process's environment.
+    #[tokio::test]
+    async fn code_cannot_print_the_provider_key() {
+        std::env::set_var("ECLIPSE_API_KEY", "sk-live-but-not-for-the-code");
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let out = tool(dir.path())
+            .call_scoped(json!({"code": "env", "language": "sh"}), &s)
+            .await
+            .unwrap();
+        std::env::remove_var("ECLIPSE_API_KEY");
+        assert!(
+            !out.contains("sk-live-but-not-for-the-code") && !out.contains("ECLIPSE_API_KEY"),
+            "the key reached the code: {out}"
+        );
+        // Not vacuous: it ran, and still reaches the bridge it was given.
+        assert!(out.contains("ECLIPSE_TOOL_SOCKET="), "{out}");
+        assert!(out.contains("PATH="), "{out}");
+    }
+
     #[tokio::test]
     async fn the_file_is_gone_afterwards() {
         let dir = tempfile::tempdir().unwrap();
