@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.19.3] — 2026-12-05
+
 The audit list, second pass. Four branches off one verified state, one CI round each: the scheduler
 stops leaving a removed job's anchor behind and re-anchors one that is retimed; a replayed call that
 defers again ends the run instead of walking on with a dangling `tool_call`; `doctor` names the
@@ -14,6 +16,10 @@ starting a `git` process per render; a deleted session takes its pictures with i
 linear again; and the pane stops dropping live blocks on `^L`. Every fix carries the test that
 failed without it. One issue (#775) is partially landed and stays open for the four handlers that
 still do their store work on an async worker.
+
+Then the one that mattered more than the audit: smart approvals could refuse a destructive call
+without a person ever seeing it, and could spend a verdict on a call nobody was asked about. Both
+are fixed, with the refusal now naming who gave it.
 
 ### Fixed
 
