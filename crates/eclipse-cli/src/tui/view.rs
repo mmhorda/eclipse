@@ -81,10 +81,13 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
         // `#714`: the question takes the frame before the picker and the approval, because it is
         // the only one of the three a run can be stopped on with no other key meaning anything.
         asking(f, area, a);
+    } else if let Some(a) = &app.approval {
+        // `#857`: the approval is drawn before the picker because keys go to the approval first
+        // (`act()`). Drawing a picker on top of a card that is receiving `y`/`s`/`N` hid the call
+        // while the keystroke granted it.
+        approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(p) = &app.picker {
         picker(f, area, p);
-    } else if let Some(a) = &app.approval {
-        approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(m) = &app.menu {
         menu(f, area, rows[3], m);
     }
@@ -338,7 +341,10 @@ pub fn reply_close(width: usize) -> Vec<Line<'static>> {
 /// Indented, wrapped lines of a piece of answer text — no rule, no name, no cursor line: the head of
 /// the block already carried those (`#837`).
 pub fn reply_fragment(text: &str, width: usize) -> Vec<Line<'static>> {
-    let body = text.trim_start_matches('\n');
+    // `#870`: `tail_chunk` cuts on `\n`, so every line-aligned piece ends with one, and `wrap`
+    // reads the trailing newline as an extra empty paragraph — a blank line printed into
+    // scrollback at every chunk seam, double-spacing multi-line answers as they streamed.
+    let body = text.trim_start_matches('\n').trim_end_matches('\n');
     // Nothing to say is nothing to print: `wrap("")` is one empty line, which would put an indented
     // blank under the chunk that does not correspond to anything in the answer.
     if body.trim().is_empty() {
@@ -403,11 +409,14 @@ pub fn tail_chunk(
 
 /// How many rows of the live region the transcript may use (`#837`): the viewport less the rule, the
 /// composer and the read-out, and less the badge and the plan panel when they are drawn.
-pub fn live_keep(app: &App, width: usize) -> usize {
-    (super::LIVE_HEIGHT as usize)
+/// `#870`: the live window is `LIVE_HEIGHT` rows only when the terminal has them. On a shorter
+/// terminal the viewport is clipped, and the arithmetic that assumed 13 rows kept rows that were
+/// never going to be drawn.
+pub fn live_keep(app: &App, width: usize, live_rows: usize) -> usize {
+    live_rows
         .saturating_sub(3)
         .saturating_sub(usize::from(app.update.is_some()))
-        .saturating_sub(panel_lines(app, width, panel_budget(super::LIVE_HEIGHT)).len())
+        .saturating_sub(panel_lines(app, width, panel_budget(live_rows as u16)).len())
         .max(1)
 }
 
@@ -1878,15 +1887,22 @@ fn wrap_spans(text: &str, width: usize) -> (Vec<String>, Vec<usize>) {
             continue;
         }
         let mut line = String::new();
-        let mut used = 0usize;
+        // `#870`: the paragraph's own indentation is part of its first line. Split on `' '`, the
+        // empty words before an indented code line were skipped by `if !line.is_empty()`, so the
+        // first real word started at column 0 and every reply's code came out flattened.
+        let indent = para.len() - para.trim_start_matches(' ').len();
+        let mut used = indent.min(width);
+        line.push_str(&" ".repeat(used));
         // Where in `text` the current output line began, and where the word being read begins.
         let mut line_at = base;
-        let mut word_at = base;
-        for word in para.split(' ') {
+        let mut word_at = base + indent;
+        for word in para[indent..].split(' ') {
             // Cells, not chars: a paragraph of CJK wrapped by `chars().count()` came out twice as
             // wide as the pane and was clipped at the right edge (`#409`).
             let w = UnicodeWidthStr::width(word);
-            if !line.is_empty() {
+            // A line that is only the paragraph's indentation has no word on it yet, so the first
+            // word does not get a separating space (`#870`).
+            if !line.trim().is_empty() {
                 if used + 1 + w <= width {
                     line.push(' ');
                     line.push_str(word);
@@ -1939,6 +1955,38 @@ fn wrap_spans(text: &str, width: usize) -> (Vec<String>, Vec<usize>) {
 mod tests {
     use super::*;
 
+    /// `#870`: indented code in a reply keeps its indentation. Splitting the paragraph on `' '`
+    /// skipped the empty words before an indented line, so every reply's code came out flattened
+    /// and copying the terminal gave broken code.
+    #[test]
+    fn wrapped_lines_keep_their_leading_indentation() {
+        let out = wrap("fn main() {\n    return 1;\n}", 40);
+        assert_eq!(out[0], "fn main() {");
+        assert_eq!(
+            out[1], "    return 1;",
+            "the four spaces are part of the line: {out:?}"
+        );
+        assert_eq!(out[2], "}");
+    }
+
+    /// `#870`: a line-aligned streaming chunk ends with `\n`, and `wrap` read that as an extra empty
+    /// paragraph — a blank line at every seam, double-spacing the answer as it streamed.
+    #[test]
+    fn a_chunk_that_ends_on_a_line_break_does_not_print_a_blank_line() {
+        let lines = reply_fragment("one\ntwo\n", 40);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(text.len(), 2, "two lines, no phantom third: {text:?}");
+        assert_eq!(text[1].trim(), "two");
+    }
+
     /// `#837`: a turn that streams taller than the window used to be cropped to its last lines for
     /// the whole run — the screen did not move, the head of the answer was unreachable, and then the
     /// finished block arrived in one jump. The front of the answer is handed to the scrollback as it
@@ -1963,7 +2011,7 @@ mod tests {
         });
         a.printed = 1;
 
-        let keep = live_keep(&a, 80);
+        let keep = live_keep(&a, 80, crate::tui::LIVE_HEIGHT as usize);
         let (next, chunk) = tail_chunk(&a, &text, 0, 80, keep).expect("the head has to leave");
         let chunk_text = text_of(&chunk);
         assert!(
@@ -2012,7 +2060,14 @@ mod tests {
             done: false,
         });
         a.printed = 1;
-        assert!(tail_chunk(&a, "two\nlines", 0, 80, live_keep(&a, 80)).is_none());
+        assert!(tail_chunk(
+            &a,
+            "two\nlines",
+            0,
+            80,
+            live_keep(&a, 80, crate::tui::LIVE_HEIGHT as usize)
+        )
+        .is_none());
     }
 
     /// What the printer hands over, frame after frame, is the answer exactly once: the offsets only
