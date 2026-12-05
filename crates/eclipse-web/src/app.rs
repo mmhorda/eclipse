@@ -1179,6 +1179,9 @@ struct Attempts {
     wrong: u32,
     /// `None` until the first attempt has to wait.
     until: Option<Instant>,
+    /// Comparisons that have been let through and have not answered yet. A burst is bounded by
+    /// this, so N guesses arriving together cannot all be "free" (`#876`).
+    in_flight: u32,
 }
 
 impl Default for LoginThrottle {
@@ -1199,30 +1202,45 @@ impl LoginThrottle {
 
     /// Claim this attempt: `Ok(())` when it may be made, `Err(secs)` when the caller has to wait.
     ///
-    /// `#876`: the check and the count are one decision. A client could send N guesses at once and
-    /// every one of them passed the "may I try" question before any of them recorded a failure, so
-    /// the free tries and the doubling delay did not apply to a burst — the shape a guesser
-    /// actually uses. The attempt is counted from the moment it is allowed; a right credential
-    /// resets the counter in `reset` below.
+    /// `#876`: a burst of guesses all passed the "may I try" question before any of them recorded
+    /// a failure, so the free tries and the doubling delay did not apply to the shape a guesser
+    /// actually uses. Unanswered comparisons are counted here, and no more than the free allowance
+    /// plus one may be in flight — so the 101st simultaneous guess is refused rather than queued
+    /// behind 100 free comparisons.
+    ///
+    /// The *deadline* is set by [`Self::failed`], after the comparison: anchoring it here made the
+    /// wait start before a debug-build PBKDF2 that can take longer than the wait itself, and the
+    /// attempt it was meant to stop went through.
     fn attempt(&self) -> std::result::Result<(), u64> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
         if let Some(until) = g.until {
+            let now = Instant::now();
             if now < until {
                 return Err((until - now).as_secs().max(1));
             }
         }
+        if g.in_flight > self.free {
+            return Err(1);
+        }
+        g.in_flight = g.in_flight.saturating_add(1);
+        Ok(())
+    }
+
+    /// A wrong token: count it, and once the free ones are gone make the next attempt wait —
+    /// doubling up to the cap, so a run of guesses slows to one a minute.
+    fn failed(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.in_flight = g.in_flight.saturating_sub(1);
         g.wrong = g.wrong.saturating_add(1);
         if g.wrong <= self.free {
-            return Ok(());
+            return;
         }
         let step = g.wrong - self.free - 1;
         let delay = self
             .base
             .saturating_mul(1u32.checked_shl(step.min(16)).unwrap_or(u32::MAX))
             .min(self.cap);
-        g.until = Some(now + delay);
-        Ok(())
+        g.until = Some(Instant::now() + delay);
     }
 
     /// A right token: whatever was counted is no longer this caller's problem.
@@ -1313,8 +1331,7 @@ async fn login(
         .await
         .unwrap_or(false);
     if !passed {
-        // The attempt was counted when it was allowed (`Throttle::attempt`), which is what makes a
-        // concurrent burst obey the delay at all (`#876`).
+        st.throttle.failed();
 
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
         // well be right, and the cookie is what will not survive.
