@@ -856,8 +856,17 @@ mod tests {
     /// `#602`: the manual is rewritten by the binary that was just installed, not by the process
     /// doing the installing. Run in-process it carried the old build's version and catalogue, and
     /// the release channel never rewrote it at all.
+    ///
+    /// `#906`: it failed about once in a full-suite run and passed alone. Two harness hazards,
+    /// both named rather than guessed at: a directory made during another test's brief restrictive
+    /// umask window (the reason `repl::serial` exists, and this test makes two directories), and a
+    /// sibling test forking while this script's write handle was still open, which leaves a child
+    /// holding it so the very next `exec` answers `ETXTBSY` once. The lock closes the first, the
+    /// bounded retry closes the second, and the assertion now names what the product said instead of
+    /// reporting a bare `NotFound`.
     #[test]
     fn the_manual_is_written_by_the_binary_that_was_just_installed() {
+        let _serial = crate::repl::serial();
         // A directory named by the process id collides across the tests that share one process —
         // the trap the release tests already paid for once. The stamp is what makes it this test's.
         let stamp = std::time::SystemTime::now()
@@ -885,16 +894,37 @@ mod tests {
         }
 
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut term = Term {
-            out: &mut out,
-            err: &mut err,
-            style: Style::plain(),
-            err_style: Style::plain(),
-        };
-        refresh_manual(&mut term, &dir).expect("best effort");
+        // The retry is the harness's, not the product's: an upgrade that cannot run the new binary
+        // must keep saying so, and the test must not teach it otherwise.
+        let mut attempts = 0;
+        while !said.try_exists().unwrap_or(false) {
+            out.clear();
+            err.clear();
+            let mut term = Term {
+                out: &mut out,
+                err: &mut err,
+                style: Style::plain(),
+                err_style: Style::plain(),
+            };
+            refresh_manual(&mut term, &dir).expect("best effort");
+            attempts += 1;
+            if attempts == 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25 * attempts as u64));
+        }
 
+        let wrote = std::fs::read_to_string(&said).unwrap_or_else(|e| {
+            panic!(
+                "the stub binary never wrote {} ({}); refresh_manual said: out={:?} err={:?}",
+                said.display(),
+                e,
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            )
+        });
         assert_eq!(
-            std::fs::read_to_string(&said).unwrap().trim(),
+            wrote.trim(),
             "config docs",
             "the new binary is the one that writes the page"
         );
