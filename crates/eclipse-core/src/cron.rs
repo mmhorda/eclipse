@@ -945,22 +945,35 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
     // file description and is released by the holder dying, which a stamp file cannot do.
     #[cfg(not(unix))]
     let refused = path.exists() && age_ms(&path, now_ms) < STALE_LOCK_MS;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        // Not truncated on open: the content is only cleared once the lock is ours, so a tick that
-        // loses the race leaves the holder's stamp untouched.
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| Error::io_write(&path, e))?;
-    #[cfg(not(unix))]
-    if refused {
-        return Ok(None);
+    // A holder unlinks the path as it releases, so a tick that opened the old file just before
+    // that can win the `flock` on an inode nobody else will ever open. Once locked, the file must
+    // still be the one the path names; if it is not, open again.
+    let mut held = None;
+    for _ in 0..8 {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            // Not truncated on open: the content is only cleared once the lock is ours, so a tick
+            // that loses the race leaves the holder's stamp untouched.
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| Error::io_write(&path, e))?;
+        #[cfg(not(unix))]
+        if refused {
+            return Ok(None);
+        }
+        if !try_lock_exclusive(&file) {
+            return Ok(None);
+        }
+        if is_the_file_at(&file, &path) {
+            held = Some(file);
+            break;
+        }
     }
-    if !try_lock_exclusive(&file) {
+    let Some(mut file) = held else {
         return Ok(None);
-    }
+    };
     let age = age_ms(&path, now_ms);
     let stamp = format!("{now_ms}\n");
     {
@@ -974,6 +987,22 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
         took_over_stale: age >= STALE_LOCK_MS,
         stamp,
     }))
+}
+
+/// Whether `file` is still what `path` names: the lock is only worth holding on the inode the next
+/// opener will find.
+#[cfg(unix)]
+fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_the_file_at(_: &std::fs::File, _: &Path) -> bool {
+    true
 }
 
 /// How long ago the lock file was written, in milliseconds, clamped at zero (`#407`: a file a few
@@ -1876,6 +1905,34 @@ mod tests {
             "and it is free the moment that holder ends"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The lock is only worth holding on the inode the path still names. A tick that opened the
+    /// file before the holder unlinked it locked a file no later opener would find. The window
+    /// between `open` and `flock` cannot be hit from a test, so this pins the check that closes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_an_unlinked_file_is_not_the_file_at_the_path() {
+        let root = temp_root();
+        let path = root.join("cron.lock");
+        let open = |p: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
+                .unwrap()
+        };
+        let file = open(&path);
+        assert!(is_the_file_at(&file, &path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_the_file_at(&file, &path), "a missing path");
+        let _fresh = open(&path);
+        assert!(
+            !is_the_file_at(&file, &path),
+            "a different file at the path"
+        );
     }
 
     #[test]
