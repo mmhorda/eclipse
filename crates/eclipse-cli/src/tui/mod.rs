@@ -63,6 +63,9 @@ pub enum UiEvent {
     Bang(crate::bang::Ran),
     /// The stored sessions, for `/resume`.
     Sessions(Result<Vec<app::Picked>, String>),
+    /// `#761`: the answer to a command that had to leave the loop thread to be produced — the
+    /// gateway probe, the cron composer. Shown as a note when it lands.
+    Report(Result<String, String>),
     /// A session that has been read back: its id, its transcript, and whether it was cut off
     /// mid-tool-call.
     Resumed(Result<(String, Vec<Block>, bool), String>),
@@ -615,13 +618,33 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.note(NoteKind::Warn, format!("could not list sessions: {why}"));
                 redraw = true;
             }
+            // `#761`: an answer that took a blocking call to produce. It arrives on the loop
+            // thread like everything else, so the pane never stopped drawing for it.
+            Ok(UiEvent::Report(Ok(said))) => {
+                app.note(NoteKind::Info, said);
+                redraw = true;
+            }
+            Ok(UiEvent::Report(Err(why))) => {
+                app.note(NoteKind::Warn, why);
+                redraw = true;
+            }
             Ok(UiEvent::Resumed(Ok((id, blocks, interrupted)))) => {
-                app.apply_session(id, blocks, interrupted);
-                // `#657`: the plan belongs to the session that was opened. Read here rather than
-                // in `apply_session`, which has no store — and cleared inside it, so a session
-                // that has none cannot inherit the last one's list.
-                refresh_plan(&l, &mut app);
-                refresh_children(&l, &mut app);
+                // `#760`: a resume that arrives while a run is in flight would hand the swap to a
+                // pane still receiving the old session's deltas. Refused here rather than only at
+                // the request, because the picker can be opened before the run starts.
+                if app.busy() {
+                    app.note(
+                        NoteKind::Warn,
+                        "a run is in flight — /stop it (or esc) before opening another session",
+                    );
+                } else {
+                    app.apply_session(id, blocks, interrupted);
+                    // `#657`: the plan belongs to the session that was opened. Read here rather than
+                    // in `apply_session`, which has no store — and cleared inside it, so a session
+                    // that has none cannot inherit the last one's list.
+                    refresh_plan(&l, &mut app);
+                    refresh_children(&l, &mut app);
+                }
                 redraw = true;
             }
             Ok(UiEvent::Resumed(Err(why))) => {
@@ -929,6 +952,44 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 model = app.model.clone();
                                 app.note(NoteKind::Info, "new session");
                             }
+                            // `#761`: both of these can block for a long time — `systemctl` and
+                            // DNS for one, a whole agent run for the other — so they leave the
+                            // loop thread and come back as a note. Nothing is disabled meanwhile:
+                            // the pane keeps drawing and esc still works.
+                            Command::Gateway(word) => {
+                                spawn_report(&l, app.place.clone(), move |place| {
+                                    let snapshot = crate::gateway_view::probe(
+                                        &crate::gateway_view::System,
+                                        &eclipse_core::config::process_env,
+                                        place.as_ref(),
+                                    );
+                                    let report = if word == "/platforms" {
+                                        crate::gateway_view::platforms(&snapshot, place.as_ref())
+                                    } else {
+                                        crate::gateway_view::text(&snapshot, place.as_ref())
+                                    };
+                                    Ok(report.trim_end().to_string())
+                                });
+                            }
+                            Command::Cron(arg) => {
+                                spawn_report(&l, app.place.clone(), move |place| {
+                                    let root = place
+                                        .as_ref()
+                                        .and_then(|p| p.home.clone())
+                                        .ok_or_else(|| {
+                                            "this session has no state directory, so there are \
+                                             no jobs to show"
+                                                .to_string()
+                                        })?;
+                                    crate::cron_cli::composer(
+                                        place.as_ref(),
+                                        &root,
+                                        &arg,
+                                        &crate::ui::Style::plain(),
+                                    )
+                                    .map_err(|e| e.to_string())
+                                });
+                            }
                         }
                         redraw = true;
                     }
@@ -995,6 +1056,20 @@ fn refresh_children(l: &Loop, app: &mut App) {
         .as_deref()
         .and_then(|id| l.agent.store().children(id).ok())
         .unwrap_or_default();
+}
+
+/// Run a blocking answer off the loop thread (`#761`) and send it back as a note.
+///
+/// `systemctl --user`, a DNS lookup and a whole `cron run` all happen here rather than inside the
+/// event loop, where they froze the pane and swallowed esc for as long as they took.
+fn spawn_report<F>(l: &Loop, place: Option<eclipse_core::config::Where>, work: F)
+where
+    F: FnOnce(Option<eclipse_core::config::Where>) -> Result<String, String> + Send + 'static,
+{
+    let tx = l.tx.clone();
+    l.handle.spawn_blocking(move || {
+        let _ = tx.send(UiEvent::Report(work(place)));
+    });
 }
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.
@@ -1143,7 +1218,9 @@ fn route_line(agent: &eclipse_core::runtime::Agent) -> Option<String> {
     let first = infos.first()?;
     let mut line = format!(
         "route: {} — {} · model {}",
-        first.name, first.endpoint, first.model
+        first.label_line(),
+        first.endpoint,
+        first.model
     );
     let roles = agent.roles();
     let users: Vec<&str> = roles
@@ -1714,14 +1791,10 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     // what is already in the scrollback, and later skipping lines nobody saw.
     let finished = view::finished_blocks(app);
     if finished > app.printed {
-        let lines = view::transcript_lines(app, width, room);
-        let from = view::line_offset_of(app, app.printed, width, room);
-        let to = view::line_offset_of(app, finished, width, room);
-        let chunk: Vec<_> = lines
-            .into_iter()
-            .skip(from)
-            .take(to.saturating_sub(from))
-            .collect();
+        // `#758`: only the blocks being printed are laid out. The prefix is in the scrollback and
+        // its height is never needed — `app.printed` and `finished` are block counts, which is why
+        // they survive a `^T` or a resize without being recomputed into lines.
+        let chunk: Vec<_> = view::transcript_lines_between(app, app.printed, finished, width, room);
         // Frozen at the fold state it is printed with, so the next frame cannot change its height.
         app.freeze_printed(finished);
         if !chunk.is_empty() {
@@ -1833,6 +1906,7 @@ fn submit_as(
         app.blocks.push(Block::User(text.clone()));
     }
     app.running = true;
+    app.run_started = Some(std::time::Instant::now());
     app.queued.clear();
     app.activity = Activity::Requesting;
     app.ticks = 0;
@@ -1954,6 +2028,12 @@ enum Command {
     Route(String),
     /// `/resume`: list the stored sessions.
     Sessions,
+    /// `/gateway` or `/platforms` (`#761`): the probe shells out and resolves addresses, so the
+    /// loop spawns it blocking-side and paints the answer when it lands.
+    Gateway(String),
+    /// `/cron …` (`#761`): the composer can spend minutes inside `cron run`, which is a whole agent
+    /// run, so it goes off the loop thread too.
+    Cron(String),
     /// `/new`: start a session that does not exist yet.
     New,
     /// `/compress`: compact this session from the next request on.
@@ -2020,7 +2100,19 @@ fn command(app: &mut App, cmd: &str) -> Command {
             NoteKind::Info,
             format!("{}\n{KEY_HINTS}", table::help(Front::Tui)),
         ),
-        "/new" => return Command::New,
+        "/new" => {
+            // `#760`: switching session under a run in flight sent the old run's deltas into the
+            // new transcript, and `on_done` then put the old session back. `!` already waits for
+            // the run; a session switch has to do the same.
+            if app.busy() {
+                app.note(
+                    NoteKind::Warn,
+                    "a run is in flight — /stop it (or esc) before starting a new session",
+                );
+                return Command::Keep;
+            }
+            return Command::New;
+        }
         "/id" => {
             let id = app.session.clone().unwrap_or_else(|| "(none yet)".into());
             app.note(NoteKind::Info, id);
@@ -2056,38 +2148,22 @@ fn command(app: &mut App, cmd: &str) -> Command {
         // `#229`: what the long-lived process is doing — read-only, and the same report the plain
         // REPL prints, from the same probe. `/platforms` adds the platform table, which has no
         // rows yet; the alias is told apart by the word that was typed, not by `command.name`.
+        //
+        // `#761`: the probe shells out to `systemctl --user` and resolves the socket addresses
+        // behind it, so it runs off the loop thread and answers as a note; on this thread it froze
+        // the pane for as long as that took, with no timeout. The same for `/cron run`, which
+        // waits for a whole agent run.
         "/gateway" | "/platforms" => {
-            let snapshot = crate::gateway_view::probe(
-                &crate::gateway_view::System,
-                &eclipse_core::config::process_env,
-                app.place.as_ref(),
-            );
-            let typed = cmd.split_whitespace().next().unwrap_or_default();
-            let report = if typed == "/platforms" {
-                crate::gateway_view::platforms(&snapshot, app.place.as_ref())
-            } else {
-                crate::gateway_view::text(&snapshot, app.place.as_ref())
-            };
-            app.note(NoteKind::Info, report.trim_end().to_string());
+            return Command::Gateway(
+                cmd.split_whitespace()
+                    .next()
+                    .unwrap_or("/gateway")
+                    .to_string(),
+            )
         }
         // `#230`: the same table, the same two read verbs. `app.place.home` is the cron root — the
-        // one directory both surfaces read — and `/cron run` blocks here for as long as the job
-        // takes, because an exit code reported later in another pane is not a report.
-        "/cron" => match app.place.as_ref().and_then(|p| p.home.clone()) {
-            None => app.note(
-                NoteKind::Warn,
-                "this session has no state directory, so there are no jobs to show".to_string(),
-            ),
-            Some(root) => match crate::cron_cli::composer(
-                app.place.as_ref(),
-                &root,
-                arg.trim(),
-                &crate::ui::Style::plain(),
-            ) {
-                Ok(said) => app.note(NoteKind::Info, said),
-                Err(why) => app.note(NoteKind::Warn, why.to_string()),
-            },
-        },
+        // one directory both surfaces read.
+        "/cron" => return Command::Cron(arg.trim().to_string()),
         // `#227`: effort for this session, and how much of it is drawn here. The display flags are
         // this screen's own — the plain REPL has no block to fold, and the dashboard keeps its
         // default because it is read on a different screen.
@@ -2185,7 +2261,18 @@ fn command(app: &mut App, cmd: &str) -> Command {
             }
             return Command::Keep;
         }
-        "/clear" => app.clear_transcript(),
+        "/clear" => {
+            // `#760`: clearing the screen under a run leaves the run writing into a transcript
+            // the user believes is empty. Same guard as `/new`.
+            if app.busy() {
+                app.note(
+                    NoteKind::Warn,
+                    "a run is in flight — /stop it (or esc) before clearing",
+                );
+                return Command::Keep;
+            }
+            app.clear_transcript();
+        }
         "/retry" => return Command::Retry,
         "/stop" => return Command::Stop,
         // The spawn and the registry read are the loop's: it owns the handles a child inherits,
@@ -2586,6 +2673,55 @@ mod tests {
 
     /// `/retry` is a loop action, not a note: the text comes from the store, so the command has to
     /// leave the app's hands (#224).
+    /// `#760`: `/new` and `/clear` had no busy guard, so a run in flight kept writing its deltas
+    /// into the transcript the pane had just started over, and `on_done` put the old session back
+    /// as `app.session` — the next message continued the session the user had left.
+    #[test]
+    fn a_session_switch_or_a_clear_waits_for_the_run_in_flight() {
+        let mut a = app();
+        a.session = Some("old".into());
+        a.blocks.push(app::Block::User("mid-run".into()));
+        a.running = true;
+
+        assert_eq!(command(&mut a, "/new"), Command::Keep);
+        assert_eq!(a.session.as_deref(), Some("old"), "the session moved");
+        let Some(app::Block::Note { kind, text }) = a.blocks.last() else {
+            panic!("`/new` said nothing")
+        };
+        assert_eq!(*kind, app::NoteKind::Warn);
+        assert!(text.contains("in flight"), "{text}");
+
+        assert_eq!(command(&mut a, "/clear"), Command::Keep);
+        assert!(
+            !a.blocks.is_empty(),
+            "the transcript was cleared under a run that is still writing to it"
+        );
+
+        // With nothing in flight both commands do their job.
+        a.running = false;
+        assert_eq!(command(&mut a, "/new"), Command::New);
+        assert_eq!(command(&mut a, "/clear"), Command::Keep);
+        assert!(a.blocks.is_empty(), "/clear did not clear");
+    }
+
+    /// `#761`: `/gateway` and `/cron` used to run their blocking work inside the command parser,
+    /// which is called on the event-loop thread — `systemctl`, a DNS lookup, or a whole `cron run`.
+    /// They are now the loop's to run off-thread, and the parser only says which one it was.
+    #[test]
+    fn the_commands_that_shell_out_are_left_to_the_loop() {
+        let mut a = app();
+        assert!(matches!(command(&mut a, "/gateway"), Command::Gateway(w) if w == "/gateway"));
+        assert!(matches!(command(&mut a, "/platforms"), Command::Gateway(w) if w == "/platforms"));
+        assert!(matches!(command(&mut a, "/cron"), Command::Cron(arg) if arg.is_empty()));
+        assert!(
+            matches!(command(&mut a, "/cron run brief"), Command::Cron(arg) if arg == "run brief")
+        );
+        assert!(
+            a.blocks.is_empty(),
+            "the parser must not have run anything: nothing was said, because nothing was done here"
+        );
+    }
+
     #[test]
     fn retry_is_a_command_the_loop_answers() {
         let mut a = app();
@@ -3602,6 +3738,7 @@ mod tests {
     fn info(name: &str, endpoint: &str) -> eclipse_core::router::RouteInfo {
         eclipse_core::router::RouteInfo {
             name: name.into(),
+            label: name.into(),
             model: format!("{name}-model"),
             endpoint: endpoint.into(),
         }
@@ -3653,6 +3790,32 @@ mod tests {
         );
     }
 
+    /// `#735`: a named `[provider]` is the word on the row, while the row's id is still
+    /// `default` — so the cursor, the `current` mark and the request all keep working.
+    #[test]
+    fn a_named_provider_shows_its_label_and_carries_its_id() {
+        let infos = vec![
+            eclipse_core::router::RouteInfo {
+                name: "default".into(),
+                label: "mmnuc".into(),
+                model: "inkling-2-mini".into(),
+                endpoint: "https://llama.mhnets.com/v1".into(),
+            },
+            info("cloud", "https://ollama.example/v1"),
+        ];
+        let providers = eclipse_core::router::providers(&infos);
+        let mut a = app();
+        assert!(a.open_provider_step(&providers, Some("default")));
+        let picker = a.picker.as_ref().expect("a menu");
+        assert_eq!(
+            picker.items[0].title.as_deref(),
+            Some("mmnuc"),
+            "what it says"
+        );
+        assert_eq!(picker.items[0].id, "default", "what it sends");
+        assert_eq!(picker.items[0].note, "current", "the pin is an id");
+    }
+
     /// `#718`: choosing a model from the list of the endpoint already in force moves the model and
     /// leaves the route alone; a model that lives on another address takes that address with it.
     #[test]
@@ -3682,11 +3845,13 @@ mod tests {
         let routes = vec![
             eclipse_core::router::RouteInfo {
                 name: "local".into(),
+                label: "local".into(),
                 model: "inkling-2-mini".into(),
                 endpoint: "127.0.0.1:18045/v1".into(),
             },
             eclipse_core::router::RouteInfo {
                 name: "cloud".into(),
+                label: "cloud".into(),
                 model: "big".into(),
                 endpoint: "ollama.example:443/v1".into(),
             },

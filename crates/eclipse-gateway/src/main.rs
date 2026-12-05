@@ -440,6 +440,30 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// `#756`: `max_tokens` and `max_completion_tokens` were parsed and never read, so a client
+    /// that capped its output got a full-length reply marked `finish_reason: "stop"`. The run
+    /// returns the model's whole reply, so the cap is refused by name rather than ignored.
+    #[tokio::test]
+    async fn a_v1_call_asking_to_cap_the_reply_is_refused_not_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        for field in ["max_tokens", "max_completion_tokens"] {
+            let resp = gateway_router(state(dir.path()))
+                .oneshot(req(
+                    serde_json::json!({"messages": [{"role": "user", "content": "hi"}], field: 5}),
+                    Some(TOKEN),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{field}");
+            let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+            let said = String::from_utf8_lossy(&body);
+            assert!(
+                said.contains("max_tokens = 5 is not supported"),
+                "{field}: {said}"
+            );
+        }
+    }
+
     /// `#425`: `n` was not even parsed, so a caller asking for three choices got one and no way to
     /// know. Refused in the request's own terms rather than answered with a number it did not ask
     /// for.

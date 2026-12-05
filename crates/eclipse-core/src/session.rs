@@ -528,7 +528,7 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path).map_err(|e| Error::io(path, e))
+    opts.open(path).map_err(|e| Error::io_write(path, e))
 }
 
 /// Record who holds the lock, so a refusal elsewhere can name them. Best effort: a failed
@@ -774,7 +774,7 @@ impl SessionStore {
     /// process the runtime's own per-session mutex still applies.
     pub async fn lock(&self, id: &str, wait: std::time::Duration) -> Result<SessionLock> {
         let path = self.lock_path(id)?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io_write(&self.dir, e))?;
         let mut file = open_lock_file(&path)?;
         let started = std::time::Instant::now();
         loop {
@@ -800,7 +800,7 @@ impl SessionStore {
                     }
                     tokio::time::sleep(LOCK_POLL).await;
                 }
-                Err(e) => return Err(Error::io(&path, e)),
+                Err(e) => return Err(Error::io_write(&path, e)),
             }
         }
     }
@@ -813,7 +813,7 @@ impl SessionStore {
     /// file is a session's lock file whether the take is polled or instantaneous.
     pub fn try_lock(&self, id: &str) -> Result<Option<SessionLock>> {
         let path = self.lock_path(id)?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io_write(&self.dir, e))?;
         let mut file = open_lock_file(&path)?;
         match try_lock_exclusive(&file) {
             Ok(true) => {
@@ -824,7 +824,7 @@ impl SessionStore {
                 }))
             }
             Ok(false) => Ok(None),
-            Err(e) => Err(Error::io(&path, e)),
+            Err(e) => Err(Error::io_write(&path, e)),
         }
     }
 
@@ -2334,9 +2334,22 @@ impl SessionStore {
         })
     }
 
-    /// Remove a session's transcript, title and memory. Errors if it does not exist.
+    /// Remove a session's transcript, title and memory. Errors if it does not exist, or if a run
+    /// is holding it.
     pub fn delete(&self, id: &str) -> Result<()> {
         validate_id(id)?;
+        if !self.exists(id) {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        // Held for the whole delete, not probed. `is_busy` releases the lock before it answers, so
+        // the run it just said was absent could take it — and unlinking the `<id>.lock` inode a
+        // live run is flocked on let a second run start on the same id, whose next `append_seq`
+        // then re-created the session it had just deleted, truncated (#748).
+        let _held = self.try_lock(id)?.ok_or_else(|| {
+            Error::Session(format!(
+                "session {id} is in use; stop the run before deleting it"
+            ))
+        })?;
         self.with_db(|db| {
             // One transaction, because the two statements are one decision. `messages` rows go with
             // the session by `ON DELETE CASCADE`, but `messages_fts` is a separate virtual table
@@ -2374,7 +2387,7 @@ impl SessionStore {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io(&path, e)),
+                Err(e) => return Err(Error::io_write(&path, e)),
             }
         }
         Ok(())
@@ -2628,12 +2641,37 @@ impl SessionStore {
         limit: usize,
         include_children: bool,
     ) -> Result<Vec<SearchHit>> {
+        self.search_scoped(query, limit, include_children, None)
+    }
+
+    /// [`search_with`](Self::search_with), with the hits restricted to one session.
+    ///
+    /// The filter lives in the query, not in a pass over a global top-N afterwards: a caller
+    /// asking about one session gets that session's hits even when the rest of the archive
+    /// fills every slot of a global page.
+    pub fn search_in_session(
+        &self,
+        query: &str,
+        limit: usize,
+        include_children: bool,
+        session: &str,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_scoped(query, limit, include_children, Some(session))
+    }
+
+    fn search_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        include_children: bool,
+        session: Option<&str>,
+    ) -> Result<Vec<SearchHit>> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 1000) as i64;
-        self.with_db(|db| Self::search_in(db, q, limit, db.fts, include_children))
+        self.with_db(|db| Self::search_in(db, q, limit, db.fts, include_children, session))
     }
 
     /// Search one backend's way.
@@ -2648,6 +2686,7 @@ impl SessionStore {
         limit: i64,
         use_fts: bool,
         include_children: bool,
+        session: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
         let children = i64::from(include_children);
         let mut out = Vec::new();
@@ -2660,9 +2699,10 @@ impl SessionStore {
             "SELECT id, title, updated_ms FROM sessions
               WHERE title LIKE '%' || ?1 || '%' ESCAPE '\\'
                 AND (?3 = 1 OR (origin NOT LIKE 'bot:%' AND origin NOT LIKE 'flare:%'))
+                AND (?4 IS NULL OR id = ?4)
               ORDER BY pinned DESC, archived ASC, updated_ms DESC LIMIT ?2",
         )?;
-        let rows = named.query_map(params![like_literal(q), limit, children], |r| {
+        let rows = named.query_map(params![like_literal(q), limit, children, session], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -2687,7 +2727,7 @@ impl SessionStore {
         let mut budget = limit.saturating_mul(4).max(limit + 8);
         loop {
             let (found, read) =
-                Self::message_hits(db, q, limit, budget, use_fts, include_children)?;
+                Self::message_hits(db, q, limit, budget, use_fts, include_children, session)?;
             let room_to_widen = read >= budget && budget < OWN_TAIL_BUDGET_CAP;
             if !found.is_empty() || !room_to_widen {
                 out.extend(found);
@@ -2712,6 +2752,7 @@ impl SessionStore {
         budget: i64,
         use_fts: bool,
         include_children: bool,
+        session: Option<&str>,
     ) -> Result<(Vec<SearchHit>, i64)> {
         let children = i64::from(include_children);
         let mut found = Vec::new();
@@ -2734,16 +2775,18 @@ impl SessionStore {
                  JOIN sessions s ON s.id = f.session_id
                  WHERE f.messages_fts MATCH ?1
                    AND (?3 = 1 OR (s.origin NOT LIKE 'bot:%' AND s.origin NOT LIKE 'flare:%'))
+                   AND (?4 IS NULL OR f.session_id = ?4)
                  ORDER BY m.at_ms DESC, m.seq DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![terms.join(" "), budget, children], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
+            let rows =
+                stmt.query_map(params![terms.join(" "), budget, children, session], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
             for row in rows {
                 let (session_id, seq, content) = row?;
                 read += 1;
@@ -2765,15 +2808,17 @@ impl SessionStore {
                  JOIN sessions s ON s.id = m.session_id
                  WHERE m.body LIKE '%' || ?1 || '%' ESCAPE '\\'
                    AND (?3 = 1 OR (s.origin NOT LIKE 'bot:%' AND s.origin NOT LIKE 'flare:%'))
+                   AND (?4 IS NULL OR m.session_id = ?4)
                  ORDER BY m.at_ms DESC, m.seq DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![like_literal(q), budget, children], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
+            let rows =
+                stmt.query_map(params![like_literal(q), budget, children, session], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
             for row in rows {
                 let (session_id, seq, body) = row?;
                 read += 1;
@@ -3002,7 +3047,7 @@ pub(crate) struct Db {
 
 impl Db {
     fn open(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
         // Owner-only before the database exists. `-wal` and `-shm` are created by SQLite beside
         // the file with `0666 & ~umask`, and are never chmodded by it: a `0600` `sessions.db` in
         // a `0775` directory is a transcript everybody on the host can read, and the sidecar holds
@@ -4297,7 +4342,7 @@ mod tests {
             // Both backends, because which one runs depends on how SQLite was compiled and the
             // two must answer the same question the same way.
             let hits = store
-                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts, false))
+                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts, false, None))
                 .unwrap();
             let named: Vec<_> = hits.iter().filter(|h| h.role == "title").collect();
             assert_eq!(named.len(), 1, "fts={fts}: {:?}", hits);
@@ -4349,7 +4394,7 @@ mod tests {
             // A limit of 1 is a budget of 9 rows, and the twenty-four own-tail rows are newer than
             // the match: without the widening this answers "no match" on both backends.
             let hits = store
-                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts, false))
+                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts, false, None))
                 .unwrap();
             assert_eq!(hits.len(), 1, "fts={fts}: {hits:?}");
             assert_eq!(hits[0].role, "user", "fts={fts}: {hits:?}");
@@ -4435,6 +4480,36 @@ mod tests {
         assert_eq!(store.memory(&a).unwrap(), None);
         assert!(!lock.exists(), "the lock file does not outlive the session");
         assert!(store.delete(&a).is_err(), "deleting twice is an error");
+    }
+
+    #[test]
+    fn a_session_a_live_run_holds_is_not_deletable() {
+        // Deleting used to unlink the `.lock` inode the run was flocked on, which let a second run
+        // start on the same id; the first run's next `append_seq` then re-created the session as
+        // `native` with `seq` back at 0, holding only the rest of the turn (#748).
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        seed(&store, "busy", 1_700_000_000_000);
+        transcript(&store, "busy");
+
+        let held = store
+            .try_lock("busy")
+            .unwrap()
+            .expect("a fresh session is free");
+        let err = store.delete("busy").unwrap_err();
+        assert!(err.to_string().contains("in use"), "{err}");
+        assert!(store.exists("busy"), "a refused delete removed the session");
+        assert_eq!(
+            store.load("busy").unwrap().len(),
+            4,
+            "the transcript survived intact"
+        );
+
+        drop(held);
+        // Free again: the delete goes through, and the lock file goes with it.
+        store.delete("busy").unwrap();
+        assert!(!store.exists("busy"));
+        assert!(!dir.path().join("sessions").join("busy.lock").exists());
     }
 
     #[test]
@@ -5400,7 +5475,7 @@ mod tests {
                     if use_fts && !db.fts {
                         continue;
                     }
-                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts, false).unwrap();
+                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts, false, None).unwrap();
                     assert_eq!(hits.len(), 1, "fts={use_fts}");
                     assert_eq!(
                         hits[0].session_id, newer,
@@ -5435,7 +5510,7 @@ mod tests {
         // which is its documented behaviour, not a wildcard.)
         store
             .with_db(|db| {
-                let percent = SessionStore::search_in(db, "100%", 10, false, false).unwrap();
+                let percent = SessionStore::search_in(db, "100%", 10, false, false, None).unwrap();
                 assert_eq!(
                     percent.len(),
                     1,
@@ -5443,7 +5518,8 @@ mod tests {
                 );
                 assert!(percent[0].snippet.contains("100% full"));
 
-                let underscore = SessionStore::search_in(db, "a_b.txt", 10, false, false).unwrap();
+                let underscore =
+                    SessionStore::search_in(db, "a_b.txt", 10, false, false, None).unwrap();
                 assert_eq!(
                     underscore.len(),
                     1,

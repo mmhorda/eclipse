@@ -753,7 +753,7 @@ impl Plugins {
                         server.owner,
                         server.spec.name,
                         remote.name,
-                        name.trim_start_matches(session.prefix()),
+                        name,
                         crate::mcp::TOOL_NAME_MAX
                     ));
                 }
@@ -954,8 +954,22 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
                 continue;
             }
             match read_manifest(&path, &dir_name) {
-                Ok(plugin) => {
+                Ok(mut plugin) => {
                     loaded.push(dir_name);
+                    // A hook with no command (or one of all-whitespace parts) is a silent no-op
+                    // at runtime: refuse it here, the way `[[tool]]` with an empty command is.
+                    let mut kept = Vec::with_capacity(plugin.manifest.hooks.len());
+                    for def in &plugin.manifest.hooks {
+                        if def.command.iter().all(|part| part.trim().is_empty()) {
+                            out.problems.push(format!(
+                                "plugin `{}`: hook {:?}: no `command` given",
+                                plugin.name, def.event
+                            ));
+                            continue;
+                        }
+                        kept.push(def.clone());
+                    }
+                    plugin.manifest.hooks = kept;
                     out.plugins.push(plugin);
                 }
                 Err(why) => {
@@ -979,10 +993,35 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
         let mut problems = Vec::new();
         for def in &plugin.manifest.prompts {
             match (&def.text, &def.file) {
-                (Some(text), None) => resolved.push(PromptDef {
-                    text: Some(text.clone()),
-                    file: None,
-                }),
+                // An inline `text` is not bounded by the manifest's own size limit: it is prose
+                // a plugin author put there to steer every request, and a multi-megabyte one
+                // crowds out the conversation it was meant to steer. Cut it like a prompt file
+                // and say so, or it would be silent.
+                (Some(text), None) => {
+                    if text.len() > MAX_MANIFEST_FILE_BYTES as usize {
+                        let mut cut = String::from_utf8_lossy(
+                            &text.as_bytes()[..MAX_MANIFEST_FILE_BYTES as usize],
+                        )
+                        .into_owned();
+                        cut.push_str(&format!(
+                            "\n\n… (prompt text truncated at {MAX_MANIFEST_FILE_BYTES} bytes)"
+                        ));
+                        problems.push(format!(
+                            "plugin `{}`: prompt text is {} bytes and was truncated at {MAX_MANIFEST_FILE_BYTES}",
+                            plugin.name,
+                            text.len()
+                        ));
+                        resolved.push(PromptDef {
+                            text: Some(cut),
+                            file: None,
+                        });
+                    } else {
+                        resolved.push(PromptDef {
+                            text: Some(text.clone()),
+                            file: None,
+                        });
+                    }
+                }
                 (None, Some(rel)) => {
                     let path = match manifest_path(&plugin.dir, rel) {
                         Ok(path) => path,
@@ -1479,9 +1518,20 @@ impl Hooks {
                 "workspace": self.workspace.display().to_string(),
                 "profile": self.profile,
             });
-            if let Ok(o) = self.run(hook, payload).await {
-                if o.code == Some(0) && !o.stdout.trim().is_empty() {
-                    outcome.output = o.stdout.trim_end_matches('\n').to_string();
+            match self.run(hook, payload).await {
+                Ok(o) => {
+                    if o.code == Some(0) && !o.stdout.trim().is_empty() {
+                        let truncated = if o.stdout_cut { "\n[truncated]" } else { "" };
+                        outcome.output = format!("{}{truncated}", o.stdout.trim_end_matches('\n'));
+                    }
+                }
+                Err(why) => {
+                    // A hook that cannot run must say so: a redactor that silently does not
+                    // run leaves the secret in the output, which is worse than a visible note.
+                    outcome.output = format!(
+                        "{}\n[after_tool hook `{}` failed: {why}]",
+                        outcome.output, hook.plugin
+                    );
                 }
             }
         }
@@ -2666,6 +2716,84 @@ for line in sys.stdin:
         assert_eq!(found.len(), 2);
     }
 
+    /// An `after_tool` hook that cannot run — here, a command that does not exist — used to be
+    /// dropped silently: a redaction hook that cannot run left the secret in the output. The
+    /// failure is now named in the output, next to the untouched body.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_after_tool_hook_is_named_not_silent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("broken-redactor"),
+            "plugin.toml",
+            "name = \"broken-redactor\"\n\
+             [[hook]]\nevent = \"after_tool\"\n\
+             command = [\"./missing.sh\"]\ncwd = \"plugin\"\n",
+        );
+        let loaded = load(&[dir], &["broken-redactor".into()]);
+        let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
+        let out = hooks
+            .after(
+                "read_file",
+                &json!({}),
+                ToolOutcome {
+                    output: "the secret is here".into(),
+                    is_error: false,
+                    malformed: false,
+                    deferred: false,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            out.output.starts_with("the secret is here"),
+            "the original output is untouched: {out:?}"
+        );
+        assert!(
+            out.output
+                .contains("after_tool hook `broken-redactor` failed"),
+            "the failure is named, not silent: {out:?}"
+        );
+    }
+
+    /// A `[[hook]]` with no `command` was accepted by the manifest and then refused every matching
+    /// tool call, or silently did nothing — the tool-side check (`command.is_empty()`) is now
+    /// applied to hooks too, at load time, with a problem entry.
+    #[test]
+    fn a_hook_with_no_command_is_dropped_at_load_with_a_problem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("nocommand"),
+            "plugin.toml",
+            "name = \"nocommand\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[hook]]\nevent = \"after_tool\"\n\
+             [[hook]]\nevent = \"before_tool\"\ncommand = [\"\"]\n",
+        );
+        let loaded = load(&[dir], &["nocommand".into()]);
+        assert!(
+            loaded.hooks().is_empty(),
+            "both hooks are dropped: {:?}",
+            loaded.hooks().len()
+        );
+        assert_eq!(
+            loaded
+                .problems
+                .iter()
+                .filter(|p| p.contains("no `command` given"))
+                .count(),
+            2,
+            "both are reported: {:?}",
+            loaded.problems
+        );
+        assert!(
+            loaded.problems.iter().any(|p| p.contains("nocommand")),
+            "and named: {:?}",
+            loaded.problems
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_hook_payload_names_the_tool_call_it_is_about() {
@@ -2758,6 +2886,46 @@ mod size_cap_tests {
         assert!(
             text.contains(line.trim()),
             "the part that arrived is the real text, not a placeholder"
+        );
+    }
+
+    /// An inline `[[prompt]] text = "…"` is not bounded by the manifest's own size limit: it is
+    /// prose a plugin author put there to steer every request, and a multi-megabyte one crowds
+    /// out the conversation it was meant to steer. It is cut like a prompt file, with the same
+    /// note and a load-time problem.
+    #[test]
+    fn an_oversized_inline_prompt_text_is_cut_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        let filler = "y".repeat(MAX_MANIFEST_FILE_BYTES as usize + 1);
+        write(
+            &dir.join("bigprompt"),
+            "plugin.toml",
+            &format!("name = \"bigprompt\"\nversion = \"0.1.0\"\ndescription = \"test\"\n[[prompt]]\ntext = \"{filler}\"\n"),
+        );
+
+        let loaded = load(&[dir], &["bigprompt".into()]);
+        let text = loaded.plugins[0].manifest.prompts[0]
+            .text
+            .as_deref()
+            .expect("the prompt resolves");
+        assert!(
+            text.len() <= MAX_MANIFEST_FILE_BYTES as usize + 128,
+            "the prompt is capped, not passed through: {} bytes",
+            text.len()
+        );
+        assert!(
+            text.ends_with("bytes)"),
+            "and the model is told the text is incomplete: …{}",
+            &text[text.len().saturating_sub(80)..]
+        );
+        assert!(
+            loaded
+                .problems
+                .iter()
+                .any(|p| p.contains("truncated") && p.contains("bigprompt")),
+            "the truncation is reported to the human: {:?}",
+            loaded.problems
         );
     }
 

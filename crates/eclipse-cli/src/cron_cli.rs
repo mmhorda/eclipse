@@ -27,21 +27,23 @@ pub const DEFAULT_LOGS: usize = 5;
 /// Returned as text rather than printed, because two surfaces draw it — `eclipse cron list` and
 /// `/cron` (#230). The done-when there is that they are the *same* table, and the test compares
 /// this function's output against the command's rather than against a second copy of the strings.
-pub fn table(root: &Path, style: &Style) -> Result<String> {
+///
+/// The problems come back with the text instead of being written to stderr here: printing from
+/// inside the table meant `cron list` said each one twice (it prints them too) and `/cron` wrote
+/// over the TUI's own screen, where nobody could read it (`#762`).
+pub fn table(root: &Path, style: &Style) -> Result<(String, Vec<String>)> {
     let (jobs, problems) = cron::load_reporting(root)?;
-    for problem in &problems {
-        // On stderr, every tick: a skipped job is a job that is not running, and the journal of the
-        // timer is the only place a scheduled run can say anything (`#405`).
-        eprintln!("cron: {problem}");
-    }
     let state = cron::load_state(root)?;
     let now = now_ms() as i64;
     if jobs.is_empty() {
-        return Ok(format!(
-            "{}\n  add one with `eclipse cron add --name brief --schedule \"daily 07:30\" \\\n\
+        return Ok((
+            format!(
+                "{}\n  add one with `eclipse cron add --name brief --schedule \"daily 07:30\" \\\n\
              --prompt \"...\"`, or edit {}",
-            style.yellow("no jobs are scheduled."),
-            cron::jobs_path(root).display()
+                style.yellow("no jobs are scheduled."),
+                cron::jobs_path(root).display()
+            ),
+            problems,
         ));
     }
     let name_w = jobs.iter().map(|j| j.name.len()).max().unwrap_or(4).max(4);
@@ -74,17 +76,17 @@ pub fn table(root: &Path, style: &Style) -> Result<String> {
             name_w = name_w
         ));
     }
-    Ok(out)
+    Ok((out, problems))
 }
 
 /// `eclipse cron list`: the shared table, plus the one note only this command can be given.
 pub fn list(cfg: &Config, root: &Path, json: bool, style: &Style) -> Result<()> {
     // A skipped block is a job that is not running, and this is where somebody looks for why
-    // (`#405`). On stderr, so a `--json` pipe stays parseable.
-    if let Ok((_, problems)) = cron::load_reporting(root) {
-        for problem in &problems {
-            eprintln!("cron: {problem}");
-        }
+    // (`#405`). On stderr, so a `--json` pipe stays parseable; once, because the table no longer
+    // prints them itself (`#762`).
+    let (text, problems) = table(root, style)?;
+    for problem in &problems {
+        eprintln!("cron: {problem}");
     }
     if json {
         let now = now_ms() as i64;
@@ -95,11 +97,12 @@ pub fn list(cfg: &Config, root: &Path, json: bool, style: &Style) -> Result<()> 
                 "now_ms": now,
                 "jobs_file": cron::jobs_path(root).display().to_string(),
                 "jobs": views,
+                "problems": problems,
             }))?
         );
         return Ok(());
     }
-    println!("{}", table(root, style)?);
+    println!("{text}");
     if cfg.route_pin.is_some() {
         println!(
             "\n{}",
@@ -331,17 +334,9 @@ pub async fn run(
                 None => Ok(()),
             }
             .and_then(|()| {
-                let text = if failed {
-                    format!(
-                        "# {} failed at {}\n\n{}\n",
-                        job.name,
-                        iso_local(started),
-                        body
-                    )
-                } else {
-                    body.clone()
-                };
-                std::fs::write(&target, text)
+                // One header, not two: a failed job's body already starts with
+                // `# {job} — failed`, so wrapping it in a second one printed the outcome twice.
+                std::fs::write(&target, body.clone())
                     .map_err(|e| format!("writing {}: {e}", target.display()))
             });
             if let Err(e) = written {
@@ -367,6 +362,10 @@ pub async fn run(
                 }
             }
         }
+        // A failed run is not only the model path; a run whose log or delivery could not be
+        // written is a failed run, and recording "ok" here would show a clean `cron list`
+        // and an `"ok": true` for a job that broke its delivery.
+        let failed = failed || !problems.is_empty();
         let finished = now_ms() as i64;
         {
             let entry = state.jobs.entry(job.name.clone()).or_default();
@@ -461,7 +460,6 @@ async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
     // the answer; earlier ones are the model saying what it was about to do, which is worth
     // keeping in the log rather than dropping.
     let turns = std::sync::Mutex::new(Vec::<String>::new());
-    let hop_line = std::sync::Mutex::new(None::<String>);
     let sink = |event: AgentEvent| {
         if let AgentEvent::Message(text) = event {
             if let Ok(mut v) = turns.lock() {
@@ -486,7 +484,6 @@ async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
             shape.as_ref().map(|s| &*s.check),
         )
         .await?;
-    drop(hop_line);
     let hops = eclipse_core::router::describe_hops(&run.hops);
     let text = turns
         .into_inner()
@@ -1042,7 +1039,14 @@ pub fn composer(
     let words: Vec<&str> = arg.split_whitespace().collect();
     match words.as_slice() {
         [] => {
-            let mut out = table(root, style)?;
+            let (mut out, problems) = table(root, style)?;
+            if !problems.is_empty() {
+                out.push('\n');
+                for problem in &problems {
+                    out.push('\n');
+                    out.push_str(&style.yellow(&format!("cron: {problem}")));
+                }
+            }
             if let Some(note) = scheduler_note(&scheduler(root), style) {
                 out.push('\n');
                 out.push('\n');
@@ -1123,7 +1127,8 @@ mod tests {
         cron::append_job(root, &job(None)).unwrap();
         let style = Style::plain();
 
-        let tabled = table(root, &style).unwrap();
+        let (tabled, problems) = table(root, &style).unwrap();
+        assert!(problems.is_empty(), "a well-formed file has no problems");
         let composed = composer(None, root, "", &style).unwrap();
         assert!(
             composed.starts_with(&tabled),
@@ -1134,6 +1139,40 @@ mod tests {
         assert!(
             rest.is_empty() || rest.starts_with("scheduler:"),
             "only the scheduler line may follow: {rest:?}"
+        );
+    }
+
+    /// `#762`: `table()` printed every skipped-job problem to stderr as a side effect of building
+    /// the text, so `cron list` said each one twice and `/cron` wrote over the TUI's screen. The
+    /// problems now travel with the text; only the command prints them, and `/cron` shows them as
+    /// part of its own output.
+    #[test]
+    fn a_skipped_job_is_reported_by_the_table_not_printed_from_it() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        cron::append_job(root, &job(None)).unwrap();
+        // A second block that cannot run: the good one still loads, this one is a report.
+        let mut text = std::fs::read_to_string(cron::jobs_path(root)).unwrap();
+        text.push_str("[[job]]\nname = \"broken\"\nschedule = \"every 1m\"\nprompt = \"\"\n");
+        std::fs::write(cron::jobs_path(root), text).unwrap();
+
+        let style = Style::plain();
+        let (tabled, problems) = table(root, &style).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("broken"),
+            "the report names the block: {problems:?}"
+        );
+        assert!(
+            !tabled.contains("was skipped"),
+            "the table carries no side channel of its own:\n{tabled}"
+        );
+        // The full-screen surface still shows it — as a note under the table, not on stderr.
+        let composed = composer(None, root, "", &style).unwrap();
+        assert!(
+            composed.contains("cron: ") && composed.contains("broken"),
+            "`/cron` must show the problem somewhere:\n{composed}"
         );
     }
 

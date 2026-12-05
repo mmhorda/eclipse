@@ -81,6 +81,19 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new(cfg: &ToolsConfig, workspace: &Path, scripts_dir: Option<&Path>) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self::with_home(cfg, workspace, scripts_dir, home)
+    }
+
+    /// Like `new`, but resolves `~` against the given home instead of the process environment.
+    /// Used by `doctor`, whose whole job is to check a config against the `HOME` it was loaded
+    /// with rather than the shell's.
+    pub fn with_home(
+        cfg: &ToolsConfig,
+        workspace: &Path,
+        scripts_dir: Option<&Path>,
+        home: Option<PathBuf>,
+    ) -> Self {
         let mode = cfg.shell_isolate;
         let limits = CgroupLimits {
             memory_max_mb: cfg.shell_memory_max_mb,
@@ -116,12 +129,16 @@ impl Sandbox {
             writable: cfg
                 .shell_isolate_writable
                 .iter()
-                .map(|p| expand(p))
+                .map(|p| expand(p, home.as_deref()))
                 .collect(),
-            hide: cfg.shell_isolate_hide.iter().map(|p| expand(p)).collect(),
+            hide: cfg
+                .shell_isolate_hide
+                .iter()
+                .map(|p| expand(p, home.as_deref()))
+                .collect(),
             suggested_hides: crate::config::default_hidden_paths()
                 .iter()
-                .map(|p| expand(p))
+                .map(|p| expand(p, home.as_deref()))
                 .collect(),
             network: cfg.shell_isolate_network,
             bwrap,
@@ -586,13 +603,13 @@ impl HideSkip {
     }
 }
 
-/// `~` and `~/x` mean the home directory; anything else is taken as written.
-fn expand(path: &Path) -> PathBuf {
-    let Some(home) = std::env::var_os("HOME") else {
+/// `~` and `~/x` mean the given home directory; anything else is taken as written.
+fn expand(path: &Path, home: Option<&Path>) -> PathBuf {
+    let Some(home) = home else {
         return path.to_path_buf();
     };
     match path.strip_prefix("~") {
-        Ok(rest) => PathBuf::from(home).join(rest),
+        Ok(rest) => home.join(rest),
         Err(_) => path.to_path_buf(),
     }
 }

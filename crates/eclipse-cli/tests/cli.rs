@@ -1023,7 +1023,10 @@ fn a_retry_after_a_dropped_connection_finds_a_live_stub() {
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
-        let mut deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // One window for the whole test, not one per poll: re-arming this on every `WouldBlock`
+        // made "ten seconds with no connection" mean "for ever", so a client that stopped
+        // retrying left `join()` here instead of failing the assertion (`#746`).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut dropped_one = false;
         while std::time::Instant::now() < deadline {
             match listener.accept() {
@@ -1047,7 +1050,6 @@ fn a_retry_after_a_dropped_connection_finds_a_live_stub() {
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
-                    deadline = std::time::Instant::now() + Duration::from_secs(10);
                 }
                 Err(_) => break,
             }
@@ -1057,7 +1059,10 @@ fn a_retry_after_a_dropped_connection_finds_a_live_stub() {
     let cfg = home.path().join("c.toml");
     std::fs::write(
         &cfg,
-        "[provider]\nretry_base_delay_ms = 1\nmax_retries = 3\n",
+        // The retry here is asked for: the first connection was written to before it was
+        // dropped, and since `#746` the streaming path applies the same rule as a single
+        // request — a billed request is only repeated when the config says so.
+        "[provider]\nretry_base_delay_ms = 1\nmax_retries = 3\nretry_after_send = true\n",
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))

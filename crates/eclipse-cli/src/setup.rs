@@ -303,6 +303,15 @@ async fn ask_second_endpoint(dotenv: &Path, existing: &[String]) -> Result<Optio
     }))
 }
 
+/// The sentinel that clears a value: `-` or `none`. Everything else is trimmed and
+/// slash-trimmed, as before.
+fn clear_sentinel(answer: &str) -> String {
+    match answer.trim() {
+        "-" | "none" => String::new(),
+        other => other.trim_end_matches('/').to_string(),
+    }
+}
+
 /// One answered question, or `None` when stdin ended (Ctrl-D, or a script that gave fewer
 /// answers than the wizard asked for).
 fn ask(prompt: &str, default: Option<&str>) -> Result<Option<String>> {
@@ -602,13 +611,13 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // `[search] url` that points at nothing turns every search into an error the model has to
     // explain.
     let Some(answer) = ask(
-        "\nSearXNG URL for `web_search` (empty = no search)",
+        "\nSearXNG URL for `web_search` (empty = keep the current one, `-` = no search)",
         current("search", "url").as_deref(),
     )?
     else {
         return Ok(Outcome::Cancelled);
     };
-    let search_url = answer.trim().trim_end_matches('/').to_string();
+    let search_url = clear_sentinel(&answer);
     let search_wanted = if search_url.is_empty() {
         false
     } else {
@@ -646,13 +655,13 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
             })
         });
     let Some(answer) = ask(
-        "\nAudio transcription URL (OpenAI-compatible /v1, empty = no audio input)",
+        "\nAudio transcription URL (OpenAI-compatible /v1, empty = keep the current one, `-` = no audio input)",
         current_audio_url.as_deref(),
     )?
     else {
         return Ok(Outcome::Cancelled);
     };
-    let audio_url = answer.trim().trim_end_matches('/').to_string();
+    let audio_url = clear_sentinel(&answer);
     let audio_setup: Option<(String, String, bool)> = if audio_url.is_empty() {
         None
     } else {
@@ -775,9 +784,9 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     if let Some(dir) = config_path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    config::save_config_text(config_path, &text)
-        .with_context(|| format!("writing {}", config_path.display()))?;
-
+    // `.env` is written first: it is additive and harmless on its own, while the config is the
+    // file whose load depends on it — writing it first left a config that names a variable the
+    // file never got, and made the failure impossible to undo by hand.
     if let Some(key) = &typed_key {
         config::save_dotenv_var(&dotenv, &key_env, key)
             .with_context(|| format!("writing {}", dotenv.display()))?;
@@ -798,6 +807,8 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
             .with_context(|| format!("writing {}", dotenv.display()))?;
         made_token = true;
     }
+    config::save_config_text(config_path, &text)
+        .with_context(|| format!("writing {}", config_path.display()))?;
 
     // Seed the context files (AGENT.md, USER.md, MEMORY.md) in the effective profile's memory
     // directory: an install whose agent cannot say who it is talking to is not finished.
@@ -914,6 +925,18 @@ fn apply_audio_transcribe_setup(text: &str, url: &str, model: &str, allow_cloud:
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn clear_sentinel_clears_and_trims() {
+        assert_eq!(clear_sentinel("-"), "");
+        assert_eq!(clear_sentinel("  -  "), "");
+        assert_eq!(clear_sentinel("none"), "");
+        assert_eq!(
+            clear_sentinel("http://127.0.0.1:8080/v1/"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(clear_sentinel("  http://x/v1/  "), "http://x/v1");
+    }
 
     #[test]
     fn audio_setup_writes_the_dedicated_route_and_audio_section_and_loads_cleanly() {

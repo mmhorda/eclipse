@@ -192,7 +192,11 @@ pub fn parse(text: &str) -> Result<Skill, String> {
         rest = tail;
     };
 
-    let meta = read_frontmatter(&lines)?;
+    let mut meta = read_frontmatter(&lines)?;
+    // A multi-line `name` — a block scalar, or a quoted one with an embedded newline — would break
+    // the one-line index and the `skill_view` lookup exactly like a multi-line description, and
+    // the index would count it as one line while it rendered as several. Collapse it the same way.
+    meta.name = meta.name.split_whitespace().collect::<Vec<_>>().join(" ");
     if meta.name.is_empty() {
         return Err("missing `name` in the frontmatter".into());
     }
@@ -748,32 +752,51 @@ pub(crate) fn entry_line(meta: &Frontmatter) -> String {
 
 /// Files a skill links, relative to its directory with `/` separators: everything under
 /// `references/`, `scripts/` and `templates/`, sorted. Bounded in count and depth.
+///
+/// The last entry is `… (N more)` when the listing is capped or a directory sits at the depth
+/// limit, so a model that reads the list knows there are more files and how many.
 pub fn linked_files(dir: &Path) -> Vec<String> {
-    fn walk(base: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
+    /// Walk one directory, pushing files and recursing into directories. `overflow` counts
+    /// anything not listed — a file past the count cap, or a directory too deep to list.
+    fn walk(base: &Path, rel: &str, depth: usize, out: &mut Vec<String>, overflow: &mut usize) {
         let Ok(entries) = std::fs::read_dir(base.join(rel)) else {
             return;
         };
         let mut names: Vec<_> = entries.filter_map(|e| e.ok()).collect();
         names.sort_by_key(|e| e.file_name());
         for entry in names {
-            if out.len() >= MAX_LINKED {
-                return;
-            }
             let name = entry.file_name().to_string_lossy().into_owned();
             let child = format!("{rel}/{name}");
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            // `file_type` does not follow symlinks: a directory symlink (`references/lib ->
+            // ../shared`) was pushed as a "file", and `skill_view` then refused it as not a
+            // regular file. Metadata follows, so an inside-skill symlinked directory is walked
+            // like any other — the confinement is still enforced at read time by
+            // `resolve_inside`.
+            let is_dir = std::fs::metadata(entry.path())
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
             if is_dir {
                 if depth + 1 < MAX_LINKED_DEPTH {
-                    walk(base, &child, depth + 1, out);
+                    walk(base, &child, depth + 1, out, overflow);
+                } else {
+                    *overflow += 1;
                 }
-            } else {
-                out.push(child);
+                continue;
             }
+            if out.len() >= MAX_LINKED {
+                *overflow += 1;
+                continue;
+            }
+            out.push(child);
         }
     }
     let mut out = Vec::new();
+    let mut overflow = 0usize;
     for sub in SUPPORT_DIRS {
-        walk(dir, sub, 0, &mut out);
+        walk(dir, sub, 0, &mut out, &mut overflow);
+    }
+    if overflow > 0 {
+        out.push(format!("… ({overflow} more)"));
     }
     out
 }
@@ -1301,6 +1324,63 @@ do not edit it to make this test pass."
             .unwrap()
             .body
             .contains("- latest-news-search: Search for and compile latest news"));
+    }
+
+    /// A multi-line `name` (a block scalar or a quoted one with an embedded newline) used to
+    /// break the one-line index: the extra lines went into the prompt as free text, the index
+    /// counted it as one line while it rendered as several, and the name could not be matched
+    /// by the `skill_view` lookup. It is now collapsed like a description.
+    #[test]
+    fn a_multiline_name_is_collapsed_into_one_line() {
+        let skill = parse("---\nname: |\n  a\n  b\ndescription: d\n---\nbody\n").unwrap();
+        assert_eq!(skill.meta.name, "a b");
+        let line = entry_line(&skill.meta);
+        assert_eq!(line, "- a b: d", "{line}");
+        assert!(!line.contains('\n'), "{line}");
+
+        let quoted = parse("---\nname: \"first\\nsecond\"\ndescription: d\n---\nbody\n").unwrap();
+        assert_eq!(quoted.meta.name, "first second");
+    }
+
+    /// A symlink to a directory was pushed as a "file" (a `DirEntry::file_type` does not follow
+    /// symlinks), so `skill_view path=references/lib` refused it as not a regular file and the
+    /// directory's contents were invisible. Metadata follows the link; the confinement stays at
+    /// read time (`resolve_inside`).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_is_walked_for_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(&dir.join("SKILL.md"), &skill_md("a", "d"));
+        write(&dir.join("shared/x.md"), "x");
+        // The link lives inside the skill's `references/`, so that directory has to exist first:
+        // `symlink` does not create it, and the ENOENT was this test's own bug, not the walker's.
+        std::fs::create_dir_all(dir.join("references")).unwrap();
+        std::os::unix::fs::symlink("../shared", dir.join("references/lib")).unwrap();
+        let listed = linked_files(dir);
+        assert!(
+            listed.contains(&"references/lib/x.md".to_string()),
+            "the symlinked directory is walked: {listed:?}"
+        );
+        assert!(
+            !listed.contains(&"references/lib".to_string()),
+            "a directory is not listed as a file: {listed:?}"
+        );
+    }
+
+    /// A skill with more linked files than the cap used to be reported with no marker, so the
+    /// model could not tell the list was incomplete. The last line says how many are missing.
+    #[test]
+    fn a_capped_link_list_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(&dir.join("SKILL.md"), &skill_md("a", "d"));
+        for i in 0..210 {
+            write(&dir.join("references").join(format!("f{i:03}.md")), "x");
+        }
+        let listed = linked_files(dir);
+        assert_eq!(listed.len(), 201, "200 files plus the marker: {listed:?}");
+        assert_eq!(listed[200], "… (10 more)");
     }
 
     #[test]

@@ -76,10 +76,15 @@ impl SessionSearchTool {
         limit: usize,
         children: bool,
     ) -> Result<String, ToolError> {
-        let hits = self
-            .store
-            .search_with(query, limit.clamp(1, 10), children)
-            .map_err(store_error)?;
+        let hits = if named.is_empty() {
+            self.store
+                .search_with(query, limit.clamp(1, 10), children)
+                .map_err(store_error)?
+        } else {
+            self.store
+                .search_in_session(query, limit.clamp(1, 10), children, named)
+                .map_err(store_error)?
+        };
         let clean = crate::compact::clean(query, 120);
         // `#240`: the labels come from every session, archived ones included. A hit in an
         // archived session is still a hit and still gets a name — the flag decides what the list
@@ -118,7 +123,21 @@ impl SessionSearchTool {
         };
 
         if mine.is_empty() {
-            let mut elsewhere: Vec<&str> = hits
+            // The named search above only looked at the one session; the "who else had it"
+            // note needs the archive-wide page. When that page is empty there are no matches
+            // anywhere, so "no message in any session" is the truth rather than the artefact
+            // of a truncated top-N.
+            let global;
+            let pool: &[crate::session::SearchHit] = if named.is_empty() {
+                &hits
+            } else {
+                global = self
+                    .store
+                    .search_with(query, limit.clamp(1, 10), children)
+                    .map_err(store_error)?;
+                &global
+            };
+            let mut elsewhere: Vec<&str> = pool
                 .iter()
                 .map(|h| h.session_id.as_str())
                 .filter(|id| named.is_empty() || *id != named)
@@ -652,5 +671,55 @@ mod tests {
         let text = call(store, json!({"limit": 1})).await.unwrap();
         assert!(text.contains("→ read_file("), "{text}");
         assert!(text.contains("/etc/eclipse/config.toml"), "{text}");
+    }
+    /// `#781`: a named search must be answered from the named session, not from a global
+    /// top-10 filtered afterwards — otherwise a chatty neighbour fills the page and the
+    /// named session hit is reported missing.
+    #[tokio::test]
+    async fn a_named_session_search_sees_past_a_busier_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let store = SessionStore::new(path.join("sessions"));
+        store
+            .append("quiet", &Message::user("the needle is in the quiet room"))
+            .unwrap();
+        // The quiet hit must fall outside a global top-10 for the word to fill it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for i in 0..12 {
+            store
+                .append("loud", &Message::user(format!("needle number {i}")))
+                .unwrap();
+        }
+        let text = call(store, json!({ "query": "needle", "session": "quiet" }))
+            .await
+            .unwrap();
+        assert!(
+            text.contains("session quiet: 1 match(es)"),
+            "the named session hit is found: {text}"
+        );
+        assert!(text.contains("quiet room"), "{text}");
+    }
+
+    /// `#781`: with the named session holding nothing, the answer still names the
+    /// sessions that did match — it must not pretend the archive is empty.
+    #[tokio::test]
+    async fn a_named_session_with_no_hit_still_names_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.keep();
+        let store = SessionStore::new(path.join("sessions"));
+        store
+            .append("quiet", &Message::user("nothing alike here"))
+            .unwrap();
+        store
+            .append("loud", &Message::user("needle needle needle"))
+            .unwrap();
+        let text = call(store, json!({ "query": "needle", "session": "quiet" }))
+            .await
+            .unwrap();
+        assert!(text.contains("no message matches"), "{text}");
+        assert!(
+            text.contains("loud"),
+            "the session that did match is named: {text}"
+        );
     }
 }

@@ -1071,11 +1071,33 @@ server you configured is not a chain worth having.
 
 Without `fallback` and without `--route`, nothing changes: the run uses `[provider]` alone.
 
+**Naming the first route.** `[provider]` is the route called `default`, which is what the
+picker, the dashboard and `/status` would otherwise show you — the parser's word for "the
+block with no header". Give it a name of your own with `name = "mmnuc"`:
+
+```toml
+[provider]
+name = "mmnuc"                  # what the interface and the page call this provider
+base_url = "https://llama.example/v1"
+model = "some-model"
+```
+
+The name is a **label**, not a new identity: the route is still `default` underneath, so
+`--route default`, a `[vision] route` or `[audio] speak` written before this key existed, and
+a session pinned to `default` all keep working. The label is a second spelling that also
+resolves — `--route mmnuc`, `fallback = ["mmnuc", "cloud"]` and `vision.route = "mmnuc"` land on
+the same route — and where both words could mean different routes, the id wins and the config
+is refused: a `[[provider.route]]` named `mmnuc` beside `[provider] name = "mmnuc"` is an
+error. A label is at most 32 printable characters, and an empty one is the same as none, which
+is why a fresh file carries `# name =` commented out. `eclipse config set provider.name mmnuc`
+writes it; `eclipse config unset provider.name` puts `default` back.
+
 **Choosing a route.** `eclipse run --route NAME` (or `ECLIPSE_ROUTE=NAME` when the flag is
 absent; the flag wins) uses that route only. **A pinned run never falls back**: if the route
-fails, the run fails and says which route did. An unknown name lists the routes that exist.
-`eclipse models` and the `--route` flag go to the same route, so the list is always the one
-the run would talk to.
+fails, the run fails and says which route did. An unknown name lists the routes that exist,
+written `default (mmnuc)` when the route was given a name, so the word in the file and the word
+in the command are both on screen. `eclipse models` and the `--route` flag go to the same
+route, so the list is always the one the run would talk to.
 
 **What a hop is, and what it is not.** A run moves on to the next route only for a failure
 that says the *server* was the problem and the request was fine: no answer at all
@@ -1317,11 +1339,22 @@ What you are told, and what gets retried:
 |---|---|
 | Could not be sent at all: refused, DNS, TLS | yes, with backoff |
 | Sent, then reset or silent for `timeout_secs` | only with `retry_after_send = true` |
+| A streamed reply that went silent after the request went out | same rule: `retry_after_send` |
 | 408, 429, 5xx | yes, with backoff |
 | 401, 403 (wrong or missing key) | no |
 | 400, 404, 422 (a field or model the server rejects) | no |
 | The reply broke off before it finished | once, and only if no text had been shown yet |
 | A reply we cannot read | no |
+
+A streamed turn applies the same rule as a single request (`#746`): "nothing was shown yet" is
+not the same question as "nothing was sent", and a stream that was already written to the socket
+is billed even when it dies before its first token.
+
+`timeout_secs` is a *silence* budget. A streaming reply produces silences of a few hundred
+milliseconds between tokens; a non-streamed one produces none at all until the whole generation
+is ready, so a non-streamed call (the `--until` judge, compaction, vision, any `chat` that is not
+streamed) is given a generation floor of 15 minutes instead of dying at `timeout_secs` with the
+reply already billed (`#747`).
 
 A request that was already written to the socket is not repeated by default, even though the
 connection error looks the same: `/chat/completions` is billed and not idempotent, so a reset
@@ -2107,10 +2140,12 @@ curl -H "Authorization: Bearer <web.auth_token>" \
 - Auth is the same `web.auth_token`, as `Authorization: Bearer <token>`, compared in
   constant time. A browser cookie does **not** ride an API call.
 - `stream` is refused (HTTP 400) — a partial stream wearing an OpenAI shape is worse than a
-  flat one. `max_completion_tokens`/`max_tokens` are accepted and ignored rather than
-  mis-mapped onto the iteration budget; `model` is accepted and the configured model answers.
-  `n` is refused unless it is 1: this build answers one choice, and a client that reads
-  `choices[0]` after asking for three has no way to notice it got one (`#425`).
+  flat one. `max_completion_tokens`/`max_tokens` are refused the same way: the run answers with
+  the model's whole reply, so a cap here would be honoured by nothing while the client read
+  `finish_reason: "stop"` on an answer it asked to be shorter (`#756`). `model` is accepted and
+  the configured model answers. `n` is refused unless it is 1: this build answers one choice, and
+  a client that reads `choices[0]` after asking for three has no way to notice it got one
+  (`#425`).
 - **The reply carries no `usage`, and `finish_reason` is always `"stop"`.** Both are said
   plainly because both are places a client could be misled: the call drives a whole agent run
   — several requests, tool calls, maybe a compaction — so there is no single completion's token

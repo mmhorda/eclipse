@@ -78,7 +78,7 @@ impl Describe {
 /// `declared_routes` is the one answer to "which routes does this config have", so `[vision] route`
 /// resolves through it rather than reimplementing the `default` rule.
 fn resolve_route(cfg: &Config, name: &str) -> Option<NamedRoute> {
-    cfg.declared_routes().into_iter().find(|r| r.name == name)
+    cfg.route_named(name)
 }
 
 /// Whether this connection claims it can see a picture.
@@ -497,6 +497,7 @@ mod tests {
         let profiles: Vec<ProviderProfile> = Vec::new();
         let route = |base: &str| NamedRoute {
             name: "sight".into(),
+            label: "sight".into(),
             max_parallel: None,
             group: None,
             config: ProviderConfig {

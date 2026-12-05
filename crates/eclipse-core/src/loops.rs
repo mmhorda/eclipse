@@ -146,6 +146,10 @@ pub struct State {
     /// arriving at once is a busy loop with a schedule's name on it.
     #[serde(default)]
     pub skipped: u32,
+    /// Ticks in a row whose run could not happen at all. A loop that can never run used to retry
+    /// every interval for ever, because `Outcome::Failed` counted towards nothing (#742).
+    #[serde(default)]
+    pub failures: u32,
     /// When this tick's successor is due, in epoch ms. Zero when the loop has not started or has
     /// ended.
     pub next_due_ms: i64,
@@ -171,6 +175,7 @@ impl State {
             ended: None,
             fired: 0,
             skipped: 0,
+            failures: 0,
             // Armed from the schedule itself: for an interval that is `now + interval`, and for
             // a `daily 07:30` it is the next 07:30 rather than "now plus a day's worth of
             // milliseconds since the epoch", which is what multiplying an interval out would say.
@@ -210,6 +215,7 @@ impl State {
         match outcome {
             Outcome::Ran => {
                 self.fired = self.fired.saturating_add(1);
+                self.failures = 0;
                 self.note = None;
                 if let Some(limit) = self.times {
                     if self.fired >= limit {
@@ -222,7 +228,19 @@ impl State {
                 self.note = Some(format!("skipped: {why}"));
             }
             Outcome::Failed(why) => {
-                self.note = Some(format!("failed: {why}"));
+                self.failures = self.failures.saturating_add(1);
+                if self.failures >= MAX_CONSECUTIVE_FAILURES {
+                    // A turn that cannot be made to happen will not start happening on the next
+                    // interval. Ending says so; retrying for ever only spends the interval and
+                    // leaves the loop looking healthy (#742).
+                    self.note = Some(format!(
+                        "failed {} ticks in a row ({why}); the loop stopped instead of retrying a \
+                         turn that cannot run",
+                        self.failures
+                    ));
+                    return self.end(Ended::Failed);
+                }
+                self.note = Some(format!("failed ({} in a row): {why}", self.failures));
             }
         }
         if self.status == Status::Running {
@@ -348,6 +366,11 @@ impl State {
         line
     }
 }
+
+/// How many consecutive ticks may fail to run before the loop stops itself. Three: enough that a
+/// transient provider blip does not end the loop, few enough that a broken loop does not retry for
+/// the rest of the process's life (`#742`).
+pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
 /// What a tick turned out to be. The caller decides — this module only records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -728,11 +751,11 @@ pub fn load(root: &Path, session: &str) -> Result<Option<State>> {
 pub fn save(root: &Path, state: &State) -> Result<()> {
     let path = state_path(root, &state.session)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        std::fs::create_dir_all(parent).map_err(|e| Error::io_write(parent, e))?;
     }
     let text = serde_json::to_string_pretty(state)
         .map_err(|e| Error::Config(format!("could not encode the loop record: {e}")))?;
-    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io(&path, e))?;
+    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io_write(&path, e))?;
     Ok(())
 }
 
@@ -742,7 +765,7 @@ pub fn clear(root: &Path, session: &str) -> Result<()> {
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io(&path, e)),
+        Err(e) => Err(Error::io_write(&path, e)),
     }
 }
 

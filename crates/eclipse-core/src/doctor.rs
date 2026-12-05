@@ -169,9 +169,12 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_layout(cfg, env, &mut found);
     check_permissions(cfg, env, &mut found);
     check_sessions(cfg, env, &mut found);
-    check_plugins(cfg, env, &mut found);
+    let loaded = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
+        .with_mcp(crate::plugins::McpSettings::from_config(cfg))
+        .with_config_mcp(cfg);
+    check_plugins(cfg, env, &loaded, &mut found);
     check_skills(cfg, env, &mut found);
-    check_tool_schemas(cfg, env, &mut found);
+    check_tool_schemas(cfg, env, &loaded, &mut found);
     check_vision(cfg, env, &mut found);
     check_provider_keys(cfg, env, &mut found);
     check_profile_drift(cfg, env, &mut found);
@@ -390,17 +393,13 @@ fn check_permissions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     let mut checked = 0;
     let mut bad = 0;
     let mut wanted: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = cfg.global_context_dir(env) {
+    // The directory `Dotenv::load` reads: `$ECLIPSE_CONFIG` moves the config file, not the
+    // `.env` the loader applies, so checking the config file's parent would check a file the
+    // process never reads (#765).
+    if let Some(dir) = crate::config::config_dir(env) {
         wanted.push(dir.join(".env"));
-        if let Some(profile) = cfg.global_context_dir(env) {
-            if cfg.profile_name() != "default" {
-                wanted.push(
-                    profile
-                        .join("profiles")
-                        .join(cfg.profile_name())
-                        .join(".env"),
-                );
-            }
+        if cfg.profile_name() != "default" {
+            wanted.push(dir.join("profiles").join(cfg.profile_name()).join(".env"));
         }
     }
     if let Ok(dir) = cfg.sessions_dir(env) {
@@ -560,9 +559,14 @@ fn check_sessions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 }
 
 /// Plugins: what loaded, what did not, and what the config names but the disk does not have.
-fn check_plugins(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+fn check_plugins(
+    cfg: &Config,
+    env: EnvFn<'_>,
+    loaded: &crate::plugins::Plugins,
+    found: &mut Vec<Finding>,
+) {
     let dirs = cfg.plugins_dirs(env);
-    let loaded = crate::plugins::load(&dirs, &cfg.plugins.enabled);
+
     for problem in &loaded.problems {
         found.push(
             Finding::new(Level::Warn, "plugins", problem.clone())
@@ -661,13 +665,15 @@ fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 /// Fourteen built-ins are a fair price; forty from an MCP server are not, and nothing used to say
 /// so — the deferral existed, defaulted to nothing, and was invisible. This is the number, split by
 /// the loader that contributed it, plus the knob that moves a source behind `tool_search`.
-fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
-    let loaded = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
-        .with_mcp(crate::plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg);
+fn check_tool_schemas(
+    cfg: &Config,
+    env: EnvFn<'_>,
+    loaded: &crate::plugins::Plugins,
+    found: &mut Vec<Finding>,
+) {
     let workspace = cfg.workspace_root(env);
     let mut problems = Vec::new();
-    let registry = crate::runtime::registry_for(cfg, &loaded, &workspace, &env, &mut problems);
+    let registry = crate::runtime::registry_for(cfg, loaded, &workspace, &env, &mut problems);
     let described = registry.descriptors();
     let offered: Vec<&crate::tools::ToolDescriptor> =
         described.iter().filter(|d| d.advertised).collect();
@@ -715,32 +721,53 @@ fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     // everything *else* adds: past twenty tools, or past four thousand characters contributed by a
     // plugin or an MCP server, the cost is somebody's choice and worth a warning. A stock install
     // is all built-ins and no warning — that is the price of the tools Eclipse is.
-    let builtin_chars = rows
+    let (builtin_count, builtin_chars) = rows
         .iter()
         .find(|(label, _, _)| label == "builtin")
-        .map(|(_, _, chars)| *chars)
-        .unwrap_or(0);
-    let heavy = offered.len() > 20 || total.saturating_sub(builtin_chars) > 4_000;
+        .map(|(_, n, c)| (*n, *c))
+        .unwrap_or((0, 0));
+    let non_builtin = offered.len().saturating_sub(builtin_count);
+    let heavy = non_builtin > 20 || total.saturating_sub(builtin_chars) > 4_000;
     // Name the source that costs the most, so the example is about *this* box rather than about
-    // MCP in general — the reader came here because something specific got expensive.
+    // MCP in general — the reader came here because something specific got expensive. A stock
+    // install has no non-builtin source at all: nothing to defer, and the line says so.
     let heaviest = rows
         .iter()
         .find(|(label, _, _)| label != "builtin")
-        .map(|(label, _, _)| label.clone())
-        .unwrap_or_else(|| "plugin:mcp:*".to_string());
-    let fix = format!(
-        "defer it with `[tools] deferred = [\"{heaviest}\"]` (now: {:?}); a deferred tool stays \
-         callable through `tool_search` then `tool_call`",
-        cfg.tools.deferred
-    );
-    // Under the ceilings the number is still worth printing — it is the answer to "what do my
-    // tools cost?" — but it is a confirmation, not a finding to fix. A `Note` counts as a problem
-    // in the tally, and a healthy install has none.
-    found.push(if heavy {
-        Finding::new(Level::Warn, "tools", line).fix(fix)
-    } else {
-        Finding::ok("tools", line)
+        .map(|(label, _, _)| label.clone());
+    if !heavy {
+        let line = match &heaviest {
+            None => format!("{line}; nothing there is deferrable — the built-ins are the baseline this build is designed around"),
+            Some(_) => line,
+        };
+        found.push(Finding::ok("tools", line));
+        return;
+    }
+    // A fix is attached only when there is something to defer. The fix is additive advice: the
+    // deferred list must grow, never shrink, and a pattern already in the list is not offered
+    // again. A source already covered produces a warning with no fix line.
+    let covered = heaviest.as_ref().is_some_and(|label| {
+        cfg.tools
+            .deferred
+            .iter()
+            .any(|p| crate::tools_defer::matches_pattern(p, label))
     });
+    let fix = heaviest.as_ref().filter(|_| !covered).map(|label| {
+        let mut next = cfg.tools.deferred.clone();
+        if !next.iter().any(|p| p == label) {
+            next.push(label.to_string());
+        }
+        format!(
+            "defer it with `[tools] deferred = {next:?}` (was: {:?}); a deferred tool stays \
+             callable through `tool_search` then `tool_call`",
+            cfg.tools.deferred
+        )
+    });
+    let mut finding = Finding::new(Level::Warn, "tools", line);
+    if let Some(f) = fix {
+        finding = finding.fix(f);
+    }
+    found.push(finding);
 }
 
 /// `[vision]`: whether the configured mode and routes can handle a picture (`#346`, `#491`).
@@ -764,7 +791,7 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     if mode == VisionMode::Auto {
         let route = cfg.vision.route.trim();
         if !route.is_empty() {
-            if let Some(named) = routes.iter().find(|r| r.name == route) {
+            if let Some(named) = crate::config::find_route(&routes, route) {
                 if !crate::vision::route_sees(&named.config, &profiles) {
                     let profile = named.config.profile.as_deref().unwrap_or("openai");
                     found.push(
@@ -1091,7 +1118,11 @@ fn check_superseded_profiles(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Findi
 
 fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     use crate::config::ShellIsolate;
-    let sandbox = crate::sandbox::Sandbox::new(&cfg.tools, &cfg.workspace_root(env), None);
+    // Resolve `~` against the home the config was loaded with, not the shell's: the check is
+    // of the config against the env it will run under.
+    let home = env("HOME").map(std::path::PathBuf::from);
+    let sandbox =
+        crate::sandbox::Sandbox::with_home(&cfg.tools, &cfg.workspace_root(env), None, home);
     match cfg.tools.shell_isolate {
         ShellIsolate::Off => found.push(Finding::ok(
             "shell",
@@ -1999,6 +2030,105 @@ mod tests {
         assert!(tasks[0].detail.contains("1 background task(s) running"));
     }
 
+    /// #727: a stock install is all built-ins — the line says the cost, and that nothing there is
+    /// deferrable, instead of naming `plugin:mcp:*` as the thing to do.
+    #[test]
+    fn the_stock_install_says_nothing_is_deferrable() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(dir.path().join("empty-plugins"));
+        let findings = check(&cfg, &env);
+        let tools = areas(&findings, "tools");
+        assert_eq!(tools.len(), 1, "{tools:#?}");
+        assert_eq!(tools[0].level, Level::Ok, "{tools:#?}");
+        assert!(tools[0].detail.contains("chars of schema"), "{tools:#?}");
+        assert!(
+            tools[0].detail.contains("nothing there is deferrable"),
+            "{tools:#?}"
+        );
+        assert!(tools[0].fix.is_none(), "{tools:#?}");
+    }
+
+    /// #727: a plugin source that adds tools produces the warn and names *that* source.
+    #[test]
+    fn a_plugin_source_that_costs_gets_named_as_the_warning() {
+        let (dir, env) = temp();
+        let plug = dir.path().join("plugins").join("heavyplug");
+        std::fs::create_dir_all(plug.join("tools")).unwrap();
+        let big_desc = "x".repeat(6_000);
+        std::fs::write(
+            plug.join("plugin.toml"),
+            format!(
+                "name = \"heavyplug\"\nversion = \"0.1.0\"\napi = 1\n\
+                 description = \"heavy plugin\"\n\n\
+                 [[tool]]\nname = \"heavy\"\ndescription = \"{big_desc}\"\n\
+                 parameters = \"tools/heavy.json\"\ncommand = [\"echo\", \"hi\"]\n\
+                 timeout_secs = 5\npolicy = \"allow\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join("tools").join("heavy.json"),
+            "{\"type\": \"object\", \"properties\": {}}",
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(dir.path().join("plugins"));
+        cfg.plugins.enabled = vec!["heavyplug".to_string()];
+        let findings = check(&cfg, &env);
+        let tools = areas(&findings, "tools");
+        assert_eq!(tools.len(), 1, "{tools:#?}");
+        assert_eq!(tools[0].level, Level::Warn, "{tools:#?}");
+        let fix = tools[0].fix.as_deref().expect("a fix");
+        assert!(tools[0].detail.contains("plugin:heavyplug"), "{tools:#?}");
+        assert!(fix.contains("plugin:heavyplug"), "{tools:#?}");
+        assert!(
+            fix.contains("was:"),
+            "{tools:#?} — the fix shows the list it adds to, not the one it replaces"
+        );
+    }
+
+    /// #727: a source already covered by the deferred list produces no fix, and the deferred list
+    /// is never rewritten by the check.
+    #[test]
+    fn a_source_already_deferred_is_not_offered_a_fix() {
+        let (dir, env) = temp();
+        let plug = dir.path().join("plugins").join("heavyplug");
+        std::fs::create_dir_all(plug.join("tools")).unwrap();
+        let big_desc = "x".repeat(6_000);
+        std::fs::write(
+            plug.join("plugin.toml"),
+            format!(
+                "name = \"heavyplug\"\nversion = \"0.1.0\"\napi = 1\n\
+                 description = \"heavy plugin\"\n\n\
+                 [[tool]]\nname = \"heavy\"\ndescription = \"{big_desc}\"\n\
+                 parameters = \"tools/heavy.json\"\ncommand = [\"echo\", \"hi\"]\n\
+                 timeout_secs = 5\npolicy = \"allow\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join("tools").join("heavy.json"),
+            "{\"type\": \"object\", \"properties\": {}}",
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(dir.path().join("plugins"));
+        cfg.plugins.enabled = vec!["heavyplug".to_string()];
+        cfg.tools.deferred = vec!["plugin:heavyplug".to_string()];
+        let findings = check(&cfg, &env);
+        let tools = areas(&findings, "tools");
+        assert_eq!(tools.len(), 1, "{tools:#?}");
+        assert!(
+            tools[0].fix.is_none(),
+            "nothing to defer: the tools are already behind the list {tools:#?}"
+        );
+        // The check never rewrites the list. One assertion: the source, and the finding, do not
+        // mention a fix.
+        assert!(cfg.tools.deferred.iter().any(|p| p == "plugin:heavyplug"));
+    }
+
     #[test]
     fn the_summary_counts_what_a_person_has_to_decide() {
         let findings = vec![
@@ -2012,5 +2142,133 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(tally.summary(), "1 problem(s), 1 warning(s)");
+    }
+
+    /// #764: `doctor` builds one `Plugins` and reads it twice (the plugin check and the tool-schema
+    /// check), so a server it is asked about runs once for the whole doctor, not once per check.
+    /// `--no-mcp` stops it entirely: not even the server gets started.
+    #[test]
+    fn doctor_starts_each_mcp_server_once_and_no_mcp_stops_it_entirely() {
+        if !std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        const FAKE: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+with open(sys.argv[1], "a") as f:
+    f.write("start\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "count", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": []}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+"#;
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugins = dir.path().join("plugins");
+        let script = plugins.join("countme").join("server.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, FAKE).unwrap();
+        let counter = dir.path().join("starts");
+        std::fs::write(
+            plugins.join("countme").join("plugin.toml"),
+            format!(
+                "name = \"countme\"\nversion = \"0.1.0\"\n\
+                 description = \"a server that counts its starts\"\n\n\
+                 [[mcp]]\nname = \"countme\"\ncommand = \"python3\"\n\
+                 args = [\"{}\", \"{}\"]\n",
+                script.display(),
+                counter.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(plugins.clone());
+        cfg.plugins.enabled = vec!["countme".into()];
+        check(&cfg, &env);
+        let starts = std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            starts, 1,
+            "one server starts once for the whole doctor: {starts}"
+        );
+
+        // --no-mcp: the server is started by nobody, not even for the check.
+        std::fs::remove_file(&counter).unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(plugins);
+        cfg.plugins.enabled = vec!["countme".into()];
+        cfg.no_mcp = true;
+        check(&cfg, &env);
+        assert!(
+            !counter.exists(),
+            "with --no-mcp the server never starts: {cfg:?}"
+        );
+    }
+
+    /// #765: `ECLIPSE_CONFIG` moves the config *file*, not the directory the loader reads `.env`
+    /// from — a moved config must not make the doctor check a `.env` nobody reads (or none).
+    #[cfg(unix)]
+    #[test]
+    fn doctor_checks_the_env_the_loader_reads_not_the_one_next_to_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _env) = temp();
+        let home = dir.path().to_path_buf();
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let dotenv = cfg_dir.join(".env");
+        std::fs::write(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN=secret\n").unwrap();
+        std::fs::set_permissions(&dotenv, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // The moved config file: a directory nobody reads `.env` from.
+        let moved = tempfile::tempdir().unwrap();
+        let moved_config = moved.path().join("config.toml");
+        std::fs::write(&moved_config, "[provider]\nmodel = \"m\"\n").unwrap();
+
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "HOME" => Some(home.display().to_string()),
+                "ECLIPSE_CONFIG" => Some(moved_config.display().to_string()),
+                _ => None,
+            }
+        };
+        let findings = check(&Config::default(), &env);
+        let perms: Vec<&Finding> = areas(&findings, "permissions");
+        let bad = perms
+            .iter()
+            .find(|f| f.level == Level::Warn)
+            .unwrap_or_else(|| panic!("no permissions warning: {perms:#?}"));
+        assert!(
+            bad.detail.contains(".eclipse/.env"),
+            "the loader's own .env is what gets checked: {:?}",
+            bad.detail
+        );
+        assert!(
+            !bad.detail.contains(moved.path().to_str().unwrap()),
+            "the file next to the moved config is never checked: {:?}",
+            bad.detail
+        );
     }
 }

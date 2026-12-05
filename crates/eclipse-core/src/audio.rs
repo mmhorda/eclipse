@@ -68,7 +68,7 @@ fn resolve_route(cfg: &Config, name: &str) -> Option<AudioRoute> {
     if name.is_empty() {
         return None;
     }
-    let found = cfg.declared_routes().into_iter().find(|r| r.name == name)?;
+    let found = cfg.route_named(name)?;
     Some(AudioRoute {
         route_name: found.name,
         base_url: found
@@ -552,12 +552,10 @@ async fn post_transcription(
         req = req.bearer_auth(key);
     }
 
-    let mut resp = req.send().await.map_err(|e| {
-        format!(
-            "`[audio] transcribe` ({url}) did not answer within {}s: {e}",
-            route.timeout.as_secs()
-        )
-    })?;
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| unreachable_error("transcribe", &url, route.timeout, &e))?;
     let status = resp.status();
     let mut raw_body = Vec::new();
     while let Some(chunk) = resp
@@ -646,12 +644,10 @@ pub async fn speak_bytes(
         req = req.bearer_auth(key);
     }
 
-    let mut resp = req.send().await.map_err(|e| {
-        format!(
-            "`[audio] speak` ({url}) did not answer within {}s: {e}",
-            route.timeout.as_secs()
-        )
-    })?;
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| unreachable_error("speak", &url, route.timeout, &e))?;
     let status = resp.status();
     let mut audio = Vec::new();
     while let Some(chunk) = resp
@@ -763,8 +759,16 @@ fn wav_duration(bytes: &[u8]) -> Option<f64> {
                 .saturating_mul(u32::from(bps / 8));
             byte_rate = Some(if br > 0 { br } else { computed });
         } else if id == b"data" {
-            // Allow truncated streaming/test buffers where header declares data size
-            data_size = Some(size);
+            // Allow truncated streaming/test buffers where the header declares a data size — but
+            // believe the bytes that are actually here. A live recorder writes `0xFFFFFFFF` (or 0)
+            // into that field, and trusting it made a ten-second clip 24,300 seconds long and over
+            // any limit (`#769`).
+            let present = bytes.len().saturating_sub(payload_start) as u32;
+            data_size = Some(if size == 0 || size > present {
+                present
+            } else {
+                size
+            });
         }
         // Chunks are word-aligned (padded to even size).
         let step = (size as usize).saturating_add(size as usize & 1);
@@ -778,14 +782,24 @@ fn wav_duration(bytes: &[u8]) -> Option<f64> {
     Some(f64::from(ds) / f64::from(br))
 }
 
+/// A real file has `moov` once, at the top level; nested `moov` boxes are only ever crafted. The
+/// recursion is capped so that a chain of 8-byte `moov` headers cannot walk the stack off its end
+/// (#763).
+const MAX_MOOV_DEPTH: usize = 8;
+
 fn mp4_duration(bytes: &[u8]) -> Option<f64> {
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return None;
     }
-    find_mvhd_duration(bytes, 0, bytes.len())
+    find_mvhd_duration(bytes, 0, bytes.len(), 0)
 }
 
-fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize) -> Option<f64> {
+fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize, depth: usize) -> Option<f64> {
+    // `moov` with size 0 means "to the end", so each level of a crafted chain costs 8 bytes and a
+    // 25 MiB upload is thousands of levels deep. A real file never nests at all (#763).
+    if depth > MAX_MOOV_DEPTH {
+        return None;
+    }
     let mut pos = start;
     while pos + 8 <= end {
         let raw_size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?);
@@ -807,7 +821,7 @@ fn find_mvhd_duration(bytes: &[u8], start: usize, end: usize) -> Option<f64> {
         let box_end = pos.saturating_add(box_len).min(end);
         let content_start = pos + header_len;
         if kind == b"moov" {
-            if let Some(d) = find_mvhd_duration(bytes, content_start, box_end) {
+            if let Some(d) = find_mvhd_duration(bytes, content_start, box_end, depth + 1) {
                 return Some(d);
             }
         } else if kind == b"mvhd" && content_start < box_end {
@@ -913,7 +927,33 @@ fn ogg_duration(bytes: &[u8]) -> Option<f64> {
     None
 }
 
+/// Why a request never got an answer (`#769`).
+///
+/// Every failure used to be reported as "did not answer within Ns", so a refused connection — the
+/// one case where a wrong URL or a dead daemon is the story — sent the reader looking for a slow
+/// server instead. `reqwest` knows the difference; this keeps it.
+fn unreachable_error(
+    what: &str,
+    url: &str,
+    timeout: std::time::Duration,
+    e: &reqwest::Error,
+) -> String {
+    if e.is_timeout() {
+        format!(
+            "`[audio] {what}` ({url}) did not answer within {}s: {e}",
+            timeout.as_secs()
+        )
+    } else {
+        format!("`[audio] {what}` ({url}) could not be reached: {e}")
+    }
+}
+
 fn mp3_duration(bytes: &[u8]) -> Option<f64> {
+    // A frame sync needs three bytes to read and the loop below looks one past `pos`, so a stub
+    // upload of `FF` or `FF E0` used to index past the end and panic in the upload check (`#769`).
+    if bytes.len() < 4 {
+        return None;
+    }
     let mut pos = 0usize;
     // Skip optional ID3v2 header.
     if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
@@ -1113,6 +1153,42 @@ mod tests {
     }
 
     #[test]
+    fn a_crafted_moov_chain_is_refused_instead_of_overflowing_the_stack() {
+        // A `moov` with size 0 runs to the end of its parent, so each level costs 8 bytes: a few
+        // hundred KB nests deeper than the stack allows (#763). `duration_seconds` runs on an
+        // uploaded attachment and on any file `transcribe` is pointed at, so this aborted the
+        // whole process, not one request.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&20u32.to_be_bytes());
+        crafted.extend_from_slice(b"ftypM4A \x00\x00\x00\x00M4A ");
+        for _ in 0..60_000 {
+            crafted.extend_from_slice(&0u32.to_be_bytes());
+            crafted.extend_from_slice(b"moov");
+        }
+        // No panic, and no duration invented for a file that carries none.
+        assert_eq!(duration_seconds(&crafted), None);
+    }
+
+    #[test]
+    fn a_real_file_whose_moov_is_nested_a_few_levels_still_reports_its_duration() {
+        // The cap is a guard against crafted files, not a ban on nesting: an encoder that wraps
+        // `moov` one or two levels deep still gets its duration read.
+        let inner = test_m4a_bytes(42);
+        let mvhd = &inner[28..28 + 108]; // past `ftyp` (20) + `moov` header (8)
+        let mut nested = Vec::new();
+        nested.extend_from_slice(&20u32.to_be_bytes());
+        nested.extend_from_slice(b"ftypM4A \x00\x00\x00\x00M4A ");
+        let depth = 3;
+        for _ in 0..depth {
+            nested.extend_from_slice(&0u32.to_be_bytes());
+            nested.extend_from_slice(b"moov");
+        }
+        nested.extend_from_slice(mvhd);
+        let dur = duration_seconds(&nested).expect("nested moov duration parsed");
+        assert!((dur - 42.0).abs() < 0.001, "expected 42.0s, got {dur}");
+    }
+
+    #[test]
     fn an_over_duration_or_over_byte_cap_file_is_refused_before_upload() {
         let long_m4a = test_m4a_bytes(720);
         let err = check_upload_caps("memo.m4a", &long_m4a, MAX_AUDIO_BYTES, 600).unwrap_err();
@@ -1225,5 +1301,86 @@ mod tests {
         let warnings = check_routes(&cfg);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].detail.contains("llamacpp"));
+    }
+    /// `#769`: a stub upload of one to three bytes reached `mp3_duration`, whose scan read one byte
+    /// past the end — a panic in whichever handler checked the upload.
+    #[test]
+    fn a_stub_upload_is_not_read_past_its_end() {
+        for stub in [
+            vec![0xFFu8],
+            vec![0xFF, 0xE0],
+            vec![0xFF, 0xFB, 0x90],
+            vec![0xFF, 0xFF, 0xFF, 0xFF],
+            b"ID3".to_vec(),
+        ] {
+            assert_eq!(
+                mp3_duration(&stub),
+                None,
+                "a {} byte upload has no duration",
+                stub.len()
+            );
+        }
+    }
+
+    /// A live or streamed recorder writes `0xFFFFFFFF` (or zero) into the WAV `data` size. Believing
+    /// it made a ten-second clip 24,300 seconds long and refused as over the limit (`#769`).
+    #[test]
+    fn a_streamed_wav_header_does_not_make_a_short_clip_too_long() {
+        fn wav(declared: u32, payload: usize) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"RIFF");
+            v.extend_from_slice(&(36 + payload as u32).to_le_bytes());
+            v.extend_from_slice(b"WAVEfmt ");
+            v.extend_from_slice(&16u32.to_le_bytes());
+            v.extend_from_slice(&1u16.to_le_bytes()); // pcm
+            v.extend_from_slice(&2u16.to_le_bytes()); // stereo
+            v.extend_from_slice(&44100u32.to_le_bytes());
+            v.extend_from_slice(&176_400u32.to_le_bytes()); // byte rate
+            v.extend_from_slice(&4u16.to_le_bytes());
+            v.extend_from_slice(&16u16.to_le_bytes());
+            v.extend_from_slice(b"data");
+            v.extend_from_slice(&declared.to_le_bytes());
+            v.resize(v.len() + payload, 0);
+            v
+        }
+        // Ten seconds of 16-bit stereo 44.1 kHz.
+        let ten_seconds = 44100 * 4 * 10;
+        for declared in [0u32, u32::MAX] {
+            let got = wav_duration(&wav(declared, ten_seconds)).expect("a decodable wav");
+            assert!(
+                (got - 10.0).abs() < 0.5,
+                "a header declaring {declared} made ten seconds look like {got}"
+            );
+        }
+        // A truthful header is still believed exactly.
+        let got = wav_duration(&wav(ten_seconds as u32, ten_seconds)).expect("a decodable wav");
+        assert!((got - 10.0).abs() < 0.01);
+    }
+
+    /// `#769`: a refused connection was reported as "did not answer within Ns", which sends the
+    /// reader looking for a slow server instead of a wrong URL or a dead daemon.
+    #[tokio::test]
+    async fn a_refused_connection_is_not_reported_as_a_timeout() {
+        // Port 1 on loopback refuses at once, every time.
+        let e = reqwest::Client::new()
+            .get("http://127.0.0.1:1/v1/audio/transcriptions")
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .expect_err("nothing listens on port 1");
+        let said = unreachable_error(
+            "transcribe",
+            "http://127.0.0.1:1/v1/audio/transcriptions",
+            std::time::Duration::from_secs(5),
+            &e,
+        );
+        assert!(
+            said.contains("could not be reached"),
+            "a refused connection was reported as: {said}"
+        );
+        assert!(
+            !said.contains("did not answer within"),
+            "a refused connection must not be called slow: {said}"
+        );
     }
 }

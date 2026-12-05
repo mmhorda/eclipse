@@ -2404,7 +2404,10 @@ async fn list_providers(State(st): State<Shared>) -> Response {
     let mut rows = Vec::with_capacity(listed.len());
     for p in &listed {
         rows.push(json!({
+            // `name` is what a click sends; `label` is what the row says (`#735`). They are the
+            // same word until `[provider] name` gives the first route another one.
             "name": p.name,
+            "label": p.label,
             "base_url": p.endpoint,
             "lanes": p.lanes,
             "reachable": reachable(&p.endpoint).await,
@@ -2724,6 +2727,7 @@ fn context_json(
         "file": e.file,
         "path": short_path(&e.path, home),
         "exists": e.exists,
+        "error": e.error,
         "chars": e.chars,
         "kept": e.kept,
         "truncated": e.truncated(),
@@ -3497,8 +3501,29 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
     if let Some(refusal) = session_id_ok(&id, &st) {
         return refusal.into_response();
     }
+    // A session with a live run is not deletable (#751). `store.delete` refuses too, by holding the
+    // lock, but that only covers a run in another process: a dashboard run is in this one and
+    // unlinks nothing, so the run's next `append_seq` re-created the row as a headless `native`
+    // session holding the rest of the turn, and the sidebar showed a session the user had deleted.
+    let live = st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .any(|run| run.session == id);
+    if live || st.store.is_busy(&id) {
+        return error(
+            StatusCode::CONFLICT,
+            format!("{id} has a run in progress; stop it before deleting the session"),
+        )
+        .into_response();
+    }
     match st.store.delete(&id) {
         Ok(()) => Json(json!({ "id": id, "deleted": true })).into_response(),
+        // Lost the race between the check above and the delete: another process took the lock.
+        Err(e) if e.to_string().contains("is in use") => {
+            error(StatusCode::CONFLICT, e.to_string()).into_response()
+        }
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -9898,6 +9923,7 @@ mod tests {
             };
             eclipse_core::runtime::AgentRoute {
                 name: name.to_string(),
+                label: name.to_string(),
                 config: cfg.clone(),
                 provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
             }
@@ -9926,12 +9952,63 @@ mod tests {
         let rows = v["providers"].as_array().expect("a list");
         assert_eq!(rows.len(), 1, "one address, three lanes: {v}");
         assert_eq!(rows[0]["name"], json!("default"), "{v}");
+        assert_eq!(
+            rows[0]["label"],
+            json!("default"),
+            "unnamed: the id is the label"
+        );
         assert_eq!(rows[0]["lanes"], json!(["default", "pc1", "aux"]), "{v}");
         assert_eq!(
             v["current"],
             json!("default"),
             "unpinned: the row the next turn goes to"
         );
+    }
+
+    /// `#735`: `[provider] name` is published beside the id, and the page sends the id — a click
+    /// on the row that says `mmnuc` must reach the route called `default`.
+    #[tokio::test]
+    async fn a_named_provider_publishes_its_label_beside_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", None)]).await;
+        let route = |id: &str, label: &str| {
+            let cfg = eclipse_core::config::ProviderConfig {
+                base_url: base.clone(),
+                model: "small".into(),
+                ..Default::default()
+            };
+            eclipse_core::runtime::AgentRoute {
+                name: id.to_string(),
+                label: label.to_string(),
+                config: cfg.clone(),
+                provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap()),
+            }
+        };
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![route("default", "mmnuc")],
+                eclipse_core::config::ChainSource::Pinned,
+            ),
+        );
+        let app = router(Arc::new(authed(Some(agent), store, "small", None)));
+        let r = app
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = v["providers"].as_array().expect("a list");
+        assert_eq!(rows[0]["name"], json!("default"), "what a click sends: {v}");
+        assert_eq!(rows[0]["label"], json!("mmnuc"), "what the row says: {v}");
+        assert_eq!(v["current"], json!("default"), "the pin is an id: {v}");
     }
 
     #[tokio::test]
@@ -9994,6 +10071,7 @@ mod tests {
             let provider = Arc::new(eclipse_core::provider::OpenAiProvider::new(&cfg).unwrap());
             eclipse_core::runtime::AgentRoute {
                 name: name.to_string(),
+                label: name.to_string(),
                 config: cfg,
                 provider,
             }
@@ -11373,6 +11451,82 @@ mod tests {
         );
     }
 
+    /// `#731`: the provider row closed the menu it was drawn in. A row's click handler emptied
+    /// `#modellist`, which detached the very `<button>` the click was still bubbling through, so
+    /// the document-level dismissal saw a target in neither the panel nor the page, shut the menu
+    /// and bumped `modelSeq` — and the fetch's answer was dropped by its own guard. Three parts,
+    /// and the page is wrong if any one of them comes back: an outside click on a node this page
+    /// has already replaced is not an outside click, no row handler empties the list it lives in,
+    /// and a failed `/api/models` says so rather than looking like a menu that never answered.
+    #[test]
+    fn a_provider_row_does_not_close_the_menu_it_was_drawn_in() {
+        let html = INDEX_HTML;
+
+        // 1. The dismissal ignores a target the page has already replaced, and it decides that
+        //    before it decides the click was outside the panel.
+        let dismissal = html
+            .split("models.contains(e.target) || modelLabel.contains(e.target)")
+            .next()
+            .expect("the document-level dismissal that shuts the menu");
+        let just_before = &dismissal[dismissal.len().saturating_sub(240)..];
+        assert!(
+            just_before.contains("if (!document.contains(e.target)) return;"),
+            "the dismissal returns on a detached target before it tests the panel: {just_before}"
+        );
+
+        // 2. Neither handler empties the list it is drawn in before its first await.
+        for name in ["loadModels", "openModels"] {
+            let body = function_body(html, name).unwrap_or_else(|| panic!("{name} is missing"));
+            let first_await = body
+                .find("await ")
+                .unwrap_or_else(|| panic!("{name} awaits something: {body}"));
+            let before = &body[..first_await];
+            assert!(
+                !before.contains("modelList.textContent = ''"),
+                "{name} empties #modellist before its first await, which detaches the row that \
+                 was clicked while its click is still bubbling (#731): {before}"
+            );
+        }
+
+        // The wipe still happens, one task later: the click has finished by then, and `modelSeq`
+        // still decides whether the redraw is the newest one.
+        let redraw = function_body(html, "redrawAfterClick")
+            .expect("the one place a row's own redraw clears its list");
+        let timer = redraw
+            .find("setTimeout(")
+            .unwrap_or_else(|| panic!("the redraw waits for the click to finish: {redraw}"));
+        let wipe = redraw
+            .find("modelList.textContent = ''")
+            .unwrap_or_else(|| panic!("the redraw replaces the list: {redraw}"));
+        assert!(
+            timer < wipe,
+            "the list is emptied inside the deferred task, not before it: {redraw}"
+        );
+
+        // 3. The two navigation rows still exist and still go where they say.
+        assert!(
+            html.contains("modelRow('‹ providers', 'dim', openModels)"),
+            "a model list still offers the way back to the providers"
+        );
+        let open = function_body(html, "openModels").expect("openModels");
+        assert!(
+            open.contains("() => loadModels(p.name, current, label)"),
+            "a provider row asks for that provider's models: {open}"
+        );
+
+        // 4. A failed answer writes `#modelnote`, so a closed-looking menu cannot be mistaken for
+        //    one that never answered.
+        let load = function_body(html, "loadModels").expect("loadModels");
+        assert!(
+            load.contains("modelNote.textContent = data.error || ('HTTP ' + r.status)"),
+            "a refused /api/models says which refusal it was: {load}"
+        );
+        assert!(
+            load.contains("modelNote.textContent = String(e)"),
+            "a fetch that throws says so too: {load}"
+        );
+    }
+
     /// `#282`: the menu is the table, served. The reply is `COMMANDS` filtered to `Front::Web`,
     /// compared against the table rather than against a list written here — a second list is the
     /// drift this route exists to prevent.
@@ -12655,6 +12809,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_session_a_run_holds_is_refused_with_409() {
+        // The dashboard's delete had no busy guard at all (#751): the row went, the run's next
+        // `append_seq` put it back as a headless `native` session holding the rest of the turn.
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("still running")).unwrap();
+        let held = store.try_lock(&id).unwrap().expect("fresh session is free");
+        let app = router(st);
+
+        let r = app
+            .clone()
+            .oneshot(write_session(&id, "delete", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{}", body_text(r).await);
+        assert!(
+            store.exists(&id),
+            "the session a live run holds was deleted under it"
+        );
+
+        drop(held);
+        let r = app
+            .oneshot(write_session(&id, "delete", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+        assert!(!store.exists(&id), "a free session still deletes");
     }
 
     /// `#643`: the boot order is the sidebar's own ordering rule — a URL id opens the session it

@@ -141,6 +141,8 @@ pub struct RunResult {
 #[derive(Clone)]
 pub struct AgentRoute {
     pub name: String,
+    /// What the route is called on screen (`#735`): `[provider] name`, else the name itself.
+    pub label: String,
     pub config: crate::config::ProviderConfig,
     pub provider: Arc<dyn ChatProvider>,
 }
@@ -1153,9 +1155,10 @@ impl Agent {
     /// `default` when no chain is configured; empty for an agent built around a bare provider.
     pub fn route_infos(&self) -> Vec<crate::router::RouteInfo> {
         let selected_model = self.model();
-        let info = |name: &str, cfg: &crate::config::ProviderConfig, first: bool| {
+        let info = |name: &str, label: &str, cfg: &crate::config::ProviderConfig, first: bool| {
             crate::router::RouteInfo {
                 name: name.to_string(),
+                label: label.to_string(),
                 model: match (&selected_model, first) {
                     (Some(m), true) => m.clone(),
                     _ => cfg.model.clone(),
@@ -1167,7 +1170,7 @@ impl Agent {
             return self
                 .provider_cfg
                 .iter()
-                .map(|c| info(crate::config::DEFAULT_ROUTE, c, true))
+                .map(|c| info(crate::config::DEFAULT_ROUTE, c.label(), c, true))
                 .collect();
         }
         // Chosen route first, then the rest in configured order: the same order a run tries
@@ -1177,7 +1180,7 @@ impl Agent {
             .map(|k| {
                 let i = (chosen + k) % self.routes.len();
                 let r = &self.routes[i];
-                info(&r.name, &r.config, i == chosen)
+                info(&r.name, &r.label, &r.config, i == chosen)
             })
             .collect()
     }
@@ -1761,6 +1764,7 @@ impl Agent {
             })?;
             routes.push(AgentRoute {
                 name: route.name.clone(),
+                label: route.label.clone(),
                 config: route.config.clone(),
                 provider: Arc::new(provider),
             });
@@ -1817,6 +1821,7 @@ impl Agent {
                 })?;
                 Some(AgentRoute {
                     name: route.name.clone(),
+                    label: route.label.clone(),
                     config: route.config.clone(),
                     provider: Arc::new(provider),
                 })
@@ -1857,6 +1862,7 @@ impl Agent {
                 Some((
                     AgentRoute {
                         name: route.name.clone(),
+                        label: route.label.clone(),
                         config: route.config.clone(),
                         provider: Arc::new(provider),
                     },
@@ -2333,17 +2339,23 @@ Rules, and an answer that breaks them is thrown away whole:
         now_ms: i64,
         result: std::result::Result<Option<String>, String>,
     ) -> crate::Result<()> {
-        let reply = match result {
+        let (reply, ran) = match result {
             Ok(reply) => {
                 state.record(now_ms, crate::loops::Outcome::Ran);
-                reply
+                (reply, true)
             }
             Err(why) => {
                 state.record(now_ms, crate::loops::Outcome::Failed(why));
-                None
+                (None, false)
             }
         };
         crate::loops::save(root, state)?;
+        // A tick that never ran says nothing about the condition (#742). Asking the judge anyway
+        // spent an aux call on "(the turn produced no text)" and could end the loop as "its
+        // condition was met" after a tick that failed to happen at all.
+        if !ran {
+            return Ok(());
+        }
         if let Some(condition) = state.until.clone() {
             if state.status == crate::loops::Status::Running {
                 match self.until_reached(&condition, reply.as_deref()).await {
