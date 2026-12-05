@@ -1202,12 +1202,10 @@ fn read_manifest(dir: &Path, dir_name: &str) -> Result<Plugin, String> {
 }
 
 /// Environment a plugin process gets: never the agent's whole environment (which can hold
-/// the API key), only these, plus the `ECLIPSE_*` context (including `ECLIPSE_SCRIPTS_DIR`
-/// when there is a scripts directory) and any name the manifest lists. `PATH` is passed as it
-/// is: the scripts directory is not put on it, so a script cannot take the place of a program
-/// a plugin relies on.
-pub(crate) const INHERITED_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
-
+/// the API key), only [`crate::childenv::KEPT`], plus the `ECLIPSE_*` context (including
+/// `ECLIPSE_SCRIPTS_DIR` when there is a scripts directory) and any name the manifest lists. `PATH`
+/// is passed as it is: the scripts directory is not put on it, so a script cannot take the place
+/// of a program a plugin relies on.
 struct Context<'a> {
     plugin_dir: &'a Path,
     workspace: &'a Path,
@@ -1237,16 +1235,13 @@ async fn run_command(
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(&command[1..])
         .current_dir(cwd)
-        .env_clear()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    for key in INHERITED_ENV {
-        if let Ok(v) = std::env::var(key) {
-            cmd.env(key, v);
-        }
-    }
+    // One allowlist for every child (#842). A plugin's `env` list names what it may additionally
+    // read from this process; it is not a way to inherit the rest.
+    crate::childenv::scrub(&mut cmd);
     for key in ctx.extra_env {
         if let Ok(v) = std::env::var(key) {
             cmd.env(key, v);

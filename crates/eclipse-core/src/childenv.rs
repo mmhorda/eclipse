@@ -1,0 +1,112 @@
+//! The environment a child process gets.
+//!
+//! Eclipse itself holds the provider key — `ECLIPSE_API_KEY`, or whatever `api_key_env` names —
+//! because it is the process that makes the request. A child is not the agent and has no use for
+//! it. Inheriting the whole environment meant that one approved `shell` call, or one `printenv`
+//! through `script` or `execute_code`, printed the key, and with network on the model could post
+//! it somewhere (#842). `mcp`, `plugins` and the `!` prompt already cleared the environment and
+//! handed back a named few, each carrying its own copy of the list; this is that list, once.
+//!
+//! It is an allowlist and not a denylist: a variable Eclipse grows later does not reach a child
+//! until somebody adds it here on purpose.
+
+use std::ffi::OsString;
+
+/// What a child may inherit.
+pub const KEPT: [&str; 12] = [
+    // Programmes are found by it. Without `PATH` a child cannot run `ls`, so every other entry
+    // here is moot.
+    "PATH",
+    // `~`, and every tool that writes a cache, a config or a history file wants it.
+    "HOME", "USER", "LOGNAME",
+    // The shell the person uses and the terminal they are in: a command that asks `TERM` should
+    // get the real one rather than an empty string, which reads as "dumb" and turns colour off.
+    "SHELL", "TERM",
+    // Scratch space and locale. A missing `TMPDIR` sends temporary files to `/tmp` even when the
+    // person moved it, and a missing `LANG` makes every message ASCII.
+    "TMPDIR", "TMP", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+];
+
+/// A command whose environment can be cleared and set.
+///
+/// `std::process::Command` and `tokio::process::Command` both spawn children and share no trait,
+/// and both are used for children here — the MCP server is `std`, everything else is `tokio`.
+pub trait EnvSink {
+    fn clear_env(&mut self);
+    fn set_env(&mut self, key: &str, value: OsString);
+}
+
+impl EnvSink for std::process::Command {
+    fn clear_env(&mut self) {
+        self.env_clear();
+    }
+    fn set_env(&mut self, key: &str, value: OsString) {
+        self.env(key, value);
+    }
+}
+
+impl EnvSink for tokio::process::Command {
+    fn clear_env(&mut self) {
+        EnvSink::clear_env(self.as_std_mut());
+    }
+    fn set_env(&mut self, key: &str, value: OsString) {
+        EnvSink::set_env(self.as_std_mut(), key, value);
+    }
+}
+
+/// Clear the environment and give the child back [`KEPT`] and nothing else.
+///
+/// Everything else a child needs — the scripts directory, the bridge socket, the workspace — is
+/// named by the caller, because only the caller knows whether this child gets one. What must not
+/// be left to the caller is the list of what is inherited: a second copy of it is a second place
+/// to forget a key.
+pub fn scrub<C: EnvSink + ?Sized>(cmd: &mut C) {
+    cmd.clear_env();
+    for key in KEPT {
+        if let Ok(value) = std::env::var(key) {
+            cmd.set_env(key, OsString::from(value));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `#842`: the list is the whole policy, so it is spelled out here as a check on the list
+    /// rather than as a check on a caller. Anything Eclipse holds for itself — a key, a token, a
+    /// mirror's password — must not appear.
+    #[test]
+    fn nothing_a_provider_key_could_live_in_is_inherited() {
+        for key in KEPT {
+            assert!(
+                !key.contains("KEY") && !key.contains("TOKEN") && !key.contains("SECRET"),
+                "`{key}` is inherited by every child"
+            );
+            assert!(
+                !key.starts_with("ECLIPSE_"),
+                "`{key}` is Eclipse's own and is named by the caller that needs it"
+            );
+        }
+        assert!(KEPT.contains(&"PATH"), "a child that cannot find `ls`");
+    }
+
+    /// The policy end to end, against a real child: what this process holds is not what the child
+    /// starts with, and `env` is the command that would have said otherwise (#842).
+    #[tokio::test]
+    async fn a_child_started_after_a_scrub_cannot_print_what_the_parent_holds() {
+        std::env::set_var("CHILDENV_TEST_SECRET", "leak-me");
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("env");
+        scrub(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !printed.contains("CHILDENV_TEST_SECRET") && !printed.contains("leak-me"),
+            "the parent's environment reached the child: {printed}"
+        );
+        std::env::remove_var("CHILDENV_TEST_SECRET");
+        // Not vacuous: the child did run and did have an environment of its own.
+        assert!(printed.contains("PATH="), "{printed}");
+    }
+}
