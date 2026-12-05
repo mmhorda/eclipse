@@ -789,6 +789,25 @@ pub fn save_state(root: &Path, state: &State) -> Result<()> {
     crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io_write(&path, e))
 }
 
+/// Write one job's entry into the state file, and leave every other entry as the file has it.
+///
+/// A tick holds its copy of the whole state for the length of a run, which can be minutes, and
+/// writing that copy back undid anything that landed in the window: a `cron remove` mid-tick was
+/// reverted, and the removed job's `last_started_ms` came back — so a job later added under the
+/// same name was overdue on the next tick (#865). Only this job's entry is written now; every
+/// other one is re-read from the file, so a removal or a hand edit is the later word and stays.
+///
+/// The entry itself is the tick's, whole: the tick owns this job's record, and writing half of it
+/// over an older half is how a start that was never re-read disappears.
+///
+/// The read-modify-write is not atomic against another process doing the same thing, which is why
+/// the caller that can afford to hold the tick lock does — but it no longer spans a whole run.
+pub fn put_job_state(root: &Path, name: &str, entry: &JobState) -> Result<()> {
+    let mut state = load_state(root)?;
+    state.jobs.insert(name.to_string(), entry.clone());
+    save_state(root, &state)
+}
+
 /// The jobs that should run now.
 ///
 /// A job that has never run is due immediately when its schedule is an interval — the timer was
@@ -1727,6 +1746,57 @@ mod tests {
         dirty.prompt = "\u{1}\u{1f}".into();
         replace_job(&root, &dirty).unwrap();
         assert_eq!(load(&root).unwrap()[1].prompt, dirty.prompt);
+    }
+
+    /// `#865`: a tick holds the whole state for the length of a run, and writing that copy back
+    /// undid a `cron remove` that landed in the window. A write that touches one entry must leave
+    /// every other entry as the file has it — including a job that is no longer there at all.
+    #[test]
+    fn a_tick_write_does_not_put_a_removed_job_back() {
+        let root = temp_root();
+        append_job(&root, &job("gone", "every 5m")).unwrap();
+        append_job(&root, &job("stays", "every 5m")).unwrap();
+        // What the tick loaded when it took the lock: both jobs, with their anchors.
+        let mut seeded = State::default();
+        seeded.jobs.insert(
+            "gone".into(),
+            JobState {
+                last_started_ms: Some(1_000),
+                ..Default::default()
+            },
+        );
+        seeded.jobs.insert(
+            "stays".into(),
+            JobState {
+                last_started_ms: Some(999),
+                ..Default::default()
+            },
+        );
+        save_state(&root, &seeded).unwrap();
+        let stale = load_state(&root).unwrap();
+        assert!(remove_job(&root, "gone").unwrap());
+
+        // What the tick does for the job it is running, with the copy it loaded before the removal.
+        let entry = JobState {
+            last_started_ms: Some(5_000),
+            runs: 1,
+            ..Default::default()
+        };
+        put_job_state(&root, "stays", &entry).unwrap();
+
+        let after = load_state(&root).unwrap();
+        assert!(
+            !after.jobs.contains_key("gone"),
+            "the tick's write resurrected a removed job: {after:?}"
+        );
+        assert_eq!(
+            after.get("stays"),
+            entry,
+            "the tick owns this job's entry, all of it"
+        );
+        // The stale copy is what used to be written; the merge is the reason it is not.
+        assert!(stale.jobs.contains_key("gone"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A job removed while a tick held an older copy of the state gets its anchor written back.

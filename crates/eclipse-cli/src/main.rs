@@ -34,6 +34,7 @@ use clap::{Parser, Subcommand};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{self, process_env, Config, Policy};
 use eclipse_core::context_files;
+use eclipse_core::loops;
 use eclipse_core::message::Role;
 use eclipse_core::plugins;
 use eclipse_core::router::describe_hops;
@@ -1608,18 +1609,22 @@ async fn repl(
                         };
                         let prompt = state.prompt.clone();
                         let outcome = run_prompt(&agent, cfg, Some(&id), &prompt, spec).await;
-                        let result = match outcome {
+                        // `#865`: what ended the turn decides how it is recorded. A cancel and a
+                        // parked approval are not failures, so neither counts towards the three
+                        // that end a loop.
+                        let tick = match outcome {
                             Ok(PromptOutcome::Replied { .. }) => {
-                                Ok(loops_cli::last_reply(&agent, &id))
+                                loops::Tick::Ran(loops_cli::last_reply(&agent, &id))
                             }
-                            Ok(PromptOutcome::Cancelled) => Err("the tick was cancelled".into()),
-                            Ok(PromptOutcome::Waiting(_)) => {
-                                Err("the tick stopped on an unanswered approval".into())
+                            Ok(PromptOutcome::Cancelled) => {
+                                loops::Tick::Stopped("the tick was cancelled".into())
                             }
-                            Err(e) => Err(format!("{e:#}")),
+                            Ok(PromptOutcome::Waiting(_)) => loops::Tick::Stopped(
+                                "the tick stopped on an unanswered approval".into(),
+                            ),
+                            Err(e) => loops::Tick::Failed(format!("{e:#}")),
                         };
-                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, result).await
-                        {
+                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, tick).await {
                             println!(
                                 "{}",
                                 out.yellow(&format!("could not record the loop tick: {why:#}"))

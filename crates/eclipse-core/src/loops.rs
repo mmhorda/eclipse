@@ -383,6 +383,34 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// What a tick's turn came back as, as only the surface that ran it can say.
+///
+/// This exists because `Outcome::Failed` was reached from every `Err` a run returned, and two of
+/// those errors are not failures at all: `/stop` or Esc on a tick is a person deciding this turn
+/// should not happen, and a turn parked on an approval nobody answered is waiting rather than
+/// broken. Three of either in a row ended the loop as "a turn that cannot run", which was both
+/// wrong and, for a loop the person was merely interrupting, the last thing they wanted (#865).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tick {
+    /// The turn ran. The reply is what the `--until` judge reads, if there is a condition.
+    Ran(Option<String>),
+    /// The turn did not happen, and not because anything is wrong: cancelled, or waiting on a
+    /// person. Recorded as a skipped tick, so the schedule keeps its shape and the loop stays up.
+    Stopped(String),
+    /// The run could not be made to happen. Three in a row end the loop.
+    Failed(String),
+}
+
+impl Tick {
+    /// The reply a `--until` judge may look at, present only for a turn that ran.
+    pub fn reply(&self) -> Option<&str> {
+        match self {
+            Tick::Ran(reply) => reply.as_deref(),
+            Tick::Stopped(_) | Tick::Failed(_) => None,
+        }
+    }
+}
+
 /// What a `--until` answer means. Three answers, not two: an unreadable reply is not a "no", and
 /// treating it as one would end a loop because a model was verbose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
