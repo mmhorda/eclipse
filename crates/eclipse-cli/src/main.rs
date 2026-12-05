@@ -3112,11 +3112,16 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
         }
     }
 
+    // `#730`: a route declared beside `[provider] fallback` is reachable only by `--route NAME`,
+    // and nothing said so. The same finding reaches the text output and `--json`, and nothing here
+    // edits the chain: appending a hop is a decision about money and about where text may go.
+    let unreachable = cfg.routes_outside_chain();
     if json {
-        let rows: Vec<serde_json::Value> = found
+        let mut rows: Vec<serde_json::Value> = found
             .iter()
             .map(|(path, key)| {
                 serde_json::json!({
+                    "kind": "unknown-key",
                     "file": path.display().to_string(),
                     "table": key.table,
                     "row": key.row,
@@ -3125,6 +3130,14 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
                 })
             })
             .collect();
+        for name in &unreachable {
+            rows.push(serde_json::json!({
+                "kind": "unreachable-route",
+                "route": name,
+                "file": null,
+                "reaches": format!("--route {name}"),
+            }));
+        }
         println!("{}", serde_json::Value::Array(rows));
     } else if found.is_empty() {
         let what = match files.len() {
@@ -3159,6 +3172,15 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
             found.len(),
             files.len()
         );
+    }
+    if !json {
+        for name in &unreachable {
+            println!(
+                "{} route `{name}` is declared but `[provider] fallback` does not name it — it is \
+                 reachable only with `--route {name}`",
+                style.dim("note:")
+            );
+        }
     }
 
     Ok(

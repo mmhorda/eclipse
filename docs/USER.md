@@ -1435,6 +1435,13 @@ name this build does not ship is a config error rather than a silent no-op. `off
 the prompt is then the sentence and the files, which is what it was before these blocks existed.
 `eclipse config check` prints the line that answers "what is my model being told", by name.
 
+**The gate is read once, when the session starts.** `auto` is resolved against the model the config
+names, and the blocks are assembled into the system prompt at that moment — so a `/model` or a
+failover inside a running session keeps the blocks the *first* model was given, including the ones
+that cannot apply to the new one. Start a new session (`/new`) after switching families if the
+guidance matters; the context files, the skills index and everything else are unaffected, and a
+`prompt_blocks` list is the same list whichever model arrives.
+
 Each file layer is labelled with its own path:
 
 ```

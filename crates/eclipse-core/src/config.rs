@@ -2133,6 +2133,48 @@ impl Config {
         out
     }
 
+    /// The declared routes the run chain never reaches.
+    ///
+    /// `[provider] fallback` *is* the chain (`#730`), so a route declared beside it is reachable
+    /// only by `--route NAME` — and nothing said so: `config check` answered "every key is read"
+    /// and `doctor` had no line for it, so the way to find out was to have typed the flag already.
+    /// A route a role names (`aux`, `delegate`, `[vision] route`, `[audio]`) does reach a request,
+    /// so it is not reported here: those are the routes that are used without being in the chain.
+    pub fn routes_outside_chain(&self) -> Vec<String> {
+        let chain: Vec<String> = match &self.provider.fallback {
+            Some(list) if !list.is_empty() => list.clone(),
+            // Without a list the chain is `default` alone, and `chain()` refuses a config that
+            // declares routes and says nothing about which to use — that error names them already.
+            None if self.provider.declares_connection() || self.provider.route.is_empty() => {
+                vec![DEFAULT_ROUTE.to_string()]
+            }
+            _ => Vec::new(),
+        };
+        self.provider
+            .route
+            .iter()
+            .map(|r| r.name.clone())
+            .filter(|name| !chain.contains(name) && !self.named_as_role(name))
+            .collect()
+    }
+
+    /// Whether some role in the config sends requests to the route called `name`.
+    fn named_as_role(&self, name: &str) -> bool {
+        let vision = self.vision.route.trim();
+        let roles: [&str; 4] = [
+            self.provider.aux.as_deref().unwrap_or(""),
+            self.provider.delegate.as_deref().unwrap_or(""),
+            vision,
+            // The audio lanes are routes by the same rule as `aux` (`#648`).
+            if self.audio.transcribe.trim().is_empty() {
+                ""
+            } else {
+                self.audio.transcribe.trim()
+            },
+        ];
+        roles.contains(&name) || self.audio.speak.trim() == name
+    }
+
     /// The routes that exist, for a sentence that has to name them.
     ///
     /// A route whose label is not its id is written `default (mmnuc)`: the id is what a command
@@ -4069,6 +4111,111 @@ fn writing_the_empty_value_proves_itself_by_reading_back_as_unset() {
 
 #[cfg(test)]
 mod tests {
+    /// `#730`: `[provider] fallback` is the chain, so a route declared beside it is reachable only
+    /// by `--route NAME` — and nothing said so. A route a role names does reach a request, so it is
+    /// not this finding's business.
+    #[test]
+    fn a_declared_route_the_chain_does_not_name_is_reported() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default", "pc1"]
+
+[[provider.route]]
+name = "pc1"
+base_url = "https://pc1.example/v1"
+model = "m"
+
+[[provider.route]]
+name = "ollama-cloud"
+base_url = "https://ollama.com/v1"
+model = "gpt-oss:120b"
+profile = "ollama-cloud"
+api_key_env = "OLLAMA_API_KEY"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.routes_outside_chain(),
+            vec!["ollama-cloud".to_string()],
+            "the route the chain does not name is the one to report"
+        );
+    }
+
+    /// The same declaration is silent once the chain names it, and silent when a role reaches it —
+    /// `aux` sends real requests there, so calling it unreachable would be false.
+    #[test]
+    fn a_route_the_chain_or_a_role_reaches_is_not_reported() {
+        let in_chain = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default", "ollama-cloud"]
+
+[[provider.route]]
+name = "ollama-cloud"
+base_url = "https://ollama.com/v1"
+model = "gpt-oss:120b"
+profile = "ollama-cloud"
+api_key_env = "OLLAMA_API_KEY"
+"#,
+        )
+        .unwrap();
+        assert!(in_chain.routes_outside_chain().is_empty(), "{in_chain:?}");
+
+        for role in ["aux", "delegate"] {
+            let cfg = Config::from_toml_str(&format!(
+                r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+{role} = "ollama-cloud"
+
+[[provider.route]]
+name = "ollama-cloud"
+base_url = "https://ollama.com/v1"
+model = "gpt-oss:120b"
+profile = "ollama-cloud"
+api_key_env = "OLLAMA_API_KEY"
+"#
+            ))
+            .unwrap();
+            assert!(
+                cfg.routes_outside_chain().is_empty(),
+                "`{role}` reaches it: {:?}",
+                cfg.routes_outside_chain()
+            );
+        }
+
+        let vision = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+
+[vision]
+route = "ollama-cloud"
+
+[[provider.route]]
+name = "ollama-cloud"
+base_url = "https://ollama.com/v1"
+model = "gpt-oss:120b"
+profile = "ollama-cloud"
+api_key_env = "OLLAMA_API_KEY"
+"#,
+        )
+        .unwrap();
+        assert!(
+            vision.routes_outside_chain().is_empty(),
+            "`[vision] route` reaches it"
+        );
+    }
+
     // ---------------------------------------------------------------------------------------
     // `#171`: two route keys say how many flares a route holds, and `[flares]` says what a run
     // costs. The arithmetic that combines them lives in `flares::slots`, but the reading of the
