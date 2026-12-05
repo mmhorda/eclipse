@@ -328,7 +328,9 @@ impl Router {
             let Some(entry) = self.entries.get(idx) else {
                 return Err(Error::provider("the route chain ran out of routes"));
             };
-            // Counted per turn: a hop is only unsafe when the reader has already seen text.
+            // Counted per turn: a hop is only unsafe once the reader has seen anything —
+            // text, reasoning or tool arguments — because re-streaming any of it on the
+            // next route would print it twice.
             let shown = AtomicUsize::new(0);
             let result = match &call {
                 Call::Chat => entry
@@ -338,9 +340,7 @@ impl Router {
                     .map(|reply| (reply, entry.provider.take_usage())),
                 Call::Stream(on_delta) => {
                     let counted = |d: crate::stream::Delta| {
-                        if let crate::stream::Delta::Text(t) = &d {
-                            shown.fetch_add(t.len(), Ordering::Relaxed);
-                        }
+                        shown.fetch_add(1, Ordering::Relaxed);
                         on_delta(d);
                     };
                     entry
@@ -351,9 +351,7 @@ impl Router {
                 }
                 Call::Patched(on_delta, patch) => {
                     let counted = |d: crate::stream::Delta| {
-                        if let crate::stream::Delta::Text(t) = &d {
-                            shown.fetch_add(t.len(), Ordering::Relaxed);
-                        }
+                        shown.fetch_add(1, Ordering::Relaxed);
                         on_delta(d);
                     };
                     entry
@@ -470,7 +468,7 @@ mod tests {
     /// A provider that plays back a script, emitting some text first when asked to.
     struct Scripted {
         replies: Mutex<VecDeque<Result<Message>>>,
-        text_first: Option<&'static str>,
+        text_first: Option<crate::stream::Delta>,
         calls: AtomicUsize,
         patch_seen: Mutex<Option<bool>>,
         usage: Option<TurnUsage>,
@@ -490,7 +488,18 @@ mod tests {
         fn streaming_then(text: &'static str, reply: Result<Message>) -> Arc<Self> {
             Arc::new(Self {
                 replies: Mutex::new(vec![reply].into()),
-                text_first: Some(text),
+                text_first: Some(crate::stream::Delta::Text(text.into())),
+                calls: AtomicUsize::new(0),
+                patch_seen: Mutex::new(None),
+                usage: None,
+            })
+        }
+
+        // A provider that emits a non-text delta first (reasoning, tool-call args).
+        fn streaming_delta_first(delta: crate::stream::Delta, reply: Result<Message>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(vec![reply].into()),
+                text_first: Some(delta),
                 calls: AtomicUsize::new(0),
                 patch_seen: Mutex::new(None),
                 usage: None,
@@ -533,8 +542,8 @@ mod tests {
             _: &[ToolSpec],
             on_delta: DeltaFn<'_>,
         ) -> Result<Message> {
-            if let Some(t) = self.text_first {
-                on_delta(crate::stream::Delta::Text(t.into()));
+            if let Some(t) = &self.text_first {
+                on_delta(t.clone());
             }
             self.next()
         }
@@ -797,6 +806,45 @@ mod tests {
         assert!(shown.contains("already shown"), "{shown}");
         assert!(shown.contains("route `a`"), "{shown}");
         assert!(r.hops().is_empty());
+        assert_eq!(routed(err).2, RouteStop::AfterText);
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_after_reasoning_is_not_replayed_on_the_next_route() {
+        let a = Scripted::streaming_delta_first(
+            crate::stream::Delta::Reasoning("thinking hard".into()),
+            Err(Error::Provider(ProviderFailure::Truncated {
+                message: "eof".into(),
+                streamed_chars: 13,
+            })),
+        );
+        let b = Scripted::new(vec![reply("the whole answer")]);
+        let r = router(&[("a", &a), ("b", &b)]);
+        let err = r.chat_stream(&[], &[], &|_| {}).await.unwrap_err();
+        assert_eq!(b.calls(), 0, "reasoning already streamed is not replayed");
+        assert_eq!(routed(err).2, RouteStop::AfterText);
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_after_tool_args_is_not_replayed_on_the_next_route() {
+        let a = Scripted::streaming_delta_first(
+            crate::stream::Delta::ToolCallArgs {
+                index: 0,
+                json: "{\"a\":".into(),
+            },
+            Err(Error::Provider(ProviderFailure::Truncated {
+                message: "eof".into(),
+                streamed_chars: 8,
+            })),
+        );
+        let b = Scripted::new(vec![reply("the whole answer")]);
+        let r = router(&[("a", &a), ("b", &b)]);
+        let err = r.chat_stream(&[], &[], &|_| {}).await.unwrap_err();
+        assert_eq!(
+            b.calls(),
+            0,
+            "tool arguments already streamed are not replayed"
+        );
         assert_eq!(routed(err).2, RouteStop::AfterText);
     }
 

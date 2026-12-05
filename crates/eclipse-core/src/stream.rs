@@ -170,7 +170,7 @@ impl StreamAccumulator {
         let id = call.get("id").and_then(Value::as_str).unwrap_or("");
         // Some servers omit `index`; a fresh id then starts a new call and anything
         // else continues the latest one.
-        let index = match call.get("index").and_then(Value::as_u64) {
+        let mut index = match call.get("index").and_then(Value::as_u64) {
             Some(i) => i,
             None => match self.calls.keys().next_back() {
                 Some(last) if id.is_empty() => *last,
@@ -178,6 +178,16 @@ impl StreamAccumulator {
                 None => 0,
             },
         };
+        // A reused index carrying a different id is a different call, not a fragment of the
+        // call already at that index: merging them would concatenate two JSON argument
+        // strings into one unparseable argument set (#770).
+        if !id.is_empty() {
+            if let Some(entry) = self.calls.get(&index) {
+                if !entry.id.is_empty() && entry.id != id {
+                    index = (0u64..).find(|i| !self.calls.contains_key(i)).unwrap_or(0);
+                }
+            }
+        }
         let entry = self.calls.entry(index).or_default();
         if entry.id.is_empty() {
             entry.id = id.to_string();
@@ -370,6 +380,22 @@ mod tests {
         assert!(msg.unwrap_err().to_string().contains("overloaded"));
         let (msg, _) = feed(&["{not json"]);
         assert!(msg.unwrap_err().to_string().contains("malformed"));
+    }
+    // A server that reuses an index for two parallel calls (different ids) must not
+    // append the second call's arguments onto the first one.
+    #[test]
+    fn a_reused_index_with_a_fresh_id_starts_a_new_call() {
+        let (msg, _) = feed(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"x","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"y","arguments":"{\"b\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ]);
+        let m = msg.unwrap();
+        assert_eq!(m.tool_calls.len(), 2, "two calls, not one merged: {m:?}");
+        assert_eq!(m.tool_calls[0].id, "c1");
+        assert_eq!(m.tool_calls[1].id, "c2");
+        assert_eq!(m.tool_calls[0].function.arguments, r#"{"a":"#);
+        assert_eq!(m.tool_calls[1].function.arguments, r#"{"b":"#);
     }
 }
 
