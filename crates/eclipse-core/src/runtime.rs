@@ -583,8 +583,13 @@ fn registry_sharing_model(
         };
         // The slot table is read before the routes move into the tool that resolves them: a
         // route's `max_parallel` and `group` are what a run's cap is made of.
-        let slots: Vec<crate::flares::RouteSlot> =
-            routes.iter().map(crate::flares::RouteSlot::of).collect();
+        // `#800`: the slot table is the pool a fan-out may use, so `[flares] routes` and a pin
+        // are applied here — once, before the tool that resolves jobs against them is built.
+        let slots = crate::flares::pool(
+            routes.iter().map(crate::flares::RouteSlot::of).collect(),
+            cfg.flares.routes.as_deref(),
+            pinned.as_deref(),
+        );
         let store = SessionStore::new(dir);
         let delegate = Arc::new(
             crate::tools_delegate::DelegateTool::new(
