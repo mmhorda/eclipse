@@ -1273,6 +1273,19 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// How long the run in flight has been going, for the status bar (`#759`).
+///
+/// `Status::started` is when the process launched — uptime, not the run. The run's own clock is
+/// set where `running` becomes true and cleared with it, so two runs in one session each count
+/// from their own start.
+fn run_seconds(app: &App) -> Option<f64> {
+    if !app.running {
+        return None;
+    }
+    app.run_started
+        .map(|started| started.elapsed().as_secs_f64())
+}
+
 fn readout(f: &mut Frame, app: &App, area: Rect) {
     let s = &app.status;
     let glyph = match &app.activity {
@@ -1293,9 +1306,9 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(s.model.clone(), Style::default().fg(DIM)),
         Span::styled(state, Style::default().fg(WARN)),
     ];
-    if app.running {
+    if let Some(seconds) = run_seconds(app) {
         left.push(Span::styled(
-            format!(" · {:.1}s", s.started.elapsed().as_secs_f64()),
+            format!(" · {seconds:.1}s"),
             Style::default().fg(FAINT),
         ));
     }
@@ -3772,5 +3785,62 @@ mod tests {
         assert!(app.approval.is_none(), "the approval took the key");
         assert!(rx.try_recv().is_ok(), "and was answered by it");
         assert_eq!(app.panel_open, before, "the panel moved under an approval");
+    }
+}
+
+#[cfg(test)]
+mod run_clock_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn app_running_since(launch_ago: Duration, run_ago: Option<Duration>) -> App {
+        let mut app = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        // The process has been up for a while: exactly the state the old code mistook for a run
+        // clock.
+        app.status.started = Instant::now() - launch_ago;
+        match run_ago {
+            Some(ago) => {
+                app.running = true;
+                app.run_started = Some(Instant::now() - ago);
+            }
+            None => {
+                app.running = false;
+                app.run_started = None;
+            }
+        }
+        app
+    }
+
+    /// `#759`: the bar said ` · 312.4s` the instant a run began, because it timed the process, not
+    /// the run. The two numbers have to be different numbers.
+    #[test]
+    fn the_run_clock_measures_the_run_and_not_the_launch() {
+        let app = app_running_since(Duration::from_secs(312), Some(Duration::from_secs(2)));
+        let shown = run_seconds(&app).expect("a run in flight has a clock");
+        assert!(
+            (1.5..4.0).contains(&shown),
+            "the run is two seconds old, the bar said {shown}s"
+        );
+        assert!(
+            shown < app.status.started.elapsed().as_secs_f64(),
+            "the bar is timing the process again"
+        );
+    }
+
+    #[test]
+    fn an_idle_pane_has_no_run_clock() {
+        let mut app = app_running_since(Duration::from_secs(90), None);
+        assert_eq!(run_seconds(&app), None);
+        // A finished run clears its clock rather than leaving the last one on the bar.
+        app.running = true;
+        app.run_started = Some(Instant::now());
+        app.on_done(Ok(Default::default()));
+        assert_eq!(run_seconds(&app), None);
+        assert!(app.run_started.is_none());
     }
 }

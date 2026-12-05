@@ -616,12 +616,22 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Resumed(Ok((id, blocks, interrupted)))) => {
-                app.apply_session(id, blocks, interrupted);
-                // `#657`: the plan belongs to the session that was opened. Read here rather than
-                // in `apply_session`, which has no store — and cleared inside it, so a session
-                // that has none cannot inherit the last one's list.
-                refresh_plan(&l, &mut app);
-                refresh_children(&l, &mut app);
+                // `#760`: a resume that arrives while a run is in flight would hand the swap to a
+                // pane still receiving the old session's deltas. Refused here rather than only at
+                // the request, because the picker can be opened before the run starts.
+                if app.busy() {
+                    app.note(
+                        NoteKind::Warn,
+                        "a run is in flight — /stop it (or esc) before opening another session",
+                    );
+                } else {
+                    app.apply_session(id, blocks, interrupted);
+                    // `#657`: the plan belongs to the session that was opened. Read here rather than
+                    // in `apply_session`, which has no store — and cleared inside it, so a session
+                    // that has none cannot inherit the last one's list.
+                    refresh_plan(&l, &mut app);
+                    refresh_children(&l, &mut app);
+                }
                 redraw = true;
             }
             Ok(UiEvent::Resumed(Err(why))) => {
@@ -1835,6 +1845,7 @@ fn submit_as(
         app.blocks.push(Block::User(text.clone()));
     }
     app.running = true;
+    app.run_started = Some(std::time::Instant::now());
     app.queued.clear();
     app.activity = Activity::Requesting;
     app.ticks = 0;
@@ -2022,7 +2033,19 @@ fn command(app: &mut App, cmd: &str) -> Command {
             NoteKind::Info,
             format!("{}\n{KEY_HINTS}", table::help(Front::Tui)),
         ),
-        "/new" => return Command::New,
+        "/new" => {
+            // `#760`: switching session under a run in flight sent the old run's deltas into the
+            // new transcript, and `on_done` then put the old session back. `!` already waits for
+            // the run; a session switch has to do the same.
+            if app.busy() {
+                app.note(
+                    NoteKind::Warn,
+                    "a run is in flight — /stop it (or esc) before starting a new session",
+                );
+                return Command::Keep;
+            }
+            return Command::New;
+        }
         "/id" => {
             let id = app.session.clone().unwrap_or_else(|| "(none yet)".into());
             app.note(NoteKind::Info, id);
@@ -2187,7 +2210,18 @@ fn command(app: &mut App, cmd: &str) -> Command {
             }
             return Command::Keep;
         }
-        "/clear" => app.clear_transcript(),
+        "/clear" => {
+            // `#760`: clearing the screen under a run leaves the run writing into a transcript
+            // the user believes is empty. Same guard as `/new`.
+            if app.busy() {
+                app.note(
+                    NoteKind::Warn,
+                    "a run is in flight — /stop it (or esc) before clearing",
+                );
+                return Command::Keep;
+            }
+            app.clear_transcript();
+        }
         "/retry" => return Command::Retry,
         "/stop" => return Command::Stop,
         // The spawn and the registry read are the loop's: it owns the handles a child inherits,
@@ -2588,6 +2622,37 @@ mod tests {
 
     /// `/retry` is a loop action, not a note: the text comes from the store, so the command has to
     /// leave the app's hands (#224).
+    /// `#760`: `/new` and `/clear` had no busy guard, so a run in flight kept writing its deltas
+    /// into the transcript the pane had just started over, and `on_done` put the old session back
+    /// as `app.session` — the next message continued the session the user had left.
+    #[test]
+    fn a_session_switch_or_a_clear_waits_for_the_run_in_flight() {
+        let mut a = app();
+        a.session = Some("old".into());
+        a.blocks.push(app::Block::User("mid-run".into()));
+        a.running = true;
+
+        assert_eq!(command(&mut a, "/new"), Command::Keep);
+        assert_eq!(a.session.as_deref(), Some("old"), "the session moved");
+        let Some(app::Block::Note { kind, text }) = a.blocks.last() else {
+            panic!("`/new` said nothing")
+        };
+        assert_eq!(*kind, app::NoteKind::Warn);
+        assert!(text.contains("in flight"), "{text}");
+
+        assert_eq!(command(&mut a, "/clear"), Command::Keep);
+        assert!(
+            !a.blocks.is_empty(),
+            "the transcript was cleared under a run that is still writing to it"
+        );
+
+        // With nothing in flight both commands do their job.
+        a.running = false;
+        assert_eq!(command(&mut a, "/new"), Command::New);
+        assert_eq!(command(&mut a, "/clear"), Command::Keep);
+        assert!(a.blocks.is_empty(), "/clear did not clear");
+    }
+
     #[test]
     fn retry_is_a_command_the_loop_answers() {
         let mut a = app();
