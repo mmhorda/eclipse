@@ -6,6 +6,48 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.19.4] — 2026-12-05
+
+Three that belong together, found on a live box: the aux lane was reasoning when it was configured
+not to, an approval that went to a person left no trace, and one route had to serve five jobs.
+
+### Fixed
+
+- **A route's own `reasoning_effort` reaches the wire** (`#830`, PR `#832`). One `Dial` built from
+  `[provider] reasoning_effort` was handed to every route's provider, and
+  `OpenAiProvider::build`'s `dial.unwrap_or_else(|| Dial::new(cfg.reasoning_effort))` discarded the
+  route's own value — so `[[provider.route]] ovms` saying `off` sent `high`, and the aux lane
+  (titles, the compaction judgement, the smart-approval judge) reasoned on every call. Measured on
+  the box that found it: 10 s, 15 s and a 20 s timeout on three `web_search` verdicts, four sessions
+  in a day whose naming call blew its 20 s budget, and a read-only search that reached a person as
+  an approval card. `reasoning::Session` now carries the two levels that are not per route (the
+  file's default and `/reasoning`'s override); each route gets its own dial from it, and
+  `Agent::reasoning()` answers with the selected route's. `asks_off` also learns `off` and `false`:
+  before this only `none` was the off switch, so a route that said `off` fell through the ladder and
+  had its field *omitted*, which on a server whose thinking defaults to on is the opposite of what
+  it asked.
+- **An escalated call and a card answer are both on the record** (`#831`, PR `#833`).
+  `Decision::store()` maps `Defer` to nothing, which is right for the waiting table and wrong for
+  the log: a judge's hand-off vanished. And a card answered in a live run never reaches
+  `approvals::decide_pending`, so the person's own decision was written nowhere — "the judge sent
+  this to me and I allowed it" was unprovable afterwards. The log now stores `escalate: <why>`
+  (`Decision::parse` reads it back as `Defer`, which is what the gate's answer was when the row was
+  written), and a `Logging` approver inside the judge writes every answer whose decider is not the
+  judge. `AllowAll` and `DenyAll` answer as `policy`, so `--yes` is not recorded as a person's
+  decision. A deferral is still logged exactly once, when `eclipse approve` answers it.
+
+### Added
+
+- **A route per housekeeping job** (`#799`, PR `#834`). `[provider] aux` was one route for five
+  jobs, so pointing it at a bigger model for better verdicts also moved session titles and the
+  compaction judgement there. Three flat keys beside it — `approver` (the smart-approval verdict),
+  `title` (the session-title rewrite), `judge` (the compaction verdict, a `/goal` turn's, and a
+  `/loop --until` check) — resolved `own → aux → the run's route`, so a file that sets only `aux`
+  behaves exactly as before. Each role gets its own provider built from its own route config, so its
+  `reasoning_effort`, `timeout_secs`, `max_retries` and usage counter are its route's. The role
+  table grows to one row per job, and `config check` names the one case where `aux` is dead weight.
+  Shape v6: `CONFIG_VERSION`, `starter-v6.keys`.
+
 ## [0.19.3] — 2026-12-05
 
 The audit list, second pass. Four branches off one verified state, one CI round each: the scheduler
