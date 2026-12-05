@@ -549,9 +549,24 @@ pub fn remove_job(root: &Path, name: &str) -> Result<bool> {
         Some(new_text) => {
             crate::atomic::write_file_atomically(&path, &new_text)
                 .map_err(|e| Error::io_write(&path, e))?;
+            // The record goes with the job (#771): `state/cron.json` is keyed by name, and a job
+            // added again under the same name used to inherit the old one's `last_started_ms` — so
+            // a `daily` job was measured from a run that belonged to a different job and fired on
+            // the next tick that found it overdue. Best effort on purpose: the job file is gone by
+            // now, and failing the call over the cleanup would report a deletion that did happen.
+            if let Ok(mut state) = load_state(root) {
+                if state.jobs.remove(name).is_some() {
+                    let _ = save_state(root, &state);
+                }
+            }
             Ok(true)
         }
     }
+}
+
+/// Whether a schedule names a moment in local time rather than counting from the last run.
+fn calendar(schedule: &Schedule) -> bool {
+    !matches!(schedule, Schedule::Every(_))
 }
 
 /// Replace a job's `[[job]]` block in place, leaving every other byte of the file alone.
@@ -559,12 +574,40 @@ pub fn remove_job(root: &Path, name: &str) -> Result<bool> {
 /// This is what `pause` and `resume` need: rewriting the whole file from the parsed jobs would
 /// be correct and would also delete the comments and formatting a person put next to their
 /// other jobs.
+///
+/// A retimed job is re-anchored (#771). `every 30m` counts from its last run, so moving it to
+/// `daily 07:30` kept an anchor the calendar meaning never had: the job was due the moment it was
+/// edited, and one whose entry had no anchor at all (`every`, never run) could never fall due
+/// again — `due` answers "not yet" for a calendar job with no anchor, forever.
 pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
     let path = jobs_path(root);
     let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
     let updated = with_block_replaced(&text, job)
         .ok_or_else(|| Error::Config(format!("no job named `{}`", job.name)))?;
-    crate::atomic::write_file_atomically(&path, &updated).map_err(|e| Error::io_write(&path, e))
+    let before = load(root)
+        .ok()
+        .and_then(|jobs| jobs.into_iter().find(|j| j.name == job.name));
+    crate::atomic::write_file_atomically(&path, &updated).map_err(|e| Error::io_write(&path, e))?;
+    let Some(before) = before else { return Ok(()) };
+    if calendar(&before.schedule) == calendar(&job.schedule) {
+        return Ok(());
+    }
+    let Ok(mut state) = load_state(root) else {
+        return Ok(());
+    };
+    let anchor = calendar(&job.schedule).then(|| crate::session::now_ms() as i64);
+    let touched = match state.jobs.get_mut(&job.name) {
+        Some(entry) => {
+            entry.last_started_ms = anchor;
+            true
+        }
+        // No entry yet: `seed_first_seen` anchors it on the next tick, which is the same rule.
+        None => false,
+    };
+    if touched {
+        let _ = save_state(root, &state);
+    }
+    Ok(())
 }
 
 fn with_block_replaced(text: &str, job: &Job) -> Option<String> {
@@ -1584,6 +1627,65 @@ mod tests {
         let back = load_state(&root).unwrap();
         assert_eq!(back.get("tick").runs, 1);
         assert_eq!(back.get("tick").last_outcome.as_deref(), Some("ok"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#771`: a deleted job's `state/cron.json` entry used to survive, so a job re-added under the
+    /// same name inherited the old anchor and fired on the next tick that found it overdue, rather
+    /// than at its first named moment.
+    #[test]
+    fn removing_a_job_forgets_the_anchor_it_had() {
+        let root = temp_root();
+        append_job(&root, &job("brief", "daily 07:30")).unwrap();
+        let mut state = State::default();
+        state.jobs.insert(
+            "brief".into(),
+            JobState {
+                last_started_ms: Some(1_000),
+                ..Default::default()
+            },
+        );
+        save_state(&root, &state).unwrap();
+        assert!(remove_job(&root, "brief").unwrap());
+        assert!(
+            !load_state(&root).unwrap().jobs.contains_key("brief"),
+            "a removed job left its anchor behind for the next job of that name"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#771`: retiming a job from an interval to a named moment kept the interval's anchor, so a
+    /// job moved to `daily 07:30` after noon was due at once; an entry with no anchor at all (an
+    /// `every` job that never ran) could never fire as a calendar job at all.
+    #[test]
+    fn a_job_retimed_to_a_named_moment_is_anchored_at_the_edit() {
+        let root = temp_root();
+        append_job(&root, &job("brief", "every 30m")).unwrap();
+        let now = crate::session::now_ms() as i64;
+        let mut state = State::default();
+        state.jobs.insert(
+            "brief".into(),
+            JobState {
+                last_started_ms: Some(now - 10 * 24 * 3600 * 1000),
+                ..Default::default()
+            },
+        );
+        save_state(&root, &state).unwrap();
+        replace_job(&root, &job("brief", "daily 07:30")).unwrap();
+        let mut after = load_state(&root).unwrap();
+        let anchor = after
+            .get("brief")
+            .last_started_ms
+            .expect("a calendar job needs an anchor");
+        assert!(
+            anchor >= now - 5_000,
+            "the anchor must be the edit, not the interval's last run: {anchor} vs {now}"
+        );
+        let jobs = load(&root).unwrap();
+        assert!(
+            due(&jobs, &mut after, now).is_empty(),
+            "a job retimed to 07:30 at noon is not due now"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
