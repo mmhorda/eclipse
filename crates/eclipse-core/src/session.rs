@@ -528,7 +528,7 @@ fn open_lock_file(path: &Path) -> Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path).map_err(|e| Error::io(path, e))
+    opts.open(path).map_err(|e| Error::io_write(path, e))
 }
 
 /// Record who holds the lock, so a refusal elsewhere can name them. Best effort: a failed
@@ -774,7 +774,7 @@ impl SessionStore {
     /// process the runtime's own per-session mutex still applies.
     pub async fn lock(&self, id: &str, wait: std::time::Duration) -> Result<SessionLock> {
         let path = self.lock_path(id)?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io_write(&self.dir, e))?;
         let mut file = open_lock_file(&path)?;
         let started = std::time::Instant::now();
         loop {
@@ -800,7 +800,7 @@ impl SessionStore {
                     }
                     tokio::time::sleep(LOCK_POLL).await;
                 }
-                Err(e) => return Err(Error::io(&path, e)),
+                Err(e) => return Err(Error::io_write(&path, e)),
             }
         }
     }
@@ -813,7 +813,7 @@ impl SessionStore {
     /// file is a session's lock file whether the take is polled or instantaneous.
     pub fn try_lock(&self, id: &str) -> Result<Option<SessionLock>> {
         let path = self.lock_path(id)?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io_write(&self.dir, e))?;
         let mut file = open_lock_file(&path)?;
         match try_lock_exclusive(&file) {
             Ok(true) => {
@@ -824,7 +824,7 @@ impl SessionStore {
                 }))
             }
             Ok(false) => Ok(None),
-            Err(e) => Err(Error::io(&path, e)),
+            Err(e) => Err(Error::io_write(&path, e)),
         }
     }
 
@@ -2387,7 +2387,7 @@ impl SessionStore {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io(&path, e)),
+                Err(e) => return Err(Error::io_write(&path, e)),
             }
         }
         Ok(())
@@ -3015,7 +3015,7 @@ pub(crate) struct Db {
 
 impl Db {
     fn open(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
         // Owner-only before the database exists. `-wal` and `-shm` are created by SQLite beside
         // the file with `0666 & ~umask`, and are never chmodded by it: a `0600` `sessions.db` in
         // a `0775` directory is a transcript everybody on the host can read, and the sidecar holds

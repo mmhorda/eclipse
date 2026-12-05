@@ -751,11 +751,11 @@ pub fn load(root: &Path, session: &str) -> Result<Option<State>> {
 pub fn save(root: &Path, state: &State) -> Result<()> {
     let path = state_path(root, &state.session)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        std::fs::create_dir_all(parent).map_err(|e| Error::io_write(parent, e))?;
     }
     let text = serde_json::to_string_pretty(state)
         .map_err(|e| Error::Config(format!("could not encode the loop record: {e}")))?;
-    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io(&path, e))?;
+    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io_write(&path, e))?;
     Ok(())
 }
 
@@ -765,7 +765,7 @@ pub fn clear(root: &Path, session: &str) -> Result<()> {
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io(&path, e)),
+        Err(e) => Err(Error::io_write(&path, e)),
     }
 }
 

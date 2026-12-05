@@ -144,7 +144,7 @@ not a data dump.
 ///
 /// Returns the paths created, in the order AGENT, USER, MEMORY.
 pub fn seed_context_files(memory_dir: &Path) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(memory_dir).map_err(|e| Error::io(memory_dir, e))?;
+    std::fs::create_dir_all(memory_dir).map_err(|e| Error::io_write(memory_dir, e))?;
     let mut created = Vec::new();
     for (name, body) in [
         ("AGENT.md", STARTER_AGENT_MD),
@@ -157,7 +157,7 @@ pub fn seed_context_files(memory_dir: &Path) -> Result<Vec<PathBuf>> {
         if path.exists() {
             continue;
         }
-        std::fs::write(&path, body).map_err(|e| Error::io(&path, e))?;
+        std::fs::write(&path, body).map_err(|e| Error::io_write(&path, e))?;
         created.push(path);
     }
     Ok(created)
@@ -1973,7 +1973,12 @@ impl Config {
 
         let base_path = match explicit {
             Some(p) => Some(p.to_path_buf()),
-            None => config_path(env).filter(|p| p.exists()),
+            None => match env("ECLIPSE_CONFIG") {
+                // A set variable that points nowhere is not a config that falls back to the
+                // defaults: it is a typo, and the loader should say which file it could not read.
+                Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+                _ => config_path(env).filter(|p| p.exists()),
+            },
         };
         // The file a `[hooks]` mistake is blamed on: the overlay when the profile has one.
         let mut hooks_path = base_path.clone();
@@ -3151,11 +3156,11 @@ pub fn write_starter_config(path: &Path, force: bool, env: EnvFn) -> Result<Init
         )));
     }
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
     write_private(path, &starter_config()?)?;
 
     let secrets_dir = config_dir(env).unwrap_or_else(|| dir.to_path_buf());
-    std::fs::create_dir_all(&secrets_dir).map_err(|e| Error::io(&secrets_dir, e))?;
+    std::fs::create_dir_all(&secrets_dir).map_err(|e| Error::io_write(&secrets_dir, e))?;
     let dotenv = secrets_dir.join(".env");
     let mut dotenv_written = false;
     if !dotenv.exists() {
@@ -4028,7 +4033,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     // between the two left a zero-length `config.toml` — which loads as *defaults*, so every
     // `provider.*` value silently vanished. Write beside and rename instead; `0600` is set on the
     // temporary file, so there is no window where the secrets are readable by anyone else.
-    crate::atomic::write_file_atomically(path, text).map_err(|e| Error::io(path, e))
+    crate::atomic::write_file_atomically(path, text).map_err(|e| Error::io_write(path, e))
 }
 
 #[test]
@@ -6988,5 +6993,50 @@ policy = "allow"
         let names: Vec<&str> = cfg.provider.route.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["aux", "other"]);
         assert!(cfg.provider.route[0].config.api_key_env.is_none());
+    }
+
+    /// #749: a set `ECLIPSE_CONFIG` that points at a missing file is a typo, not a config that
+    /// falls back to defaults silently — the load must name the file.
+    #[test]
+    fn a_set_config_env_pointing_at_a_missing_file_fails_naming_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("does-not-exist.toml");
+        let env = |k: &str| (k == "ECLIPSE_CONFIG").then(|| path.display().to_string());
+        let err = Config::load_with(None, &env).unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("does-not-exist.toml"),
+            "the failure names the file: {rendered}"
+        );
+    }
+
+    /// An unset `ECLIPSE_CONFIG` still falls back to the default location and loads.
+    #[test]
+    fn an_unset_config_env_still_loads_the_default_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = |k: &str| (k == "HOME").then(|| home.display().to_string());
+        let cfg = Config::load_with(None, &env).expect("no config file: defaults");
+        assert!(
+            cfg.provider.model.is_empty(),
+            "a bare load is the shipped defaults: {cfg:?}"
+        );
+    }
+
+    /// #786: a failed `config set` reports the write, not a read of a file that does not exist.
+    #[test]
+    fn a_failed_config_set_reports_the_write_and_names_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        // A parent that is a *file*, not a directory: the atomic writer cannot create it, so the
+        // write fails before a single byte is written.
+        let blocker = temp.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let path = blocker.join("config.toml");
+        let err = save_config_text(&path, "[provider]\nmodel = \"x\"\n").unwrap_err();
+        let rendered = err.to_string();
+        assert!(rendered.contains("failed to write"), "{rendered}");
+        assert!(rendered.contains("config.toml"), "{rendered}");
+        assert!(!rendered.contains("failed to read"), "{rendered}");
     }
 }

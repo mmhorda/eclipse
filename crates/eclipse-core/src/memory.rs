@@ -228,7 +228,7 @@ impl Memory {
 
     fn write_atomically(&self, text: &str, entries: &[String]) -> Result<()> {
         crate::atomic::write_file_atomically(&self.path, text)
-            .map_err(|e| Error::io(&self.path, e))?;
+            .map_err(|e| Error::io_write(&self.path, e))?;
         // A memory tool that wrote nothing would look like a bug in the transcript.
         if entries.is_empty() {
             std::fs::remove_file(&self.path).ok();
@@ -239,7 +239,7 @@ impl Memory {
     fn lock(&self) -> Result<LockGuard> {
         let path = self.lock_path();
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            std::fs::create_dir_all(parent).map_err(|e| Error::io_write(parent, e))?;
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).read(true).write(true);
@@ -248,7 +248,7 @@ impl Memory {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = opts.open(&path).map_err(|e| Error::io(&path, e))?;
+        let file = opts.open(&path).map_err(|e| Error::io_write(&path, e))?;
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
             match try_lock(&file) {
@@ -263,7 +263,7 @@ impl Memory {
                         LOCK_WAIT.as_secs()
                     )))
                 }
-                Err(e) => return Err(Error::io(&path, e)),
+                Err(e) => return Err(Error::io_write(&path, e)),
             }
         }
     }

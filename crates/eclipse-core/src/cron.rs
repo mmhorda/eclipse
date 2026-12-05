@@ -515,7 +515,7 @@ pub fn append_job(root: &Path, job: &Job) -> Result<()> {
     }
     let path = jobs_path(root);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
     }
     let mut text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -532,7 +532,7 @@ pub fn append_job(root: &Path, job: &Job) -> Result<()> {
     text.push_str(&block_for(job));
     // `#408`: `jobs.toml` is hand-edited, so a half-written one is somebody's work lost and a job
     // list that no longer parses. Write beside and rename.
-    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io(&path, e))
+    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io_write(&path, e))
 }
 
 /// Remove a job by name, leaving every other block exactly as it was.
@@ -548,7 +548,7 @@ pub fn remove_job(root: &Path, name: &str) -> Result<bool> {
         None => Ok(false),
         Some(new_text) => {
             crate::atomic::write_file_atomically(&path, &new_text)
-                .map_err(|e| Error::io(&path, e))?;
+                .map_err(|e| Error::io_write(&path, e))?;
             Ok(true)
         }
     }
@@ -564,7 +564,7 @@ pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
     let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
     let updated = with_block_replaced(&text, job)
         .ok_or_else(|| Error::Config(format!("no job named `{}`", job.name)))?;
-    crate::atomic::write_file_atomically(&path, &updated).map_err(|e| Error::io(&path, e))
+    crate::atomic::write_file_atomically(&path, &updated).map_err(|e| Error::io_write(&path, e))
 }
 
 fn with_block_replaced(text: &str, job: &Job) -> Option<String> {
@@ -709,14 +709,14 @@ pub fn load_state(root: &Path) -> Result<State> {
 pub fn save_state(root: &Path, state: &State) -> Result<()> {
     let path = state_path(root);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
     }
     let text = serde_json::to_string_pretty(state)
         .map_err(|e| Error::Config(format!("cannot encode cron state: {e}")))?;
     // Write beside and rename: a tick that dies mid-write must not leave the record half a
     // record, because the next tick reads it to decide what is due. The scratch name used to be a
     // fixed `state.json.tmp`, which two ticks share (`#408`).
-    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io(&path, e))
+    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io_write(&path, e))
 }
 
 /// The jobs that should run now.
@@ -866,7 +866,7 @@ impl Drop for Lock {
 pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
     let path = root.join("state").join("cron.lock");
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
     }
     // `#566`: the file is opened once, kept, and an OS `flock` decides who holds it. Age and a
     // plain `write` were a check-then-act — two ticks in the same millisecond both saw an old
@@ -883,7 +883,7 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
         // loses the race leaves the holder's stamp untouched.
         .truncate(false)
         .open(&path)
-        .map_err(|e| Error::io(&path, e))?;
+        .map_err(|e| Error::io_write(&path, e))?;
     #[cfg(not(unix))]
     if refused {
         return Ok(None);
@@ -895,8 +895,8 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
     let stamp = format!("{now_ms}\n");
     {
         use std::io::Write;
-        file.set_len(0).map_err(|e| Error::io(&path, e))?;
-        write!(file, "{stamp}").map_err(|e| Error::io(&path, e))?;
+        file.set_len(0).map_err(|e| Error::io_write(&path, e))?;
+        write!(file, "{stamp}").map_err(|e| Error::io_write(&path, e))?;
     }
     Ok(Some(Lock {
         path,
@@ -935,9 +935,9 @@ fn try_lock_exclusive(_file: &std::fs::File) -> bool {
 /// The run log for one execution: `<root>/cron/runs/<job>/<ms>.md`.
 pub fn write_run(root: &Path, job: &str, started_ms: i64, body: &str) -> Result<PathBuf> {
     let dir = runs_dir(root, job);
-    std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| Error::io_write(&dir, e))?;
     let path = dir.join(format!("{started_ms}.md"));
-    std::fs::write(&path, body).map_err(|e| Error::io(&path, e))?;
+    std::fs::write(&path, body).map_err(|e| Error::io_write(&path, e))?;
     Ok(path)
 }
 

@@ -389,11 +389,24 @@ fn read_layer(
 /// middle of a character is this function's own doing and is dropped; a malformed byte anywhere else
 /// means the file is not text, which is how a context file has always been refused.
 fn read_capped(path: &Path, name: &str, notes: &mut Vec<String>) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            notes.push(format!(
+                "{name} at {} could not be read: {e}",
+                path.display()
+            ));
+            return None;
+        }
+    };
     let mut bytes = Vec::new();
-    file.take(MAX_LAYER_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    if let Err(e) = file.take(MAX_LAYER_BYTES + 1).read_to_end(&mut bytes) {
+        notes.push(format!(
+            "{name} at {} could not be read: {e}",
+            path.display()
+        ));
+        return None;
+    }
     let cut = bytes.len() as u64 > MAX_LAYER_BYTES;
     if cut {
         bytes.truncate(MAX_LAYER_BYTES as usize);
@@ -402,6 +415,10 @@ fn read_capped(path: &Path, name: &str, notes: &mut Vec<String>) -> Option<Strin
         Ok(text) => text,
         Err(e) => {
             if !cut || e.utf8_error().error_len().is_some() {
+                notes.push(format!(
+                    "{name} at {} is not valid UTF-8 and was ignored",
+                    path.display()
+                ));
                 return None;
             }
             let valid = e.utf8_error().valid_up_to();
@@ -618,6 +635,10 @@ pub struct Editable {
     /// first save has somewhere to go.
     pub path: PathBuf,
     pub exists: bool,
+    /// Why the file could not be read, when it could not: `None` when the text is loaded (or the
+    /// file is absent and simply not created yet). A file the editor cannot show is a file the
+    /// editor cannot overwrite, so saving one is refused.
+    pub error: Option<String>,
     /// The text as stored. For `MEMORY.md` that is the `§`-separated file, not the rendered list:
     /// the editor shows what the writer wrote.
     pub text: String,
@@ -733,6 +754,37 @@ pub fn editable(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Vec<E
     rows
 }
 
+/// Read a file for the editor's row: bounded like [`read_capped`], and — unlike the old
+/// `read_to_string(..).unwrap_or_default()` — an unreadable or non-UTF-8 file is reported in the row
+/// rather than being served as an empty one, which the next save would overwrite.
+fn read_row_text(path: &Path) -> (String, Option<String>) {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        // Absent is the normal first-open case: not an error, and not text either.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (String::new(), None),
+        Err(e) => return (String::new(), Some(format!("could not be read: {e}"))),
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = file.take(MAX_LAYER_BYTES + 1).read_to_end(&mut bytes) {
+        return (String::new(), Some(format!("could not be read: {e}")));
+    }
+    let cut = bytes.len() as u64 > MAX_LAYER_BYTES;
+    if cut {
+        bytes.truncate(MAX_LAYER_BYTES as usize);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => (text, None),
+        Err(e) => {
+            if !cut || e.utf8_error().error_len().is_some() {
+                return (String::new(), Some("not valid UTF-8".to_string()));
+            }
+            let valid = e.utf8_error().valid_up_to();
+            let bytes = e.into_bytes();
+            (String::from_utf8_lossy(&bytes[..valid]).into_owned(), None)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn row_from(
     which: Which,
@@ -746,7 +798,7 @@ fn row_from(
     others: usize,
 ) -> Editable {
     let canonical = canonical_or(&path);
-    let text = std::fs::read_to_string(&canonical).unwrap_or_default();
+    let (text, error) = read_row_text(&canonical);
     let chars = text.chars().count();
     let kept = layer.map_or(chars, |l| l.chars);
     Editable {
@@ -757,6 +809,7 @@ fn row_from(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("{}.md", which.id())),
         exists: canonical.is_file(),
+        error,
         chars,
         kept,
         max_chars,
@@ -795,6 +848,12 @@ pub fn write_file(
             which.id()
         )));
     };
+    if let Some(why) = &row.error {
+        return Err(crate::error::Error::Config(format!(
+            "{}: this file cannot be read ({why}); fix it by hand before saving over it",
+            row.file
+        )));
+    }
     match which {
         Which::Memory => {
             let memory = crate::memory::Memory::new(&row.path, cfg.user.memory_budget_chars);
@@ -815,7 +874,7 @@ pub fn write_file(
         }
         Which::Agent | Which::User => {
             crate::atomic::write_file_atomically(&row.path, text)
-                .map_err(|e| crate::error::Error::io(&row.path, e))?;
+                .map_err(|e| crate::error::Error::io_write(&row.path, e))?;
         }
     }
     let after = editable(cfg, env);
@@ -1871,6 +1930,57 @@ mod tests {
                 .any(|n| n.contains("read only to that point")),
             "{:?}",
             ctx.notes
+        );
+    }
+
+    /// #750 (part 1): an unreadable or non-UTF-8 context file is noted, not silently dropped.
+    #[test]
+    fn a_non_utf8_project_file_is_dropped_and_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let profile = tmp.path().join("profile");
+        let workspace = tmp.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENT.md"), b"\xff\xfe not utf8").unwrap();
+
+        let ctx = gather(&sources(&config, &profile, &workspace), Budget::default());
+        assert!(ctx.instructions.is_empty(), "the file is refused: {ctx:?}");
+        assert!(
+            ctx.notes.iter().any(|n| n.contains("not valid UTF-8")),
+            "the refusal is said in the report: {:?}",
+            ctx.notes
+        );
+    }
+
+    /// #750 (part 2): the editor row for an unreadable file carries the reason and the save is
+    /// refused, rather than showing an empty file that a save would overwrite.
+    #[test]
+    fn the_editor_row_reports_an_unreadable_file_instead_of_serving_it_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let memory = home.join(".eclipse/memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(memory.join("USER.md"), b"\xff\xfe garbage").unwrap();
+
+        let cfg = cfg_in(home, &workspace);
+        let env = home_env(home);
+        let rows = editable(&cfg, &env);
+        let user = rows
+            .iter()
+            .find(|r| r.which == Which::User)
+            .expect("user row");
+        assert_eq!(user.error.as_deref(), Some("not valid UTF-8"), "{user:?}");
+        assert_eq!(user.text, "", "the file is not served as an empty one");
+        assert!(user.exists, "the file exists — it is just unreadable");
+
+        let err = write_file(&cfg, &env, Which::User, "replacement").unwrap_err();
+        assert!(err.to_string().contains("cannot be read"), "{err}");
+        assert_eq!(
+            std::fs::read(memory.join("USER.md")).unwrap(),
+            b"\xff\xfe garbage",
+            "the file was not overwritten"
         );
     }
 }
