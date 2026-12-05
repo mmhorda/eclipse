@@ -729,13 +729,19 @@ Two limits worth knowing:
 
 - It cannot widen a policy. A tool whose policy is `deny` stays denied; the judge only settles
   calls that were already going to be asked about.
+- When it is not sure, it hands the call to you — and that hand-off is recorded with its reason,
+  so a card that arrived while you were away can be read back afterwards (`approval_log`, and
+  `eclipse sessions` for the transcript it produced).
 - It is never a default, and it is never silent. While it is on, the status line says
   `approvals: judged` (and the dashboard shows a `judged` word beside `yolo`), because a mode
   that decides without asking has to be visible while it is deciding.
 
 Who decided is recorded: `eclipse approve` answers are stored as `by = user`, the judge's as
-`by = judge`, and every ruling is kept in `approval_log` in `sessions.db` even after the waiting
-row is gone — so "what did the model wave through last week" is a question with an answer.
+`by = judge`, an auto-approval (`--yes`, a cron tick, an expired card) as `by = policy`, and every
+ruling is kept in `approval_log` in `sessions.db` even after the waiting row is gone — so "what did
+the model wave through last week", "what did I allow" and "which of these did a rule settle" are
+questions with answers. A call the judge hands to you leaves two rows: the hand-off with the
+judge's sentence, then your answer.
 
 ### Approvals off for a while: `/yolo`
 
@@ -1240,6 +1246,27 @@ be reused, sent to the `aux` route. It carries no tools and no session, takes no
 approval, and never appears in the transcript. The turn itself is unchanged. Note that the text
 of the older turns is sent to the aux route, so do not point `aux` at a cloud route if your turns
 must stay on your own box.
+
+**A route per job, when one route is not the right answer for all of them** (`#799`). `aux` is the
+fallback for three jobs, and each of them can name a route of its own:
+
+```toml
+[provider]
+aux = "cheap"          # what these three fall back to, and the compaction summary's route
+approver = "verdicts"  # the smart-approval verdict ([cli] approval = "smart")
+title = "tiny"         # the one call that rewrites a session's name
+judge = "cheap"        # the compaction verdict, a /goal turn's, and a /loop --until check
+```
+
+Resolution is own key → `aux` → the route the run is on, so a file that sets only `aux` behaves
+exactly as it did before the keys existed. A route named here that does not exist fails at load,
+naming the key and listing the routes that do. Use the split when the jobs disagree about what
+they need: a verdict is a ~25-token question that wants the model which reads a call best, a title
+wants the cheapest thing on the box, and a compaction judgement wants one that can hold a
+paragraph. Each role gets its own provider, so each sends *its* route's `reasoning_effort`,
+`timeout_secs` and `max_retries` — a route that says `reasoning_effort = "off"` really is off.
+With all three set, `aux` still decides where the compaction summary goes; `config check` says so
+if nothing at all falls back to it.
 
 **With none.** Without `aux` the judgement call goes to the route the run is on (the first route
 of the chain, or the pinned one) and nothing new is printed. A config without routes needs no
@@ -2537,8 +2564,18 @@ note: this session only — `--global high` writes config.toml and starts the ne
   says `not sent` with the reason rather than claiming `medium`. That label used to be `(unset)`,
   which meant both "nothing configured" and "nothing sent"; after the shipped default it only means
   the second, so it now says so.
-- **`none` is the off switch** on the backends that have one. So is `minimal` mapped to it where a
-  vendor says so.
+- **A route's own level is the one that route sends** (`#830`). `[[provider.route]]` may set
+  `reasoning_effort` itself, and that value is not a suggestion: a small model that reasons badly
+  says `off`, a big one says `high`, and `[provider] reasoning_effort` only decides for the routes
+  that declare nothing. `/reasoning <level>` still beats both for the session and on every route;
+  `/reasoning default` puts each route back on its own. Before this, one level was built for the
+  whole process and a route's `off` never reached the wire — the aux lane reasoned at the main
+  route's `high`, which is why a `web_search` verdict could take twenty seconds.
+- **`none` is the off switch** on the backends that have one, and `off` and `false` mean the same
+  thing wherever a level is written. The route's `off` reaches the wire as the switch its profile
+  declares — `reasoning_effort: "none"` on llama.cpp and OVMS, `chat_template_kwargs:
+  {enable_thinking: false}` where a manifest says so. So is `minimal` mapped to it where a vendor
+  says so.
 - **`omit` sends no reasoning field at all.** `none` turns thinking off; `omit` puts no field on the
   wire and leaves the endpoint's own default in charge. Since an absent `reasoning_effort` now means
   the shipped `medium`, `omit` is the only way to say "send nothing" — `/reasoning omit` for this

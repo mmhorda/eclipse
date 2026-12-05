@@ -2067,8 +2067,46 @@ Decisions the shape is built around:
   `ALTER TABLE`) names the decider on a waiting row; `approval_log` is append-only and keeps every
   ruling after the waiting row is deleted — the rows are transient by design (`clear_call`), so the
   log is the only place the question has an answer, and the answer and its log row are one
-  transaction so a ruling cannot exist in one without the other. A judge's `escalate` is not a
-  decision and is not logged as one.
+  transaction so a ruling cannot exist in one without the other.
+- **Every answer is a row, whoever gave it** (`#831`). A card answered in a live run never reaches
+  `approvals::decide_pending` — that path belongs to durable approvals — so nothing wrote the
+  person's decision down, and an escalated call left no trace at all: its verdict was a `Defer`,
+  which `Decision::store()` deliberately maps to nothing. `run_checked` now wraps whatever gate the
+  front passed in a `Logging` approver, *inside* the judge, which writes every answer whose decider
+  is not the judge; the judge keeps writing its own allow, its deny, and its hand-off, the last as
+  `escalate: <why>` through `store_ruling`. An escalation is therefore two rows — the judge's
+  hand-off, then the person's decision — and `Decision::parse` reads `escalate:` back as `Defer`,
+  which is what the gate's answer was at the moment it was written. `AllowAll` and `DenyAll` answer
+  as `policy`: `--yes` and a cron tick are rules, and the sentence a refusal produces says so
+  instead of putting words in a person's mouth. A deferral is not logged twice: the waiting row is
+  the loop's, and the decision is written when `eclipse approve` answers it.
+
+## One route per housekeeping job (#799)
+
+`[provider] approver`, `title` and `judge` are three flat `Option<String>` keys on
+`ProviderConfig`, next to `aux` — flat rather than a `[provider.roles]` table because the settings
+catalogue is derived from the struct, and a nested table is excluded from it by design.
+
+- **Resolution is `own → aux → the run's route`**, done once in `Config::chain`, which returns
+  `Chain { approver, title, judge }` as `Option<NamedRoute>` beside `aux` and `delegate`. A pin
+  collapses all five onto the pinned route, for the reason the pin exists: this run's text may not
+  go anywhere else.
+- **Each role gets its own provider**, built from its own route config by the same `role_route`
+  closure the aux provider uses — so a role's `reasoning_effort`, `timeout_secs`, `max_retries`
+  and usage counter are its route's (`#799`, `#830`, `#558`).
+- **`Agent::approver_provider` / `title_provider` / `judge_provider`** answer with the role's
+  provider, else `aux`. A hand-built agent has no role routes and behaves exactly as before.
+- **The call sites are the five jobs the issue named**: `Judge::new` (approvals) reads the approver,
+  `upgrade_title` and the spawned task read the title route, and the compaction judgement,
+  `goal_after_turn` and `until_reached` read the judge route.
+- **`[provider] aux` is not dead**: it is the fallback for all three and the compaction summary's
+  own route. `Config::aux_is_shadowed` reports the one case where nothing falls back to it (all
+  three keys set), and `config check` prints that note in text and in `--json`.
+- **A route may not carry any of them** — `validate_routes` refuses `fallback`, `aux`, `approver`,
+  `title`, `judge`, `delegate` and `route` inside a `[[provider.route]]`, because a role inside a
+  route is a role per attempt rather than a decision.
+- Shape v6: `CONFIG_VERSION`, `starter-v6.keys`, and the three keys are in `ABSENT_BY_DEFAULT`
+  (written commented in the starter), `KNOWN_WHEN_EMPTY` and the settings catalogue's `about`.
 
 ## The loaders' report (#505)
 
@@ -3776,6 +3814,33 @@ knows before it is asked anything — safe here and not in `#245`, where the sub
 after the configured sentence and before the `AGENT.md` layers, so `off` leaves exactly the prompt
 plus the files. The whole library is held under `MAX_CHARS` (4000) by a test because it rides in the
 cached prefix of every request: a prefix that changes between sessions is a prefix no cache helps.
+
+**One dial per route, one session for the levels that are not per route** (`#830`). A dial owns
+three facts and no more:
+
+| fact | lives on | who sets it |
+| --- | --- | --- |
+| the route's own `[[provider.route]] reasoning_effort` | `Dial.route`, one per dial | the configuration |
+| `[provider] reasoning_effort`, the default | `reasoning::Session.default`, shared | the configuration, and `/reasoning --global` |
+| the session override | `reasoning::Session.chosen`, shared | `/reasoning <level>`, `/reasoning default` |
+
+`Dial::effort()` reads them in that order: override, route, default. The session cells are the
+reason `/reasoning high` reaches a fallback hop; the per-route cell is the reason a route that says
+`off` is not overruled by a top-level `high`. `Agent::from_config_for` builds one `reasoning::Session`
+and then one dial per route — the aux and vision routes included, since those providers are built
+from their own route config — and `Agent::reasoning()` answers with the *selected* route's dial, so a
+report, a `/model` probe and a provider rebuilt by `provider_for_run` all describe the endpoint the
+next run will talk to. `with_route_dials` is how the builder hands that vector over; an agent built
+any other way has none and every route reads the single dial it was given.
+
+Before `#830` there was one `Dial` for the process, built from `[provider] reasoning_effort` and
+passed to every provider, where `dial.unwrap_or_else(|| Dial::new(cfg.reasoning_effort))` discarded
+the route's value: the body carried the top-level level even when the route declared `off`.
+
+**`asks_off` reads three words** (`#830`): `none` (the wire's), `off` (the configuration's), and
+`false` (a bool switch's). Before this only `none` was the off switch, so a route saying `off` fell
+through to the ladder, matched no level, and had its field *omitted* — on a server whose thinking
+defaults to on, the opposite of what the route asked for.
 
 **`omit` is the sentinel that says "no field at all"** (`#278`). It is `ProviderConfig.reasoning_effort`
 holding the word `omit` — not a rung of the ladder and not a fifth `Kind`, because the two places that

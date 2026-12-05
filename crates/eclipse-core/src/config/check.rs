@@ -56,6 +56,9 @@ impl fmt::Display for UnknownKey {
 const KNOWN_WHEN_EMPTY: &[(&str, &str)] = &[
     ("provider", "fallback"),
     ("provider", "aux"),
+    ("provider", "approver"),
+    ("provider", "title"),
+    ("provider", "judge"),
     ("provider", "delegate"),
     ("provider", "name"),
     ("provider", "route"),

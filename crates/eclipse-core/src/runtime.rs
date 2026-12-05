@@ -280,6 +280,10 @@ pub struct Agent {
     /// provider asks this on every body it builds. Shared with every route this agent opened, so a
     /// fallback hop does not revert to the configured level halfway through a turn.
     reasoning: crate::reasoning::Shared,
+    /// One dial per route, in chain order (`#830`): the level a route's own `reasoning_effort`
+    /// declares. `reasoning()` answers with the selected route's, so a report and a rebuilt provider
+    /// describe the endpoint the run is about to talk to rather than the process's first route.
+    route_dials: Vec<crate::reasoning::Shared>,
     /// A route chosen at runtime, by `/model`'s provider step: the next run starts from it and
     /// the rest of the chain follows in configured order. `None` means the first route, which is
     /// what a chain is without anyone choosing.
@@ -292,6 +296,15 @@ pub struct Agent {
     aux: Arc<dyn ChatProvider>,
     /// The route `aux` came from; `None` when it is the selected route's own provider.
     aux_name: Option<String>,
+    /// `#799`: the route each housekeeping job was given of its own, when the config named one.
+    /// `None` means the `aux` provider, which is what a config that sets only `[provider] aux`
+    /// has always meant — so nothing changes for a file that does not use the new keys.
+    approver_aux: Option<Arc<dyn ChatProvider>>,
+    approver_name: Option<String>,
+    title_aux: Option<Arc<dyn ChatProvider>>,
+    title_name: Option<String>,
+    judge_aux: Option<Arc<dyn ChatProvider>>,
+    judge_name: Option<String>,
     /// `[vision]`: what happens to a picture on a turn (`#346`). Defaulted, so an agent built by
     /// hand keeps its old behaviour exactly — pictures pass through untouched.
     vision: crate::config::VisionConfig,
@@ -424,6 +437,49 @@ impl Approver for SerialApprover<'_> {
     async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
         let _held = self.gate.lock().await;
         self.inner.answer(call).await
+    }
+
+    fn can_ask(&self) -> bool {
+        self.inner.can_ask()
+    }
+}
+
+/// `#831`: the gate's answers, on the record.
+///
+/// A card a person answers in a live run never reaches `approvals::decide_pending` — that path
+/// belongs to durable approvals — so nothing wrote their decision down, and the log could only say
+/// what a model waved through. This wrapper writes every answer that came from somebody other than
+/// the judge; the judge writes its own (its allow, its deny) through `RulingLog`, and its hand-off
+/// through the same closure, so an escalation is two rows: the judge's, then the person's.
+///
+/// A deferral is not an answer: the loop records the waiting row and `eclipse approve` writes the
+/// decision when it arrives. Logging it here as well would put a second, invented answer in the log.
+struct Logging<'a> {
+    inner: &'a dyn Approver,
+    store: SessionStore,
+    session: String,
+}
+
+#[async_trait::async_trait]
+impl Approver for Logging<'_> {
+    async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+        self.inner.decide(call).await
+    }
+
+    async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
+        let answered = self.inner.answer(call).await;
+        let ours_to_write = answered.by != crate::approvals::Decider::Judge
+            && !matches!(answered.decision, crate::approvals::Decision::Defer);
+        if ours_to_write {
+            let _ = self.store.log_decision(
+                &self.session,
+                call,
+                &answered.decision,
+                None,
+                answered.by.as_str(),
+            );
+        }
+        answered
     }
 
     fn can_ask(&self) -> bool {
@@ -748,8 +804,15 @@ impl Agent {
             model_override: Arc::default(),
             route_override: Arc::default(),
             reasoning: std::sync::Arc::new(crate::reasoning::Dial::new(None)),
+            route_dials: Vec::new(),
             aux: Arc::clone(&provider),
             aux_name: None,
+            approver_aux: None,
+            approver_name: None,
+            title_aux: None,
+            title_name: None,
+            judge_aux: None,
+            judge_name: None,
             vision: crate::config::VisionConfig::default(),
             sight: None,
             sight_describe: None,
@@ -1249,6 +1312,42 @@ impl Agent {
         agent
     }
 
+    /// `#799`: send the smart-approval verdicts to this route, whatever `aux` names.
+    pub fn with_approver_route(mut self, route: AgentRoute) -> Self {
+        self.approver_name = Some(route.name);
+        self.approver_aux = Some(route.provider);
+        self
+    }
+
+    /// `#799`: send the session-title rewrite to this route.
+    pub fn with_title_route(mut self, route: AgentRoute) -> Self {
+        self.title_name = Some(route.name);
+        self.title_aux = Some(route.provider);
+        self
+    }
+
+    /// `#799`: send the judgement questions (compaction, `/goal`, `/loop --until`) here.
+    pub fn with_judge_route(mut self, route: AgentRoute) -> Self {
+        self.judge_name = Some(route.name);
+        self.judge_aux = Some(route.provider);
+        self
+    }
+
+    /// What answers a smart-approval verdict: `[provider] approver`, else `aux`.
+    pub fn approver_provider(&self) -> &Arc<dyn ChatProvider> {
+        self.approver_aux.as_ref().unwrap_or(&self.aux)
+    }
+
+    /// What rewrites a session's title: `[provider] title`, else `aux`.
+    pub fn title_provider(&self) -> &Arc<dyn ChatProvider> {
+        self.title_aux.as_ref().unwrap_or(&self.aux)
+    }
+
+    /// What answers a judgement question: `[provider] judge`, else `aux`.
+    pub fn judge_provider(&self) -> &Arc<dyn ChatProvider> {
+        self.judge_aux.as_ref().unwrap_or(&self.aux)
+    }
+
     /// Which route each role uses: [`crate::router::role_table`] over what this agent holds.
     pub fn roles(&self) -> Vec<crate::router::RoleRoute> {
         let selected = self
@@ -1259,6 +1358,9 @@ impl Agent {
         crate::router::role_table(
             self.aux_name.as_deref(),
             self.delegate_name.as_deref(),
+            self.approver_name.as_deref(),
+            self.title_name.as_deref(),
+            self.judge_name.as_deref(),
             selected,
             self.chain_source == crate::config::ChainSource::Pinned,
         )
@@ -1547,7 +1649,7 @@ impl Agent {
             OpenAiProvider::with_dial(
                 &cfg,
                 &self.plugins.provider_profiles(),
-                Some(std::sync::Arc::clone(&self.reasoning)),
+                Some(self.reasoning()),
             )?;
         }
         if let Ok(mut slot) = self.model_override.lock() {
@@ -1584,7 +1686,7 @@ impl Agent {
                     OpenAiProvider::with_dial(
                         &cfg,
                         &self.plugins.provider_profiles(),
-                        Some(std::sync::Arc::clone(&self.reasoning)),
+                        Some(self.reasoning()),
                     )
                     .map_err(|e| self.name_route(chosen, e))?,
                 );
@@ -1769,27 +1871,33 @@ impl Agent {
         skills: Option<Vec<String>>,
     ) -> Result<Self> {
         let chain = cfg.chain()?;
-        // One dial for the whole session, built before any route is: every provider below reads the
-        // effort from it, so `/reasoning` reaches a fallback hop as readily as the first route.
-        let reasoning = std::sync::Arc::new(crate::reasoning::Dial::new(
-            cfg.provider.reasoning_effort.clone(),
-        ));
+        // `#830`: one session, one dial per route. The session carries the two levels that are not
+        // per route — the file's default and `/reasoning`'s override — so an override still reaches
+        // a fallback hop as readily as the first route. The dial carries that route's own
+        // `reasoning_effort`, which is a fact about the endpoint and outranks the default: a route
+        // that says `off` must send `off` even when `[provider]` says `high`.
+        let reasoning_session =
+            crate::reasoning::Session::new(cfg.provider.reasoning_effort.clone());
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env))
             .with_mcp(plugins::McpSettings::from_config(cfg))
             .with_config_mcp(cfg);
         let mut routes = Vec::with_capacity(chain.routes.len());
+        let mut route_dials: Vec<crate::reasoning::Shared> = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {
+            let dial =
+                std::sync::Arc::new(reasoning_session.dial(route.config.reasoning_effort.clone()));
             let provider = OpenAiProvider::with_dial(
                 &route.config,
                 &loaded.provider_profiles(),
-                Some(std::sync::Arc::clone(&reasoning)),
+                Some(std::sync::Arc::clone(&dial)),
             )
             .map_err(|e| match (chain.source, e) {
                 (crate::config::ChainSource::Default, e) => e,
                 (_, Error::Config(m)) => Error::Config(format!("route `{}`: {m}", route.name)),
                 (_, e) => e,
             })?;
+            route_dials.push(dial);
             routes.push(AgentRoute {
                 name: route.name.clone(),
                 label: route.label.clone(),
@@ -1797,6 +1905,12 @@ impl Agent {
                 provider: Arc::new(provider),
             });
         }
+        // The dial `/reasoning` reports on and a rebuilt provider reads: the selected route's. Fixed
+        // per route rather than one for the process, for the same reason as above.
+        let reasoning = route_dials
+            .first()
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(reasoning_session.dial(None)));
         // The first route's settings govern what is per-agent rather than per-request: the
         // context budget and whether trimmed turns are summarised.
         let selected = chain
@@ -1835,27 +1949,37 @@ impl Agent {
             .first()
             .map(|r| Arc::clone(&r.provider))
             .ok_or_else(|| Error::Config("no provider route is configured".into()))?;
-        // A provider of its own, so the aux request never shares a usage slot with the turn.
-        let aux = match &chain.aux {
-            Some(route) => {
-                let provider = OpenAiProvider::with_dial(
-                    &route.config,
-                    &loaded.provider_profiles(),
-                    Some(std::sync::Arc::clone(&reasoning)),
-                )
-                .map_err(|e| match e {
-                    Error::Config(m) => Error::Config(format!("aux route `{}`: {m}", route.name)),
-                    e => e,
-                })?;
-                Some(AgentRoute {
-                    name: route.name.clone(),
-                    label: route.label.clone(),
-                    config: route.config.clone(),
-                    provider: Arc::new(provider),
-                })
-            }
-            None => None,
+        // A provider of its own per role, so a housekeeping request never shares a usage slot
+        // with the turn or with another role (`#558`), and so each role sends *its* route's
+        // `reasoning_effort`, `timeout_secs` and `max_retries` (`#830`, `#799`).
+        let role_route = |route: &Option<crate::config::NamedRoute>,
+                          role: &str|
+         -> Result<Option<AgentRoute>> {
+            let Some(route) = route.as_ref() else {
+                return Ok(None);
+            };
+            let provider = OpenAiProvider::with_dial(
+                &route.config,
+                &loaded.provider_profiles(),
+                Some(std::sync::Arc::new(
+                    reasoning_session.dial(route.config.reasoning_effort.clone()),
+                )),
+            )
+            .map_err(|e| match e {
+                Error::Config(m) => Error::Config(format!("{role} route `{}`: {m}", route.name)),
+                e => e,
+            })?;
+            Ok(Some(AgentRoute {
+                name: route.name.clone(),
+                label: route.label.clone(),
+                config: route.config.clone(),
+                provider: Arc::new(provider),
+            }))
         };
+        let aux = role_route(&chain.aux, "aux")?;
+        let approver_route = role_route(&chain.approver, "approver")?;
+        let title_route = role_route(&chain.title, "title")?;
+        let judge_route = role_route(&chain.judge, "judge")?;
         // `[vision] route`: the provider that describes a picture when the turn's model cannot see
         // it (`#346`). Built here with the aux route, for the same reason — a misconfigured route
         // is a startup error, not something found by attaching a screenshot at 1am.
@@ -1876,7 +2000,10 @@ impl Agent {
                 let provider = OpenAiProvider::with_dial(
                     &route.config,
                     &loaded.provider_profiles(),
-                    Some(std::sync::Arc::clone(&reasoning)),
+                    // `#830`: the vision route's own level, on the same session cells.
+                    Some(std::sync::Arc::new(
+                        reasoning_session.dial(route.config.reasoning_effort.clone()),
+                    )),
                 )
                 .map_err(|e| match e {
                     Error::Config(m) => {
@@ -1938,17 +2065,40 @@ impl Agent {
         .with_hooks(loop_hooks)
         .with_plugins(loaded)
         .with_reasoning(reasoning)
+        .with_route_dials(route_dials)
         .with_trace_content(cfg.agent.trace_content)
         .with_sight(cfg.vision.clone(), sight);
-        Ok(match aux {
+        // `#799`: each role's provider, when the config named one. An unset key leaves the field
+        // `None`, and the accessors then answer with `aux` — the behaviour every existing file has.
+        let agent = match aux {
             Some(aux) => agent.with_aux_route(aux),
+            None => agent,
+        };
+        let agent = match approver_route {
+            Some(route) => agent.with_approver_route(route),
+            None => agent,
+        };
+        let agent = match title_route {
+            Some(route) => agent.with_title_route(route),
+            None => agent,
+        };
+        Ok(match judge_route {
+            Some(route) => agent.with_judge_route(route),
             None => agent,
         })
     }
 
-    /// The session's reasoning dial: `/reasoning` sets it, every request reads it.
+    /// The reasoning dial of the route the next run will start from.
+    ///
+    /// `#830`: not one dial for the process. A route that declares `reasoning_effort = "off"` sends
+    /// `off`, so a report, a `/model` probe and a rebuilt provider all have to read the dial that
+    /// belongs to the route in question — the selected one, falling back to the agent's own when a
+    /// chain is not in use.
     pub fn reasoning(&self) -> crate::reasoning::Shared {
-        std::sync::Arc::clone(&self.reasoning)
+        self.route_dials
+            .get(self.selected_index())
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning))
     }
 
     /// What a level becomes on the route the next request will use, in words.
@@ -1994,6 +2144,13 @@ impl Agent {
     /// every route, so the fronts and the providers are looking at the same number.
     pub fn with_reasoning(mut self, dial: crate::reasoning::Shared) -> Self {
         self.reasoning = dial;
+        self
+    }
+
+    /// One dial per route, in chain order (`#830`). The builder fills this from the session it made;
+    /// an agent built by hand has none, and every route then reads the one dial it was given.
+    pub fn with_route_dials(mut self, dials: Vec<crate::reasoning::Shared>) -> Self {
+        self.route_dials = dials;
         self
     }
 
@@ -2248,7 +2405,7 @@ Rules, and an answer that breaks them is thrown away whole:
             }
         }
         tokio::spawn(Self::upgrade_title(
-            Arc::clone(&self.aux),
+            Arc::clone(self.title_provider()),
             self.store.clone(),
             session_id.to_string(),
             opening.to_string(),
@@ -2329,17 +2486,21 @@ Rules, and an answer that breaks them is thrown away whole:
             Message::system(Self::JUDGEMENT_PROMPT),
             Message::user(format!("DIGEST:\n{digest}")),
         ];
-        let reply =
-            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
-                Err(_) => {
-                    return Err(format!(
-                        "the judgement call did not answer within {}s",
-                        self.judge_timeout.as_secs()
-                    ))
-                }
-                Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
-                Ok(Ok(reply)) => reply,
-            };
+        let reply = match tokio::time::timeout(
+            self.judge_timeout,
+            self.judge_provider().chat(&request, &[]),
+        )
+        .await
+        {
+            Err(_) => {
+                return Err(format!(
+                    "the judgement call did not answer within {}s",
+                    self.judge_timeout.as_secs()
+                ))
+            }
+            Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
+            Ok(Ok(reply)) => reply,
+        };
         crate::compact::clean_judgement(reply.content.as_deref().unwrap_or_default(), &digest)
     }
 
@@ -2457,7 +2618,7 @@ Rules, and an answer that breaks them is thrown away whole:
         // of the work. Stopping here leaves the goal as it was; the next turn judges again.
         let judged = tokio::select! {
             _ = cancel.cancelled() => return Ok(None),
-            judged = tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])) => judged,
+            judged = tokio::time::timeout(self.judge_timeout, self.judge_provider().chat(&request, &[])) => judged,
         };
         let (mut verdict, mut why) = match judged {
             Err(_) => (
@@ -2644,17 +2805,21 @@ Rules, and an answer that breaks them is thrown away whole:
     ) -> std::result::Result<crate::loops::Verdict, String> {
         let reply = last_reply.map(|text| crate::redact::redact(text, &[]).text);
         let request = crate::loops::until_prompt(condition, reply.as_deref());
-        let answer =
-            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
-                Err(_) => {
-                    return Err(format!(
-                        "the `--until` call did not answer within {}s",
-                        self.judge_timeout.as_secs()
-                    ))
-                }
-                Ok(Err(e)) => return Err(format!("the `--until` call failed: {e}")),
-                Ok(Ok(answer)) => answer,
-            };
+        let answer = match tokio::time::timeout(
+            self.judge_timeout,
+            self.judge_provider().chat(&request, &[]),
+        )
+        .await
+        {
+            Err(_) => {
+                return Err(format!(
+                    "the `--until` call did not answer within {}s",
+                    self.judge_timeout.as_secs()
+                ))
+            }
+            Ok(Err(e)) => return Err(format!("the `--until` call failed: {e}")),
+            Ok(Ok(answer)) => answer,
+        };
         Ok(crate::loops::verdict(
             answer.content.as_deref().unwrap_or_default(),
         ))
@@ -2967,24 +3132,38 @@ Rules, and an answer that breaks them is thrown away whole:
         let judgement;
         // `#826`: only where a card can actually appear. A tick runs with `AllowAll`, a resumed
         // turn with its recorded answers — a verdict there settles nothing and costs a request.
-        let approver = if self.judge_approvals && approver.can_ask() {
+        //
+        // `#831`: whatever the mode, every answer a gate gives is a row. The wrapper sits *inside*
+        // the judge, so the person's answer to an escalated call passes through it and the judge's
+        // own verdicts do not — each is written once, by whoever gave it.
+        let logged = Logging {
+            inner: approver,
+            store: self.store.clone(),
+            session: session_id.clone(),
+        };
+        let approver = if self.judge_approvals && logged.can_ask() {
             // Best effort: a bookkeeping failure must never turn an approval into a refusal.
             let store = self.store.clone();
             let logged_session = session_id.clone();
-            let log: crate::judge::RulingLog = std::sync::Arc::new(move |call, decision, _why| {
+            let log: crate::judge::RulingLog = std::sync::Arc::new(move |call, decision, why| {
                 let _ = store.log_decision(
                     &logged_session,
                     call,
                     decision,
+                    why,
                     crate::approvals::DECIDED_BY_JUDGE,
                 );
             });
-            judgement =
-                crate::judge::Judge::new(self.aux_provider(), prompt, self.judge_timeout, approver)
-                    .with_log(log);
+            judgement = crate::judge::Judge::new(
+                self.approver_provider(),
+                prompt,
+                self.judge_timeout,
+                &logged,
+            )
+            .with_log(log);
             &judgement as &dyn Approver
         } else {
-            approver
+            &logged as &dyn Approver
         };
         let mut turns = 0usize;
         let run_provider = self.provider_for_run()?;
@@ -6413,10 +6592,11 @@ mod tests {
             other => panic!("expected the run to wait on the third call, got {other}"),
         }
 
-        // And the log says who decided. The escalated call has no ruling: escalate is a hand-off,
-        // not an answer, so it is absent rather than recorded as a decision nobody made.
+        // And the log says who decided. `#831`: the escalated call is on record too — as a
+        // hand-off from the judge, which is what happened to it — where it used to be absent
+        // because "escalate" is not one of the two words the pending table stores.
         let log = a.store().approval_log("s1").unwrap();
-        assert_eq!(log.len(), 2, "{log:#?}");
+        assert_eq!(log.len(), 3, "{log:#?}");
         assert_eq!(log[0].call_id, "c1");
         assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
         assert_eq!(log[0].by, crate::approvals::DECIDED_BY_JUDGE);
@@ -6427,6 +6607,69 @@ mod tests {
             log[1].decision
         );
         assert_eq!(log[1].by, crate::approvals::DECIDED_BY_JUDGE);
+        assert_eq!(log[2].call_id, "c3");
+        assert_eq!(
+            log[2].decision,
+            crate::approvals::Decision::Defer,
+            "the judge handed it to a person"
+        );
+        assert_eq!(log[2].by, crate::approvals::DECIDED_BY_JUDGE);
+    }
+
+    /// `#831`: a card a person answers is on the record. No `approvals` row is involved — that
+    /// table is for durable approvals — so before this wrapper the log could only say what a model
+    /// waved through, and "I allowed that, didn't I?" had no answer.
+    #[tokio::test]
+    async fn a_card_the_person_allows_is_in_the_log_as_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            Message::assistant("done"),
+        ]);
+        let a = agent_with(p, dir.path(), 4);
+
+        a.run(Some("s1"), "write it", &AllowAll, &|_| {})
+            .await
+            .expect("an approver that answers allows the call");
+
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 1, "{log:#?}");
+        assert_eq!(log[0].call_id, "c1");
+        assert_eq!(log[0].tool, "write_file");
+        assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
+        assert_eq!(
+            log[0].by,
+            crate::approvals::DECIDED_BY_POLICY,
+            "`--yes` is a rule answering, not a person"
+        );
+    }
+
+    /// The other half of `#831`: a deferral is *not* an answer. The run records the waiting row and
+    /// stops; the person's decision arrives later through `eclipse approve`, which writes the one
+    /// log row. A wrapper that logged the deferral too would invent a second, undecided answer.
+    #[tokio::test]
+    async fn a_deferred_call_is_logged_once_when_the_person_answers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            Message::assistant("done"),
+        ]);
+        let a = agent_with(p, dir.path(), 4);
+
+        a.run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .expect_err("nobody answered the gate");
+        assert!(
+            a.store().approval_log("s1").unwrap().is_empty(),
+            "nothing was decided, so the log says nothing"
+        );
+
+        crate::approvals::answer_all(&a.store().clone(), "s1", &crate::approvals::Decision::Allow)
+            .unwrap();
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 1, "{log:#?}");
+        assert_eq!(log[0].by, crate::approvals::DECIDED_BY_USER);
+        assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
     }
 
     /// `#825`: a judge's refusal is the judge's. The sentence used to read "the user declined"
@@ -6544,10 +6787,15 @@ mod tests {
                 "{name} ran although the judge could not be reached"
             );
         }
-        assert!(
-            a.store().approval_log("s1").unwrap().is_empty(),
-            "no ruling was made, so none is recorded"
-        );
+        // `#831`: no verdict was given, but three hand-offs happened, and those are the rows that
+        // say why the person is looking at three cards. Before this the log was empty and a dead
+        // aux route left no trace at all.
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 3, "{log:#?}");
+        for row in &log {
+            assert_eq!(row.decision, crate::approvals::Decision::Defer);
+            assert_eq!(row.by, crate::approvals::DECIDED_BY_JUDGE);
+        }
     }
 
     /// A judge that keeps failing stops being asked: a turn with more gated calls than the cap

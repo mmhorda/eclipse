@@ -174,12 +174,17 @@ pub fn providers(routes: &[RouteInfo]) -> Vec<ProviderInfo> {
 
 /// The jobs the agent does on its own behalf that can be sent to a route of their own.
 ///
-/// Only roles with a consumer are listed. `summary` is the summary of trimmed turns
-/// (`[provider] aux`); `delegate` is the child agent a `delegate` call starts
-/// (`[provider] delegate`). There is no `title` role: nothing generates a session title (a
-/// title is a `rename`, typed by the user), so a `title` row would be a config key with no
-/// consumer.
-pub const ROLES: &[&str] = &["judgement", "delegate"];
+/// Only roles with a consumer are listed. `approver` answers a smart-approval verdict
+/// (`[provider] approver`), `title` rewrites a session's name (`[provider] title`), `judgement`
+/// is the compaction verdict, a `/goal` turn's and a `/loop --until` check (`[provider] judge`),
+/// and `delegate` is the child agent a `delegate` call starts (`[provider] delegate`).
+///
+/// `#799`: three keys, one per kind of question, because a verdict and a title are both small
+/// calls and the route that answers one well is rarely the one that answers the other. Each falls
+/// back to `[provider] aux` when its own key is unset — the order the config resolves — and the
+/// table takes `aux` as well so a hand-built agent, which has only that one route, still draws
+/// every row.
+pub const ROLES: &[&str] = &["approver", "title", "judgement", "delegate"];
 
 /// Which route one role uses, and whether the config said so.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +232,9 @@ impl fmt::Display for RoleRoute {
 pub fn role_table(
     aux: Option<&str>,
     delegate: Option<&str>,
+    approver: Option<&str>,
+    title: Option<&str>,
+    judge: Option<&str>,
     selected: &str,
     pinned: bool,
 ) -> Vec<RoleRoute> {
@@ -235,7 +243,10 @@ pub fn role_table(
         .map(|role| {
             let own = match *role {
                 "delegate" => delegate,
-                _ => aux,
+                // `#799`: the key of its own, else the housekeeping route, else the run's.
+                "approver" => approver.or(aux),
+                "title" => title.or(aux),
+                _ => judge.or(aux),
             };
             RoleRoute {
                 role,

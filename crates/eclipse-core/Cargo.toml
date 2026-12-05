@@ -29,3 +29,5 @@ libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# `#799`: a test approver that can ask, so the judge is installed over it.
+async-trait.workspace = true
