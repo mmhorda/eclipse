@@ -203,6 +203,17 @@ impl Tool for TranscribeTool {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(requested);
+        // `#871`: the tool result is the file's words, but the upload is network egress to a
+        // third-party endpoint — and the tool runs under the `read_file` policy, so a
+        // prompt-injected model could post `.env` or a key to the transcription route and read it
+        // back as a "transcript". Only a file the sniffer or the extension names as audio is sent;
+        // `mime_for`'s `application/octet-stream` fallback is exactly the case that must not be.
+        let mime = crate::audio::mime_for(filename, &bytes);
+        if mime == "application/octet-stream" {
+            return Err(ToolError::Failed(format!(
+                "`{requested}` is not a recognisable audio file (wav, mp3, m4a, ogg, opus, flac,                  webm): transcribing uploads the bytes to the configured endpoint, so nothing that                  is not audio is sent there"
+            )));
+        }
 
         let transcript = transcribe_bytes(
             &self.route,
