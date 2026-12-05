@@ -312,6 +312,21 @@ fn clear_sentinel(answer: &str) -> String {
     }
 }
 
+fn asks_to_clear(answer: &str) -> bool {
+    matches!(answer.trim(), "-" | "none")
+}
+
+fn apply_clears(text: &str, search: bool, audio: bool) -> String {
+    let mut out = text.to_string();
+    if search {
+        out = config::toml_set_string(&out, "search", "url", "");
+    }
+    if audio {
+        out = config::toml_set_string(&out, "audio", "transcribe", "");
+    }
+    out
+}
+
 /// One answered question, or `None` when stdin ended (Ctrl-D, or a script that gave fewer
 /// answers than the wizard asked for).
 fn ask(prompt: &str, default: Option<&str>) -> Result<Option<String>> {
@@ -618,6 +633,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         return Ok(Outcome::Cancelled);
     };
     let search_url = clear_sentinel(&answer);
+    let search_cleared = asks_to_clear(&answer);
     let search_wanted = if search_url.is_empty() {
         false
     } else {
@@ -662,6 +678,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         return Ok(Outcome::Cancelled);
     };
     let audio_url = clear_sentinel(&answer);
+    let audio_cleared = asks_to_clear(&answer);
     let audio_setup: Option<(String, String, bool)> = if audio_url.is_empty() {
         None
     } else {
@@ -752,6 +769,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     if let Some((ref url, ref audio_model, allow_cloud)) = audio_setup {
         text = apply_audio_transcribe_setup(&text, url, audio_model, allow_cloud);
     }
+    text = apply_clears(&text, search_cleared, audio_cleared);
     if key_to_use.is_some() {
         // The secret stays in .env; the config only names the variable, so the file remains
         // safe to paste into a bug report.
@@ -925,6 +943,24 @@ fn apply_audio_transcribe_setup(text: &str, url: &str, model: &str, allow_cloud:
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// `#869`: the prompts say `-` clears the search URL and the audio endpoint, but the answer
+    /// became an empty string that the write step reads as "nothing wanted", so the old values
+    /// stayed in the file.
+    #[test]
+    fn a_dash_at_the_search_and_audio_prompts_clears_the_values_the_file_holds() {
+        let held = "[search]\nurl = \"http://searx.lan\"\n[audio]\ntranscribe = \"aux-audio\"\n";
+        let cleared = apply_clears(held, asks_to_clear("-"), asks_to_clear(" none "));
+        let parsed = config::parse_text(&cleared).unwrap();
+        assert_eq!(parsed.search.url, "");
+        assert_eq!(parsed.audio.transcribe, "");
+
+        let kept = apply_clears(held, asks_to_clear(""), asks_to_clear("http://stt.lan/v1"));
+        assert_eq!(
+            kept, held,
+            "an empty or a typed answer is not a request to clear"
+        );
+    }
 
     #[test]
     fn clear_sentinel_clears_and_trims() {

@@ -566,6 +566,7 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         // read-only question and does not.
         if !opts.check {
             migrate_config(term, &marker.prefix)?;
+            refresh_manual(term, &marker.prefix)?;
         }
         return Ok(Verdict::Current);
     }
@@ -1220,6 +1221,33 @@ mod tests {
         assert!(
             out.contains("already up to date") && err.is_empty(),
             "{out} / {err}"
+        );
+    }
+
+    /// `#877`: the release channel rewrites the manual when there is nothing to install, and the
+    /// source channel did not, so a stale page stayed stale after "already up to date".
+    #[cfg(unix)]
+    #[test]
+    fn an_up_to_date_source_upgrade_refreshes_the_manual_like_the_release_channel_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let said = f.prefix.join("said.txt");
+        let script = f.prefix.join("bin/eclipse");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (verdict, out, _) = f.go(UPGRADE, &SystemRunner);
+
+        assert_eq!(verdict.unwrap(), Verdict::Current, "{out}");
+        let ran = std::fs::read_to_string(&said).unwrap();
+        assert!(ran.contains("config migrate"), "{ran}");
+        assert!(
+            ran.contains("config docs"),
+            "the manual was not rewritten: {ran}"
         );
     }
 
