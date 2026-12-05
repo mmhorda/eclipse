@@ -1110,6 +1110,9 @@ impl App {
         self.session = None;
         self.status.session = None;
         self.plan = None;
+        // The delegated children belong to the session that just ended (`#777`): `plan` was already
+        // cleared, and the panel kept drawing the old delegates over a session that has none.
+        self.children.clear();
         self.clear_transcript();
         if let Some(welcome) = welcome {
             self.blocks.push(Block::Welcome(welcome));
@@ -1857,6 +1860,18 @@ pub fn cache_share(u: &TurnUsage) -> Option<f64> {
     Some(cached as f64 / prompt as f64)
 }
 
+/// Whether `path` sits under `home` as a directory, rather than merely starting with its text.
+pub fn abbreviates_to_home(path: &str, home: &str) -> bool {
+    if home.is_empty() || !path.starts_with(home) {
+        return false;
+    }
+    match path[home.len()..].chars().next() {
+        None => true,
+        Some('/') => home != "/",
+        Some(_) => false,
+    }
+}
+
 /// `12.3` for a token/s figure, `--` when the server said nothing we can divide by.
 pub fn tokens_per_sec_text(u: &TurnUsage) -> String {
     match u.tokens_per_sec() {
@@ -1869,7 +1884,9 @@ pub fn tokens_per_sec_text(u: &TurnUsage) -> String {
 /// is the least important thing on it.
 pub fn short_path(path: &str, room: usize) -> String {
     let shown = match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
+        // A *path* prefix, not a string one (`#777`): `HOME=/home/bob` made `/home/bobby/proj`
+        // into `~by/proj`, a path that does not exist. `HOME=/` abbreviates nothing.
+        Ok(home) if abbreviates_to_home(path, &home) => {
             format!("~{}", &path[home.len()..])
         }
         _ => path.to_string(),
