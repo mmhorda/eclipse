@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 6;
+pub const CONFIG_VERSION: u32 = 7;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1617,6 +1617,49 @@ impl Default for AttachmentsConfig {
     }
 }
 
+/// `[checkpoints]`: the snapshots taken before the agent edits a file (`#897`).
+///
+/// On by default, unlike most expensive features, because the failure it prevents is not a slow
+/// run: `replace_file` renames a temp file over the target, so the bytes an edit replaced are
+/// gone the moment it lands, and `config.toml` and a skill are not in git — a misread
+/// `read_file` window is enough to lose something that cannot be got back.
+///
+/// Every number here is a budget, not a promise: a snapshot that cannot fit is dropped rather
+/// than allowed to grow, and the newest snapshot of a project is never deleted to save space.
+/// `enabled = false` turns the net off completely: no store, no branch, no snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckpointsConfig {
+    /// Snapshot the working directory before `write_file`, `patch` and a destructive `shell`
+    /// command. The model is never told this exists and has no tool to take one.
+    pub enabled: bool,
+    /// Snapshots kept per project; the oldest are dropped once there are more.
+    pub max_snapshots: usize,
+    /// Ceiling for the whole shadow store, in MB; the oldest snapshots across projects are
+    /// dropped past it. 0 = no ceiling.
+    pub max_total_size_mb: u64,
+    /// A file larger than this is left out of a snapshot (a data blob, a model weight).
+    pub max_file_size_mb: u64,
+    /// Snapshots older than this many days are dropped by the sweep. 0 = keep them until the
+    /// caps push them out.
+    pub retention_days: u64,
+    /// How often the store-wide sweep may run, in hours. The per-project cap runs every time.
+    pub min_interval_hours: u64,
+}
+
+impl Default for CheckpointsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_snapshots: 20,
+            max_total_size_mb: 500,
+            max_file_size_mb: 10,
+            retention_days: 7,
+            min_interval_hours: 24,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -1635,6 +1678,8 @@ pub struct Config {
     pub search: SearchConfig,
     pub sessions: SessionsConfig,
     pub attachments: AttachmentsConfig,
+    /// `[checkpoints]`: the shadow-git snapshots taken before the agent edits a file.
+    pub checkpoints: CheckpointsConfig,
     pub plugins: PluginsConfig,
     pub web: WebConfig,
     pub gateway: GatewayConfig,
@@ -3122,6 +3167,7 @@ const SECTION_ORDER: &[&str] = &[
     "provider",
     "agent",
     "tools",
+    "checkpoints",
     "search",
     "flares",
     "sessions",

@@ -660,6 +660,17 @@ fn base_registry(
         roots.clone(),
         cfg.scripts_dir(env),
     );
+    // The net under every edit (`#897`). Built for the child registry too: a subagent that
+    // edits a file is exactly as capable of destroying it as the parent.
+    if let Ok(base) = cfg.state_dir(env) {
+        if let Some(checkpoints) = crate::checkpoints::Checkpoints::from_config(
+            &cfg.checkpoints,
+            base.join("checkpoints"),
+            workspace.to_path_buf(),
+        ) {
+            registry = registry.with_checkpoints(checkpoints);
+        }
+    }
     // `web_search` exists only where an instance is configured (`#644`): an empty `[search] url`
     // is a build with no search, not a tool whose every call fails. A URL that does not parse is a
     // problem for `doctor` and the problems pane, and costs this run only the tool.
@@ -3812,6 +3823,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 inner: approver,
                 gate: tokio::sync::Mutex::new(()),
             };
+            // One snapshot per directory per round: the dedup is cleared at the top of the
+            // round rather than per call, so five edits in one reply cost one checkpoint.
+            if let Some(checkpoints) = self.tools.checkpoints() {
+                checkpoints.new_turn();
+            }
             let gate = Arc::new(tokio::sync::Semaphore::new(self.tool_concurrency));
             let pending = futures_util::future::join_all(calls.iter().map(|call| {
                 let gate = Arc::clone(&gate);

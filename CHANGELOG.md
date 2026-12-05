@@ -6,6 +6,22 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **A checkpoint before every edit, and `eclipse checkpoints` to undo it** (`#897`). `write_file`
+  and `patch` replaced a file's bytes with nothing kept, and `config.toml` is not in git — one
+  misread `read_file` window could destroy a live configuration with no way back. The runtime now
+  snapshots the project a mutating call touches, into a shadow git store under
+  `state/checkpoints/store` that never reads or writes the project's own `.git`. The model is never
+  told it exists and is given no tool for it: a call refused at the approval prompt takes no
+  snapshot, `shell` snapshots only when `risk::danger` names the command destructive, and reads
+  never do. One snapshot per project per model round, none at all when nothing changed, with
+  build output, dependency trees, VCS metadata, media, logs and `.env*` excluded. `eclipse
+  checkpoints list | diff | rollback | prune` restores a snapshot; rollback keeps files edited by
+  hand after the agent wrote them unless `--all` says otherwise. New `[checkpoints]` section
+  (`CONFIG_VERSION` 6 → 7), on by default. The `/rollback` slash command for the TUI and the
+  dashboard is not in this change.
+
 ## [0.19.6] — 2026-12-05
 
 The 0.19.5 audit's bug backlog, closed in severity order: four critical, six major, four minor
