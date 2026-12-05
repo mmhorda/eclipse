@@ -3319,6 +3319,55 @@ touch anything your user can. Setting `tools.shell_allowlist` restricts `shell` 
 named programs executed directly (no shell syntax at all), but arguments to those
 programs are unrestricted. Details in [TECHNICAL.md](TECHNICAL.md#security-model).
 
+## Undoing an edit: checkpoints
+
+An agent's writes are the one thing in this program that can destroy work: a write replaces a
+file's bytes, and `~/.eclipse/config.toml` is not in a git repository. So before a call that can
+change a file, Eclipse snapshots the project that file belongs to.
+
+**What triggers one.** `write_file`, `patch`, and a `shell` command the risk classifier calls
+destructive (`rm`, `git reset --hard`, `curl | sh`, …). Reading never triggers one. The snapshot is
+taken by the runtime, not by the model: there is no tool for it, the model is never told it exists,
+and it cannot decline one. A call refused at the approval prompt takes no snapshot, because it
+changes nothing.
+
+**What is not captured.** `target/`, `node_modules/`, `.git/`, virtualenvs, caches, media, compiled
+binaries, logs and `.env*`. Build output is regenerable, VCS metadata belongs to the repository's
+own history, and a copy of a key in a store that never expires is a liability rather than a backup.
+A single file over `max_file_size_mb` is left out; a directory over 50,000 files is skipped whole.
+
+**What it costs.** One snapshot per project per model round, and a snapshot identical to the last
+one writes nothing — so a turn that edits nothing costs nothing. `state/checkpoints/store` is a git
+repository that never touches your project's `.git`.
+
+```sh
+eclipse checkpoints                 # size, projects, snapshot counts
+eclipse checkpoints list            # this project's snapshots, newest first
+eclipse checkpoints diff 2          # what changed since snapshot 2
+eclipse checkpoints rollback 2      # put snapshot 2 back
+eclipse checkpoints prune           # drop what is past the caps
+```
+
+**A rollback is safe by default.** A file you edited by hand after the agent wrote it is skipped
+and named, not overwritten: only what the agent's own last write left behind is put back. `--all`
+is you saying you meant the tree as it was, hand-edits included; `--file PATH` puts back one file.
+
+```toml
+[checkpoints]
+enabled = true                # the net is on by default; `false` removes it entirely
+max_snapshots = 20            # per project; the oldest are dropped past it
+max_total_size_mb = 500       # the whole store
+max_file_size_mb = 10         # a bigger file is not snapshotted
+retention_days = 7            # older snapshots are swept
+min_interval_hours = 24       # how often the store-wide sweep may run
+```
+
+**Caveats.** The store is local: it protects against the agent, not against the disk, and it is not
+a backup — do not delete `~/.eclipse` because you believe the store has a copy. A `shell` redirect
+(`echo x > config.toml`) is neither gated nor snapshotted today: the risk classifier deliberately
+does not parse redirects, and the snapshot trigger follows that classifier rather than keeping a
+second list.
+
 ## Bots: a named identity
 
 A bot is an agent you can address. It has its own instructions, its own skills, its own memory

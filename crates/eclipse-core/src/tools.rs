@@ -466,6 +466,10 @@ pub struct ToolRegistry {
     /// Policies for `tool_search`, `tool_describe` and `tool_call`, held until [`Self::defer`]
     /// registers them — which it may never do, when nothing is deferred.
     deferral: DeferralPolicies,
+    /// The net under every edit (`#897`), or `None` when `[checkpoints] enabled = false`. Held
+    /// by the registry rather than by each tool: the dispatcher is the one place every call
+    /// passes, so no tool can forget it and the model cannot ask for it.
+    checkpoints: Option<std::sync::Arc<crate::checkpoints::Checkpoints>>,
 }
 
 /// The three policies that belong to tools which may never be registered.
@@ -499,6 +503,7 @@ impl ToolRegistry {
             max_output_bytes,
             hooks: Hooks::default(),
             deferral: DeferralPolicies::default(),
+            checkpoints: None,
         }
     }
 
@@ -512,6 +517,21 @@ impl ToolRegistry {
             call: cfg.tool_call,
         };
         self
+    }
+
+    /// Attach the checkpoint store that every mutating call is snapshotted into.
+    pub fn with_checkpoints(
+        mut self,
+        checkpoints: std::sync::Arc<crate::checkpoints::Checkpoints>,
+    ) -> Self {
+        self.checkpoints = Some(checkpoints);
+        self
+    }
+
+    /// The store, when `[checkpoints] enabled = true`. The run loop calls
+    /// [`crate::checkpoints::Checkpoints::new_turn`] through it once per model iteration.
+    pub fn checkpoints(&self) -> Option<&std::sync::Arc<crate::checkpoints::Checkpoints>> {
+        self.checkpoints.as_ref()
     }
 
     /// Attach plugin hooks to every tool call.
@@ -873,6 +893,7 @@ impl ToolRegistry {
             max_output_bytes: self.max_output_bytes,
             hooks: self.hooks.clone(),
             deferral: self.deferral,
+            checkpoints: self.checkpoints.clone(),
         };
         for (name, entry) in &self.tools {
             if !names.contains(&name.as_str()) {
@@ -908,6 +929,7 @@ impl ToolRegistry {
             max_output_bytes: self.max_output_bytes,
             hooks: self.hooks.clone(),
             deferral: self.deferral,
+            checkpoints: self.checkpoints.clone(),
         };
         for (name, entry) in &self.tools {
             if names.contains(&name.as_str()) {
@@ -1062,6 +1084,12 @@ impl ToolRegistry {
                 }
             }
         }
+        // The snapshot, taken here because this is the one place every call passes: after the
+        // gate (a refused call changes nothing) and before the tool runs (the old bytes are what
+        // is being kept). The model is never told; there is no tool to ask for one.
+        if let Some(checkpoints) = self.checkpoints.clone() {
+            crate::checkpoints::before_call(checkpoints, name, &args).await;
+        }
         let scope = CallScope {
             approver,
             run,
@@ -1076,6 +1104,12 @@ impl ToolRegistry {
             Err(ToolError::Deferred(message)) => ToolOutcome::awaiting(message),
             Err(e) => ToolOutcome::err(e.to_string()),
         };
+        // What landed goes into the agent-write ledger: without it a restore cannot tell the
+        // agent's own content from a person's edit, and safe mode would either clobber or
+        // restore nothing.
+        if let Some(checkpoints) = self.checkpoints.as_ref() {
+            crate::checkpoints::after_call(checkpoints, name, &args, outcome.is_error);
+        }
         // `#414`: **nothing here truncates.** The cap used to be applied right here, and the
         // `redact-secrets` loop hook ran afterwards in the runtime — so a secret that ended at
         // `max_output_bytes` was already cut in half when redaction looked at it, and a

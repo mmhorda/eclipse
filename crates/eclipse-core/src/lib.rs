@@ -8,6 +8,7 @@ pub mod auth;
 pub mod cancel;
 pub mod cassette;
 pub mod cgroup;
+pub mod checkpoints;
 pub mod childenv;
 pub mod commands;
 pub mod compact;
