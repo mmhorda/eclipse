@@ -1519,12 +1519,26 @@ impl Hooks {
                 "profile": self.profile,
             });
             match self.run(hook, payload).await {
-                Ok(o) => {
-                    if o.code == Some(0) && !o.stdout.trim().is_empty() {
-                        let truncated = if o.stdout_cut { "\n[truncated]" } else { "" };
-                        outcome.output = format!("{}{truncated}", o.stdout.trim_end_matches('\n'));
-                    }
+                // `#864`: a hook that started and then failed is the case the comment on the arm
+                // below is about — a redactor with a traceback, exit 1, or a signal (`code` is
+                // `None`). Its output was replaced by nothing and nothing was said, so the secret
+                // went to the model untouched. Only a clean run may replace the output.
+                Ok(o) if o.code == Some(0) && !o.stdout.trim().is_empty() => {
+                    let truncated = if o.stdout_cut { "\n[truncated]" } else { "" };
+                    outcome.output = format!("{}{truncated}", o.stdout.trim_end_matches('\n'));
                 }
+                Ok(o) if o.code != Some(0) => {
+                    outcome.output = format!(
+                        "{}\n[after_tool hook `{}` failed: {}]",
+                        outcome.output,
+                        hook.plugin,
+                        match o.code {
+                            Some(code) => format!("exited {code}"),
+                            None => "killed by a signal".to_string(),
+                        }
+                    );
+                }
+                Ok(_) => {}
                 Err(why) => {
                     // A hook that cannot run must say so: a redactor that silently does not
                     // run leaves the secret in the output, which is worse than a visible note.
@@ -2754,6 +2768,46 @@ for line in sys.stdin:
             out.output
                 .contains("after_tool hook `broken-redactor` failed"),
             "the failure is named, not silent: {out:?}"
+        );
+    }
+
+    /// `#864`: a redactor that starts and then crashes (exit 1, a traceback, a signal) landed in
+    /// the `Ok` arm and said nothing, so the secret went to the model untouched. Only a clean run
+    /// may replace the output.
+    #[tokio::test]
+    async fn an_after_tool_hook_that_exits_non_zero_is_named_not_silent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("crashing-redactor"),
+            "plugin.toml",
+            "name = \"crashing-redactor\"\n\
+             [[hook]]\nevent = \"after_tool\"\n\
+             command = [\"sh\", \"-c\", \"echo boom >&2; exit 1\"]\ncwd = \"plugin\"\n",
+        );
+        let loaded = load(&[dir], &["crashing-redactor".into()]);
+        let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
+        let out = hooks
+            .after(
+                "read_file",
+                &json!({}),
+                ToolOutcome {
+                    output: "the secret is here".into(),
+                    is_error: false,
+                    malformed: false,
+                    deferred: false,
+                },
+                None,
+            )
+            .await;
+        assert!(
+            out.output.starts_with("the secret is here"),
+            "the original output is kept, not replaced by nothing: {out:?}"
+        );
+        assert!(
+            out.output
+                .contains("after_tool hook `crashing-redactor` failed: exited 1"),
+            "the failure is named: {out:?}"
         );
     }
 

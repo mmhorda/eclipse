@@ -1655,6 +1655,20 @@ fn block(text: &str, cap: usize) -> String {
     elide(lines.join("\n").trim(), cap)
 }
 
+/// Put the older handoff's entries in front of this round's, keeping the newest `cap` of the two.
+///
+/// `#862`: `merge_previous` used to append, and every consumer keeps the tail of a list
+/// (`[len - max_..]`, `remove(0)`, `drain(..drop)`), so a second compaction dropped the work the
+/// user had just done and kept last round's.
+fn prepend_older<T: PartialEq>(newer: &mut Vec<T>, mut older: Vec<T>, cap: usize) {
+    newer.retain(|x| !older.contains(x));
+    older.append(newer);
+    if cap > 0 && older.len() > cap {
+        older.drain(0..older.len() - cap);
+    }
+    *newer = older;
+}
+
 fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget: usize) {
     let (_, sections) = split_sections(previous);
     let cap = (budget as f64 * limits.earlier_share) as usize;
@@ -1665,24 +1679,29 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
         match heading.as_str() {
             TASK_HEADING | GOAL_HEADING => {}
             CONSTRAINTS_HEADING => {
-                for bullet in bullets(&body) {
-                    add_once(&mut proj.constraints, bullet, limits.max_constraints);
-                }
+                let older: Vec<String> = bullets(&body)
+                    .into_iter()
+                    .map(|b| elide(&b, limits.constraint_chars))
+                    .collect();
+                prepend_older(&mut proj.constraints, older, limits.max_constraints);
             }
             BLOCKED_HEADING => {
-                for bullet in bullets(&body) {
-                    let key = blocked_key(&bullet);
-                    if !proj.blocked.iter().any(|(k, _)| k == &key) {
-                        proj.blocked.push((key, bullet));
-                    }
+                let older: Vec<(String, String)> = bullets(&body)
+                    .into_iter()
+                    .map(|b| (blocked_key(&b), b))
+                    .collect();
+                let keys: Vec<&String> = older.iter().map(|(k, _)| k).collect();
+                proj.blocked.retain(|(k, _)| !keys.contains(&k));
+                let mut combined = older;
+                combined.append(&mut proj.blocked);
+                if limits.max_blocked > 0 && combined.len() > limits.max_blocked {
+                    combined.drain(0..combined.len() - limits.max_blocked);
                 }
+                proj.blocked = combined;
             }
             FIXES_HEADING => {
-                for bullet in bullets(&body) {
-                    if !proj.fixes.contains(&bullet) {
-                        proj.fixes.push(bullet);
-                    }
-                }
+                let older: Vec<String> = bullets(&body);
+                prepend_older(&mut proj.fixes, older, limits.max_fixes);
             }
             ERROR_NAMES_HEADING => {
                 for bullet in bullets(&body) {
@@ -1708,13 +1727,14 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
                 }
             }
             COMMANDS_HEADING => {
+                let mut older: Vec<String> = Vec::new();
                 for bullet in bullets(&body) {
                     let (command, outcome) = parse_command_entry(&bullet);
                     if command.is_empty() || command.starts_with('…') {
                         continue;
                     }
-                    if !proj.commands.contains(&command) {
-                        proj.commands.push(command.clone());
+                    if !older.contains(&command) {
+                        older.push(command.clone());
                     }
                     if !outcome.is_empty() {
                         let outcomes = proj.outcomes_for(&command);
@@ -1723,11 +1743,11 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
                         }
                     }
                 }
+                prepend_older(&mut proj.commands, older, limits.max_commands);
             }
             THREADS_HEADING => {
-                for bullet in bullets(&body) {
-                    add_once(&mut proj.threads, bullet, limits.max_threads);
-                }
+                let older: Vec<String> = bullets(&body);
+                prepend_older(&mut proj.threads, older, limits.max_threads);
             }
             EARLIER_HEADING => {
                 if proj.earlier.is_empty() {
