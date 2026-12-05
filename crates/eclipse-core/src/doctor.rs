@@ -178,6 +178,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_vision(cfg, env, &mut found);
     check_provider_keys(cfg, env, &mut found);
     check_profile_drift(cfg, env, &mut found);
+    check_route_reach(cfg, &mut found);
     check_superseded_profiles(cfg, env, &mut found);
     check_audio(cfg, &mut found);
     check_shell(cfg, env, &mut found);
@@ -977,6 +978,71 @@ fn check_provider_keys(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 /// wins for a request (the standing rule, so a backend quirk needs no code change), which is why a
 /// disagreement is a note rather than an error — but it is the one thing a reader cannot see
 /// anywhere else, so it is named, field by field.
+///
+/// One walk answers both questions (#728). The note is emitted only when something is named, and
+/// the whole-struct check that used to gate it was a second opinion that could disagree with the
+/// list — and did: `ProviderProfile` compares `name` and `models` too, the walk named neither, so
+/// the shipped manifests printed `the built-in ()`.
+fn profile_differences(
+    installed: &crate::provider::ProviderProfile,
+    builtin: &crate::provider::ProviderProfile,
+) -> Vec<String> {
+    let mut fields: Vec<String> = Vec::new();
+    if installed.name != builtin.name {
+        fields.push("name".to_string());
+    }
+    for (name, differs) in [
+        ("tool_choice", installed.tool_choice != builtin.tool_choice),
+        (
+            "stream_usage",
+            installed.stream_usage != builtin.stream_usage,
+        ),
+        (
+            "max_tokens_field",
+            installed.max_tokens_field != builtin.max_tokens_field,
+        ),
+        (
+            "supports_tools",
+            installed.supports_tools != builtin.supports_tools,
+        ),
+        (
+            "send_reasoning",
+            installed.send_reasoning != builtin.send_reasoning,
+        ),
+        ("vision", installed.vision != builtin.vision),
+        ("reasoning", installed.reasoning != builtin.reasoning),
+        ("request", installed.request != builtin.request),
+        ("body", installed.body != builtin.body),
+    ] {
+        if differs {
+            fields.push(name.to_string());
+        }
+    }
+    // The per-model table is the thing nobody can see anywhere else, so it is named by the model
+    // ids that differ rather than as one more boolean: "this box now talks to these models
+    // differently" is the sentence a reader needs.
+    let models: std::collections::BTreeSet<&String> = installed
+        .models
+        .keys()
+        .chain(builtin.models.keys())
+        .filter(|id| installed.models.get(*id) != builtin.models.get(*id))
+        .collect();
+    if !models.is_empty() {
+        let ids: Vec<&str> = models.into_iter().map(String::as_str).collect();
+        fields.push(format!("models ({})", ids.join(", ")));
+    }
+    // The invariant this walk exists to keep: every field is named, so "no field differs" and "the
+    // structs are equal" are the same answer. A field added to `ProviderProfile` and forgotten here
+    // fails the suite instead of going back to printing `()`.
+    debug_assert_eq!(
+        fields.is_empty(),
+        installed == builtin,
+        "the field walk and the whole-struct comparison disagree for `{}`",
+        installed.name
+    );
+    fields
+}
+
 fn check_profile_drift(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     let plugins = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled);
     let resolved = plugins.provider_profiles();
@@ -996,36 +1062,9 @@ fn check_profile_drift(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             let Some(installed) = resolved.iter().find(|p| p.name == declared.name) else {
                 continue;
             };
-            if installed == &builtin {
+            let fields = profile_differences(installed, &builtin);
+            if fields.is_empty() {
                 continue;
-            }
-            let mut fields = Vec::new();
-            for (name, differs) in [
-                ("tool_choice", installed.tool_choice != builtin.tool_choice),
-                (
-                    "stream_usage",
-                    installed.stream_usage != builtin.stream_usage,
-                ),
-                (
-                    "max_tokens_field",
-                    installed.max_tokens_field != builtin.max_tokens_field,
-                ),
-                (
-                    "supports_tools",
-                    installed.supports_tools != builtin.supports_tools,
-                ),
-                (
-                    "send_reasoning",
-                    installed.send_reasoning != builtin.send_reasoning,
-                ),
-                ("vision", installed.vision != builtin.vision),
-                ("reasoning", installed.reasoning != builtin.reasoning),
-                ("request", installed.request != builtin.request),
-                ("body", installed.body != builtin.body),
-            ] {
-                if differs {
-                    fields.push(name);
-                }
             }
             let dir = plugin
                 .dir
@@ -1354,6 +1393,170 @@ mod tests {
             warns[0].detail.contains("WORK_KEY") && warns[0].detail.contains("route `work`"),
             "{}",
             warns[0].detail
+        );
+    }
+
+    /// `#772`: a missing `sessions/` printed a Warn and, directly under it, an Ok line saying the
+    /// session directory exists — the "everything is here" line was gated on the four notes and not
+    /// on anything else the function pushed.
+    #[test]
+    fn a_missing_sessions_directory_does_not_print_an_ok_beside_it() {
+        let (dir, env) = temp();
+        for d in ["memory", "skills", "plugins"] {
+            std::fs::create_dir_all(dir.path().join(".eclipse").join(d)).unwrap();
+        }
+        let layout: Vec<Finding> = check(&Config::default(), &env)
+            .into_iter()
+            .filter(|f| f.area == "layout")
+            .collect();
+        assert!(
+            layout
+                .iter()
+                .any(|f| f.level == Level::Warn && f.detail.contains("does not exist")),
+            "the missing directory is a warning: {layout:#?}"
+        );
+        assert!(
+            !layout
+                .iter()
+                .any(|f| f.level == Level::Ok && f.detail.contains("session directories exist")),
+            "an Ok line next to a warning about the same thing: {layout:#?}"
+        );
+    }
+
+    /// `#772`: `plugins::load` says a missing enabled plugin "was not found", and the directory loop
+    /// said the same cause again as a Problem. One finding, and it is the Problem — that is the one
+    /// that carries the repair.
+    #[test]
+    fn a_missing_enabled_plugin_is_reported_once_with_the_repair() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str("[plugins]\nenabled = [\"gone\"]\n").unwrap();
+        let findings = check(&cfg, &env);
+        let about: Vec<&Finding> = areas(&findings, "plugins")
+            .into_iter()
+            .filter(|f| f.detail.contains("`gone`"))
+            .collect();
+        assert_eq!(about.len(), 1, "one cause, one finding: {about:#?}");
+        assert_eq!(about[0].level, Level::Problem);
+        assert!(
+            matches!(&about[0].repair, Some(Repair::DisablePlugin(name)) if name == "gone"),
+            "the finding that survives must be the one with the repair: {about:#?}"
+        );
+    }
+
+    /// `#730`: a route declared beside `[provider] fallback` is reachable only by `--route NAME`.
+    /// A note, not a warning, and no repair: appending a cloud hop to a chain is a decision about
+    /// money and about where text may go, and `doctor --fix` must not make it.
+    #[test]
+    fn a_route_the_chain_does_not_name_is_a_note_and_nothing_offers_to_fix_it() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+
+[[provider.route]]
+name = "pc1"
+base_url = "https://pc1.example/v1"
+model = "m"
+"#,
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let note = areas(&findings, "provider")
+            .into_iter()
+            .find(|f| f.detail.contains("route `pc1`"))
+            .unwrap_or_else(|| panic!("no note about the route: {findings:#?}"));
+        assert_eq!(note.level, Level::Note, "{}", note.detail);
+        assert!(
+            note.detail.contains("`--route pc1`"),
+            "it says how to reach it: {}",
+            note.detail
+        );
+        assert!(
+            note.repair.is_none(),
+            "nothing here edits the chain: {note:#?}"
+        );
+    }
+
+    /// `#728`: the drift note fired on the manifests the install ships and printed nothing after
+    /// "the built-in" — a bare `()` — because the field walk compared nine fields and `ProviderProfile`
+    /// carries eleven. `models` is the one a reader cannot see anywhere else, so it is the one that
+    /// has to be named.
+    #[test]
+    fn a_manifest_whose_only_difference_is_a_per_model_entry_is_named_by_its_model_id() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugin = dir.path().join(".eclipse/plugins/provider-profile-custom");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let shipped = include_str!("../../../plugins/provider-profile-custom/plugin.toml");
+        std::fs::write(plugin.join("plugin.toml"), shipped).unwrap();
+
+        let findings = check(&Config::default(), &env);
+        let note = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("differently from the built-in"))
+            .unwrap_or_else(|| panic!("no drift note for the shipped manifest: {findings:#?}"));
+        assert!(
+            note.detail.contains("models (") && note.detail.contains("mmnuc/inkling-2-mini"),
+            "the per-model table is what differs, so it must be named: {}",
+            note.detail
+        );
+        assert!(
+            !note.detail.contains("()"),
+            "a note with no field named answers nothing: {}",
+            note.detail
+        );
+    }
+
+    /// The two answers come from one walk: a profile that matches the built-in everywhere has no
+    /// finding, and a single differing field is named and nothing else (#728).
+    #[test]
+    fn the_field_list_and_the_whole_struct_comparison_cannot_disagree() {
+        let builtin = crate::provider::ProviderProfile::builtin("custom").unwrap();
+        assert!(profile_differences(&builtin, &builtin).is_empty());
+        let mut one = builtin.clone();
+        one.vision = Some(true);
+        assert_eq!(
+            profile_differences(&one, &builtin),
+            vec!["vision".to_string()]
+        );
+    }
+
+    /// A manifest that resolves to a different profile name than the built-in it collides with is a
+    /// real difference (`llamacpp` vs `custom` is the live case), and it used to print as `()` for
+    /// the same reason (#728).
+    #[test]
+    fn a_manifest_under_the_old_profile_name_is_named_by_that_name() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugin = dir
+            .path()
+            .join(".eclipse/plugins/provider-profile-llamacpp");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let shipped = include_str!("../../../plugins/provider-profile-custom/plugin.toml");
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            shipped
+                .replace(
+                    "name = \"provider-profile-custom\"",
+                    "name = \"provider-profile-llamacpp\"",
+                )
+                .replace("name = \"custom\"", "name = \"llamacpp\""),
+        )
+        .unwrap();
+        let findings = check(&Config::default(), &env);
+        let note = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("differently from the built-in"))
+            .unwrap_or_else(|| panic!("no drift note: {findings:#?}"));
+        assert!(
+            note.detail.contains("name"),
+            "the profile's own name is a difference: {}",
+            note.detail
         );
     }
 
