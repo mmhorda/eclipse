@@ -2623,6 +2623,7 @@ Rules, and an answer that breaks them is thrown away whole:
         if goal.state != crate::goals::State::Active {
             return Ok(Some(goal));
         }
+        let judged_from = goal.clone();
         let cleaned = crate::redact::redact(reply, &[]).text;
         let request = crate::goals::judge_prompt(&goal, &cleaned);
         // The judgement is a request of its own, made after the turn has answered: a `/stop` that
@@ -2673,6 +2674,12 @@ Rules, and an answer that breaks them is thrown away whole:
                     }
                 }
             }
+        }
+        // The judge and the gate run for a long time with the goal held in memory. A `/goal clear`,
+        // `pause` or a new goal typed meanwhile is the person's later word: writing the old copy
+        // back would undo it, so a goal that is no longer the one judged is left as it is.
+        if self.store.goal(session)?.as_ref() != Some(&judged_from) {
+            return Ok(None);
         }
         let now = crate::session::now_ms() as i64;
         crate::goals::apply(&mut goal, verdict, why.clone(), now);
@@ -5808,6 +5815,45 @@ mod tests {
             "a gate cut short is not a `continue` verdict"
         );
         assert_eq!(after.turns, 0, "no judgement was recorded");
+    }
+
+    /// The judge and the gate run on a copy read before them. A `/goal clear`, `pause` or a new
+    /// goal typed meanwhile was written back over.
+    #[tokio::test]
+    async fn a_goal_changed_during_the_gate_is_not_written_back_over() {
+        let now = crate::session::now_ms() as i64;
+        for said in ["clear", "pause", "write the docs"] {
+            let dir = tempfile::tempdir().unwrap();
+            let aux = Scripted::new(vec![Message::assistant("done — the work is finished")]);
+            let a = agent(Scripted::new(vec![]), dir.path(), 3).with_aux_provider(aux);
+            let goal =
+                crate::goals::Goal::new("s", "make it pass", Some("sleep 1".into()), None, now);
+            a.store().set_goal(&goal).unwrap();
+
+            let store = a.store().clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                crate::goals::manage(&store, "s", said, now + 1).unwrap();
+            });
+            a.goal_after_turn("s", "reply", &crate::cancel::Cancel::new())
+                .await
+                .unwrap();
+
+            let after = a.store().goal("s").unwrap();
+            match said {
+                "clear" => assert!(after.is_none(), "{said}: the goal came back: {after:?}"),
+                "pause" => {
+                    let g = after.expect("paused goal");
+                    assert_eq!(g.state, crate::goals::State::Paused, "{said}");
+                }
+                _ => {
+                    let g = after.expect("new goal");
+                    assert_eq!(g.text, "write the docs");
+                    assert_eq!(g.state, crate::goals::State::Active);
+                    assert_eq!(g.turns, 0, "the old goal's judgement leaked in");
+                }
+            }
+        }
     }
 
     #[tokio::test]
