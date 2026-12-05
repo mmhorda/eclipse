@@ -295,7 +295,7 @@ fn check_tasks(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                 Level::Warn,
                 "tasks",
                 format!(
-                    "background task {} died and its entry was never closed: it was last seen {}                      ({})",
+                    "background task {} died and its entry was never closed: it was last seen {} ({})",
                     task.session,
                     crate::session::ago_words(task.updated_ms),
                     task.last
@@ -337,18 +337,22 @@ fn check_tasks(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 
 /// The directories an install is supposed to have. A missing `skills/` is harmless; a missing
 /// state directory is a run that will fail on its first write, which is why it is a problem.
+///
+/// The "everything is here" line is emitted only when nothing else was pushed (`#772`): it used to
+/// be gated on the four notes alone, so a missing `sessions/` printed a Warn and then, directly
+/// under it, an Ok that said the session directory exists.
 fn check_layout(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
-    let mut made_note = Vec::new();
+    let before = found.len();
     if let Some(dir) = cfg.global_context_dir(env) {
-        for name in ["memory", "skills", "plugins", "scripts"] {
+        // `scripts/` is not here: `eclipse config init` does not create it, so the note's own fix
+        // told the reader to run something that would not produce the directory (`#772`).
+        for name in ["memory", "skills", "plugins"] {
             let path = dir.join(name);
             if path.is_dir() {
                 continue;
             }
-            // `skills/`, `plugins/` and `scripts/` are created on demand by the thing that
-            // writes them; only `memory/` is expected from an install, and even that is created
-            // on first write. So these are notes, not problems.
-            made_note.push(name);
+            // `skills/` and `plugins/` are created on demand by the thing that writes them; even
+            // `memory/` is created on first write. So these are notes, not problems.
             found.push(
                 Finding::new(
                     Level::Note,
@@ -358,8 +362,25 @@ fn check_layout(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                         path.display()
                     ),
                 )
-                .fix("nothing to do: `eclipse config init` creates the layout")
+                .fix("nothing to do: the thing that writes there creates it")
                 .repair(Repair::MakeDir(path.clone())),
+            );
+        }
+    }
+    // The function's own doc calls a missing state directory a problem, and nothing checked it.
+    if let Ok(dir) = cfg.state_dir(env) {
+        if !dir.is_dir() {
+            found.push(
+                Finding::new(
+                    Level::Problem,
+                    "layout",
+                    format!(
+                        "{} does not exist: every write of a record lands here",
+                        dir.display()
+                    ),
+                )
+                .fix("`eclipse doctor --fix` creates it, or `eclipse config init`")
+                .repair(Repair::MakeDir(dir.clone())),
             );
         }
     }
@@ -379,7 +400,7 @@ fn check_layout(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             );
         }
     }
-    if made_note.is_empty() {
+    if found.len() == before {
         found.push(Finding::ok(
             "layout",
             "the config, state and session directories exist",
@@ -568,31 +589,50 @@ fn check_plugins(
 ) {
     let dirs = cfg.plugins_dirs(env);
 
+    // A plugin that is enabled and has no directory is one finding, not two (`#772`): `plugins::load`
+    // already says "enabled but was not found", and the loop below said the same thing as a Problem
+    // with the repair attached — so the same cause was reported twice, once without the fix.
+    let missing: Vec<&String> = cfg
+        .plugins
+        .enabled
+        .iter()
+        .filter(|name| !dirs.iter().any(|d| d.join(name).is_dir()))
+        .collect();
     for problem in &loaded.problems {
+        if missing
+            .iter()
+            .any(|name| problem.contains(&format!("`{name}`")))
+        {
+            continue;
+        }
         found.push(
             Finding::new(Level::Warn, "plugins", problem.clone())
                 .fix("fix the manifest, or remove the plugin from [plugins] enabled"),
         );
     }
-    for name in &cfg.plugins.enabled {
-        if !dirs.iter().any(|d| d.join(name).is_dir()) {
-            found.push(
-                Finding::new(
-                    Level::Problem,
-                    "plugins",
-                    format!("`{name}` is enabled but its directory is not there"),
-                )
-                .fix("remove it from [plugins] enabled, or restore the directory")
-                .repair(Repair::DisablePlugin(name.clone())),
-            );
-        }
+    for name in &missing {
+        found.push(
+            Finding::new(
+                Level::Problem,
+                "plugins",
+                format!("`{name}` is enabled but its directory is not there"),
+            )
+            .fix("remove it from [plugins] enabled, or restore the directory")
+            .repair(Repair::DisablePlugin((*name).clone())),
+        );
     }
     // The tool count is what a listing would show, so the doctor and `eclipse tools list` agree
     // about whether a plugin contributes anything.
     let workspace = cfg.workspace_root(env);
-    let (tools, _skipped) = loaded.tools(&workspace, 1024, &[]);
+    let (tools, skipped) = loaded.tools(&workspace, 1024, &[]);
+    // A tool the loader rejected is the thing `doctor` exists to find, and its reasons used to be
+    // thrown away: the count printed as Ok next to a missing `command` or a name that collides
+    // with a built-in (`#772`).
+    for why in &skipped {
+        found.push(Finding::new(Level::Warn, "plugins", why.clone()).fix("see the manifest"));
+    }
     let tools = tools.len();
-    if loaded.problems.is_empty() && !cfg.plugins.enabled.is_empty() {
+    if loaded.problems.is_empty() && skipped.is_empty() && !cfg.plugins.enabled.is_empty() {
         found.push(Finding::ok(
             "plugins",
             format!("{} enabled, {tools} tool(s)", cfg.plugins.enabled.len()),
@@ -675,6 +715,11 @@ fn check_tool_schemas(
     let workspace = cfg.workspace_root(env);
     let mut problems = Vec::new();
     let registry = crate::runtime::registry_for(cfg, loaded, &workspace, &env, &mut problems);
+    // A tool the registry refused is a schema the model never sees, and `problems` was filled and
+    // never read (`#772`). Each one is a warning with a pointer at the manifest that declared it.
+    for problem in &problems {
+        found.push(Finding::new(Level::Warn, "tools", problem.clone()).fix("see the manifest"));
+    }
     let described = registry.descriptors();
     let offered: Vec<&crate::tools::ToolDescriptor> =
         described.iter().filter(|d| d.advertised).collect();
@@ -1400,7 +1445,9 @@ mod tests {
         };
         let findings = check(&cfg, &both);
         assert!(
-            areas(&findings, "provider").is_empty(),
+            areas(&findings, "provider")
+                .iter()
+                .all(|f| f.level != Level::Warn),
             "both routes have their key: {findings:#?}"
         );
 
@@ -1412,7 +1459,10 @@ mod tests {
             }
         };
         let findings = check(&cfg, &only_one);
-        let warns = areas(&findings, "provider");
+        let warns: Vec<&Finding> = areas(&findings, "provider")
+            .into_iter()
+            .filter(|f| f.level == Level::Warn)
+            .collect();
         assert_eq!(warns.len(), 1, "only the route without a key: {warns:#?}");
         assert!(
             warns[0].detail.contains("WORK_KEY") && warns[0].detail.contains("route `work`"),

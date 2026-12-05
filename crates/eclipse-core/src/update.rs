@@ -97,27 +97,42 @@ impl Channel {
     }
 }
 
-/// A release version: three numbers, no pre-release. The workflow refuses a tag that disagrees
-/// with `Cargo.toml`, and `Cargo.toml` carries no pre-release, so a fourth field would be a
-/// parser nobody can reach from a real release.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A release version: three numbers, and the pre-release suffix when a tag carries one.
+///
+/// The suffix is kept rather than dropped (`#772`). `0.3.0-rc.1` parsed as `0.3.0`, so an install on
+/// the candidate was told it was current, and a mirror serving an rc tag looked like a full
+/// release. Build metadata after `+` is not a pre-release and is dropped: two builds of one version
+/// are the same version.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
+    /// `rc.1`, `beta.2` — whatever followed the first `-`. `None` for a release.
+    pub pre: Option<String>,
 }
 
 impl Version {
-    /// `v0.2.1` or `0.2.1`; anything else is `None` rather than a guess.
+    /// `v0.2.1`, `0.2.1` or `0.3.0-rc.1`; anything else is `None` rather than a guess.
     pub fn parse(text: &str) -> Option<Version> {
         let text = text.trim();
         let text = text.strip_prefix('v').unwrap_or(text);
-        let mut parts = text.split('.');
+        // The suffix is cut off *before* the dots are read: `0.3.0-rc.1` has three dots and four
+        // segments, and splitting first made every pre-release an unparsable version rather than a
+        // candidate one (`#772`).
+        let (core, pre) = match text.split_once('-') {
+            Some((core, rest)) => (core, Some(rest)),
+            None => (text, None),
+        };
+        // `+build7` is metadata, not ordering: two builds of one version are the same version.
+        let core = core.split('+').next().unwrap_or(core);
+        let pre = pre
+            .map(|rest| rest.split('+').next().unwrap_or(rest).trim().to_string())
+            .filter(|rest| !rest.is_empty());
+        let mut parts = core.split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
-        // A suffix on the last number is dropped: it is not part of what orders two releases,
-        // and no tag that survives the release workflow carries one.
-        let patch = parts.next()?.split(['-', '+']).next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
         if parts.next().is_some() {
             return None;
         }
@@ -125,13 +140,42 @@ impl Version {
             major,
             minor,
             patch,
+            pre,
         })
+    }
+}
+
+/// A pre-release sorts before the release it leads to, and two pre-releases of one version compare
+/// by their own text — `beta.2` before `rc.1`, which is the order the taggers use.
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.major
+            .cmp(&other.major)
+            .then(self.minor.cmp(&other.minor))
+            .then(self.patch.cmp(&other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        match &self.pre {
+            Some(pre) => write!(f, "-{pre}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -415,6 +459,23 @@ pub async fn fetch_release(cfg: &UpdateConfig) -> std::result::Result<Release, S
 /// (a fork, unpushed work) would be told to "update" backwards. When the recorded checkout
 /// still has the commit and it is an ancestor of what was installed, it is not news. Anything
 /// this cannot establish — no checkout, no git, a commit the checkout has never seen — is news.
+/// [`is_news`] behind the memo in [`NewsMemo`]: the same answer for the same pair, computed once.
+fn is_news_cached(marker: &InstallMarker, installed: &str, latest: &str, memo: &NewsMemo) -> bool {
+    let key = (installed.to_string(), latest.to_string());
+    if let Ok(guard) = memo.slot.lock() {
+        if let Some((cached, answer)) = guard.as_ref() {
+            if *cached == key {
+                return *answer;
+            }
+        }
+    }
+    let answer = is_news(marker, installed, latest);
+    if let Ok(mut guard) = memo.slot.lock() {
+        *guard = Some((key, answer));
+    }
+    answer
+}
+
 fn is_news(marker: &InstallMarker, installed: &str, latest: &str) -> bool {
     if latest == installed {
         return false;
@@ -495,12 +556,40 @@ impl Behind {
 /// cached answer. One rule, so the badge, the REPL, the dashboard and the gateway cannot
 /// disagree about what "behind" means.
 pub fn behind(marker: &InstallMarker, cache: &UpdateCache) -> Option<Behind> {
+    behind_with(marker, cache, &NewsMemo::default())
+}
+
+/// One remembered `git merge-base` answer, keyed by the pair it was computed from.
+///
+/// The badge is read once a second by the full-screen interface and per command by the REPL, and
+/// the answer for a given `(installed, latest)` pair never changes — but it used to be recomputed,
+/// starting a `git` process on the render thread every second, which froze a frame on a slow or
+/// locked checkout (`#772`). The memo lives in [`Watch`] because that is the surface that asks
+/// repeatedly; the free [`behind`] keeps a fresh one, so a caller that asks once pays once.
+#[derive(Debug, Default)]
+pub struct NewsMemo {
+    slot: std::sync::Mutex<Option<((String, String), bool)>>,
+}
+
+/// Compared by nothing: a memo is what a watch has remembered, not what it is. Two watches for one
+/// state directory are the same watch whether or not one of them has an answer in hand.
+impl PartialEq for NewsMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for NewsMemo {}
+
+fn behind_with(marker: &InstallMarker, cache: &UpdateCache, memo: &NewsMemo) -> Option<Behind> {
     let latest = cache.latest.as_deref()?;
     match Installed::of(marker)? {
-        Installed::Commit(commit) => is_news(marker, &commit, latest).then(|| Behind {
-            installed: short(&commit).to_string(),
-            latest: short(latest).to_string(),
-        }),
+        Installed::Commit(commit) => {
+            is_news_cached(marker, &commit, latest, memo).then(|| Behind {
+                installed: short(&commit).to_string(),
+                latest: short(latest).to_string(),
+            })
+        }
         Installed::Version(version) => {
             // An answer that is not a version (an old commit id from a source install, a
             // captive portal) is not news rather than an error, exactly as the notice treats it.
@@ -540,6 +629,8 @@ pub struct Snapshot {
 pub struct Watch {
     state: PathBuf,
     cfg: UpdateConfig,
+    /// See [`NewsMemo`]: the badge is read every second, and the answer does not change.
+    news: std::sync::Arc<NewsMemo>,
 }
 
 impl Watch {
@@ -552,6 +643,7 @@ impl Watch {
         Some(Watch {
             state: state_dir(env)?,
             cfg: cfg.clone(),
+            news: Default::default(),
         })
     }
 
@@ -561,6 +653,7 @@ impl Watch {
         Watch {
             state,
             cfg: cfg.clone(),
+            news: Default::default(),
         }
     }
 
@@ -573,7 +666,7 @@ impl Watch {
             .ok()
             .flatten()?;
         let cache = UpdateCache::load(&self.state.join(CACHE_FILE));
-        behind(&marker, &cache)
+        behind_with(&marker, &cache, &self.news)
     }
 
     /// The same numbers, for a page: `checked_at` is kept so a stale claim can be recognised
@@ -783,7 +876,10 @@ impl Check {
     /// deadline the request itself is limited to.
     pub async fn finish(self) {
         if let Some(handle) = self.refresh {
-            let _ = tokio::time::timeout(RELEASE_TIMEOUT, handle).await;
+            // The check's own budget, not the download's: the module promises "a 2 s timeout" for
+            // the one request made without being asked, and waiting out 20 s delayed every exit
+            // once per period (`#772`).
+            let _ = tokio::time::timeout(CHECK_TIMEOUT, handle).await;
         }
     }
 }
@@ -1033,21 +1129,34 @@ mod tests {
             Some(Version {
                 major: 0,
                 minor: 2,
-                patch: 1
+                patch: 1,
+                pre: None
             })
         );
         assert_eq!(Version::parse(" 0.10.0 ").unwrap().to_string(), "0.10.0");
         assert!(Version::parse("v0.10.0") > Version::parse("v0.9.9"));
         assert!(Version::parse("v1.0.0") > Version::parse("v0.99.99"));
+        // `#772`: a candidate is not the release. `0.3.0-rc.1` used to parse as `0.3.0`, so an
+        // install on the rc was told it was current and a mirror's tag looked like a full release.
+        let rc = Version::parse("v0.3.0-rc.1").unwrap();
+        let release = Version::parse("v0.3.0").unwrap();
+        assert!(rc < release, "a pre-release sorts before its release");
+        assert!(rc < Version::parse("v0.3.1").unwrap());
+        assert_eq!(rc.to_string(), "0.3.0-rc.1");
+        assert!(
+            Version::parse("0.3.0-rc.2").unwrap() > rc,
+            "two candidates of one version order by their own text"
+        );
+        assert_eq!(
+            Version::parse("0.3.0+build7").unwrap(),
+            Version::parse("0.3.0").unwrap(),
+            "build metadata is not a pre-release"
+        );
         for bad in [
-            "",
-            "v",
-            "1",
-            "1.2",
-            "1.2.3.4",
-            "v1.two.3",
+            "", "v", "1", "1.2", "1.2.3.4", "v1.two.3",
             "main",
-            "v0.2.1-rc1.x",
+            // `v0.2.1-rc1.x` used to be here: a pre-release suffix is a candidate version, not a
+            // bad one (`#772`), so it parses now.
         ] {
             assert_eq!(Version::parse(bad), None, "{bad:?}");
         }
@@ -1197,6 +1306,49 @@ mod tests {
         assert!(
             is_news(&marker, &second, NEW),
             "so is one this checkout has never seen"
+        );
+    }
+
+    /// `#772`: the badge is read once a second, and the ancestry answer for one `(installed,
+    /// latest)` pair never changes — but a `git` process was started for every read, on the render
+    /// thread. The memo answers the second read without running git at all.
+    #[test]
+    fn the_ancestry_answer_is_remembered_rather_than_run_again() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let old = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let new = git(repo.path(), &["rev-parse", "HEAD"]);
+        let mut marker = InstallMarker {
+            channel: Channel::Source,
+            prefix: "/x".into(),
+            workspace: Some(repo.path().to_path_buf()),
+            commit: Some(new.clone()),
+            installed_at: "t".into(),
+            build: None,
+            version: None,
+        };
+        let cache = UpdateCache {
+            latest: Some(old.clone()),
+            ..UpdateCache::default()
+        };
+        let memo = NewsMemo::default();
+        assert_eq!(
+            behind_with(&marker, &cache, &memo),
+            None,
+            "`new` already contains what the answer calls latest: not news"
+        );
+        // The checkout is gone, so a second `git` run would answer "news". The memo does not ask.
+        marker.workspace = None;
+        assert_eq!(
+            behind_with(&marker, &cache, &memo),
+            None,
+            "the remembered answer stands for the same pair"
+        );
+        assert!(
+            behind_with(&marker, &cache, &NewsMemo::default()).is_some(),
+            "a fresh memo asks again, and without a checkout the answer is news"
         );
     }
 
