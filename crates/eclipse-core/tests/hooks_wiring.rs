@@ -297,12 +297,30 @@ async fn run_against_archive(hooks: &str) -> (Vec<String>, Vec<String>) {
     (requests, reported)
 }
 
+/// The conversation's own request.
+///
+/// `requests` is in *completion* order, and the title generator runs concurrently with the chat, so
+/// index 0 is not reliably the chat request — it is whichever the endpoint saw first. Indexing by
+/// position made these two tests depend on that race (the recall hook's move to `spawn_blocking`
+/// flipped it). The title request is the one asking the model to name the conversation.
+fn chat_request(requests: &[String]) -> &String {
+    requests
+        .iter()
+        .find(|r| !r.contains("You name conversations"))
+        .unwrap_or_else(|| {
+            panic!(
+                "no conversation request among {}: {requests:?}",
+                requests.len()
+            )
+        })
+}
+
 /// A new session is a new session: nothing from the archive is in front of the model until the
 /// model asks for it. This is the rule the default order exists to state.
 #[tokio::test]
 async fn a_new_session_carries_no_earlier_session_unless_asked() {
     let (requests, _reported) = run_against_archive("").await;
-    let first = &requests[0];
+    let first = chat_request(&requests);
     assert!(
         !first.contains("## Recalled from earlier sessions"),
         "the first request of a new session carries earlier work: {first}"
@@ -324,7 +342,7 @@ async fn a_new_session_carries_no_earlier_session_unless_asked() {
 async fn naming_recall_in_the_order_puts_an_earlier_session_in_the_first_request() {
     let (requests, reported) =
         run_against_archive("[hooks]\norder = [\"recall-sessions\", \"redact-secrets\"]\n").await;
-    let first = &requests[0];
+    let first = chat_request(&requests);
     assert!(
         first.contains("## Recalled from earlier sessions"),
         "the first request carries no memory though recall was asked for: {first}"

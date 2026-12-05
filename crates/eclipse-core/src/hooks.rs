@@ -774,16 +774,24 @@ impl RecallSessions {
             said_once: Default::default(),
         }
     }
+}
 
-    /// The document for this prompt, or `None` when the archive has nothing to say.
-    fn recall(&self, prompt: &str, current: &str) -> Option<(String, usize, usize)> {
+/// The blocking recall: plain `list`/`search` calls that `on_completion_call` runs inside
+/// `tokio::task::spawn_blocking` rather than inline on the runtime thread.
+fn recall_with(
+    store: &crate::session::SessionStore,
+    settings: &RecallSettings,
+    prompt: &str,
+    current: &str,
+) -> Option<(String, usize, usize)> {
+    {
         let terms = recall_terms(prompt);
         if terms.is_empty() {
             return None;
         }
         // Archived rows included: a match in one is still a match, and the line below names the
         // session it was found in — an id with no title beside it reads as a deleted session.
-        let listed = self.store.list_with_archived().ok()?;
+        let listed = store.list_with_archived().ok()?;
         let by_id: std::collections::HashMap<&str, &crate::session::SessionInfo> =
             listed.iter().map(|s| (s.id.as_str(), s)).collect();
 
@@ -795,11 +803,11 @@ impl RecallSessions {
             (usize, crate::session::SearchHit),
         > = Default::default();
         for term in &terms {
-            let Ok(hits) = self.store.search(term, 12) else {
+            let Ok(hits) = store.search(term, 12) else {
                 continue;
             };
             for hit in hits {
-                if hit.session_id == current && !self.settings.include_this_session {
+                if hit.session_id == current && !settings.include_this_session {
                     continue;
                 }
                 // A subagent session is a job a conversation ran, not a conversation: its rows
@@ -834,7 +842,7 @@ impl RecallSessions {
             .map(|(session, (score, at, hit))| (session, score, at, hit))
             .collect();
         picks.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(b.0)));
-        picks.truncate(self.settings.results);
+        picks.truncate(settings.results);
         if picks.is_empty() {
             return None;
         }
@@ -874,7 +882,7 @@ impl RecallSessions {
                 role = crate::compact::clean(&hit.role, 12),
                 snippet = crate::compact::clean(&hit.snippet, 220),
             );
-            if used + line.len() > self.settings.budget_chars {
+            if used + line.len() > settings.budget_chars {
                 break;
             }
             used += line.len();
@@ -893,7 +901,7 @@ impl RecallSessions {
                 "- … {dropped} more match(es) not shown (raise `budget_chars` in \
                  [hooks.recall-sessions])\n"
             );
-            if used + note.len() <= self.settings.budget_chars {
+            if used + note.len() <= settings.budget_chars {
                 out.push_str(&note);
             }
         }
@@ -904,6 +912,15 @@ impl RecallSessions {
 
 #[async_trait]
 impl LoopHook for RecallSessions {
+    /// Forget the session from the "already announced" set when the run settles, so a long-lived
+    /// REPL/TUI/dashboard process does not keep one `String` per session for its life.
+    async fn on_run_settled(&self, ev: Settled<'_>) {
+        self.announced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(ev.session);
+    }
+
     async fn on_completion_call(&self, ev: CallEvent<'_>) -> CallAction {
         // Once per prompt. After a tool result the newest message is not the user's, so a
         // memory injected here cannot be injected again for the same prompt's later turns.
@@ -919,7 +936,18 @@ impl LoopHook for RecallSessions {
         if text.chars().count() < self.settings.min_query_chars {
             return CallAction::Proceed;
         }
-        let Some((document, shown, from)) = self.recall(text, ev.session) else {
+        // Blocking SQLite and FTS work, off the runtime thread: the hook is awaited inline
+        // per prompt, so the work grows with the store and the number of terms together.
+        let store = self.store.clone();
+        let settings = self.settings;
+        let text = text.to_string();
+        let session = ev.session.to_string();
+        let found =
+            tokio::task::spawn_blocking(move || recall_with(&store, &settings, &text, &session))
+                .await
+                .ok()
+                .and_then(|r| r);
+        let Some((document, shown, from)) = found else {
             return CallAction::Proceed;
         };
 
@@ -1887,6 +1915,52 @@ mod tests {
             "and no session set: {:?}",
             hook.announced.lock().unwrap()
         );
+    }
+
+    /// `on_run_settled` forgets the announcement set as the run settles, so the next run of the
+    /// same session announces again — "once per run", not "once ever". Without the settle call
+    /// the set only grew and a long-lived process suppressed the note forever.
+    #[tokio::test]
+    async fn a_settled_run_announces_again_on_the_next_one() {
+        let (reporting, lines) = collecting();
+        let hook = RecallSessions::new(memory_store(), RecallSettings::default(), reporting);
+        let messages = vec![Message::system("you are eclipse"), Message::user(PROMPT)];
+
+        let action = hook
+            .on_completion_call(call_event("session-1", &messages))
+            .await;
+        assert!(matches!(action, CallAction::Patch(_)));
+        assert_eq!(lines.lock().unwrap().len(), 1, "the run announces itself");
+
+        let action = hook
+            .on_completion_call(call_event("session-1", &messages))
+            .await;
+        assert!(matches!(action, CallAction::Patch(_)));
+        assert_eq!(lines.lock().unwrap().len(), 1, "once per run, not per call");
+
+        hook.on_run_settled(Settled {
+            session: "session-1",
+            turns: 1,
+            ending: Ending::Answered,
+        })
+        .await;
+
+        let action = hook
+            .on_completion_call(call_event("session-1", &messages))
+            .await;
+        assert!(matches!(action, CallAction::Patch(_)));
+        assert_eq!(
+            lines.lock().unwrap().len(),
+            2,
+            "the next run of the same session announces again"
+        );
+
+        // A different session is unaffected by the settle: it announces what it is about to add.
+        let other = hook
+            .on_completion_call(call_event("session-2", &messages))
+            .await;
+        assert!(matches!(other, CallAction::Patch(_)));
+        assert_eq!(lines.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]

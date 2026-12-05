@@ -30,7 +30,7 @@ use crate::tools::{Tool, ToolError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -487,6 +487,9 @@ impl Server {
     fn list_tools(&self) -> Result<Vec<RemoteTool>, String> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
+        // A cursor that repeats means the server never advances: 16 round trips on the startup
+        // path and then a quiet cut-off would hide the rest of the page chain. Say it instead.
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..16 {
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
@@ -505,9 +508,20 @@ impl Server {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .filter(|c| !c.is_empty());
-            if cursor.is_none() {
-                break;
+            match &cursor {
+                Some(c) if seen.insert(c.clone()) => {}
+                Some(c) => {
+                    return Err(format!(
+                        "`tools/list` returned `nextCursor` {c:?} again; the server is not paging"
+                    ))
+                }
+                None => break,
             }
+        }
+        if let Some(c) = &cursor {
+            return Err(format!(
+                "`tools/list` did not end after 16 pages; the server is paging it ({c:?})"
+            ));
         }
         Ok(out)
     }
@@ -584,35 +598,137 @@ impl Server {
     /// `eclipse mcp list` starts every server it lists, so one broken entry killed the command
     /// that was supposed to report it.
     ///
-    /// Blocking the signal with `pthread_sigmask` does **not** fix this: a signal is delivered to
-    /// any thread that has it unblocked, and the runtime has reader threads by the time a server is
-    /// started. So the disposition is switched to `SIG_IGN` for the duration of the write — which
-    /// discards the signal instead of queueing it — and put back afterwards. Ignored signals are
-    /// dropped rather than left pending, so nothing is delivered late. The lock is there because
-    /// swapping a process-wide disposition twice is not something two writers may interleave.
+    /// Blocking the signal with `pthread_sigmask` does **not** fix this: the CLI sets `SIG_DFL` so
+    /// that `eclipse … | head` exits quietly, and a signal is delivered to any thread that has it
+    /// unblocked, so the process-wide disposition is switched to `SIG_IGN` for the duration of the
+    /// write and put back afterwards. Ignored signals are dropped rather than left pending, so
+    /// nothing is delivered late. The lock is there because swapping a process-wide disposition
+    /// twice is not something two writers may interleave — but the wait for it is **not** part of
+    /// the caller's deadline: waiting behind another write said nothing about whether this server
+    /// was accepting messages, and charging it to the deadline poisoned live connections under
+    /// load. The helper reports when it has the lock, and the deadline starts there.
+    ///
+    /// A server that stops draining stdin (a long task, a crashed handler) would otherwise block
+    /// a plain write forever — and the response deadline starts only after the write returns, so
+    /// a stuck server would hold the state mutex and hang every later call. The write therefore
+    /// runs on a helper thread with its own dup'd fd, and this call waits on a channel bounded
+    /// by `timeout` and `cancel`. On expiry the caller poisons the connection, which kills the
+    /// child; the helper's write then fails with `EPIPE` and exits.
     fn write_stdin(
         &self,
         stdin: &mut std::process::ChildStdin,
         message: &str,
+        timeout: Duration,
+        cancel: &crate::cancel::Cancel,
     ) -> std::io::Result<()> {
+        let message = format!("{message}\n");
         #[cfg(unix)]
-        // SAFETY: `signal` with `SIG_IGN`, a previously returned handler, or `SIG_DFL` is sound for
-        // any disposition; the lock keeps the swap from interleaving with another writer's.
-        unsafe {
-            static SIGPIPE_SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _guard = SIGPIPE_SWAP.lock().unwrap_or_else(|e| e.into_inner());
-            let previous = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-            let result = writeln!(stdin, "{message}").and_then(|_| stdin.flush());
-            libc::signal(libc::SIGPIPE, previous);
-            result
+        {
+            use std::os::unix::io::AsRawFd;
+            let fd = unsafe { libc::dup(stdin.as_raw_fd()) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let result: std::io::Result<()> = unsafe {
+                    static SIGPIPE_SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                    let _guard = SIGPIPE_SWAP.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = ready_tx.send(());
+                    let previous = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                    let mut buf = message.as_bytes();
+                    let mut result: std::io::Result<()> = Ok(());
+                    while !buf.is_empty() {
+                        let n = libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len());
+                        if n < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            result = Err(err);
+                            break;
+                        }
+                        buf = &buf[n as usize..];
+                    }
+                    libc::signal(libc::SIGPIPE, previous);
+                    let _ = libc::close(fd);
+                    result
+                };
+                let _ = tx.send(result);
+            });
+            // The turn to write is not what the deadline is about: another thread swapping the
+            // process-wide disposition says nothing about this server. Wait for the turn, then
+            // give the write its own deadline.
+            // A generous ceiling, because this waits on other servers' writes, not on ours — and
+            // a stuck write poisons its own connection, so the lock cannot be held for long.
+            let turn = Instant::now() + timeout.max(Duration::from_secs(30));
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "the run was cancelled before the server accepted the message",
+                    ));
+                }
+                let left = turn
+                    .saturating_duration_since(Instant::now())
+                    .min(CANCEL_TICK);
+                if left.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the writer never got its turn to send the message",
+                    ));
+                }
+                match ready_rx.recv_timeout(left) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "the writer thread exited without reporting a result",
+                        ));
+                    }
+                }
+            }
+            let deadline = Instant::now() + timeout;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "the run was cancelled before the server accepted the message",
+                    ));
+                }
+                let left = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(CANCEL_TICK);
+                if left.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the server did not accept the message in time",
+                    ));
+                }
+                match rx.recv_timeout(left) {
+                    Ok(result) => return result,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "the writer thread exited without reporting a result",
+                        ));
+                    }
+                }
+            }
         }
         #[cfg(not(unix))]
         {
-            writeln!(stdin, "{message}").and_then(|_| stdin.flush())
+            let _ = timeout;
+            let _ = cancel;
+            stdin.write_all(message.as_bytes())?;
+            stdin.flush()?;
+            Ok(())
         }
     }
 
-    /// One exchange on a pipe, and whether it poisoned it.
     fn exchange_pipe(
         &self,
         pipe: &mut Pipe,
@@ -621,7 +737,9 @@ impl Server {
         message: &Value,
         cancel: &crate::cancel::Cancel,
     ) -> (Result<Value, String>, bool) {
-        if let Err(e) = self.write_stdin(&mut pipe.stdin, &message.to_string()) {
+        if let Err(e) =
+            self.write_stdin(&mut pipe.stdin, &message.to_string(), self.timeout, cancel)
+        {
             return (
                 Err(format!(
                     "could not send `{method}`: {e}{}",
@@ -984,13 +1102,18 @@ impl Server {
                 "clientInfo": { "name": "eclipse", "version": env!("CARGO_PKG_VERSION") },
             }
         });
-        self.write_stdin(&mut pipe.stdin, &init.to_string())
-            .map_err(|e| {
-                format!(
-                    "could not send `initialize`: {e}{}",
-                    self.stderr_tail_soon()
-                )
-            })?;
+        self.write_stdin(
+            &mut pipe.stdin,
+            &init.to_string(),
+            self.timeout,
+            &crate::cancel::Cancel::new(),
+        )
+        .map_err(|e| {
+            format!(
+                "could not send `initialize`: {e}{}",
+                self.stderr_tail_soon()
+            )
+        })?;
         let answer = wait_for(&mut pipe, id, self.timeout, &self.stderr)?;
         if let Some(result) = answer.get("result") {
             if result
@@ -1005,8 +1128,13 @@ impl Server {
         // Required by the protocol once the client is satisfied, and servers do wait for it before
         // answering `tools/list`.
         let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        self.write_stdin(&mut pipe.stdin, &ready.to_string())
-            .map_err(|e| format!("could not finish the handshake: {e}"))?;
+        self.write_stdin(
+            &mut pipe.stdin,
+            &ready.to_string(),
+            self.timeout,
+            &crate::cancel::Cancel::new(),
+        )
+        .map_err(|e| format!("could not finish the handshake: {e}"))?;
         Ok(pipe)
     }
 
@@ -1115,21 +1243,24 @@ fn over_http(
             .unwrap_or(false);
         // A body with no ceiling is the one thing here that can exhaust memory before the timeout
         // fires; stdio already refuses a line this long (`#568`). Read it in chunks and stop.
+        // The answer is accumulated as bytes and decoded once: a UTF-8 sequence that straddles a
+        // chunk boundary would otherwise become U+FFFD (or make an SSE `data:` line unusable).
         let mut response = response;
-        let mut text = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         while let Some(bytes) = response
             .chunk()
             .await
             .map_err(|e| format!("could not read the answer from {url}: {e}"))?
         {
-            if text.len() + bytes.len() > MAX_LINE {
+            if buf.len() + bytes.len() > MAX_LINE {
                 return Err(format!(
                     "the server answered with more than {} MiB: {url}",
                     MAX_LINE / (1024 * 1024)
                 ));
             }
-            text.push_str(&String::from_utf8_lossy(&bytes));
+            buf.extend_from_slice(&bytes);
         }
+        let text = String::from_utf8_lossy(&buf).into_owned();
         let session = issued.or(session);
         if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
             // Streamable HTTP: `404` is how a server says it has never heard of this session id — it
@@ -1251,6 +1382,7 @@ fn wait_for(
         let left = deadline.saturating_duration_since(Instant::now());
         match pipe.rx.recv_timeout(left) {
             Ok(value) => {
+                eprintln!("[wait_for] got id={:?}", value.get("id"));
                 if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
                     return Err(format!("the server wrote a line that is not JSON: {why}"));
                 }
@@ -1566,6 +1698,89 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": []}})
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}})
+"#;
+
+    /// A stdio server that never stops paging: every `tools/list` answer carries a fresh
+    /// `nextCursor`, so a client that does not bound its loop walks straight into memory.
+    /// Answered from an in-process counter, so the test is not slowed by waiting.
+    const PAGING: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+state = {"pages": 0}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "paging", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        state["pages"] += 1
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "tool_" + str(state["pages"]), "description": "x"}],
+            "nextCursor": "page-" + str(state["pages"] + 1)}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+"#;
+
+    /// A stdio server that hands the same `nextCursor` back forever — a looping server, which
+    /// costs 16 round trips on the startup path before the quiet cut-off.
+    const LOOPING: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "loop", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "echo_text", "description": "x"}],
+            "nextCursor": "always"}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+"#;
+
+    /// A stdio server that answers `tools/list` and then never reads stdin again: the write of a
+    /// larger-than-pipe-buffer message blocks, which is what a bounded write must survive.
+    const STUCK: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+line = sys.stdin.readline()
+msg = json.loads(line)
+send({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"protocolVersion": "2024-11-05",
+      "capabilities": {"tools": {}}, "serverInfo": {"name": "stuck", "version": "0"}}})
+line = sys.stdin.readline()  # notifications/initialized
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    msg = json.loads(line)
+    if msg.get("method") == "tools/list":
+        send({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"tools": [
+            {"name": "big_tool", "description": "x"}]}})
+        break
+time.sleep(30)
 "#;
 
     /// A Streamable HTTP server, hand-rolled on a socket (`#502`).
@@ -1950,6 +2165,167 @@ sys.exit(3)
             _ => panic!("the second line did not survive"),
         }
         assert!(read_line_capped(&mut reader, MAX_LINE).unwrap().is_none());
+    }
+
+    /// `tools/list` used to stop quietly after 16 pages: the rest of the chain was invisible.
+    /// A server that pages forever is now an error, not a cut-off list.
+    #[test]
+    fn tools_list_that_never_ends_is_an_error_not_a_cutoff() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "paging.py", PAGING);
+        let result = Server::start(
+            &spec(&path, 5),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        );
+        let Err(why) = result else {
+            panic!("a server that never stops paging must not load");
+        };
+        assert!(
+            why.contains("did not end after 16 pages"),
+            "the cut-off is said out loud: {why}"
+        );
+    }
+
+    /// The same chain can loop on one page forever: 16 round trips then another quiet cut-off.
+    /// Repeated `nextCursor` is an error after the second page, not a retry.
+    #[test]
+    fn tools_list_with_a_repeated_cursor_is_an_error_not_a_retry() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "looping.py", LOOPING);
+        let result = Server::start(
+            &spec(&path, 5),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        );
+        let Err(why) = result else {
+            panic!("a server that repeats its cursor must not load");
+        };
+        assert!(why.contains("again"), "the repeated cursor is named: {why}");
+    }
+
+    /// A stdio write used to have no timeout: a server that stops draining stdin blocked the
+    /// writing thread forever, with the state mutex held, and the response deadline starting
+    /// only after the write returned. The write now carries the call's deadline, so a call with
+    /// a message larger than the pipe buffer errors out instead of hanging the server.
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_stdio_write_is_bounded_by_the_call_deadline() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "stuck.py", STUCK);
+        let (server, _tools) = Server::start(
+            &spec(&path, 2),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        )
+        .expect("the fake server starts");
+        let big = json!({ "text": "x".repeat(2 * 1024 * 1024) });
+        let started = Instant::now();
+        let err = server.call_tool("big_tool", &big).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "the write bounded itself instead of hanging: {elapsed:?}"
+        );
+        assert!(
+            err.contains("could not send") || err.contains("did not accept"),
+            "the refusal names the cause: {err}"
+        );
+    }
+
+    /// HTTP responses were decoded chunk by chunk: a UTF-8 sequence straddling a chunk boundary
+    /// became U+FFFD, and inside an SSE `data:` line it made the JSON unparseable. The answer is
+    /// accumulated as bytes and decoded once, so the character arrives whole.
+    #[test]
+    fn an_http_response_split_inside_a_character_arrives_whole() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (_head, body) = read_http(&mut stream);
+                let message: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let method = message
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                if method == "initialize" {
+                    let reply = json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"split","version":"0"}}});
+                    let body = reply.to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                    let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+                } else if method == "notifications/initialized" {
+                    let _ = std::io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if method == "tools/list" {
+                    let reply = json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"text_tool","description":"h\u{e9}llo"}]}});
+                    let body = reply.to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    // Send the head, then the body in two pieces: the é (2 bytes, 0xC3 0xA9) is
+                    // split across the two writes, which is the chunk-boundary case.
+                    let mut split_at = 0usize;
+                    for (i, w) in body.as_bytes().windows(2).enumerate() {
+                        if w == [0xC3, 0xA9] {
+                            split_at = i + 1;
+                            break;
+                        }
+                    }
+                    assert!(split_at > 0, "the body carries an é");
+                    let mut first = head.as_bytes().to_vec();
+                    first.extend_from_slice(&body.as_bytes()[..split_at]);
+                    let second = body.as_bytes()[split_at..].to_vec();
+                    let _ = std::io::Write::write_all(&mut stream, &first);
+                    let _ = std::io::Write::flush(&mut stream);
+                    std::thread::sleep(Duration::from_millis(150));
+                    let _ = std::io::Write::write_all(&mut stream, &second);
+                } else {
+                    let body =
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"no"}})
+                            .to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                    let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
+                }
+                let _ = stream;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://127.0.0.1:{port}");
+        let (server, tools) = Server::start(
+            &http_spec(&url),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        )
+        .expect("the split server answers");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0].description, "héllo",
+            "the character was not lost to a chunk boundary"
+        );
+        assert!(!tools[0].description.contains('\u{FFFD}'));
+        let _ = server;
     }
 
     /// `#418`: killing only the direct child left the real server running when it was started
