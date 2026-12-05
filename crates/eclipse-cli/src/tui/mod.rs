@@ -63,6 +63,9 @@ pub enum UiEvent {
     Bang(crate::bang::Ran),
     /// The stored sessions, for `/resume`.
     Sessions(Result<Vec<app::Picked>, String>),
+    /// `#761`: the answer to a command that had to leave the loop thread to be produced — the
+    /// gateway probe, the cron composer. Shown as a note when it lands.
+    Report(Result<String, String>),
     /// A session that has been read back: its id, its transcript, and whether it was cut off
     /// mid-tool-call.
     Resumed(Result<(String, Vec<Block>, bool), String>),
@@ -615,6 +618,16 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.note(NoteKind::Warn, format!("could not list sessions: {why}"));
                 redraw = true;
             }
+            // `#761`: an answer that took a blocking call to produce. It arrives on the loop
+            // thread like everything else, so the pane never stopped drawing for it.
+            Ok(UiEvent::Report(Ok(said))) => {
+                app.note(NoteKind::Info, said);
+                redraw = true;
+            }
+            Ok(UiEvent::Report(Err(why))) => {
+                app.note(NoteKind::Warn, why);
+                redraw = true;
+            }
             Ok(UiEvent::Resumed(Ok((id, blocks, interrupted)))) => {
                 // `#760`: a resume that arrives while a run is in flight would hand the swap to a
                 // pane still receiving the old session's deltas. Refused here rather than only at
@@ -939,6 +952,44 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 model = app.model.clone();
                                 app.note(NoteKind::Info, "new session");
                             }
+                            // `#761`: both of these can block for a long time — `systemctl` and
+                            // DNS for one, a whole agent run for the other — so they leave the
+                            // loop thread and come back as a note. Nothing is disabled meanwhile:
+                            // the pane keeps drawing and esc still works.
+                            Command::Gateway(word) => {
+                                spawn_report(&l, app.place.clone(), move |place| {
+                                    let snapshot = crate::gateway_view::probe(
+                                        &crate::gateway_view::System,
+                                        &eclipse_core::config::process_env,
+                                        place.as_ref(),
+                                    );
+                                    let report = if word == "/platforms" {
+                                        crate::gateway_view::platforms(&snapshot, place.as_ref())
+                                    } else {
+                                        crate::gateway_view::text(&snapshot, place.as_ref())
+                                    };
+                                    Ok(report.trim_end().to_string())
+                                });
+                            }
+                            Command::Cron(arg) => {
+                                spawn_report(&l, app.place.clone(), move |place| {
+                                    let root = place
+                                        .as_ref()
+                                        .and_then(|p| p.home.clone())
+                                        .ok_or_else(|| {
+                                            "this session has no state directory, so there are \
+                                             no jobs to show"
+                                                .to_string()
+                                        })?;
+                                    crate::cron_cli::composer(
+                                        place.as_ref(),
+                                        &root,
+                                        &arg,
+                                        &crate::ui::Style::plain(),
+                                    )
+                                    .map_err(|e| e.to_string())
+                                });
+                            }
                         }
                         redraw = true;
                     }
@@ -1005,6 +1056,20 @@ fn refresh_children(l: &Loop, app: &mut App) {
         .as_deref()
         .and_then(|id| l.agent.store().children(id).ok())
         .unwrap_or_default();
+}
+
+/// Run a blocking answer off the loop thread (`#761`) and send it back as a note.
+///
+/// `systemctl --user`, a DNS lookup and a whole `cron run` all happen here rather than inside the
+/// event loop, where they froze the pane and swallowed esc for as long as they took.
+fn spawn_report<F>(l: &Loop, place: Option<eclipse_core::config::Where>, work: F)
+where
+    F: FnOnce(Option<eclipse_core::config::Where>) -> Result<String, String> + Send + 'static,
+{
+    let tx = l.tx.clone();
+    l.handle.spawn_blocking(move || {
+        let _ = tx.send(UiEvent::Report(work(place)));
+    });
 }
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.
@@ -1967,6 +2032,12 @@ enum Command {
     Route(String),
     /// `/resume`: list the stored sessions.
     Sessions,
+    /// `/gateway` or `/platforms` (`#761`): the probe shells out and resolves addresses, so the
+    /// loop spawns it blocking-side and paints the answer when it lands.
+    Gateway(String),
+    /// `/cron …` (`#761`): the composer can spend minutes inside `cron run`, which is a whole agent
+    /// run, so it goes off the loop thread too.
+    Cron(String),
     /// `/new`: start a session that does not exist yet.
     New,
     /// `/compress`: compact this session from the next request on.
@@ -2081,38 +2152,22 @@ fn command(app: &mut App, cmd: &str) -> Command {
         // `#229`: what the long-lived process is doing — read-only, and the same report the plain
         // REPL prints, from the same probe. `/platforms` adds the platform table, which has no
         // rows yet; the alias is told apart by the word that was typed, not by `command.name`.
+        //
+        // `#761`: the probe shells out to `systemctl --user` and resolves the socket addresses
+        // behind it, so it runs off the loop thread and answers as a note; on this thread it froze
+        // the pane for as long as that took, with no timeout. The same for `/cron run`, which
+        // waits for a whole agent run.
         "/gateway" | "/platforms" => {
-            let snapshot = crate::gateway_view::probe(
-                &crate::gateway_view::System,
-                &eclipse_core::config::process_env,
-                app.place.as_ref(),
-            );
-            let typed = cmd.split_whitespace().next().unwrap_or_default();
-            let report = if typed == "/platforms" {
-                crate::gateway_view::platforms(&snapshot, app.place.as_ref())
-            } else {
-                crate::gateway_view::text(&snapshot, app.place.as_ref())
-            };
-            app.note(NoteKind::Info, report.trim_end().to_string());
+            return Command::Gateway(
+                cmd.split_whitespace()
+                    .next()
+                    .unwrap_or("/gateway")
+                    .to_string(),
+            )
         }
         // `#230`: the same table, the same two read verbs. `app.place.home` is the cron root — the
-        // one directory both surfaces read — and `/cron run` blocks here for as long as the job
-        // takes, because an exit code reported later in another pane is not a report.
-        "/cron" => match app.place.as_ref().and_then(|p| p.home.clone()) {
-            None => app.note(
-                NoteKind::Warn,
-                "this session has no state directory, so there are no jobs to show".to_string(),
-            ),
-            Some(root) => match crate::cron_cli::composer(
-                app.place.as_ref(),
-                &root,
-                arg.trim(),
-                &crate::ui::Style::plain(),
-            ) {
-                Ok(said) => app.note(NoteKind::Info, said),
-                Err(why) => app.note(NoteKind::Warn, why.to_string()),
-            },
-        },
+        // one directory both surfaces read.
+        "/cron" => return Command::Cron(arg.trim().to_string()),
         // `#227`: effort for this session, and how much of it is drawn here. The display flags are
         // this screen's own — the plain REPL has no block to fold, and the dashboard keeps its
         // default because it is read on a different screen.
@@ -2651,6 +2706,24 @@ mod tests {
         assert_eq!(command(&mut a, "/new"), Command::New);
         assert_eq!(command(&mut a, "/clear"), Command::Keep);
         assert!(a.blocks.is_empty(), "/clear did not clear");
+    }
+
+    /// `#761`: `/gateway` and `/cron` used to run their blocking work inside the command parser,
+    /// which is called on the event-loop thread — `systemctl`, a DNS lookup, or a whole `cron run`.
+    /// They are now the loop's to run off-thread, and the parser only says which one it was.
+    #[test]
+    fn the_commands_that_shell_out_are_left_to_the_loop() {
+        let mut a = app();
+        assert!(matches!(command(&mut a, "/gateway"), Command::Gateway(w) if w == "/gateway"));
+        assert!(matches!(command(&mut a, "/platforms"), Command::Gateway(w) if w == "/platforms"));
+        assert!(matches!(command(&mut a, "/cron"), Command::Cron(arg) if arg.is_empty()));
+        assert!(
+            matches!(command(&mut a, "/cron run brief"), Command::Cron(arg) if arg == "run brief")
+        );
+        assert!(
+            a.blocks.is_empty(),
+            "the parser must not have run anything: nothing was said, because nothing was done here"
+        );
     }
 
     #[test]
