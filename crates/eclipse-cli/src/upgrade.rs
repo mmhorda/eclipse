@@ -101,6 +101,11 @@ pub trait Runner {
     fn run(&self, cmd: &Cmd) -> std::io::Result<Out>;
 }
 
+/// How long a non-streaming child may run before it is killed. A stuck fetch or a stuck
+/// `sha256sum` is indistinguishable from a slow one at the start, but it is not a pin the
+/// whole upgrade hangs on.
+pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
@@ -114,19 +119,68 @@ impl Runner for SystemRunner {
             c.env("GIT_TERMINAL_PROMPT", "0");
         }
         if cmd.stream {
+            // The build is the one command that may legitimately run for many minutes.
             let status = c.status()?;
             return Ok(Out {
                 success: status.success(),
                 ..Out::default()
             });
         }
-        let out = c.output()?;
-        Ok(Out {
-            success: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        run_with_timeout(&mut c, COMMAND_TIMEOUT)
     }
+}
+
+/// Run a non-streaming child with a deadline. A child that outlives it is killed and
+/// reported as `TimedOut`; its stdout/stderr are discarded.
+fn run_with_timeout(c: &mut Command, timeout: std::time::Duration) -> std::io::Result<Out> {
+    use std::io::Read;
+    c.stdout(Stdio::piped());
+    c.stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    // The child is dead; the reader threads may still be blocked on a
+                    // grandchild that inherited the pipes, so they are left to finish on their
+                    // own and the output is discarded.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command did not finish within {timeout:?}"),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(Out {
+        success: status.success(),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 /// The directories to look for live runs in: the configured sessions directory (when the config
@@ -575,6 +629,11 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         short(&now)
     )?;
     term.out.flush()?;
+    // Re-check here, not only before the fetch: a session started during the fetch or the
+    // build must not be replaced out from under it.
+    if !opts.check {
+        no_run_in_progress(setup)?;
+    }
     let built = runner
         .run(&install_cmd)
         .map_err(|e| anyhow::anyhow!("could not run `{}`: {e}", install_cmd.display()))?;
@@ -771,6 +830,25 @@ pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Op
 
 #[cfg(test)]
 mod tests {
+    /// A non-streaming child that outlives its deadline is killed and reported, not waited on.
+    #[test]
+    fn a_command_that_outlives_the_deadline_is_killed() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let err = run_with_timeout(&mut cmd, std::time::Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    /// A child that finishes inside the deadline returns its output, as before.
+    #[test]
+    fn a_command_that_finishes_inside_the_deadline_is_not_killed() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf hello"]);
+        let out = run_with_timeout(&mut cmd, std::time::Duration::from_secs(10)).unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout, "hello");
+    }
+
     use super::*;
     use std::cell::RefCell;
 

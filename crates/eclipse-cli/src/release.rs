@@ -176,7 +176,9 @@ pub fn run(
     let work = state.join(format!("upgrade-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
 
-    let done = perform(runner, &latest, &bin_dir, &work, setup, marker, term);
+    let done = perform(
+        runner, &latest, &bin_dir, &work, setup, marker, term, opts.check,
+    );
     // The binaries are new; a process that is already running is not. Do the restart here rather
     // than printing a reminder: this is the reason the upgrade was asked for.
     if matches!(done, Ok(Verdict::Upgraded)) {
@@ -207,6 +209,7 @@ pub fn run(
 }
 
 /// Everything that touches the disk, so the temp tree is removed on both outcomes.
+#[allow(clippy::too_many_arguments)]
 fn perform(
     runner: &dyn Runner,
     latest: &Release,
@@ -215,6 +218,7 @@ fn perform(
     setup: &Setup,
     marker: &InstallMarker,
     term: &mut Term,
+    check: bool,
 ) -> Result<Verdict> {
     writeln!(term.out, "downloading {} ...", latest.tarball_name)?;
     term.out.flush()?;
@@ -238,6 +242,11 @@ fn perform(
     // record that says which version this is. Renaming a binary back while the marker keeps the new
     // version produced an install that `upgrade` reported as "already up to date" for ever.
     let kept_marker = keep_the_marker(setup)?;
+    // Re-check here, not only before the fetch: a session started during the download must not
+    // have its binary replaced out from under it.
+    if !check {
+        no_run_in_progress(setup)?;
+    }
     let swapped = swap(bin_dir, &unpacked)?;
     // The marker is the commit point, so a record that cannot be written takes the binaries back
     // with it: new binaries beside a marker naming the old version is the install `upgrade` calls
@@ -648,11 +657,16 @@ fn write_marker(setup: &Setup, old: &InstallMarker, latest: &Release) -> Result<
     let tmp = setup
         .marker
         .with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::write(&tmp, text)
+        .inspect_err(|_| {
+            // A record that never became the marker is not one: leaving a truncated
+            // `install.json.<pid>.tmp` beside it invites the next reader to take a half-written
+            // file for the install.
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, &setup.marker)
         .inspect_err(|_| {
-            // A record that never became the marker is not one: leaving `install.json.<pid>.tmp`
-            // beside it invites the next reader to take a half-written file for the install.
             let _ = std::fs::remove_file(&tmp);
         })
         .with_context(|| format!("replacing {}", setup.marker.display()))?;
@@ -701,6 +715,51 @@ mod tests {
 
     fn chmod_x(path: &Path) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A failed marker write must not leave a half-written `install.json.<pid>.tmp` beside the
+    /// real marker: the cleanup used to cover only a failed rename, and `fs::write` can leave a
+    /// partial file when the disk is full or the quota is hit.
+    #[test]
+    fn a_failed_marker_write_leaves_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("install.json");
+        let tmp = marker.with_extension(format!("json.{}.tmp", std::process::id()));
+        // Pre-create the tmp with the partial content a failed write would leave, then make it
+        // unwritable so the write fails deterministically, like a full disk.
+        std::fs::write(&tmp, "{\"partial\"").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let setup = Setup {
+            marker: marker.clone(),
+            session_dirs: Vec::new(),
+            update: UpdateConfig::default(),
+        };
+        let old = InstallMarker {
+            channel: Channel::Release,
+            prefix: dir.path().to_path_buf(),
+            workspace: None,
+            commit: None,
+            installed_at: String::new(),
+            build: None,
+            version: None,
+        };
+        let latest = Release {
+            tag: "v0.20.0".to_string(),
+            version: Version::parse("0.20.0").unwrap(),
+            tarball_url: String::new(),
+            tarball_name: String::new(),
+            sums_url: String::new(),
+            page: None,
+        };
+        let err = write_marker(&setup, &old, &latest).unwrap_err();
+        assert!(
+            err.to_string().contains("install.json") || err.to_string().contains("writing"),
+            "the error must name the file that could not be written: {err}"
+        );
+        assert!(
+            !tmp.exists(),
+            "the partial tmp file must be removed on a failed write"
+        );
     }
 
     /// A tarball built here, shaped like the release workflow's: one directory holding the two
