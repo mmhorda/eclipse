@@ -349,6 +349,11 @@ pub fn mime_for(filename: &str, bytes: &[u8]) -> &'static str {
     }
 }
 
+/// The largest number of bytes one second of a speech recording can take: 512 kbit/s, above
+/// Opus at 256k and above MP3 at 320k. Used only to bound an audio file whose duration cannot be
+/// read, where every byte estimate is an upper bound on the truth (`#863`).
+const BYTES_PER_SECOND_CEILING: u64 = 512_000 / 8;
+
 /// Check size and duration caps before uploading any bytes to a transcription endpoint.
 pub fn check_upload_caps(
     filename: &str,
@@ -373,6 +378,22 @@ pub fn check_upload_caps(
         if secs > max_seconds as f64 {
             return Err(format!(
                 "`{name}` is {secs:.1}s long, over `[audio] max_seconds` ({max_seconds}s) — refused before upload"
+            ));
+        }
+    } else {
+        // `#863`: a container whose duration cannot be read (WebM from a browser recorder, ADTS,
+        // odd MP3 layers) used to face the byte cap alone — so an hours-long recording was uploaded
+        // and run through STT in full. Duration cannot be recovered from size without knowing the
+        // bitrate, but size can bound it from above: no speech codec used for a recording goes over
+        // `BYTES_PER_SECOND_CEILING`, so more bytes than `max_seconds` of that is over the cap
+        // whatever the real duration turns out to be, and it is refused instead of guessed.
+        let ceiling = max_seconds.saturating_mul(BYTES_PER_SECOND_CEILING);
+        if bytes.len() as u64 > ceiling {
+            return Err(format!(
+                "`{name}` is {} bytes and its duration cannot be read from the file — over what \
+                 `[audio] max_seconds` ({max_seconds}s) could hold even at the highest bitrate a \
+                 recording uses, so it is refused before upload. Convert it to WAV or split it.",
+                bytes.len()
             ));
         }
     }
@@ -1389,5 +1410,25 @@ mod tests {
             !said.contains("did not answer within"),
             "a refused connection must not be called slow: {said}"
         );
+    }
+
+    /// `#863`: a container whose duration cannot be read used to face the byte cap alone, so an
+    /// hours-long WebM went to the STT route in full. Size now bounds the duration from above.
+    #[test]
+    fn an_unreadable_duration_is_refused_when_the_bytes_could_not_fit_the_cap() {
+        // A buffer with no recognisable header: `duration_seconds` returns `None`.
+        let bytes = vec![0u8; 700_000];
+        assert!(
+            duration_seconds(&bytes).is_none(),
+            "the fixture has no duration"
+        );
+        let max_seconds = 10; // 10s * 64_000 B/s = 640 KB could not hold more
+        let why = check_upload_caps("recording.webm", &bytes, 10 * 1024 * 1024, max_seconds)
+            .expect_err("too big to be short");
+        assert!(why.contains("duration cannot be read"), "{why}");
+
+        // A small one of the same shape is still accepted: the cap is a bound, not a ban.
+        let small = vec![0u8; 1_000];
+        assert!(check_upload_caps("clip.webm", &small, 10 * 1024 * 1024, max_seconds).is_ok());
     }
 }
