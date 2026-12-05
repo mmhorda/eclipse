@@ -6,6 +6,51 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.19.6] — 2026-12-05
+
+The 0.19.5 audit's bug backlog, closed in severity order: four critical, six major, four minor
+(PR `#890`). No config key, command or wire format changes — every entry is a place where the code
+disagreed with something it already promised, so this is a patch release.
+
+### Fixed
+
+- **An unattended gate cannot be talked out of its refusal** (`#848`, `#850`). A Telegram turn
+  refused `ask`-policy calls as the lane's rule and then reported the refusal as the user's decision,
+  so `[cli] approval = "smart"` could rule `Allow` over `shell` from an unattended message; and a
+  store error reading a session's origin failed *open* onto the human's agent. Bot and unattended
+  gates now answer `Decider::Policy` and `can_ask() = false`, and an unreadable origin is an error.
+- **A closed tab stops spending** (`#851`). The SSE body held only the receiver, so a reload, a
+  closed tab or a lost connection left the turn running to its iteration budget while holding a chat
+  slot. The stream carries a drop guard that fires the run's own `Cancel`; this supersedes #643's
+  "closing the page does not stop the run", which assumed a re-attach route the dashboard never had.
+- **Cron edits are serialised** (`#852`). The dashboard's four cron mutations read and rewrote
+  `jobs.toml` with no lock, so two saves from two tabs lost one edit while both answered `200`.
+- **A Telegram lane no longer wedges on one slow turn** (`#868`). Each turn is its own task on the
+  lane runtime and the poll loop keeps reading; replies retry a 429 (honouring `retry_after`) instead
+  of dropping the rest of a chunked answer; and a Telegram turn is registered where `/stop` and
+  `POST /api/runs/:id/cancel` look. An attachment's `name` is one bounded line, and `/stop` typed
+  mid-run cancels instead of being steered to the model.
+- **Config, doctor and the context prompt tell the truth** (`#867`). An unreadable `config.toml`,
+  profile overlay or `.env` is reported instead of loading defaults; `--config` moves `memory/` and
+  `scripts/` with it; an overlay's `[[mcp]]`/`[[provider.route]]` merge by name instead of replacing;
+  `ECLIPSE_REASONING_EFFORT` is actually applied; `config set provider.judge` is route-checked; a
+  context file dropped for the budget is announced at startup; `context show` and `compact` build the
+  same system prompt a run sends; and doctor checks the file that was loaded.
+- **One bot conversation, one image-seen transaction, no non-audio upload** (`#871`). Two messages
+  arriving together each opened a live bot session; `set_image_seen`'s deferred transaction lost the
+  marker under a concurrent writer; and `transcribe` would upload any workspace file to the
+  transcription endpoint under the `read_file` policy.
+- **Nothing is guessed onto the wire** (`#872`). An MCP server's banner line on stdout no longer
+  fails the handshake, the handshake's stray debug print is gone, an undeclared backend is sent only
+  a reasoning rung it knows, and no `max_tokens` field is invented for a profile that says it takes
+  none.
+- **The TUI draws one frame per frame** (`#870`). A streamed reply painted once per token; deltas now
+  share a 33 ms frame while a keystroke still paints at once.
+- **Smaller ones**: the setup wizard's config is proved by loading it and put back if it does not
+  (`#869`); a route a role names is not "unreachable" (`#875`); a burst of sign-in guesses cannot buy
+  free tries (`#876`); `verbatim_users` counts what it sends and `speak` does not overwrite a file
+  (`#878`); a repaired MCP hook call still meets the later hooks (`#879`).
+
 ## [0.19.5] — 2026-12-05
 
 Six of the 0.19.x audit's findings, plus the one a person hits first: a long answer was cropped to the
