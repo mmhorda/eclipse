@@ -371,6 +371,11 @@ impl Dotenv {
             // none of them, so `NAME=` has to mean "absent" everywhere, not just where a call
             // site remembered to filter it. `config init` used to write one line for exactly
             // that reason, and `setup` still filtered emptiness by hand at two call sites.
+            //
+            // `#875` reported this as a profile blanking the shared file. It is the documented
+            // rule and it has its own test (`a_later_empty_assignment_unsets_an_earlier_one`): a
+            // profile has to be able to say "this host does not use it" about a key the shared
+            // file sets, and emptiness is the only spelling for that.
             for assignment in crate::dotenv::load(&path)? {
                 if assignment.value.is_empty() {
                     values.remove(&assignment.key);
@@ -2247,9 +2252,16 @@ impl Config {
     /// Whether some role in the config sends requests to the route called `name`.
     fn named_as_role(&self, name: &str) -> bool {
         let vision = self.vision.route.trim();
-        let roles: [&str; 4] = [
+        // `#875`: `approver`, `title` and `judge` are routing roles as surely as `aux` is — they
+        // are validated by name in `validate_routes` — and leaving them out made doctor report a
+        // route used only as `provider.judge` as "reachable only with --route". That advice costs
+        // money and privacy: adding it to `fallback` sends ordinary turns there.
+        let roles: [&str; 7] = [
             self.provider.aux.as_deref().unwrap_or(""),
             self.provider.delegate.as_deref().unwrap_or(""),
+            self.provider.approver.as_deref().unwrap_or(""),
+            self.provider.title.as_deref().unwrap_or(""),
+            self.provider.judge.as_deref().unwrap_or(""),
             vision,
             // The audio lanes are routes by the same rule as `aux` (`#648`).
             if self.audio.transcribe.trim().is_empty() {
