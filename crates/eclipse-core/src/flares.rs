@@ -212,6 +212,132 @@ pub fn slots(routes: &[RouteSlot], max_concurrent: usize) -> Slots {
     }
 }
 
+/// Land what the flares wrote: commit each finished flare, merge the branches back, and keep the
+/// branches when the merge is refused (`#784`).
+///
+/// Every one of these calls shells out to `git`, which is why this runs on the blocking pool rather
+/// than inside the flaring task (`#757`).
+/// What the ledger records for a finished run.
+///
+/// `State::Dropped` means "never started", which covers three different things: a cancel, a budget
+/// that ran out, and a spend cap that was reached. The old code read every one of them as
+/// `cancelled` — so a run nobody cancelled was reported as one — and it checked that before
+/// `failed`, so a run whose children broke read as a clean cancel (`#769`).
+fn run_state(lines: &[FlareLine], cancelled: bool) -> &'static str {
+    if lines.iter().any(|l| l.state == State::Failed) {
+        "failed"
+    } else if lines.iter().any(|l| l.state == State::Dropped) {
+        if cancelled {
+            "cancelled"
+        } else {
+            "partial"
+        }
+    } else {
+        "done"
+    }
+}
+
+fn land_worktrees(
+    store: &SessionStore,
+    run: &str,
+    mut wt_run: WorktreeRun,
+    mut lines: Vec<FlareLine>,
+) -> (Vec<FlareLine>, Option<String>) {
+    let mut committed = Vec::new();
+    for line in &mut lines {
+        if line.state != State::Done {
+            continue;
+        }
+        match wt_run.commit_flare(line.n) {
+            Ok(change) => committed.push(change),
+            Err(err) => {
+                line.state = State::Failed;
+                line.why = Some(err.to_string());
+                record_job(store, run, line);
+            }
+        }
+    }
+    let (merged_ok, mut note): (bool, Option<String>) = match wt_run.merge_back(&committed) {
+        Ok(summary) => {
+            let note = Some(if summary.landed_files.is_empty() {
+                format!(
+                    "worktree merge: no file changes to merge into `{}`",
+                    summary.base_branch
+                )
+            } else {
+                format!(
+                    "worktree merge: merged {} flare{} ({} file{}) into `{}`: {}",
+                    summary.landed_flares.len(),
+                    if summary.landed_flares.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    summary.landed_files.len(),
+                    if summary.landed_files.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    summary.base_branch,
+                    summary.landed_files.join(", "),
+                )
+            });
+            (true, note)
+        }
+        Err(WorktreeError::Collisions(collisions)) => {
+            let mut by_second: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+            for c in &collisions {
+                by_second
+                    .entry(c.second_flare)
+                    .or_default()
+                    .push(c.sentence());
+            }
+            for line in &mut lines {
+                if let Some(reasons) = by_second.get(&line.n) {
+                    line.state = State::Failed;
+                    line.why = Some(format!("{}; merge back refused", reasons.join("; ")));
+                    record_job(store, run, line);
+                }
+            }
+            let summary = WorktreeError::Collisions(collisions).to_string();
+            (false, Some(format!("worktree merge refused: {summary}")))
+        }
+        Err(err) => {
+            let reason = err.to_string();
+            let active_flares: Vec<usize> = committed
+                .iter()
+                .filter(|c| c.commit.is_some())
+                .map(|c| c.n)
+                .collect();
+            for line in &mut lines {
+                if active_flares.contains(&line.n) {
+                    line.state = State::Failed;
+                    line.why = Some(reason.clone());
+                    record_job(store, run, line);
+                }
+            }
+            (false, Some(format!("worktree merge refused: {reason}")))
+        }
+    };
+    // Only a merge that landed may delete the branches. A refusal keeps them and says so:
+    // they hold the only copy of what each flare wrote (#784).
+    if merged_ok {
+        wt_run.cleanup();
+    } else {
+        let kept = wt_run.keep();
+        let note_in = note
+            .take()
+            .unwrap_or_else(|| "the merge did not land".to_string());
+        note = Some(format!(
+            "{note_in}; kept flare branches: {}",
+            kept.join(", ")
+        ));
+    }
+
+    (lines, note)
+}
+
 /// The `flares` tool.
 pub struct FlareTool {
     runner: Arc<DelegateTool>,
@@ -450,13 +576,22 @@ impl Tool for FlareTool {
         // `#171` slice 3: write-capable flares require isolated git worktrees before anything runs.
         // If worktrees cannot be created, refuse immediately with the named error — no model calls
         // and no half-started ledger row.
+        // `#757`: up to sixteen `git worktree add` calls, each now bounded but still slow on a
+        // large repo. On this thread they would hold a runtime worker that `/healthz` and every
+        // chat share, so the checkouts happen on the blocking pool.
         let mut worktrees = if write {
             let repo = self
                 .workspace
-                .as_deref()
+                .clone()
                 .ok_or_else(|| ToolError::Failed(WorktreeError::NoWorkspace.to_string()))?;
+            let branch_run = run.clone();
+            let n = jobs.len();
             Some(
-                WorktreeRun::create(repo, &run, jobs.len())
+                tokio::task::spawn_blocking(move || WorktreeRun::create(&repo, &branch_run, n))
+                    .await
+                    .map_err(|e| {
+                        ToolError::Failed(format!("worktree creation was cancelled: {e}"))
+                    })?
                     .map_err(|e| ToolError::Failed(e.to_string()))?,
             )
         } else {
@@ -490,111 +625,39 @@ impl Tool for FlareTool {
             .execute(&run, &jobs, merge, worktrees.as_ref(), &scope.run.cancel)
             .await;
 
-        if let Some(mut wt_run) = worktrees.take() {
-            let mut committed = Vec::new();
-            for line in &mut result.lines {
-                if line.state != State::Done {
-                    continue;
+        // `#757`: committing and merging shell out to `git` as well. Bounded per call now, but a
+        // merge across sixteen branches is still slow, so it leaves the runtime worker too. The
+        // lines are cloned in: if the task is cancelled or panics, the run keeps its own copy and
+        // reports the landing as failed rather than losing the record of what the flares did.
+        if let Some(wt_run) = worktrees.take() {
+            let store = self.store.clone();
+            let branch_run = run.clone();
+            let lines_in = result.lines.clone();
+            match tokio::task::spawn_blocking(move || {
+                land_worktrees(&store, &branch_run, wt_run, lines_in)
+            })
+            .await
+            {
+                Ok((lines, note)) => {
+                    result.lines = lines;
+                    result.merge_note = note;
                 }
-                match wt_run.commit_flare(line.n) {
-                    Ok(change) => committed.push(change),
-                    Err(err) => {
-                        line.state = State::Failed;
-                        line.why = Some(err.to_string());
-                        record_job(&self.store, &run, line);
-                    }
-                }
-            }
-            let merged_ok = match wt_run.merge_back(&committed) {
-                Ok(summary) => {
-                    result.merge_note = Some(if summary.landed_files.is_empty() {
-                        format!(
-                            "worktree merge: no file changes to merge into `{}`",
-                            summary.base_branch
-                        )
-                    } else {
-                        format!(
-                            "worktree merge: merged {} flare{} ({} file{}) into `{}`: {}",
-                            summary.landed_flares.len(),
-                            if summary.landed_flares.len() == 1 {
-                                ""
-                            } else {
-                                "s"
-                            },
-                            summary.landed_files.len(),
-                            if summary.landed_files.len() == 1 {
-                                ""
-                            } else {
-                                "s"
-                            },
-                            summary.base_branch,
-                            summary.landed_files.join(", "),
-                        )
-                    });
-                    true
-                }
-                Err(WorktreeError::Collisions(collisions)) => {
-                    let mut by_second: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-                    for c in &collisions {
-                        by_second
-                            .entry(c.second_flare)
-                            .or_default()
-                            .push(c.sentence());
-                    }
+                Err(e) => {
                     for line in &mut result.lines {
-                        if let Some(reasons) = by_second.get(&line.n) {
+                        if line.state == State::Done {
                             line.state = State::Failed;
-                            line.why = Some(format!("{}; merge back refused", reasons.join("; ")));
-                            record_job(&self.store, &run, line);
+                            line.why = Some(format!("the worktree landing task failed: {e}"));
                         }
                     }
-                    let summary = WorktreeError::Collisions(collisions).to_string();
-                    result.merge_note = Some(format!("worktree merge refused: {summary}"));
-                    false
+                    result.merge_note = Some(format!("worktree landing was cancelled: {e}"));
                 }
-                Err(err) => {
-                    let reason = err.to_string();
-                    let active_flares: Vec<usize> = committed
-                        .iter()
-                        .filter(|c| c.commit.is_some())
-                        .map(|c| c.n)
-                        .collect();
-                    for line in &mut result.lines {
-                        if active_flares.contains(&line.n) {
-                            line.state = State::Failed;
-                            line.why = Some(reason.clone());
-                            record_job(&self.store, &run, line);
-                        }
-                    }
-                    result.merge_note = Some(format!("worktree merge refused: {reason}"));
-                    false
-                }
-            };
-            // Only a merge that landed may delete the branches. A refusal keeps them and says so:
-            // they hold the only copy of what each flare wrote (#784).
-            if merged_ok {
-                wt_run.cleanup();
-            } else {
-                let kept = wt_run.keep();
-                let note = result
-                    .merge_note
-                    .take()
-                    .unwrap_or_else(|| "the merge did not land".to_string());
-                result.merge_note =
-                    Some(format!("{note}; kept flare branches: {}", kept.join(", ")));
             }
         }
 
         let merged = result.merge(merge);
         // The ledger closes even when the run failed: a row left `running` is a run nothing can
         // ever cancel.
-        let state = if result.lines.iter().any(|l| l.state == State::Dropped) {
-            "cancelled"
-        } else if result.lines.iter().any(|l| l.state == State::Failed) {
-            "failed"
-        } else {
-            "done"
-        };
+        let state = run_state(&result.lines, scope.run.cancel.is_cancelled());
         let _ = self.store.finish_flare_run(
             &run,
             state,
@@ -2230,5 +2293,35 @@ mod tests {
                 .all(|tools| !tools.iter().any(|t| t == "write_file" || t == "patch")),
             "default flare run must stay read-only even when a git workspace is attached: {offered:?}"
         );
+    }
+    /// `#769`: `State::Dropped` covers a cancel, an exhausted budget and a reached spend cap, and
+    /// the ledger used to record all three as `cancelled` — ahead of `failed`, too.
+    #[test]
+    fn the_ledger_names_a_dropped_run_for_what_dropped_it() {
+        let done = FlareLine {
+            n: 1,
+            route: "r".into(),
+            session_id: None,
+            state: State::Done,
+            text: "ok".into(),
+            why: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            iterations: 1,
+        };
+        let mut failed = done.clone();
+        failed.n = 2;
+        failed.state = State::Failed;
+        let mut dropped = done.clone();
+        dropped.n = 3;
+        dropped.state = State::Dropped;
+
+        assert_eq!(run_state(std::slice::from_ref(&done), false), "done");
+        assert_eq!(run_state(&[done.clone(), failed.clone()], false), "failed");
+        // A failure outranks a drop: a run with broken children is not a clean cancel.
+        assert_eq!(run_state(&[failed, dropped.clone()], true), "failed");
+        // A drop nobody cancelled is a partial run, and a real cancel still says so.
+        assert_eq!(run_state(&[done, dropped.clone()], false), "partial");
+        assert_eq!(run_state(&[dropped], true), "cancelled");
     }
 }

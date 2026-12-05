@@ -8,8 +8,12 @@
 //! conflicts with the base branch.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Named errors for every worktree and merge failure mode (`#171` slice 3).
 #[derive(Debug, thiserror::Error)]
@@ -18,6 +22,8 @@ pub enum WorktreeError {
     NoWorkspace,
     #[error("cannot create flare worktrees: git is not available ({0})")]
     GitUnavailable(String),
+    #[error("git {what} did not finish within {secs} s and was killed")]
+    TimedOut { what: String, secs: u64 },
     #[error("cannot create flare worktrees: `{path}` is not inside a git repository ({detail})")]
     NotAGitRepo { path: PathBuf, detail: String },
     #[error("cannot create flare worktrees: `{repo}` has no commits yet")]
@@ -529,9 +535,17 @@ fn sanitize_ref_component(raw: &str) -> String {
     }
 }
 
+/// How long one `git` call may take (`#757`).
+///
+/// A worktree phase runs up to sixteen of these back to back and any one of them can wait for
+/// ever: a credential helper prompting with no terminal, a `merge` hook, an `index.lock` another
+/// process left behind. Nothing inside a blocking `git` can be cancelled, so the deadline is the
+/// only thing that ends it.
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn git_run(dir: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
-    Command::new("git")
-        .current_dir(dir)
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
         // Never allow an outer hook's GIT_* env vars to redirect worktree commands to another repo.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -539,9 +553,85 @@ fn git_run(dir: &Path, args: &[&str]) -> Result<Output, WorktreeError> {
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_COMMON_DIR")
-        .args(args)
-        .output()
-        .map_err(|e| WorktreeError::GitUnavailable(e.to_string()))
+        .args(args);
+    run_bounded(&mut cmd, GIT_TIMEOUT, args.join(" "))
+}
+
+/// Run `cmd` and give up on it after `timeout`.
+///
+/// `Command::output()` waits for ever. This reads both pipes on their own threads — a child that
+/// fills a pipe while we wait for it would otherwise deadlock — and kills it at the deadline. The
+/// reads are bounded by the same deadline, because a grandchild can hold a pipe open after its
+/// parent is gone.
+fn run_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    what: String,
+) -> Result<Output, WorktreeError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| WorktreeError::GitUnavailable(e.to_string()))?;
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return Err(WorktreeError::GitUnavailable(e.to_string())),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorktreeError::TimedOut {
+                what,
+                secs: timeout.as_secs(),
+            });
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let stdout = collect(out, &deadline, &what, timeout)?;
+    let stderr = collect(err, &deadline, &what, timeout)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+type Drain = mpsc::Receiver<std::io::Result<Vec<u8>>>;
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Drain {
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut pipe) = pipe {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = tx.send(pipe.read_to_end(&mut buf).map(|_| buf));
+        });
+    }
+    rx
+}
+
+fn collect(
+    rx: Drain,
+    deadline: &Instant,
+    what: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, WorktreeError> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(left.max(Duration::from_millis(50))) {
+        Ok(Ok(buf)) => Ok(buf),
+        Ok(Err(e)) => Err(WorktreeError::GitUnavailable(e.to_string())),
+        Err(_) => Err(WorktreeError::TimedOut {
+            what: what.to_string(),
+            secs: timeout.as_secs(),
+        }),
+    }
 }
 
 fn git_identity_args(dir: &Path) -> Vec<&'static str> {
@@ -849,5 +939,81 @@ mod tests {
             1
         );
         assert!(git(repo.path(), &["branch", "--list", "eclipse/flare/*"]).is_empty());
+    }
+    /// `#757`: a `git` that never returns used to hold the caller for ever, because
+    /// `Command::output()` has no deadline and no cancel. The deadline is what ends it now.
+    #[test]
+    fn a_command_that_never_returns_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let err = run_bounded(&mut cmd, Duration::from_millis(200), "sleep 30".into())
+            .expect_err("a 30 s command must not be reported as finished");
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "the deadline was 200 ms and the call took {took:?}"
+        );
+        match err {
+            WorktreeError::TimedOut { what, secs } => {
+                assert_eq!(what, "sleep 30");
+                assert_eq!(secs, 0, "200 ms rounds down to 0 whole seconds");
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
+        }
+    }
+
+    /// The other half: a command that finishes is still reported with its output, and a command
+    /// that writes more than a pipe buffer does not deadlock on its own stdout.
+    #[test]
+    fn a_finished_command_keeps_its_status_and_both_pipes() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "yes eclipse | head -c 200000; echo boom >&2; exit 3"]);
+        let out = run_bounded(&mut cmd, Duration::from_secs(30), "yes".into()).unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout.len(), 200_000);
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "boom");
+    }
+
+    /// And a grandchild that keeps the pipe open after its parent exited cannot outlive the
+    /// deadline either.
+    #[test]
+    fn a_pipe_held_by_a_grandchild_does_not_outlive_the_deadline() {
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 30) & exit 0"]);
+        let err = run_bounded(&mut cmd, Duration::from_millis(200), "orphan".into())
+            .expect_err("the pipe stays open, so the call must not claim a clean finish");
+        assert!(matches!(err, WorktreeError::TimedOut { .. }), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the pipe outlived the deadline: {:?}",
+            started.elapsed()
+        );
+    }
+    /// `#757`'s other half: even a call that must wait is not waited for *on the runtime thread*.
+    /// A single-threaded runtime is what makes this a test rather than a hope — a blocking call
+    /// left on it would stop the timer below, and five 50 ms sleeps would not all land.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_on_the_blocking_pool_leaves_the_runtime_running() {
+        let started = Instant::now();
+        let task = tokio::task::spawn_blocking(|| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 30"]);
+            run_bounded(&mut cmd, Duration::from_secs(5), "sleep 30".into())
+        });
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let err = task
+            .await
+            .expect("the blocking task finished")
+            .expect_err("a 30 s command must not be reported as finished");
+        assert!(matches!(err, WorktreeError::TimedOut { .. }), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the test waited longer than the command's own deadline: {:?}",
+            started.elapsed()
+        );
     }
 }

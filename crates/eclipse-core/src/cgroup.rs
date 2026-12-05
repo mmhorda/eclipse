@@ -306,9 +306,34 @@ impl CallCgroup {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let _ = std::fs::remove_dir(&self.dir);
-        self.cleaned = true;
+        // `#769`: only a removal that happened makes the cgroup cleaned. Claiming it after a failed
+        // `remove_dir` leaked the directory with nothing left to retry.
+        match std::fs::remove_dir(&self.dir) {
+            Ok(()) => self.cleaned = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.cleaned = true,
+            Err(_) => leave_to_reaper(&self.dir),
+        }
     }
+}
+
+/// Retry a cgroup directory's removal on a thread of its own (`#769`).
+///
+/// A cancelled call's processes can take longer than any budget `drop` may spend: it runs on a
+/// tokio worker, and forty synchronous sleeps there cost 200 ms of other people's runtime. So
+/// `drop` gives the kernel a moment, and anything still standing goes here.
+fn leave_to_reaper(dir: &std::path::Path) {
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("cgroup-reap".into())
+        .spawn(move || {
+            for _ in 0..200 {
+                match std::fs::remove_dir(&dir) {
+                    Ok(()) => return,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        });
 }
 
 impl Drop for CallCgroup {
@@ -319,7 +344,9 @@ impl Drop for CallCgroup {
         self.kill_now();
         // Synchronous bounded cleanup for a dropped/cancelled future: wait briefly for the
         // kernel to tear down killed tasks so the directory does not linger.
-        for _ in 0..40 {
+        // Five 5 ms steps, not forty: this is a tokio worker's thread, and 200 ms of it is other
+        // people's work. A teardown that needs longer goes to the reaper instead.
+        for _ in 0..5 {
             if !is_populated(&self.dir) {
                 match std::fs::remove_dir(&self.dir) {
                     Ok(()) => {
@@ -335,8 +362,8 @@ impl Drop for CallCgroup {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let _ = std::fs::remove_dir(&self.dir);
-        self.cleaned = true;
+        // `#769`: `cleaned` used to be set here whether or not anything was removed.
+        leave_to_reaper(&self.dir);
     }
 }
 
@@ -623,5 +650,31 @@ mod tests {
             matches!(res, CgroupProbe::Unavailable(ref why) if why.contains("not mounted")),
             "{res:?}"
         );
+    }
+    /// `#769`: `drop` ran on a tokio worker and could spend 200 ms of it in forty synchronous
+    /// sleeps, then set `cleaned` whether or not the directory was removed. It now gives the kernel
+    /// a moment, hands a leftover to the reaper, and claims nothing it did not do.
+    #[test]
+    fn a_populated_cgroup_is_left_to_the_reaper_instead_of_blocking_drop() {
+        let root = std::env::temp_dir().join(format!("eclipse-cgroup-{}", std::process::id()));
+        let dir = root.join("call-1");
+        std::fs::create_dir_all(dir.join("child")).expect("a leftover directory");
+        let cg = CallCgroup {
+            dir: dir.clone(),
+            memory_max_mb: 1,
+            pids_max: 1,
+            procs_file: None,
+            cleaned: false,
+        };
+        let started = std::time::Instant::now();
+        drop(cg);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(150),
+            "drop spent {took:?} on the caller's thread (the fix gives it 25 ms)"
+        );
+        // The reaper is still retrying, so the record is honest: the directory is still there.
+        assert!(dir.exists(), "a directory it could not remove is not gone");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
