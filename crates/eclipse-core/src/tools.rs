@@ -608,6 +608,16 @@ impl ToolRegistry {
         if let Some(dir) = scripts_dir {
             // `script` and `execute_code` share a directory and a runner: one is a program that
             // keeps its name, the other is code that does not.
+            //
+            // `shell_allowlist` is a promise about *which programs run*, and it is applied in
+            // `program_argv`, which only `shell` goes through. These two run an interpreter over
+            // text the model wrote, so there is no argv to check: with an allowlist configured they
+            // are denied rather than left as the way around it (#866).
+            let (script, execute_code) = if cfg.shell_allowlist.is_empty() {
+                (cfg.script, cfg.execute_code)
+            } else {
+                (Policy::Deny, Policy::Deny)
+            };
             r.register(
                 Arc::new(
                     crate::tools_script::ScriptTool::new(
@@ -617,7 +627,7 @@ impl ToolRegistry {
                     )
                     .with_sandbox(sandbox.clone()),
                 ),
-                cfg.script,
+                script,
             );
             r.register(
                 Arc::new(
@@ -630,7 +640,7 @@ impl ToolRegistry {
                     )
                     .with_sandbox(sandbox.clone()),
                 ),
-                cfg.execute_code,
+                execute_code,
             );
         }
         r.register(
@@ -1434,6 +1444,33 @@ directory ({})",
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let content = str_arg(&args, "content")?;
         let path = self.resolve(str_arg(&args, "path")?)?;
+        // The argument *is* the file, so its size is a ceiling the model cannot talk its way past
+        // (#847): the same limit `patch` enforces, because a file this tool may not write whole is
+        // one `patch` may not rewrite either.
+        if content.len() > crate::tools_patch::MAX_BYTES {
+            return Err(ToolError::Failed(format!(
+                "refused: {} bytes, over the {}-byte limit for `write_file`. Write it in parts and \
+                 extend it with `patch`, or write it with a program through `shell`",
+                content.len(),
+                crate::tools_patch::MAX_BYTES
+            )));
+        }
+        // Held from before the stat to after the rename, exactly as `patch` does (#779, #847): a
+        // `write_file` and a `patch` of one path in the same turn would otherwise both start from
+        // one version of it, and whichever wrote second silently dropped the other's edit.
+        let _edit = lock_for_edit(&path).await;
+        // A FIFO or a device passes every size check there is — `len()` is 0 — and then
+        // `open(O_WRONLY)` waits for a reader that never comes, on a blocking-pool thread that
+        // outlives the cancelled call (#847). `patch` refuses the same files.
+        match tokio::fs::metadata(&path).await {
+            Ok(md) if !md.is_file() => {
+                return Err(ToolError::Failed(format!(
+                    "{}: not a regular file; `write_file` writes files",
+                    path.display()
+                )))
+            }
+            _ => {}
+        }
         // A rewrite of a file that already exists is the expensive way to make a small change:
         // the whole file rides in this call's arguments and stays in the conversation afterwards.
         // Past the guard, the model has to mean it — `patch` for an edit, or `force` for a real
@@ -1461,9 +1498,21 @@ again with `force: true` if the file really has to be replaced whole.",
                 .await
                 .map_err(|e| ToolError::Failed(format!("{}: {e}", parent.display())))?;
         }
-        tokio::fs::write(&path, content)
+        // A temp file and a rename, not a truncate in place (#847, #866): a reader sees the old file
+        // or the new one, never a half-written one, and a crash or a cancel leaves the old file.
+        // Off the async worker for the same reason `patch` does it there: a slow filesystem would
+        // otherwise block the event loop for the length of the write.
+        let target = path.clone();
+        let body = content.to_string();
+        let written = tokio::task::spawn_blocking(move || replace_file(&target, &body))
             .await
-            .map_err(|e| ToolError::Failed(format!("{}: {e}", path.display())))?;
+            .map_err(|_| {
+                ToolError::Failed(format!(
+                    "{}: the write did not run; the blocking pool is gone. Nothing was written",
+                    path.display()
+                ))
+            })?;
+        written?;
         Ok(format!(
             "wrote {} bytes to {}",
             content.len(),
@@ -1592,9 +1641,16 @@ pub(crate) mod pgroup {
         // walk has to happen while the parent is still there to name it.
         let tree = descendants(pgid);
         stop_tree(pgid, libc::SIGTERM, &tree);
+        // `try_wait` below reaps the direct child, and a reaped group id is the kernel's to hand out
+        // again: from that moment on `-pgid` may address somebody else's group, and a second
+        // `descendants(pgid)` walk would describe their children (#866). The pids walked while the
+        // child was still ours are what the late kill uses; the group id is used only until then.
+        let mut reaped = false;
         let deadline = Instant::now() + grace;
         loop {
-            let _ = child.try_wait();
+            if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
+                reaped = true;
+            }
             if !alive(pgid) && tree.iter().all(|pid| !alive_pid(*pid)) {
                 return;
             }
@@ -1603,15 +1659,31 @@ pub(crate) mod pgroup {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // A descendant of a descendant may have appeared in the meantime; one more walk costs a
-        // directory listing.
-        let mut late = descendants(pgid);
+        let mut late = if reaped {
+            Vec::new()
+        } else {
+            // A descendant of a descendant may have appeared in the meantime; one more walk costs a
+            // directory listing.
+            descendants(pgid)
+        };
         late.extend(tree);
         late.sort_unstable();
         late.dedup();
-        stop_tree(pgid, libc::SIGKILL, &late);
-        let _ = child.wait().await;
+        for pid in &late {
+            signal_pid(*pid, libc::SIGKILL);
+        }
+        if !reaped {
+            signal(pgid, libc::SIGKILL);
+        }
+        // A child in uninterruptible sleep (`D`) ignores SIGKILL until the kernel lets it go, and
+        // waiting on it here would hold this worker past `timeout + kill_grace` with nothing left to
+        // decide (#866). The group and every descendant have been signalled; the reaping can happen
+        // without us.
+        let _ = tokio::time::timeout(CHILD_REAP_GRACE, child.wait()).await;
     }
+
+    /// How long a SIGKILLed child gets to be reaped before the call stops waiting for it.
+    const CHILD_REAP_GRACE: Duration = Duration::from_secs(1);
 
     /// Whether a single pid still exists. Used only for a pid this process has not reaped, so the
     /// id cannot have been handed out twice.
@@ -2174,7 +2246,21 @@ impl Running {
         // guard must not fire on the way out: on a host with a small `pid_max` that kill reaches
         // whoever was given the id next.
         self.guard.disarm();
-        ToolError::Failed(format!("timed out after {}s", timeout.as_secs()))
+        // What it managed to say before the axe (#866): a long build or test run that hits the
+        // timeout has usually printed the file it was on, and dropping that sent the model back to
+        // retry blind — the timeout alone is a fact about the clock, not about the work.
+        let (out, out_cut) = self.out.take();
+        let (err, err_cut) = self.err.take();
+        let mut message = format!("timed out after {}s", timeout.as_secs());
+        if !out.trim().is_empty() || !err.trim().is_empty() {
+            let note = |cut| if cut { "\n[truncated]" } else { "" };
+            message.push_str(&format!(
+                "\nstdout:\n{out}{}\nstderr:\n{err}{}",
+                note(out_cut),
+                note(err_cut)
+            ));
+        }
+        ToolError::Failed(message)
     }
 
     /// The result text every process tool returns, in one spelling.
@@ -2300,7 +2386,17 @@ impl Tool for Fetch {
         // target is reported and the model must ask (and be approved) again.
         let mut resp = crate::http::get(&url, self.timeout, self.reach(), &[])
             .await
-            .map_err(|e| ToolError::Failed(e.to_string()))?;
+            .map_err(|e| {
+                // `HttpError` keeps `reqwest`'s timeout flag for exactly this (#866): `Display`
+                // flattens a timeout, a refused connection, an unknown host and a bad certificate
+                // into one sentence, and "it timed out" and "there is nothing there" are different
+                // instructions — retry later, or stop asking for this URL.
+                ToolError::Failed(if e.timed_out() {
+                    format!("no answer within {}s: {e}", self.timeout.as_secs())
+                } else {
+                    format!("could not be reached: {e}")
+                })
+            })?;
         let status = resp.status();
         let location = resp
             .headers()
@@ -2327,11 +2423,17 @@ impl Tool for Fetch {
             self.max_bytes
         };
         let mut body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| ToolError::Failed(e.to_string()))?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| {
+            // The body can time out after the head arrived; that is still a timeout, not a refusal.
+            ToolError::Failed(if e.is_timeout() {
+                format!(
+                    "the response stopped after {}s: {e}",
+                    self.timeout.as_secs()
+                )
+            } else {
+                format!("the response was cut: {e}")
+            })
+        })? {
             body.extend_from_slice(&chunk);
             if body.len() > limit {
                 break;
@@ -4318,6 +4420,181 @@ time.sleep(300)
             out.output.contains("cgroup v2") && out.output.contains("read-only /sys/fs/cgroup"),
             "degraded result must name the missing cgroup mechanism: {}",
             out.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_refused_before_a_write_opens_it() {
+        // A FIFO's `len()` is 0, so every size check passes and `open(O_WRONLY)` then waits for a
+        // reader that never comes — on a blocking-pool thread that outlives a cancelled call (#847).
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success(),
+            "mkfifo failed"
+        );
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            WriteFile::new(dir.path().to_path_buf(), None)
+                .call(json!({"path": "pipe", "content": "hello"})),
+        )
+        .await
+        .expect("`write_file` blocked on a FIFO")
+        .unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_write_over_the_cap_is_refused_and_names_the_limit() {
+        // `guard_bytes` only refuses a *rewrite* of an existing file, so a new file — or `force` —
+        // carried any size at all through the argument (#847).
+        let dir = tempfile::tempdir().unwrap();
+        let content = "x".repeat(crate::tools_patch::MAX_BYTES + 1);
+        let err = WriteFile::new(dir.path().to_path_buf(), None)
+            .call(json!({"path": "big.txt", "content": content}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("over the")
+                && err.to_string().contains("limit for `write_file`"),
+            "{err}"
+        );
+        assert!(!dir.path().join("big.txt").exists(), "nothing was written");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rewrite_replaces_the_file_instead_of_truncating_it_in_place() {
+        // A truncate in place is a window in which a reader sees half a file, and a cancel leaves
+        // one; `write_file` now ends in the same temp-file-and-rename `patch` does (#847).
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "old").unwrap();
+        let before = std::fs::metadata(&path).unwrap().ino();
+        WriteFile::new(dir.path().to_path_buf(), None)
+            .call(json!({"path": "a.txt", "content": "new"}))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_ne!(
+            std::fs::metadata(&path).unwrap().ino(),
+            before,
+            "the file was written beside it and renamed over, not truncated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_command_still_reports_what_it_printed() {
+        // A build that hits the timeout has usually said which file it was on; dropping the output
+        // made the retry blind (#866).
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("echo working on main.rs; sleep 10");
+        cmd.current_dir(dir.path());
+        let err = run_to_completion(
+            cmd,
+            Duration::from_millis(300),
+            4096,
+            SHELL_KILL_GRACE,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out after"), "{err}");
+        assert!(
+            err.contains("working on main.rs"),
+            "the output it had is kept: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_that_ignores_sigterm_is_killed_and_the_call_returns() {
+        // Guards the terminate path: the grace expires, the group is SIGKILLed, and the call comes
+        // back instead of waiting on a child that is not going anywhere.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("trap '' TERM; sleep 10");
+        cmd.current_dir(dir.path());
+        let started = std::time::Instant::now();
+        let err = run_to_completion(
+            cmd,
+            Duration::from_millis(200),
+            4096,
+            Duration::from_millis(300),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the kill is bounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_runs_out_of_time_says_so_instead_of_one_generic_error() {
+        // `reqwest`'s `Display` flattens a timeout, a refused connection, DNS and TLS into the same
+        // sentence; `HttpError` keeps the flag and `fetch` used to drop it (#866).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Accept, say nothing, and hold the connection open past the fetch's budget.
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(stream);
+            }
+        });
+        let mut tool = Fetch::new(Duration::from_millis(200), 4096);
+        tool.allow_internal = true;
+        let err = tool
+            .call(json!({"url": format!("http://{addr}/")}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no answer within"), "{err}");
+    }
+
+    #[test]
+    fn an_allowlist_denies_the_tools_that_would_run_any_program() {
+        // `shell_allowlist` is applied to `shell`'s argv and to nothing else, so a deployment that
+        // allowed `git` still had `execute_code` and `script` running any program (#866).
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = dir.path().join("scripts");
+        let with = |cfg: &ToolsConfig| {
+            ToolRegistry::from_config_full(
+                cfg,
+                dir.path().to_path_buf(),
+                Vec::new(),
+                Some(scripts.clone()),
+            )
+        };
+        let cfg = ToolsConfig {
+            shell_allowlist: vec!["git".into()],
+            ..ToolsConfig::default()
+        };
+        let r = with(&cfg);
+        assert_eq!(r.policy_and_disabled("script"), Some((Policy::Deny, false)));
+        assert_eq!(
+            r.policy_and_disabled("execute_code"),
+            Some((Policy::Deny, false))
+        );
+        // Without an allowlist the operator's own policy stands.
+        let r = with(&ToolsConfig::default());
+        assert_eq!(
+            r.policy_and_disabled("execute_code"),
+            Some((Policy::Ask, false))
         );
     }
 }
