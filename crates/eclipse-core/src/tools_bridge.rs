@@ -37,6 +37,16 @@ pub const ENV_TOOL_SOCKET: &str = "ECLIPSE_TOOL_SOCKET";
 /// a mistaken write, and reading it unbounded is a way to be eaten by a child that loops.
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 
+/// How many bridge connections are served at once.
+///
+/// A script can open as many sockets as it likes — the child's cgroup bounds its processes, not its
+/// connections — and every accepted one was dispatched in the parent straight away, so one
+/// `execute_code` could run a hundred tool calls at once, whatever `[tools] concurrency` says and
+/// whatever the child's own sandbox promised (#846). Past this many, the listener stops accepting:
+/// the kernel queues the rest and they are served as slots free, which is backpressure rather than
+/// a refusal the child cannot do anything about.
+const MAX_IN_FLIGHT: usize = 8;
+
 /// One request, as the child sends it.
 #[derive(serde::Deserialize)]
 struct Request {
@@ -219,6 +229,10 @@ impl Bridge {
     /// inline meant a second `eclipse tool` call (or the same script calling two tools at once)
     /// waited behind the first until its own 60 s client budget ran out. The child then saw "the
     /// bridge closed the connection" for a call the server was about to run anyway.
+    ///
+    /// Concurrent, and bounded: `accept` is skipped while [`MAX_IN_FLIGHT`] connections are being
+    /// served, so a script cannot fan out more tool calls than that at a time. Anything past it stays
+    /// in the listener's backlog and is picked up as a slot frees.
     pub(crate) async fn wait_serving(
         &self,
         running: &mut crate::tools::Running,
@@ -229,7 +243,7 @@ impl Bridge {
             futures_util::stream::FuturesUnordered::new();
         loop {
             tokio::select! {
-                accepted = self.listener.accept() => {
+                accepted = self.listener.accept(), if serving.len() < MAX_IN_FLIGHT => {
                     // A refused connection is the child's problem to report; a run must not die
                     // because one connect failed.
                     if let Ok((conn, _)) = accepted {
@@ -252,12 +266,19 @@ impl Drop for Bridge {
 
 /// A nonce for the socket directory. Not cryptography: it only has to differ from another
 /// Eclipse starting in the same second, and 0700 on the directory does the rest.
+///
+/// The clock alone was not enough (#846): two bridges bound in one clock tick — two threads, or a
+/// clock too coarse to split them — produced the same directory, and the second `bind` failed with
+/// `EADDRINUSE` for a run that had done nothing wrong. The counter is what differs.
 fn nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    nanos ^ NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Run a child with a bridge: bounded by `timeout`, killed as a group, output capped, and its tool
@@ -578,5 +599,85 @@ mod tests {
         let a = Bridge::bind().unwrap();
         let b = Bridge::bind().unwrap();
         assert_ne!(a.path(), b.path());
+    }
+
+    /// A tool that is slow enough to be concurrent, and that records how many calls ran at once.
+    struct Slow {
+        running: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for Slow {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn description(&self) -> &str {
+            "Take a moment."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        async fn call(&self, _args: serde_json::Value) -> Result<String, ToolError> {
+            use std::sync::atomic::Ordering;
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Ok("done".to_string())
+        }
+    }
+
+    /// `#846`: every accepted connection was pushed into the `FuturesUnordered` and dispatched, so a
+    /// script that opened a hundred sockets ran a hundred tool calls at once — past `[tools]
+    /// concurrency` and past its own cgroup.
+    #[tokio::test]
+    async fn a_script_cannot_fan_out_more_bridge_calls_than_the_cap() {
+        use std::sync::atomic::Ordering;
+        let slow = std::sync::Arc::new(Slow {
+            running: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut registry = ToolRegistry::new(4096);
+        registry.register(slow.clone(), Policy::Allow);
+        let run = RunScope::default();
+        let scope = CallScope {
+            approver: &AllowAll,
+            run: &run,
+            registry: &registry,
+            call_id: None,
+        };
+        let bridge = Bridge::bind().unwrap();
+        // The child lives long enough for every client to be served.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("sleep 2");
+        cmd.env(ENV_TOOL_SOCKET, bridge.path());
+        let mut running = spawn(cmd, 4096, None).unwrap();
+        let path = bridge.path().to_path_buf();
+        let mut clients = Vec::new();
+        for _ in 0..(MAX_IN_FLIGHT * 2) {
+            let path = path.clone();
+            clients.push(tokio::spawn(async move {
+                ask(&path, r#"{"name":"slow","arguments":{}}"#).await
+            }));
+        }
+        let _ = bridge.wait_serving(&mut running, &scope).await.unwrap();
+        let mut answered = 0;
+        for client in clients {
+            if client.await.unwrap().contains("\"ok\":true") {
+                answered += 1;
+            }
+        }
+        assert_eq!(
+            answered,
+            MAX_IN_FLIGHT * 2,
+            "every call is answered, just not all at once"
+        );
+        let peak = slow.peak.load(Ordering::SeqCst);
+        assert!(
+            peak <= MAX_IN_FLIGHT,
+            "{peak} calls ran at once; the cap is {MAX_IN_FLIGHT}"
+        );
+        assert!(peak > 1, "the cap is not a serialisation: {peak}");
     }
 }
