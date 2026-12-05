@@ -1823,12 +1823,22 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   rendered as *approximate* ANSI markdown. If stdout is a pipe or file, or `NO_COLOR` is
   set, you get the raw markdown source with no escape codes at all. The renderer works
   line by line (a partial line is held back until its newline arrives) and supports:
-  `#`–`####` headings (five or more `#` stay plain), fenced code blocks (``` and `~~~`),
+  `#`–`####` headings (five or more `#` stay plain), fenced code blocks (``` and ~~~),
   bullets (`-`, `*`, `+`, shown as `•`), `>` block-quote bars, and inline
   `**bold**`, `*italic*`, `` `code` ``, `[text](url)` (shown as `text (url)`) and
-  images (shown as `[image: alt] (url)`). It does **not** handle tables, strikethrough,
+  images (shown as `[image: alt] (url)`).
+
+  A fenced block is framed and coloured: `┌ rust` above it, a `│` edge down the side, `└`
+  below, and keywords, strings, comments, numbers, function names and types in different
+  colours for `rust`, `python`, `bash`/`sh`, `json`, `toml` and `js`/`ts`. A block in any
+  other language is named and drawn in one colour — a guessed highlight is worse than none.
+  The interface (`eclipse` with no subcommand) and the dashboard draw the same parse, so a
+  fence looks like a fence in all three places.
+
+  It does **not** handle tables, strikethrough,
   horizontal rules, `_emphasis_`, nesting, reference-style links, raw HTML, or spans
-  that cross lines; numbered lists are passed through unchanged. Treat it as a
+  that cross lines; numbered lists are passed through unchanged. Inside a fence nothing is
+  markdown: `**x**` there is four characters of code. Treat it as a
   readability aid, not a faithful renderer.
 
 ### Asking for a shape: `--schema`
@@ -5088,8 +5098,11 @@ the top of this file).
 
 ### Using it
 
-- The page lists your sessions, lets you open one, and starts new chats. It shows plain
-  text (no markdown rendering).
+- The page lists your sessions, lets you open one, and starts new chats. An answer is drawn
+  as markdown, by the same parse the terminal uses: headings, bullets, quotes, bold and
+  italic, links, and fenced code blocks with the language in a header row, a **copy** button,
+  and token colours. A block in a language it does not know is named and drawn in one
+  colour. Replaying a stored session draws the same thing the run did.
 - **The composer speaks the terminal's commands.** Type `/help` and the server answers with this
   surface's own list; `/model`, `/reasoning`, `/settings`, `/set`, `/status`, `/cron`, `/compress`,
   `/archive`, `/id` and `/new` work the same way, parsed on the server against the same table the

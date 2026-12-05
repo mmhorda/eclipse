@@ -611,9 +611,11 @@ mod tests {
             AgentEvent::Message("```\n*x*".into()),
             AgentEvent::Message("*y*".into()),
         ]);
+        // `#901`: the fence is a frame now, and the second reply starts outside it — the whole
+        // point of the test. The frame is the printer's; the parse is core's.
         assert_eq!(
             out,
-            "\x1b[2m```\x1b[0m\n\x1b[33m*x*\x1b[0m\n\x1b[3my\x1b[0m\n"
+            "\x1b[2m┌\x1b[0m\n\x1b[2m│ \x1b[0m*x*\n\x1b[3my\x1b[0m\n"
         );
     }
 

@@ -1,22 +1,20 @@
-//! A small, line-oriented markdown-to-ANSI renderer for assistant replies.
+//! A line-oriented ANSI painter over [`eclipse_core::md`] (`#901`).
 //!
-//! This is **approximate**, not a full markdown renderer. It handles, per line:
+//! What a line *is* — a heading, a fence, a bold run, a keyword — is decided in core, where three
+//! surfaces share the answer and `cargo test` can reach it. This file decides only what it looks
+//! like on a terminal: an SGR code per span kind, and the frame a fenced block is drawn in.
 //!
-//! - `#` .. `####` headers (5 or more `#` are left as text),
-//! - fenced code blocks (``` or ~~~), drawn in a single colour without highlighting,
-//! - `-`, `*`, `+` bullet lists (shown as `•`, indentation kept),
-//! - `>` blockquotes (a dim bar per level),
-//! - inline `**bold**`, `*italic*`, `` `code` `` and `[text](url)` (shown as
-//!   `text (url)`; images as `[image: alt] (url)`).
+//! It is the surface `eclipse run` and a piped `eclipse chat` use, so it paints one complete line
+//! at a time: a reply streams, and a partial line cannot be parsed (its trailing `**` may be the
+//! start of an emphasis or two literal asterisks).
 //!
-//! Not supported: tables, strikethrough, horizontal rules, `_underscore_` emphasis,
-//! numbered-list reformatting (they pass through as written), nested block structure
-//! such as a list inside a quote, reference-style links, HTML, and any span that crosses
-//! a line break (each line is rendered on its own so output can stream line by line).
-//!
-//! The renderer always emits ANSI. Callers decide whether to use it: the CLI only does so
-//! when stdout is a terminal and `NO_COLOR` is unset. Input must already have its
-//! control characters escaped (see `ui::sanitize`), so model text cannot inject escapes.
+//! The renderer always emits ANSI. Callers decide whether to use it: the CLI only does so when
+//! stdout is a terminal, `NO_COLOR` is unset and `[cli] markdown` has not turned it off. Input must
+//! already have its control characters escaped (see `ui::sanitize`), so model text cannot inject
+//! escapes.
+
+use eclipse_core::md::{self, Kind, LineKind, Parser};
+use eclipse_core::palette;
 
 const RESET: &str = "\x1b[0m";
 
@@ -41,234 +39,103 @@ fn join_codes(base: &str, add: &str) -> String {
     }
 }
 
-/// Position of the first run of exactly `n` backticks at or after `from`.
-fn find_backtick_run(chars: &[char], from: usize, n: usize) -> Option<usize> {
-    let mut i = from;
-    while i < chars.len() {
-        if chars[i] == '`' {
-            let start = i;
-            while i < chars.len() && chars[i] == '`' {
-                i += 1;
-            }
-            if i - start == n {
-                return Some(start);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
+/// A terminal colour from the one palette both surfaces read.
+fn rgb((r, g, b): (u8, u8, u8)) -> String {
+    format!("38;2;{r};{g};{b}")
 }
 
-/// `[text](url)` starting at `chars[i] == '['`: returns (text, url, index after `)`).
-fn parse_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
-    let mut depth = 0usize;
-    let mut close = None;
-    for (j, &c) in chars.iter().enumerate().skip(i) {
-        match c {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(j);
-                    break;
-                }
-            }
-            _ => {}
-        }
+/// The SGR code for one span of a reply.
+///
+/// The prose codes are the ones this renderer has always used, so a reader's terminal does not
+/// change under them; the token codes are truecolour, because a code block needs six colours that
+/// a 16-colour terminal does not have and the page has to agree with them exactly.
+fn code_of(kind: Kind) -> String {
+    match kind {
+        Kind::Plain => String::new(),
+        Kind::Strong => "1".into(),
+        Kind::Em => "3".into(),
+        Kind::Code => "33".into(),
+        Kind::Link => "4;34".into(),
+        Kind::Image => "2".into(),
+        Kind::Bullet => "36".into(),
+        Kind::Bar => "2".into(),
+        Kind::Keyword => rgb(palette::CODE_KEYWORD),
+        Kind::Str => rgb(palette::CODE_STRING),
+        Kind::Comment => rgb(palette::CODE_COMMENT),
+        Kind::Number => rgb(palette::CODE_NUMBER),
+        Kind::Func => rgb(palette::CODE_FUNC),
+        Kind::Type => rgb(palette::CODE_TYPE),
     }
-    let close = close?;
-    if chars.get(close + 1) != Some(&'(') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut end = None;
-    for (j, &c) in chars.iter().enumerate().skip(close + 1) {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(j);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let end = end?;
-    let url: String = chars[close + 2..end].iter().collect();
-    if url.is_empty() || url.chars().any(char::is_whitespace) {
-        return None;
-    }
-    Some((chars[i + 1..close].iter().collect(), url, end + 1))
 }
 
-fn inline(s: &str, base: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
+/// Paint one line's spans under an enclosing style.
+fn paint(spans: &[md::Span], base: &str) -> String {
     let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '`' => {
-                let n = chars[i..].iter().take_while(|&&c| c == '`').count();
-                if let Some(end) = find_backtick_run(&chars, i + n, n) {
-                    let code: String = chars[i + n..end].iter().collect();
-                    out.push_str(&wrap("33", code.trim_matches(' '), base));
-                    i = end + n;
-                    continue;
-                }
-                out.push_str(&"`".repeat(n));
-                i += n;
-                continue;
-            }
-            '*' if chars.get(i + 1) == Some(&'*') => {
-                let start = i + 2;
-                let closing = (start + 1..chars.len().saturating_sub(1)).find(|&j| {
-                    chars[j] == '*' && chars[j + 1] == '*' && !chars[j - 1].is_whitespace()
-                });
-                if let Some(j) = closing.filter(|_| {
-                    chars
-                        .get(start)
-                        .is_some_and(|c| !c.is_whitespace() && *c != '*')
-                }) {
-                    let inner: String = chars[start..j].iter().collect();
-                    let code = join_codes(base, "1");
-                    out.push_str(&wrap("1", &inline(&inner, &code), base));
-                    i = j + 2;
-                    continue;
-                }
-            }
-            '*' => {
-                let start = i + 1;
-                let closing = (start + 1..chars.len()).find(|&j| {
-                    chars[j] == '*'
-                        && chars.get(j + 1) != Some(&'*')
-                        && chars[j - 1] != '*'
-                        && !chars[j - 1].is_whitespace()
-                });
-                if let Some(j) = closing.filter(|_| {
-                    chars
-                        .get(start)
-                        .is_some_and(|c| !c.is_whitespace() && *c != '*')
-                }) {
-                    let inner: String = chars[start..j].iter().collect();
-                    let code = join_codes(base, "3");
-                    out.push_str(&wrap("3", &inline(&inner, &code), base));
-                    i = j + 1;
-                    continue;
-                }
-            }
-            '[' | '!' => {
-                let is_image = c == '!';
-                let open = if is_image { i + 1 } else { i };
-                if chars.get(open) == Some(&'[') {
-                    if let Some((text, url, next)) = parse_link(&chars, open) {
-                        let shown = if is_image {
-                            wrap("2", &format!("[image: {text}]"), base)
-                        } else {
-                            let code = join_codes(base, "4;34");
-                            wrap("4;34", &inline(&text, &code), base)
-                        };
-                        out.push_str(&shown);
-                        out.push_str(&wrap("2", &format!(" ({url})"), base));
-                        i = next;
-                        continue;
-                    }
-                }
-            }
-            _ => {}
+    for span in spans {
+        let code = code_of(span.kind);
+        if code.is_empty() {
+            out.push_str(&span.text);
+        } else {
+            out.push_str(&wrap(&join_codes(base, &code), &span.text, base));
         }
-        out.push(c);
-        i += 1;
     }
     out
+}
+
+/// A fenced block's frame: `┌ rust`, `│ code`, `└`.
+///
+/// The printer does not know its width, so the frame is a left edge and a label, never a rule to
+/// the margin: a line that guessed the terminal's width would be wrong the moment it was piped.
+fn fence_open(info: &str) -> String {
+    let label = if info.is_empty() {
+        "┌".to_string()
+    } else {
+        format!("┌ {info}")
+    };
+    wrap("2", &label, "")
+}
+
+/// The ANSI rendering of one parsed line.
+fn render_line(line: &md::Line) -> String {
+    match &line.kind {
+        LineKind::Fence { info, .. } => fence_open(info),
+        LineKind::FenceEnd => wrap("2", "└", ""),
+        LineKind::Code => {
+            if line.spans.is_empty() {
+                String::new()
+            } else {
+                format!("{}{}", wrap("2", "│ ", ""), paint(&line.spans, ""))
+            }
+        }
+        LineKind::Heading(level) => {
+            let base = match level {
+                1 => "1;4;36",
+                2 => "1;36",
+                3 => "1;34",
+                _ => "1",
+            };
+            format!("\x1b[{base}m{}{RESET}", paint(&line.spans, base))
+        }
+        LineKind::Body => paint(&line.spans, ""),
+    }
 }
 
 /// Fence state carried between lines. Create one per reply and feed it every line in
 /// order; call [`reset`](Self::reset) (or make a new one) between replies.
 #[derive(Default)]
 pub struct Renderer {
-    /// Inside a fenced code block opened with this character, this many times.
-    fence: Option<(char, usize)>,
+    parser: Parser,
 }
 
 impl Renderer {
     pub fn reset(&mut self) {
-        self.fence = None;
+        self.parser.reset();
     }
 
     /// Render one line (without its newline) to an ANSI string.
     pub fn line(&mut self, line: &str) -> String {
-        let trimmed = line.trim_start();
-        if let Some((ch, len)) = self.fence {
-            let run = trimmed.chars().take_while(|&c| c == ch).count();
-            if run >= len && trimmed[run * ch.len_utf8()..].trim().is_empty() {
-                self.fence = None;
-                return wrap("2", line, "");
-            }
-            return if line.is_empty() {
-                String::new()
-            } else {
-                wrap("33", line, "")
-            };
-        }
-        if let Some(open) = fence_open(trimmed) {
-            self.fence = Some(open);
-            return wrap("2", line, "");
-        }
-        if let Some(h) = header(line) {
-            return h;
-        }
-        if trimmed.starts_with('>') {
-            let mut depth = 0;
-            let mut body = trimmed;
-            while let Some(rest) = body.strip_prefix('>') {
-                depth += 1;
-                body = rest.strip_prefix(' ').unwrap_or(rest);
-            }
-            return format!("{}{}", wrap("2", &"│ ".repeat(depth), ""), inline(body, ""));
-        }
-        let indent = &line[..line.len() - trimmed.len()];
-        if let Some(item) = ["- ", "* ", "+ "]
-            .iter()
-            .find_map(|m| trimmed.strip_prefix(m))
-        {
-            return format!("{indent}{} {}", wrap("36", "•", ""), inline(item, ""));
-        }
-        inline(line, "")
+        render_line(&self.parser.line(line))
     }
-}
-
-fn fence_open(trimmed: &str) -> Option<(char, usize)> {
-    let ch = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-    let len = trimmed.chars().take_while(|&c| c == ch).count();
-    let info = &trimmed[len..];
-    // "```code```" on one line is inline code, not a fence.
-    (len >= 3 && !(ch == '`' && info.contains('`'))).then_some((ch, len))
-}
-
-fn header(line: &str) -> Option<String> {
-    let t = line.trim_start();
-    if line.len() - t.len() > 3 {
-        return None;
-    }
-    let level = t.chars().take_while(|&c| c == '#').count();
-    if !(1..=4).contains(&level) {
-        return None;
-    }
-    let text = t[level..].strip_prefix(' ')?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let code = match level {
-        1 => "1;4;36",
-        2 => "1;36",
-        3 => "1;34",
-        _ => "1",
-    };
-    Some(wrap(code, text, ""))
 }
 
 /// Render a complete reply (lines separated by `\n`, no trailing newline added).
@@ -311,6 +178,13 @@ mod tests {
         assert_eq!(render("##### small"), "##### small");
         assert_eq!(render("#hashtag"), "#hashtag");
         assert_eq!(render("    # indented code"), "    # indented code");
+    }
+
+    #[test]
+    fn a_heading_still_renders_its_own_emphasis() {
+        let out = render("## a **b** c");
+        assert_eq!(strip(&out), "a b c");
+        assert!(out.contains("\x1b[1;36;1mb"), "{out:?}");
     }
 
     #[test]
@@ -370,32 +244,79 @@ mod tests {
     }
 
     #[test]
-    fn code_fences_are_literal_until_closed() {
+    fn a_fence_is_framed_and_its_code_is_literal() {
         let text = "```rust\nlet x = **1**;\n\n# not a header\n```\n**after**";
         let lines: Vec<String> = render(text).split('\n').map(String::from).collect();
-        assert_eq!(strip(&lines[0]), "```rust");
-        assert_eq!(lines[1], "\x1b[33mlet x = **1**;\x1b[0m");
-        assert_eq!(lines[2], "", "blank lines in a fence stay empty");
-        assert_eq!(lines[3], "\x1b[33m# not a header\x1b[0m");
-        assert_eq!(strip(&lines[4]), "```");
+        assert_eq!(strip(&lines[0]), "┌ rust");
+        assert_eq!(
+            strip(&lines[1]),
+            "│ let x = **1**;",
+            "code is text, not markdown"
+        );
+        assert_eq!(lines[2], "", "a blank line in a fence stays blank");
+        assert_eq!(strip(&lines[3]), "│ # not a header");
+        assert_eq!(strip(&lines[4]), "└");
         assert_eq!(lines[5], "\x1b[1mafter\x1b[0m");
+    }
+
+    #[test]
+    fn a_fence_names_its_language_or_says_nothing() {
+        assert_eq!(
+            strip(&render("```python\nx = 1\n```")),
+            "┌ python\n│ x = 1\n└"
+        );
+        assert_eq!(
+            strip(&render("```\nx = 1\n```")),
+            "┌\n│ x = 1\n└",
+            "an unnamed fence is unnamed, never 'plain'"
+        );
+        assert_eq!(
+            strip(&render("```haskell\nmain = 1\n```")),
+            "┌ haskell\n│ main = 1\n└",
+            "an unknown language is named and drawn in one colour"
+        );
+        let unknown = render("```haskell\nmain = 1\n```");
+        assert!(
+            !unknown.contains("38;2;"),
+            "no guessed token colour: {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn a_code_block_is_coloured_from_the_palette() {
+        let out = render("```rust\nfn main() {\n    let s = \"x\"; // hi\n}\n```");
+        assert!(
+            out.contains(&format!("\x1b[{}mfn", rgb(palette::CODE_KEYWORD))),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("\x1b[{}mmain", rgb(palette::CODE_FUNC))),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("\x1b[{}m\"x\"", rgb(palette::CODE_STRING))),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("\x1b[{}m// hi", rgb(palette::CODE_COMMENT))),
+            "{out:?}"
+        );
+        // What is drawn is what the model wrote.
+        assert!(strip(&out).contains("    let s = \"x\"; // hi"));
     }
 
     #[test]
     fn fence_needs_a_matching_closer_and_one_line_triple_ticks_are_inline() {
         let mut r = Renderer::default();
         r.line("````");
-        assert_eq!(strip(&r.line("```")), "```", "shorter run does not close");
-        assert!(
-            r.line("*x*").starts_with("\x1b[33m"),
-            "still inside the fence"
-        );
-        r.line("````");
+        assert_eq!(strip(&r.line("```")), "│ ```", "shorter run does not close");
+        assert!(!r.line("x = 1").is_empty(), "still inside the fence");
+        assert_eq!(strip(&r.line("````")), "└", "four close four");
         assert!(r.line("*x*").starts_with("\x1b[3m"));
         assert_eq!(strip(&render("```code``` here")), "code here");
         r.reset();
         r.line("~~~");
-        assert!(r.line("**x**").starts_with("\x1b[33m"));
+        assert_eq!(strip(&r.line("x")), "│ x");
     }
 
     #[test]
@@ -406,14 +327,11 @@ mod tests {
 
     #[test]
     fn multibyte_text_does_not_panic() {
-        assert_eq!(
-            strip(&render("## Ünïcode **日本語**")),
-            "Ünïcode **日本語**"
-        );
+        assert_eq!(strip(&render("## Ünïcode **日本語**")), "Ünïcode 日本語");
         assert_eq!(
             strip(&render("日本語 *éé* — [é](http://é)")),
             "日本語 éé — é (http://é)"
         );
-        assert_eq!(strip(&render("```é\n日本\n```")), "```é\n日本\n```");
+        assert_eq!(strip(&render("```é\n日本\n```")), "┌ é\n│ 日本\n└");
     }
 }
