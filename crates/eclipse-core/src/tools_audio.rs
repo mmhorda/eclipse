@@ -396,9 +396,29 @@ impl Tool for SpeakTool {
                 ))
             })?;
         }
-        tokio::fs::write(&dest, &audio_bytes)
+        // `#878`: `fs::write` truncated whatever was there — a model-chosen `path` such as
+        // `src/main.rs` replaced a source file with synthesised audio, and a failure mid-write left
+        // it truncated. An existing file is refused (the guard `write_file` already has), and the
+        // bytes land through a temp file and a rename, so a crash leaves the old file whole.
+        if tokio::fs::symlink_metadata(&dest).await.is_ok() {
+            return Err(ToolError::Failed(format!(
+                "`{display_path}` already exists: `speak` does not overwrite a file. Pick another \
+                 name, or delete it first"
+            )));
+        }
+        let temp = dest.with_extension(format!(
+            "part{}",
+            crate::token::random_hex(4).unwrap_or_else(|_| "0001".into())
+        ));
+        tokio::fs::write(&temp, &audio_bytes)
             .await
             .map_err(|e| ToolError::Failed(format!("cannot write `{display_path}`: {e}")))?;
+        if let Err(e) = tokio::fs::rename(&temp, &dest).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(ToolError::Failed(format!(
+                "cannot write `{display_path}`: {e}"
+            )));
+        }
 
         let duration_label = match duration_seconds(&audio_bytes) {
             Some(secs) => format!("{secs:.1}s"),
