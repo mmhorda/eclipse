@@ -17,6 +17,18 @@ still do their store work on an async worker.
 
 ### Fixed
 
+- **Smart approvals** (`#825` `#826`, PR `#827`). The judge's prompt gave both `deny` and `escalate`
+  a destructive call, so the live route refused `rm -rf` three times out of three while escalating
+  `rmdir` — and `deny` is terminal, so a destructive call could be decided by a model and never
+  reach the person. `deny` is now reserved for what needs no person, every consequential call
+  escalates, an escalate carries the judge's sentence onto the card, and a refusal names who gave
+  it (`the judge declined to run …`) instead of telling the model the user declined. Every card
+  expires with `[cli] approval_timeout_secs` (120 s by default, `0` for never) and a lapse is a
+  refusal by rule, not by the person. The judge is no longer installed on gates that cannot ask
+  anybody, so a cron tick spends no verdict on a call that was already approved, a judge cannot
+  overturn `DenyAll`, and `cronjob_manage list` stops asking. Shape 5: `CONFIG_VERSION`,
+  `starter-v5.keys`, and the `USER.md` and `TECHNICAL.md` sections say what a destructive call gets
+  and what a lapse does.
 - **The scheduler and the runtime edges** (`#771` `#773` `#790`, PR `#820`). A removed cron job
   forgets its anchor, so a job created later under the same name does not inherit a `next_due`
   computed for the old one, and a job retimed from an interval to a calendar schedule is anchored at
