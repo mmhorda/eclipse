@@ -242,10 +242,22 @@ fn tag_end(s: &str) -> Option<usize> {
 }
 
 /// Everything after the matching `</name>` (or nothing, if it never closes).
+///
+/// The search is case-insensitive over the bytes and allocates nothing: this runs once per skipped
+/// element, and lowercasing the whole remainder each time made extracting a page with a few hundred
+/// `<script>` blocks quadratic in the page's size (`#772`). `eq_ignore_ascii_case` only ever matches
+/// ASCII, so a hit lands on a character boundary and the slice below is safe.
 fn skip_element<'a>(rest: &'a str, name: &str) -> &'a str {
-    let lower = rest.to_ascii_lowercase();
     let needle = format!("</{name}");
-    match lower.find(&needle) {
+    let haystack = rest.as_bytes();
+    let wanted = needle.as_bytes();
+    if wanted.len() > haystack.len() {
+        return "";
+    }
+    let found = haystack
+        .windows(wanted.len())
+        .position(|window| window.eq_ignore_ascii_case(wanted));
+    match found {
         Some(i) => match rest[i..].find('>') {
             Some(j) => &rest[i + j + 1..],
             None => "",
@@ -362,6 +374,29 @@ fn entity(name: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#772`: `skip_element` lowercased the whole remainder once per skipped element, so a page
+    /// with a few thousand `<script>` blocks was quadratic — seconds of work for a page a fetch
+    /// returns without complaint. The bound is loose enough to survive a loaded machine and still
+    /// red on the old code, which took tens of seconds on this document.
+    #[test]
+    fn a_page_with_thousands_of_scripts_is_extracted_in_one_pass() {
+        let mut html = String::from("<html><body><p>before</p>");
+        for i in 0..3_000 {
+            html.push_str(&format!("<script>var a{i} = \"{i}\";</script>"));
+        }
+        html.push_str("<p>after</p></body></html>");
+        let started = std::time::Instant::now();
+        let text = to_text(&html);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "extraction took {took:?}: the skip is quadratic again"
+        );
+        assert!(text.contains("before"), "{text:.200}");
+        assert!(text.contains("after"), "{text:.200}");
+        assert!(!text.contains("var a2999"), "script bodies are not text");
+    }
 
     #[test]
     fn detects_html_by_content_type_or_prefix() {

@@ -52,6 +52,11 @@ pub struct Stored {
     pub size: Option<(u32, u32)>,
     /// Whether a second file was derived.
     pub resized: bool,
+    /// The longest edge the working copy ended up with — 0 when nothing was derived.
+    ///
+    /// The note used to say `min(edge, 2048)` computed from the *original's* size, so a copy that
+    /// fell back to 768 px was announced to the model as 2048 px (`#774`).
+    pub copy_edge: u32,
 }
 
 impl Stored {
@@ -63,14 +68,14 @@ impl Stored {
             None => "unknown size".to_string(),
         };
         if self.resized {
-            let edge = self.size.map(|(w, h)| w.max(h)).unwrap_or(MAX_EDGE);
+            let edge = self.copy_edge;
             format!(
                 "[attached: {name} — the original is at {} ({} KB, {size}). You are looking at a \
                  {} px copy; use the original's path with `read_file` or a tool if you need the \
                  full resolution.]",
                 self.original.display(),
                 self.bytes / 1024,
-                edge.min(MAX_EDGE),
+                edge,
             )
         } else {
             format!(
@@ -87,8 +92,11 @@ impl Stored {
 pub struct Store {
     root: PathBuf,
     max_total_bytes: u64,
-    /// The resize helper this process will use, probed once by [`Store::probe`].
-    helper: Option<Helper>,
+    /// The resize helper, probed on the first picture that actually needs shrinking (`#774`).
+    ///
+    /// Every `Store::new` used to run up to three subprocesses to answer a question most stores never
+    /// ask — `sessions delete` builds a store to call `forget` and paid all three.
+    helper: std::sync::OnceLock<Option<Helper>>,
 }
 
 impl Store {
@@ -97,15 +105,20 @@ impl Store {
         Self {
             root,
             max_total_bytes,
-            helper: Helper::probe(),
+            helper: std::sync::OnceLock::new(),
         }
     }
 
     /// The same store with a named helper — a test's only way to exercise the Pillow branch on a
     /// machine that also has ImageMagick (`#499` acceptance 6).
     pub fn with_helper(mut self, helper: Option<Helper>) -> Self {
-        self.helper = helper;
+        self.helper = std::sync::OnceLock::from(helper);
         self
+    }
+
+    /// The helper, probing once on first use and never again.
+    fn helper(&self) -> Option<Helper> {
+        self.helper.get_or_init(Helper::probe).clone()
     }
 
     pub fn root(&self) -> &Path {
@@ -140,11 +153,15 @@ impl Store {
             if total + need > self.max_total_bytes {
                 let freed = self.prune(need)?;
                 if self.total_bytes() + need > self.max_total_bytes {
+                    // `total_bytes()` already excludes what `prune` freed, so subtracting it again
+                    // underflowed: a debug panic, and about 17 trillion MB in a release build
+                    // (`#774`). And `/attachments` is not a command — the remedy has to be one that
+                    // exists.
                     return Err(format!(
                         "the pictures on disk already hold {} MB of the {} MB budget{}; \
-                         `/attachments clear` or a bigger `[attachments] max_total_bytes` makes \
-                         room",
-                        (self.total_bytes() - freed) / (1024 * 1024),
+                         `eclipse sessions delete <id>` (which removes that session's pictures) or \
+                         a bigger `[attachments] max_total_bytes` makes room",
+                        self.total_bytes() / (1024 * 1024),
                         self.max_total_bytes / (1024 * 1024),
                         if freed > 0 {
                             format!(
@@ -171,9 +188,10 @@ impl Store {
                 working_bytes: bytes.len(),
                 size,
                 resized: false,
+                copy_edge: 0,
             });
         }
-        let Some(helper) = self.helper.clone() else {
+        let Some(helper) = self.helper() else {
             return Err(format!(
                 "this picture is {} KB and has to be shrunk to {} KB for the request, and no \
                  helper was found to do it: install ImageMagick (`magick`), Python Pillow \
@@ -190,8 +208,29 @@ impl Store {
             .unwrap_or_else(|| digest.clone());
         let out_name = format!("{stem}-{MAX_EDGE}.{ext}");
         let working = dir.join(out_name);
+        let copy_edge: u32;
         if !working.exists() {
-            shrink(helper, &original, &working, ext)?;
+            // Shrink into a temp name and rename, for the same reason the original is written that
+            // way (`#774`): a half-written copy is a corrupt picture handed to the model, and the
+            // exists-check below cannot tell it from a finished one.
+            let tmp = temp_beside(&working);
+            match shrink(helper, &original, &tmp, ext) {
+                Ok(edge) => {
+                    if let Err(e) = std::fs::rename(&tmp, &working) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(format!("could not install {}: {e}", working.display()));
+                    }
+                    // The step's edge is a limit, not a result: a 1200 px photo shrunk at the 2048
+                    // step is still 1200 px. The file itself is the answer when it can be read.
+                    copy_edge = edge_of_copy(&working).unwrap_or(edge);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        } else {
+            copy_edge = edge_of_copy(&working).unwrap_or(MAX_EDGE);
         }
         let working_bytes = std::fs::metadata(&working)
             .map(|m| m.len() as usize)
@@ -213,6 +252,7 @@ impl Store {
             working_bytes,
             size,
             resized: true,
+            copy_edge,
         })
     }
 
@@ -270,14 +310,39 @@ impl Store {
         Ok(freed)
     }
 
-    /// Remove every picture a session kept (`sessions delete`).
+    /// Remove every picture a session kept.
+    ///
+    /// Called for the CLI's `sessions delete` and, through [`forget_beside`], from the store's own
+    /// `delete` — which is what the dashboard, `sessions prune` and the API pruner all go through.
+    /// Before `#774` this was reached from the CLI alone, so each of those paths deleted a
+    /// transcript and left up to 2 GB of pictures behind it.
     pub fn forget(&self, session: &str) -> Result<(), String> {
-        let dir = self.root.join(sanitise_segment(session));
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("could not remove {}: {e}", dir.display())),
-        }
+        forget_dir(&self.root, session)
+    }
+}
+
+/// Remove a session's pictures when all the caller knows is where the sessions live.
+///
+/// The attachment root is `<state_dir>/attachments` and the sessions are `<state_dir>/sessions`, so
+/// the default location is a sibling. A configured `[attachments] dir` elsewhere is not guessed at:
+/// the CLI's own `sessions delete` builds the real store and calls `forget` on it.
+pub fn forget_beside(sessions_dir: &Path, session: &str) -> Result<(), String> {
+    let Some(state) = sessions_dir.parent() else {
+        return Ok(());
+    };
+    let root = state.join("attachments");
+    if !root.is_dir() {
+        return Ok(());
+    }
+    forget_dir(&root, session)
+}
+
+fn forget_dir(root: &Path, session: &str) -> Result<(), String> {
+    let dir = root.join(sanitise_segment(session));
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not remove {}: {e}", dir.display())),
     }
 }
 
@@ -331,7 +396,7 @@ impl Helper {
 ///
 /// Resolution is what a model reads, so it goes last: a 2048 px copy at q70 still has the text in
 /// it, and a 1024 px copy at q95 does not.
-fn shrink(helper: Helper, from: &Path, to: &Path, ext: &str) -> Result<(), String> {
+fn shrink(helper: Helper, from: &Path, to: &Path, ext: &str) -> Result<u32, String> {
     let jpeg = ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg");
     let steps = if jpeg {
         vec![(MAX_EDGE, 88), (MAX_EDGE, 78), (1536, 82), (1024, 80)]
@@ -340,12 +405,14 @@ fn shrink(helper: Helper, from: &Path, to: &Path, ext: &str) -> Result<(), Strin
         vec![(MAX_EDGE, 0), (1536, 0), (1024, 0), (768, 0)]
     };
     let mut last = String::new();
+    let mut steps_last_edge = MAX_EDGE;
     for (edge, quality) in steps {
+        steps_last_edge = edge;
         match run(helper.clone(), from, to, edge, quality) {
             Ok(()) => {
                 let len = std::fs::metadata(to).map(|m| m.len() as usize).unwrap_or(0);
                 if len > 0 && len <= COPY_TARGET_BYTES {
-                    return Ok(());
+                    return Ok(edge);
                 }
                 last = format!("{} KB at {edge} px", len / 1024);
             }
@@ -355,7 +422,7 @@ fn shrink(helper: Helper, from: &Path, to: &Path, ext: &str) -> Result<(), Strin
     // Something was written and is merely bigger than the target: the caller checks the hard limit,
     // so a copy under the wire limit is still a copy worth sending.
     if to.exists() && std::fs::metadata(to).map(|m| m.len() as usize).unwrap_or(0) > 0 {
-        return Ok(());
+        return Ok(steps_last_edge);
     }
     Err(format!("could not shrink the picture ({last})"))
 }
@@ -421,13 +488,11 @@ fn run(helper: Helper, from: &Path, to: &Path, edge: u32, quality: u32) -> Resul
             (bin, args)
         }
     };
-    let out = std::process::Command::new(&program)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("{} could not run: {e}", program.display()))?;
+    let out = finish(
+        std::process::Command::new(&program).args(&args),
+        HELPER_DEADLINE,
+    )
+    .map_err(|e| format!("{} could not run: {e}", program.display()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
@@ -440,6 +505,45 @@ fn run(helper: Helper, from: &Path, to: &Path, edge: u32, quality: u32) -> Resul
     Ok(())
 }
 
+/// How long a resize or a probe may take before it is killed.
+///
+/// These are synchronous calls on the async turn path, so a stalled `magick` on a huge or malicious
+/// image blocked the turn and its runtime worker thread with nothing to stop it (`#774`). A
+/// successful shrink of a 20-megapixel photo is a second or two; a probe is milliseconds.
+const HELPER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a helper, and kill it if it has not finished by `limit`.
+fn finish(
+    cmd: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "did not finish within {}s and was killed",
+                        limit.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 fn which(bin: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -448,13 +552,8 @@ fn which(bin: &str) -> Option<PathBuf> {
 }
 
 fn works(bin: &Path, args: &[&str]) -> bool {
-    std::process::Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
+    finish(std::process::Command::new(bin).args(args), PROBE_DEADLINE)
+        .map(|out| out.status.success())
         .unwrap_or(false)
 }
 
@@ -611,15 +710,55 @@ fn sanitise_segment(session: &str) -> String {
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
+    // Whole or not at all (`#774`): the file name is the picture's hash, so a truncated original
+    // left by a crash or a full disk was reused as the real thing on the next attach of the same
+    // picture, and the length check below never looked at the original.
+    let tmp = temp_beside(path);
+    let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
-        .map_err(|e| format!("could not create {}: {e}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not write {}: {e}", path.display()));
+    }
+    restrict(&tmp, 0o600);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not install {}: {e}", path.display()));
+    }
     restrict(path, 0o600);
     Ok(())
+}
+
+/// The longest edge of a picture already on disk, when its header can be read.
+fn edge_of_copy(path: &Path) -> Option<u32> {
+    let bytes = std::fs::read(path).ok()?;
+    dimensions(&bytes).map(|(w, h)| w.max(h))
+}
+
+/// A name nothing else is using, beside `path`: the same directory, so the rename that installs it
+/// is atomic, and a counter so two concurrent attaches of one picture cannot share it (`#774`).
+fn temp_beside(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "picture".to_string());
+    // The extension is kept and last: Pillow and ffmpeg both decide the output format from it, and
+    // a name ending in `.tmp` made every shrink fail on an unknown extension.
+    let name = match path.extension().map(|e| e.to_string_lossy().to_string()) {
+        Some(ext) if !ext.is_empty() => {
+            format!("{stem}.{}.{n}.tmp.{ext}", std::process::id())
+        }
+        _ => format!("{stem}.{}.{n}.tmp", std::process::id()),
+    };
+    path.with_file_name(name)
 }
 
 #[cfg(unix)]
@@ -898,6 +1037,110 @@ mod tests {
             "{} vs {}",
             copy.len(),
             picture.len()
+        );
+    }
+
+    /// `#774`: the refusal subtracted bytes `prune` had already freed, so its own message
+    /// underflowed — a panic in a debug build, about 17 trillion MB in a release one — and the real
+    /// "budget too small" sentence was never seen.
+    #[test]
+    fn a_picture_bigger_than_the_whole_budget_refuses_instead_of_underflowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("attachments"), 4 * 1024).with_helper(None);
+        let picture = png(64, 64, [1, 2, 3]);
+        assert!(
+            picture.len() as u64 > 4 * 1024,
+            "the fixture has to be over the whole budget: {} bytes",
+            picture.len()
+        );
+        let err = store
+            .keep("s1", "big.png", "image/png", &picture)
+            .unwrap_err();
+        assert!(err.contains("budget"), "{err}");
+        assert!(
+            !err.contains("18446744073709551615"),
+            "the freed bytes were subtracted twice: {err}"
+        );
+        assert!(
+            !err.contains("/attachments clear"),
+            "the remedy named a command that does not exist: {err}"
+        );
+    }
+
+    /// `#774`: the note computed the copy's edge from the *original*, so a copy that fell back to a
+    /// smaller step was announced at the top step. What it says has to be the file that exists.
+    #[test]
+    fn the_note_names_the_edge_the_copy_really_has() {
+        let Some((_dir, store)) = store_with_helper() else {
+            return;
+        };
+        let picture = png(1200, 1200, [7, 8, 9]);
+        let kept = store.keep("s1", "wide.png", "image/png", &picture).unwrap();
+        if !kept.resized {
+            return;
+        }
+        let real = edge_of_copy(&kept.working).expect("the copy's header");
+        assert_eq!(
+            kept.copy_edge,
+            real,
+            "the stored edge is the copy's own: {}",
+            kept.working.display()
+        );
+        assert!(
+            kept.note("wide.png").contains(&format!("{real} px copy")),
+            "{}",
+            kept.note("wide.png")
+        );
+    }
+
+    /// `#774`: a half-written file was accepted as complete, because the name is the picture's hash
+    /// and the only check was `exists()`. Nothing half-written is left behind now, and both files in
+    /// the session's directory are whole pictures.
+    #[test]
+    fn a_kept_picture_leaves_no_partial_file_behind() {
+        let Some((_dir, store)) = store_with_helper() else {
+            return;
+        };
+        let picture = png(1200, 1200, [3, 4, 5]);
+        let kept = store.keep("s1", "shot.png", "image/png", &picture).unwrap();
+        let dir = kept.original.parent().unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.ends_with(".tmp") && !n.contains(".tmp.")),
+            "a scratch name survived the write: {names:?}"
+        );
+        assert_eq!(std::fs::read(&kept.original).unwrap(), picture);
+        assert!(
+            edge_of_copy(&kept.working).is_some(),
+            "the working copy is a readable picture, not a truncation"
+        );
+    }
+
+    /// `#774`: a helper that never returns blocked the turn — and its runtime worker thread — with
+    /// nothing to stop it.
+    #[test]
+    fn a_helper_that_hangs_is_killed_at_the_deadline() {
+        if which("sleep").is_none() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let err = finish(
+            std::process::Command::new("sleep").arg("30"),
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(err.contains("killed"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "waited {:?} on a process with a 200 ms deadline",
+            started.elapsed()
         );
     }
 

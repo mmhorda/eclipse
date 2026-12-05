@@ -205,28 +205,18 @@ impl<'a> Judge<'a> {
     }
 
     /// Ask, and turn every failure into the person's card.
-    async fn consult(&self, call: &Pending) -> (Ruling, Option<String>) {
+    ///
+    /// The ruling and nothing else (`#774`): the second element was `None` in every arm and the one
+    /// caller threw it away, so the identity `match` at the end was a no-op around `parse_reply`.
+    async fn consult(&self, call: &Pending) -> Ruling {
         let request = prompt(self.ask, call);
         match tokio::time::timeout(self.timeout, self.aux.chat(&request, &[])).await {
-            Err(_) => (
-                Ruling::Escalate(format!(
-                    "the judge did not answer within {}s",
-                    self.timeout.as_secs()
-                )),
-                None,
-            ),
-            Ok(Err(e)) => (
-                Ruling::Escalate(format!("the judge call failed: {e}")),
-                None,
-            ),
-            Ok(Ok(answer)) => {
-                let text = answer.content.as_deref().unwrap_or_default().to_string();
-                match parse_reply(&text) {
-                    Ruling::Allow => (Ruling::Allow, None),
-                    Ruling::Deny(reason) => (Ruling::Deny(reason), None),
-                    Ruling::Escalate(why) => (Ruling::Escalate(why), None),
-                }
-            }
+            Err(_) => Ruling::Escalate(format!(
+                "the judge did not answer within {}s",
+                self.timeout.as_secs()
+            )),
+            Ok(Err(e)) => Ruling::Escalate(format!("the judge call failed: {e}")),
+            Ok(Ok(answer)) => parse_reply(answer.content.as_deref().unwrap_or_default()),
         }
     }
 }
@@ -239,7 +229,7 @@ impl Approver for Judge<'_> {
         if self.failures.load(Ordering::Relaxed) >= FAILURES_BEFORE_QUIET {
             return self.inner.decide(call).await;
         }
-        let (ruling, _) = self.consult(call).await;
+        let ruling = self.consult(call).await;
         let decision = match ruling {
             Ruling::Allow => Decision::Allow,
             Ruling::Deny(reason) => Decision::Deny(reason),
