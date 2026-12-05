@@ -5126,6 +5126,11 @@ async fn real_main() -> Result<()> {
                 // way a script does, rather than wait on a terminal that is not there.
                 Gate::Nobody
             } else {
+                // `#869`: a pipe is a keyboard for this purpose — `eclipse run <<< 's'` has to
+                // answer the prompt, and that is what a script drives
+                // (`the_plain_prompt_still_answers_on_a_pipe`). What was wrong is the two ends:
+                // EOF is already answered as undecided rather than "declined", and a pipe that
+                // never closes is a wait with no ceiling — which wants a timeout, not a demotion.
                 Gate::Terminal(SessionAllows::new())
             };
             let prompt_result = run_prompt(
