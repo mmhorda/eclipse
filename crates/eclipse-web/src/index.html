@@ -320,6 +320,23 @@
      no maximum width here on purpose: a cap is the thing that made the page read as a document in
      a window, and a wide one is the only place a long answer is comfortable. */
   .msg { margin:0 0 14px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  /* `#812`: the file a call produced. A name, what the filesystem says about it, and two verbs —
+     preview and download. The row is the honest record (a path a tool was given and a result it
+     returned), so the card hangs off the row and not off the prose. */
+  details.tool .deliver { display:flex; align-items:center; gap:8px; margin:0; padding:2px 12px 8px;
+    font:11px ui-monospace, monospace; color:var(--dim); }
+  details.tool .deliver .name { color:var(--fg); overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap; }
+  details.tool .deliver .meta { color:var(--faint); }
+  details.tool .deliver .verb { background:transparent; border:1px solid var(--line);
+    border-radius:3px; padding:1px 6px; color:var(--dim); font:inherit; cursor:pointer; }
+  details.tool .deliver .verb:hover { color:var(--accent); border-color:var(--accent); }
+  details.tool .deliver a.verb { text-decoration:none; }
+  details.tool .preview { margin:0; padding:0 12px 8px; }
+  details.tool .preview pre { margin:0; max-height:320px; overflow:auto; padding:6px 8px;
+    border:1px solid var(--line); border-radius:4px; background:color-mix(in srgb, var(--panel) 70%, transparent);
+    font:11px/1.55 ui-monospace, monospace; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--fg); }
+  details.tool .preview .note { color:var(--dim); font:11px ui-monospace, monospace; }
   /* `#901`: an answer the server parsed is drawn, not printed. `.md` turns the bubble into a
      column of rows so a fenced block can be a framed block; the pre-wrap rule above stays for
      any bubble with no spans, because a surface that cannot draw one must still show the text. */
@@ -1312,6 +1329,83 @@
     }
   }
 
+  // `#812`: the file a call produced, drawn from the path the server put beside the result. The
+  // card answers "was this written" from the tool row rather than from a sentence in the answer,
+  // and both verbs go through the read-only fs routes — the page never names a path of its own.
+  function applyFile(row, file) {
+    if (!row || !file || row.querySelector('.deliver')) return;
+    const box = document.createElement('div');
+    box.className = 'deliver';
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = file;
+    const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '.';
+    const base = file.slice(file.lastIndexOf('/') + 1);
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    box.appendChild(name);
+    box.appendChild(meta);
+
+    // The size and the kind come from the filesystem, once — a card that guessed from the arguments
+    // would be describing the request, not the file.
+    fetch('/api/fs/list?path=' + encodeURIComponent(dir), { credentials: 'same-origin' })
+      .then(r => r.ok ? r.json() : null)
+      .then(listed => {
+        const entry = listed && (listed.entries || []).find(e => e.name === base);
+        if (entry) meta.textContent = entry.size + ' B · ' + entry.kind;
+      })
+      .catch(() => {});
+
+    const view = document.createElement('button');
+    view.type = 'button';
+    view.className = 'verb';
+    view.textContent = 'preview';
+    view.setAttribute('aria-label', 'preview ' + file);
+    const sheet = document.createElement('div');
+    sheet.className = 'preview';
+    sheet.hidden = true;
+    view.addEventListener('click', () => {
+      if (!sheet.hidden) { sheet.hidden = true; return; }
+      sheet.hidden = false;
+      if (sheet.dataset.loaded) return;
+      sheet.textContent = '';
+      fetch('/api/fs/read-text?path=' + encodeURIComponent(file), { credentials: 'same-origin' })
+        .then(async r => {
+          const body = await r.json().catch(() => null);
+          const note = document.createElement('div');
+          note.className = 'note';
+          if (!r.ok) note.textContent = (body && body.error) || ('could not read it (' + r.status + ')');
+          else if (body.binary) note.textContent = body.bytes + ' bytes · binary — download it to look';
+          else {
+            const pre = document.createElement('pre');
+            pre.textContent = body.text;
+            sheet.appendChild(pre);
+            note.textContent = body.bytes + ' bytes';
+          }
+          sheet.appendChild(note);
+          sheet.dataset.loaded = '1';
+        })
+        .catch(() => {
+          const note = document.createElement('div');
+          note.className = 'note';
+          note.textContent = 'the dashboard did not answer';
+          sheet.appendChild(note);
+          sheet.dataset.loaded = '1';
+        });
+    });
+
+    const get = document.createElement('a');
+    get.className = 'verb';
+    get.textContent = 'download';
+    get.href = '/api/fs/download?path=' + encodeURIComponent(file);
+    get.setAttribute('download', base);
+
+    box.appendChild(view);
+    box.appendChild(get);
+    row.appendChild(box);
+    row.appendChild(sheet);
+  }
+
   // The result names the call it answers, so it goes on *that* row. Two `read_file` calls in one
   // turn used to pair by "the newest row with this name still running", which is the wrong row —
   // and replay pairs by id, so the same transcript changed shape after a reload.
@@ -1951,6 +2045,7 @@
         // `#656`: an edit's rows come with the call's own record, so replay draws them before the
         // tool message is reached and the result below does not have to re-read the text.
         if (info.change) applyChange(row, info.change);
+        if (info.file) applyFile(row, info.file);
         byCall.set(c.id, row);
       });
       if (m.role === 'tool') {
@@ -3241,6 +3336,7 @@
         // `#656`: an edit arrives with its parsed rows; everything else is still its output.
         if (data.change) applyChange(row, data.change);
         else attachOutput(row, data.output);
+        if (data.file) applyFile(row, data.file);
         follow();
         break;
       }

@@ -3447,6 +3447,16 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                                     row["change"] = serde_json::to_value(change)
                                         .unwrap_or(serde_json::Value::Null);
                                 }
+                                // `#812`: the same rule the live result applies — the file a call
+                                // produced, only when the call worked, so a reloaded row offers
+                                // exactly what the run did.
+                                if state == calls::Outcome::Ok {
+                                    if let Some(file) =
+                                        calls::deliverable(&c.function.name, &c.function.arguments)
+                                    {
+                                        row["file"] = serde_json::Value::String(file);
+                                    }
+                                }
                             }
                             row
                         })
@@ -5547,10 +5557,13 @@ async fn chat(
         plan_session,
         hangup,
         MdTurn::default(),
+        // `#812`: the file each call produced, by call id. The result event carries no arguments,
+        // so the path is remembered when the call arrives and answered with when the result does.
+        std::collections::HashMap::<String, String>::new(),
     );
     let rest = stream::unfold(
         state,
-        |(mut rx, rail, report, plan_store, plan_session, hangup, mut turn)| async move {
+        |(mut rx, rail, report, plan_store, plan_session, hangup, mut turn, mut files)| async move {
             let item = rx.recv().await?;
             let ev = match item {
                 Out::Event(AgentEvent::ToolCall {
@@ -5561,6 +5574,9 @@ async fn chat(
                     // The row the page draws is one line, and the line is decided here so it can be
                     // tested; `arguments` still travels whole for the toggle.
                     let summary = calls::statement(&name, &arguments);
+                    if let Some(path) = calls::deliverable(&name, &arguments) {
+                        files.insert(call_id.clone(), path);
+                    }
                     sse(
                         "tool_call",
                         json!({
@@ -5601,6 +5617,14 @@ async fn chat(
                         // `#656`: the parse, so the live row and the reloaded row draw the same
                         // rows. `null` for a result that is not an edit.
                         "change": calls::change(&name, &output),
+                        // `#812`: the file this call produced, when it produced one and the call
+                        // worked. A failed write offers nothing: "here is your file" over a
+                        // refusal is a lie told with confidence.
+                        "file": if is_error {
+                            None
+                        } else {
+                            files.get(&call_id).cloned()
+                        },
                         "output": output,
                         "is_error": is_error,
                     });
@@ -5742,7 +5766,16 @@ async fn chat(
             };
             Some((
                 Ok::<_, Infallible>(ev),
-                (rx, rail, report, plan_store, plan_session, hangup, turn),
+                (
+                    rx,
+                    rail,
+                    report,
+                    plan_store,
+                    plan_session,
+                    hangup,
+                    turn,
+                    files,
+                ),
             ))
         },
     );
@@ -6201,10 +6234,61 @@ mod tests {
             "and the verdict, so the row's mark is right on replay and not only live"
         );
         assert_eq!(
+            body[1]["calls"][0]["file"], "crates/x/src/session.rs",
+            "`#812`: and the file it produced, so a reloaded row offers the same card the run did"
+        );
+        assert_eq!(
             body[1]["tool_calls"][0]["function"]["arguments"], arguments,
             "and the arguments are exactly what the store holds, for the toggle"
         );
         assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
+    }
+
+    /// `#812`: a write that did not work offers nothing. "Here is your file" over a refusal is a
+    /// lie told with confidence, and a replayed row must not tell it either.
+    #[tokio::test]
+    async fn a_failed_write_offers_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("write it")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"crates/x/src/session.rs","content":"abc"}"#
+                                .into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::tool_result("c1", "refused: outside the workspace"),
+            )
+            .unwrap();
+        store.set_tool_outcome(&id, "c1", true).unwrap();
+
+        let r = router(st)
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(body[1]["calls"][0]["state"], "failed");
+        assert!(
+            body[1]["calls"][0].get("file").is_none(),
+            "the row offers no card for a write that did not land: {}",
+            body[1]["calls"][0]
+        );
     }
 
     /// `#657`: a reloaded session's panel equals the live run's, because both are one function —
