@@ -270,12 +270,29 @@ fn clamp_chars(wrapped: &[String], chars: usize) -> (usize, bool) {
 /// The same lines the pane is windowed from, for tests that need to see what a block renders as.
 #[cfg(test)]
 pub fn lines_for_test(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
-    build_lines_of(&app.blocks, app, width, height)
+    build_lines_from(&app.blocks, 0, app, width, height)
 }
 
 /// The transcript as the terminal will hold it: every block, wrapped to `width`.
+#[cfg(test)]
 pub fn transcript_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
-    build_lines_of(&app.blocks, app, width, height)
+    build_lines_from(&app.blocks, 0, app, width, height)
+}
+
+/// The lines of the blocks in `from..to`, and nothing above `from`.
+///
+/// The printer used to lay the whole transcript out twice — once as a vector and once again, block
+/// by block, to turn two block counts into line offsets (`#758`). Slicing at `to` keeps the indices
+/// the view looks up intact, and starting at `from` skips the scrollback entirely.
+pub fn transcript_lines_between(
+    app: &App,
+    from: usize,
+    to: usize,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let to = to.min(app.blocks.len());
+    build_lines_from(&app.blocks[..to], from.min(to), app, width, height)
 }
 
 /// The last reasoning block that is already in the scrollback, folded, and longer than its
@@ -361,9 +378,10 @@ pub fn finished_blocks(app: &App) -> usize {
 /// How many lines the first `blocks` blocks take at this width — where a block boundary falls
 /// in the current rendering. Used both as the print boundary and as the window's first line, so
 /// the two cannot disagree about where history ends.
+#[cfg(test)]
 pub fn line_offset_of(app: &App, blocks: usize, width: usize, height: usize) -> usize {
     let upto = blocks.min(app.blocks.len());
-    build_lines_of(&app.blocks[..upto], app, width, height).len()
+    build_lines_from(&app.blocks[..upto], 0, app, width, height).len()
 }
 
 /// How many of the transcript's lines are finished, and so may be printed.
@@ -386,13 +404,40 @@ fn rule_line(width: usize) -> Line<'static> {
 }
 
 /// Every block, wrapped to `width`, as styled lines ready to be windowed.
-fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+/// Whether drawing this block leaves a rule at the bottom of what it printed.
+///
+/// Only a question and a finished answer close with one. It is asked instead of laid out, because
+/// the whole point of `build_lines_from` is that the blocks above the window are never laid out at
+/// all (`#758`).
+fn ends_on_rule(block: &Block) -> bool {
+    match block {
+        Block::User(_) => true,
+        Block::Reply { text, done } => *done && !text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Lay out the transcript from block `start` on, keeping the block indices the rest of the view
+/// looks up (`app.fold`, `app.display_for`) pointing at the real blocks.
+///
+/// A frame draws only the tail: everything before `printed` is already in the terminal's
+/// scrollback, and laying it out again to count it made every frame cost O(history) — twice, once
+/// for the transcript and once for the offset (`#758`).
+fn build_lines_from(
+    blocks: &[Block],
+    start: usize,
+    app: &App,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let start = start.min(blocks.len());
     let mut out: Vec<Line<'static>> = Vec::new();
     let indent = "  ";
     // True when the block just drawn already ended on a rule: two rules in a row is a seam that
     // reads as a mistake, and it is the one thing that gives a framed transcript away as assembled.
-    let mut on_rule = false;
-    for (out_block_index, block) in blocks.iter().enumerate() {
+    // At a seam the block before the window supplies it, from its own shape rather than its lines.
+    let mut on_rule = start > 0 && ends_on_rule(&blocks[start - 1]);
+    for (out_block_index, block) in blocks.iter().enumerate().skip(start) {
         match block {
             Block::Welcome(welcome) => {
                 out.extend(welcome_fitted(
@@ -948,11 +993,9 @@ fn transcript(f: &mut Frame, app: &App, area: Rect, printed: usize, room: usize)
     // shape. `printed` is a block count, so it is turned into this frame's line offset — the window
     // and the printer agree on which block history ends at even when the height of what is behind
     // it changed under a `^T` or a resize.
-    let lines = build_lines_of(&app.blocks, app, area.width as usize, room);
-    let skip = line_offset_of(app, printed, area.width as usize, room);
-    // Whatever is before `skip` is already in the terminal's scrollback. What is left is the turn
-    // in flight, and only its tail can be on screen at once.
-    let rest: Vec<Line> = lines.into_iter().skip(skip).collect();
+    // Whatever is before `printed` is already in the terminal's scrollback, so it is not laid out
+    // at all: what is left is the turn in flight, and only its tail can be on screen at once.
+    let rest: Vec<Line> = build_lines_from(&app.blocks, printed, app, area.width as usize, room);
     let (height, total) = (area.height as usize, rest.len());
     let visible = if total > height {
         rest.into_iter().skip(total - height).collect()
@@ -3842,5 +3885,100 @@ mod run_clock_tests {
         app.on_done(Ok(Default::default()));
         assert_eq!(run_seconds(&app), None);
         assert!(app.run_started.is_none());
+    }
+}
+
+/// `#758`: what a frame draws, and what it costs.
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// `#758`: the window used to lay the whole transcript out and then throw away everything
+    /// above `printed`. What it draws must not change; only the amount of work may.
+    #[test]
+    fn the_tail_of_the_transcript_is_the_same_lines_as_the_whole_laid_out() {
+        let mut a = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.push(Block::User("first question".into()));
+        a.blocks.push(Block::Reply {
+            text: "an answer".into(),
+            done: true,
+        });
+        a.blocks.push(Block::User("second question".into()));
+        a.blocks.push(Block::Reply {
+            text: "the answer in flight".into(),
+            done: false,
+        });
+        a.blocks.push(Block::User("third".into()));
+        a.blocks.push(Block::Tool {
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            args: "{}".into(),
+            state: crate::tui::app::ToolState::Ok,
+            output: "fn main() {}".into(),
+            diff: Vec::new(),
+        });
+
+        for (from, to) in [(0, 6), (2, 6), (3, 6), (4, 5), (5, 6), (6, 6)] {
+            let whole = transcript_lines(&a, 40, 20);
+            let want: Vec<_> = whole
+                .into_iter()
+                .skip(line_offset_of(&a, from, 40, 20))
+                .take(
+                    line_offset_of(&a, to, 40, 20).saturating_sub(line_offset_of(&a, from, 40, 20)),
+                )
+                .collect();
+            let got = transcript_lines_between(&a, from, to, 40, 20);
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "a window {from}..{to} drew {} lines where the whole transcript has {}",
+                got.len(),
+                want.len()
+            );
+            for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(g, w, "line {i} of the window {from}..{to} differs");
+            }
+        }
+    }
+
+    /// The other half of `#758`: a frame in a long session must not cost more than a frame in a
+    /// short one. Measured as a ratio, because a single frame is too fast to time reliably — two
+    /// thousand blocks of history against one block is a difference no scheduler noise can hide.
+    #[test]
+    fn a_frame_does_not_get_more_expensive_as_the_session_grows() {
+        let mut a = App::new(
+            crate::status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        for i in 0..2000 {
+            a.blocks.push(Block::User(format!("question {i}")));
+            a.blocks.push(Block::Reply {
+                text: format!("answer {i}"),
+                done: true,
+            });
+        }
+        let last = a.blocks.len();
+
+        let time = |from: usize| {
+            let started = std::time::Instant::now();
+            for _ in 0..20 {
+                let _ = transcript_lines_between(&a, from, last, 80, 24);
+            }
+            started.elapsed()
+        };
+        let tail_first = time(last - 2);
+        let tail_last = time(0);
+        assert!(
+            tail_first * 10 < tail_last,
+            "drawing the last turn ({tail_first:?}) is not an order of magnitude cheaper than \
+                 laying out 4000 blocks ({tail_last:?}): the window is still layouting history"
+        );
     }
 }

@@ -1791,14 +1791,10 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     // what is already in the scrollback, and later skipping lines nobody saw.
     let finished = view::finished_blocks(app);
     if finished > app.printed {
-        let lines = view::transcript_lines(app, width, room);
-        let from = view::line_offset_of(app, app.printed, width, room);
-        let to = view::line_offset_of(app, finished, width, room);
-        let chunk: Vec<_> = lines
-            .into_iter()
-            .skip(from)
-            .take(to.saturating_sub(from))
-            .collect();
+        // `#758`: only the blocks being printed are laid out. The prefix is in the scrollback and
+        // its height is never needed — `app.printed` and `finished` are block counts, which is why
+        // they survive a `^T` or a resize without being recomputed into lines.
+        let chunk: Vec<_> = view::transcript_lines_between(app, app.printed, finished, width, room);
         // Frozen at the fold state it is printed with, so the next frame cannot change its height.
         app.freeze_printed(finished);
         if !chunk.is_empty() {
