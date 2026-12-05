@@ -188,6 +188,36 @@ impl RouteSlot {
     }
 }
 
+/// The lanes a fan-out may use (`#800`).
+///
+/// `[flares] routes` narrows the declared set when it is written, in the operator's order; unset
+/// leaves every route usable, which is what a config written before the key means. A pin wins
+/// over both: `--route` is a statement about where text may go, and a fan-out preference cannot
+/// widen it.
+///
+/// A name the pool does not hold is dropped rather than invented — the config refuses one at load
+/// (`Config::validate_routes`), so reaching that branch means a route was renamed under a file that
+/// still lists it, and the honest answer is the routes that do exist.
+pub fn pool(
+    all: Vec<RouteSlot>,
+    listed: Option<&[String]>,
+    pinned: Option<&str>,
+) -> Vec<RouteSlot> {
+    if let Some(name) = pinned {
+        return all.into_iter().filter(|r| r.name == name).collect();
+    }
+    let Some(listed) = listed else {
+        return all;
+    };
+    let mut out = Vec::new();
+    for name in listed {
+        if let Some(slot) = all.iter().find(|r| r.name == *name) {
+            out.push(slot.clone());
+        }
+    }
+    out
+}
+
 /// The cap a run actually has: one number per server, and the sum of them, floored by
 /// `[flares] max_concurrent`.
 ///
@@ -358,6 +388,15 @@ impl FlareTool {
         cfg: FlaresConfig,
         routes: Vec<RouteSlot>,
     ) -> Self {
+        let lanes = if routes.is_empty() {
+            "(none)".to_string()
+        } else {
+            routes
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let description = format!(
             "Run several sibling agents on one task at the same time. Name every job: a job is \
              one prompt and the route it runs on. By default each agent is read-only, holding only \
@@ -367,7 +406,9 @@ impl FlareTool {
              `memory`, `cronjob_manage`, `skill_manage`, plugins or MCP tools) and merge disjoint \
              edits back once at the end. Refused if worktrees cannot be created. Use it for work \
              that splits cleanly across disjoint files or areas; do not use it for work you could \
-             do in one turn. At most {MAX_FLARES_PER_RUN} jobs."
+             do in one turn. At most {MAX_FLARES_PER_RUN} jobs. Routes this run may use, in the \
+             operator's order: {lanes}. A job that names none runs on the delegate route when the \
+             pool holds it, else on the first of these."
         );
         Self {
             tools: Arc::new(runner.flare_registry()),
@@ -394,21 +435,41 @@ impl FlareTool {
         slots(&self.routes, self.cfg.concurrency())
     }
 
+    /// Where a job that names no route goes: the delegate route when the pool holds it, else the
+    /// pool's first entry (`#800`).
+    ///
+    /// Never round-robin: the same prompt on the same run must not land on a different model
+    /// because a lane happened to be busy.
+    fn default_route(&self) -> String {
+        let wanted = self.runner.default_route();
+        if self.routes.iter().any(|r| r.name == wanted) {
+            return wanted;
+        }
+        self.routes
+            .first()
+            .map(|r| r.name.clone())
+            .unwrap_or(wanted)
+    }
+
     fn resolve_route(&self, named: Option<&str>) -> Result<String, ToolError> {
         let name = match named {
             Some(name) => name.to_string(),
-            None => self.runner.default_route(),
+            None => self.default_route(),
         };
         if self.routes.iter().any(|r| r.name == name) {
             return Ok(name);
         }
         Err(ToolError::InvalidArgs(format!(
-            "`{name}` is not a route this agent can use. Declared: {}",
-            self.routes
-                .iter()
-                .map(|r| r.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "`{name}` is not a route this run may use. Pool: {}",
+            if self.routes.is_empty() {
+                "(no route)".to_string()
+            } else {
+                self.routes
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
         )))
     }
 }
@@ -492,7 +553,7 @@ impl Tool for FlareTool {
             })
             .unwrap_or_default();
         let routes = if routes.is_empty() {
-            self.runner.default_route()
+            self.default_route()
         } else {
             routes.join(", ")
         };
@@ -563,7 +624,7 @@ impl Tool for FlareTool {
             };
             jobs.push(FlareJob {
                 prompt: prompt.to_string(),
-                route: Some(route.unwrap_or_else(|| self.runner.default_route())),
+                route: Some(route.unwrap_or_else(|| self.default_route())),
                 max_iterations,
                 system: job
                     .get("system")
@@ -836,10 +897,7 @@ impl FlareTool {
         // route with one gets one. A job goes to the lane that has least queued at that point.
         let mut lane_of_group: BTreeMap<String, usize> = BTreeMap::new();
         for (index, job) in jobs.iter().enumerate() {
-            let route = job
-                .route
-                .clone()
-                .unwrap_or_else(|| self.runner.default_route());
+            let route = job.route.clone().unwrap_or_else(|| self.default_route());
             let key = self
                 .routes
                 .iter()
@@ -1789,6 +1847,128 @@ mod tests {
             tool = tool.with_workspace(ws, tools_cfg.rewrite_guard_bytes);
         }
         (tool, store, delegate)
+    }
+
+    /// `#800`: the pool is what a run may use, and a pin is not narrowed by it.
+    #[test]
+    fn a_pool_keeps_order_drops_what_does_not_exist_and_lets_a_pin_win() {
+        let all = || {
+            vec![
+                RouteSlot {
+                    name: "local".into(),
+                    parallel: 1,
+                    group: None,
+                },
+                RouteSlot {
+                    name: "cloud".into(),
+                    parallel: 2,
+                    group: None,
+                },
+            ]
+        };
+        // Unset: every declared route, in the declaration's order.
+        assert_eq!(
+            pool(all(), None, None)
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["local", "cloud"]
+        );
+        // Written: the operator's order, not the declaration's.
+        let listed = vec!["cloud".to_string(), "local".to_string()];
+        assert_eq!(
+            pool(all(), Some(&listed), None)
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cloud", "local"]
+        );
+        // A name that is no longer declared is dropped, never invented.
+        let gone = vec!["local".to_string(), "retired".to_string()];
+        assert_eq!(pool(all(), Some(&gone), None).len(), 1);
+        // A pin wins over both.
+        assert_eq!(
+            pool(all(), Some(&listed), Some("local"))
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["local"]
+        );
+    }
+
+    /// The unnamed default follows the pool: the delegate route when the pool holds it, else the
+    /// pool's first entry — and a job naming a lane outside the pool is refused, with the pool in
+    /// the sentence (`#800`).
+    #[test]
+    fn an_unnamed_job_lands_in_the_pool_and_a_named_one_outside_it_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let provider: Arc<dyn ChatProvider> = Scripted::new(&["unused"]);
+        let routes = Routes {
+            routes: vec![
+                ("local".to_string(), Arc::clone(&provider)),
+                ("cloud".to_string(), Arc::clone(&provider)),
+            ],
+            default: "local".to_string(),
+        };
+        let delegate = Arc::new(DelegateTool::new(
+            Arc::new(routes),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 8000,
+                max_malformed_calls: 3,
+                tool_concurrency: 1,
+                lock_wait: std::time::Duration::from_secs(5),
+            },
+        ));
+        let both = vec![
+            RouteSlot {
+                name: "local".into(),
+                parallel: 1,
+                group: None,
+            },
+            RouteSlot {
+                name: "cloud".into(),
+                parallel: 2,
+                group: None,
+            },
+        ];
+
+        // The delegate route is in the pool: an unnamed job goes there, whatever the order.
+        let tool = FlareTool::new(
+            Arc::clone(&delegate),
+            store.clone(),
+            FlaresConfig::default(),
+            pool(
+                both.clone(),
+                Some(&["cloud".to_string(), "local".to_string()]),
+                None,
+            ),
+        );
+        assert_eq!(tool.default_route(), "local");
+        assert_eq!(tool.resolve_route(None).unwrap(), "local");
+        assert!(
+            tool.description().contains("cloud, local"),
+            "{}",
+            tool.description()
+        );
+
+        // Narrowed to a lane that is not the delegate route: an unnamed job goes to the first.
+        let tool = FlareTool::new(
+            Arc::clone(&delegate),
+            store.clone(),
+            FlaresConfig::default(),
+            pool(both, Some(&["cloud".to_string()]), None),
+        );
+        assert_eq!(tool.default_route(), "cloud");
+
+        // A job naming a lane the pool does not hold is refused, and the pool is the sentence.
+        let err = tool.resolve_route(Some("local")).unwrap_err().to_string();
+        assert!(
+            err.contains("`local`") && err.contains("Pool: cloud"),
+            "{err}"
+        );
     }
 
     #[test]
