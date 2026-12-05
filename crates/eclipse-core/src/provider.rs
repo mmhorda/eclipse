@@ -3054,6 +3054,57 @@ mod tests {
             .is_none());
     }
 
+    /// `#830`: a route's own `reasoning_effort` reaches the wire. Two providers of one session, the
+    /// top-level file saying `high` and one route declaring `off`: the body is where the truth is,
+    /// and before this the route's value was discarded at construction.
+    #[test]
+    fn a_route_sends_its_own_level_and_only_a_session_override_moves_it() {
+        use crate::reasoning::Session;
+        let session = Session::new(Some("high".into()));
+
+        let mut main = cfg("http://h/v1");
+        main.reasoning_effort = None;
+        main.profile = Some("custom".into());
+        let p_main =
+            OpenAiProvider::with_dial(&main, &[], Some(std::sync::Arc::new(session.dial(None))))
+                .unwrap();
+
+        let mut aux = cfg("http://h/v1");
+        aux.reasoning_effort = Some("off".into());
+        aux.profile = Some("custom".into());
+        let aux_dial = std::sync::Arc::new(session.dial(aux.reasoning_effort.clone()));
+        let p_aux = OpenAiProvider::with_dial(&aux, &[], Some(aux_dial.clone())).unwrap();
+
+        assert_eq!(
+            p_main.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("high"),
+            "the route declares nothing, so the file's level is on the wire"
+        );
+        assert_eq!(
+            p_aux.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("none"),
+            "the route says off: the custom profile's off switch is `none`, and it is sent"
+        );
+
+        // `/reasoning low` — the session's answer beats both configured levels, on every route.
+        aux_dial.set_session(Some("low".into()));
+        assert_eq!(
+            p_main.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("low")
+        );
+        assert_eq!(
+            p_aux.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("low")
+        );
+
+        // `/reasoning default` — each route is back on its own declaration.
+        aux_dial.clear_session();
+        assert_eq!(
+            p_aux.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("none")
+        );
+    }
+
     /// `#278`: after `#276` made an absent `reasoning_effort` mean the profile's default, there was
     /// no way to say "put no field on the wire". `omit` is that word, and every declared profile
     /// answers it the same way — asserted against the body, which is the only witness.

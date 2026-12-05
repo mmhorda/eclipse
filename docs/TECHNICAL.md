@@ -3777,6 +3777,33 @@ after the configured sentence and before the `AGENT.md` layers, so `off` leaves 
 plus the files. The whole library is held under `MAX_CHARS` (4000) by a test because it rides in the
 cached prefix of every request: a prefix that changes between sessions is a prefix no cache helps.
 
+**One dial per route, one session for the levels that are not per route** (`#830`). A dial owns
+three facts and no more:
+
+| fact | lives on | who sets it |
+| --- | --- | --- |
+| the route's own `[[provider.route]] reasoning_effort` | `Dial.route`, one per dial | the configuration |
+| `[provider] reasoning_effort`, the default | `reasoning::Session.default`, shared | the configuration, and `/reasoning --global` |
+| the session override | `reasoning::Session.chosen`, shared | `/reasoning <level>`, `/reasoning default` |
+
+`Dial::effort()` reads them in that order: override, route, default. The session cells are the
+reason `/reasoning high` reaches a fallback hop; the per-route cell is the reason a route that says
+`off` is not overruled by a top-level `high`. `Agent::from_config_for` builds one `reasoning::Session`
+and then one dial per route — the aux and vision routes included, since those providers are built
+from their own route config — and `Agent::reasoning()` answers with the *selected* route's dial, so a
+report, a `/model` probe and a provider rebuilt by `provider_for_run` all describe the endpoint the
+next run will talk to. `with_route_dials` is how the builder hands that vector over; an agent built
+any other way has none and every route reads the single dial it was given.
+
+Before `#830` there was one `Dial` for the process, built from `[provider] reasoning_effort` and
+passed to every provider, where `dial.unwrap_or_else(|| Dial::new(cfg.reasoning_effort))` discarded
+the route's value: the body carried the top-level level even when the route declared `off`.
+
+**`asks_off` reads three words** (`#830`): `none` (the wire's), `off` (the configuration's), and
+`false` (a bool switch's). Before this only `none` was the off switch, so a route saying `off` fell
+through to the ladder, matched no level, and had its field *omitted* — on a server whose thinking
+defaults to on, the opposite of what the route asked for.
+
 **`omit` is the sentinel that says "no field at all"** (`#278`). It is `ProviderConfig.reasoning_effort`
 holding the word `omit` — not a rung of the ladder and not a fifth `Kind`, because the two places that
 decide this are the file and the manifest's `[provider_profile.reasoning] default`, and both already

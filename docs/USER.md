@@ -2537,8 +2537,18 @@ note: this session only — `--global high` writes config.toml and starts the ne
   says `not sent` with the reason rather than claiming `medium`. That label used to be `(unset)`,
   which meant both "nothing configured" and "nothing sent"; after the shipped default it only means
   the second, so it now says so.
-- **`none` is the off switch** on the backends that have one. So is `minimal` mapped to it where a
-  vendor says so.
+- **A route's own level is the one that route sends** (`#830`). `[[provider.route]]` may set
+  `reasoning_effort` itself, and that value is not a suggestion: a small model that reasons badly
+  says `off`, a big one says `high`, and `[provider] reasoning_effort` only decides for the routes
+  that declare nothing. `/reasoning <level>` still beats both for the session and on every route;
+  `/reasoning default` puts each route back on its own. Before this, one level was built for the
+  whole process and a route's `off` never reached the wire — the aux lane reasoned at the main
+  route's `high`, which is why a `web_search` verdict could take twenty seconds.
+- **`none` is the off switch** on the backends that have one, and `off` and `false` mean the same
+  thing wherever a level is written. The route's `off` reaches the wire as the switch its profile
+  declares — `reasoning_effort: "none"` on llama.cpp and OVMS, `chat_template_kwargs:
+  {enable_thinking: false}` where a manifest says so. So is `minimal` mapped to it where a vendor
+  says so.
 - **`omit` sends no reasoning field at all.** `none` turns thinking off; `omit` puts no field on the
   wire and leaves the endpoint's own default in charge. Since an absent `reasoning_effort` now means
   the shipped `medium`, `omit` is the only way to say "send nothing" — `/reasoning omit` for this

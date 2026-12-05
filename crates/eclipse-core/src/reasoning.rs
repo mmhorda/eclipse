@@ -500,7 +500,13 @@ pub fn looks_like_ollama(base_url: &str) -> bool {
 
 /// Whether this ask is the off switch — by name, or by a declared `map` that points at it.
 fn asks_off(asked: &str, policy: &Policy) -> bool {
-    if asked == "none" {
+    // `#830`: three spellings of one answer. `none` is the wire's own word, `off` is the config's
+    // (`reasoning_effort = "off"` is what every route in the fleet writes, and `config check`
+    // prints it as `off → none`), and `false` is the bool-shaped switch's. None of them is a level
+    // `is_level` accepts, so reading all three as the off switch loses nothing — and before this,
+    // a route that said "off" fell through to the ladder, was not a level, and had its field
+    // *omitted*, which on a server whose thinking defaults to on is the opposite of what it asked.
+    if matches!(asked, "none" | "off" | "false") {
         return true;
     }
     match (policy.map.get(asked), policy.off_text()) {
@@ -569,67 +575,144 @@ fn clamp(asked: &str, policy: &Policy) -> Option<String> {
 /// thought too little — is the one the running session cannot do. So the configured level stays the
 /// *default*, and a session override sits in front of it, in an `Arc` shared by every route the
 /// session opened.
+///
+/// `#830`: three facts, not two, and the middle one used to be missing. A route's own
+/// `reasoning_effort` is a declaration about *that* endpoint — `off` for a small model that reasons
+/// badly, a level for a big one — and it outranks `[provider]`'s default. Before this, one dial
+/// built from `[provider] reasoning_effort` was handed to every route and the route's own value was
+/// discarded at construction, so `[[provider.route]] ovms` saying `off` still reasoned at `high`.
+///
+/// The two shared cells are what `/reasoning` and `--global` must reach: the default is the file's
+/// level for every route that declares none, and the override is the session's own answer for all of
+/// them. Each dial keeps the one fact that is its own — the route's declaration.
 #[derive(Debug, Default)]
 pub struct Dial {
+    /// The route's own `reasoning_effort`, when it declares one. `None` inherits the shared default.
+    ///
+    /// This is the field `#830` added: a per-route declaration is not an opinion about the session,
+    /// it is a fact about the endpoint, so nothing the session does may overwrite it.
+    route: Option<String>,
+    /// The cells every dial of one session shares.
+    session: Session,
+}
+
+/// The two levels that are *not* per route: the file's default and the session's override.
+///
+/// One object so a caller cannot hand a dial a default and forget the override, which is how a
+/// `/reasoning high` would reach the first route and not a fallback hop.
+#[derive(Debug, Default, Clone)]
+pub struct Session {
     /// `[provider] reasoning_effort`, as loaded — and `#604`: updated when `/reasoning --global`
     /// writes the file. It used to be left as loaded, so the dial kept saying "config.toml says
     /// low" about a file that now said something else, and `default` reverted to the old level.
-    configured: std::sync::Mutex<Option<String>>,
+    default: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// `/reasoning <level>` for this process. `None` = follow the configuration; `Some(None)` =
     /// follow it *and* ignore it, which is what `/reasoning default` means after a session override.
-    session: std::sync::Mutex<Option<Option<String>>>,
+    chosen: std::sync::Arc<std::sync::Mutex<Option<Option<String>>>>,
+}
+
+impl Session {
+    /// The default a whole process reads: `[provider] reasoning_effort`, cleaned.
+    pub fn new(default: Option<String>) -> Self {
+        Self {
+            default: std::sync::Arc::new(std::sync::Mutex::new(clean(default.as_deref()))),
+            chosen: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// One route's dial: its own declaration, on the session's two shared cells.
+    pub fn dial(&self, route: Option<String>) -> Dial {
+        Dial {
+            route: clean(route.as_deref()),
+            session: self.clone(),
+        }
+    }
+
+    /// What `/reasoning --global <level>` just wrote to the file, for every route that declares
+    /// no level of its own.
+    pub fn set_default(&self, level: Option<&str>) {
+        let mut default = self.default.lock().unwrap_or_else(|e| e.into_inner());
+        *default = clean(level);
+    }
+
+    /// `/reasoning <level>`: from the next request on, in this process only — on every route.
+    pub fn set_chosen(&self, level: Option<String>) {
+        let mut chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        *chosen = Some(level.map(|l| l.trim().to_lowercase()));
+    }
+
+    /// Drop the override: the configuration is in force again, on every route.
+    pub fn clear_chosen(&self) {
+        let mut chosen = self.chosen.lock().unwrap_or_else(|e| e.into_inner());
+        *chosen = None;
+    }
+
+    /// The session's own answer, if it gave one.
+    fn chosen(&self) -> Option<Option<String>> {
+        self.chosen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The file's default, for a route that declares none.
+    fn default(&self) -> Option<String> {
+        self.default
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 impl Dial {
+    /// A dial with no route behind it: `configured` is the default this one dial reads.
+    ///
+    /// The shape every provider built without a session uses (`OpenAiProvider::new`), and the one
+    /// the tests write: a single dial, one level, nothing shared.
     pub fn new(configured: Option<String>) -> Self {
         Self {
-            configured: std::sync::Mutex::new(clean(configured.as_deref())),
-            session: std::sync::Mutex::new(None),
+            route: None,
+            session: Session::new(configured),
         }
     }
 
     /// `#604`: what `/reasoning --global <level>` just wrote to the file, so the next report says
     /// the file's level instead of the one this process started with.
     pub fn set_configured(&self, level: Option<&str>) {
-        let mut configured = self.configured.lock().unwrap_or_else(|e| e.into_inner());
-        *configured = clean(level);
+        self.session.set_default(level);
     }
 
-    /// What the next request should ask for: the session's override, else the configuration.
+    /// What the next request should ask for: the session's override, else this route's own
+    /// declaration, else the file's default.
     pub fn effort(&self) -> Option<String> {
-        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        match session.as_ref() {
-            Some(level) => level.clone(),
+        match self.session.chosen() {
+            Some(level) => level,
             None => self.configured(),
         }
     }
 
-    /// `/reasoning <level>`: from the next request on, in this process only.
+    /// `/reasoning <level>`: from the next request on, in this process only — on every route that
+    /// shares this session, which is what a fallback hop must see.
     pub fn set_session(&self, level: Option<String>) {
-        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        *session = Some(level.map(|l| l.trim().to_lowercase()));
+        self.session.set_chosen(level);
     }
 
     /// Drop the override: the configuration is in force again.
     pub fn clear_session(&self) {
-        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        *session = None;
+        self.session.clear_chosen();
     }
 
-    /// What was configured, for a report that has to say "the same as the file".
+    /// What was configured for this route, for a report that has to say "the same as the file".
+    ///
+    /// A route that declares its own level answers with it — that *is* what the file configures for
+    /// this route — and every other route answers with `[provider] reasoning_effort`.
     pub fn configured(&self) -> Option<String> {
-        self.configured
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.route.clone().or_else(|| self.session.default())
     }
 
     /// Whether a session override is in force.
     pub fn overridden(&self) -> bool {
-        self.session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        self.session.chosen().is_some()
     }
 
     /// The level in force, with the one clause that makes an override visible: `high`,
@@ -652,9 +735,7 @@ impl Dial {
     /// (`/model`), and a copy taken at construction is how a read-out starts describing a backend
     /// the session left behind.
     fn resolution(&self, default: Option<&str>) -> (Option<String>, String) {
-        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let session_level = session.clone();
-        drop(session);
+        let session_level = self.session.chosen();
         match session_level {
             // `/reasoning <level>`: the session's own answer, and it says so. `omit` is a word a
             // session may choose (`#278`), and the report calls the outcome what it is.
@@ -1243,5 +1324,58 @@ mod tests {
         assert!(is_level(" HIGH "), "trimmed and lowercased");
         assert!(!is_level("turbo"));
         assert!(!is_level(""));
+    }
+
+    /// `#830`: three facts, and each dial owns exactly one of them. A route's declaration is a fact
+    /// about that endpoint, so it survives a `/reasoning` override and a `--global` write; the
+    /// override is the session's answer, so it reaches every route of that session.
+    #[test]
+    fn a_route_keeps_its_own_level_and_one_override_reaches_them_all() {
+        let session = Session::new(Some("high".into()));
+        let main = session.dial(None);
+        let aux = session.dial(Some("off".into()));
+
+        assert_eq!(main.effort().as_deref(), Some("high"), "inherits the file");
+        assert_eq!(aux.effort().as_deref(), Some("off"), "its own declaration");
+
+        // `/reasoning low` — one route set, both routes answer.
+        aux.set_session(Some("low".into()));
+        assert_eq!(main.effort().as_deref(), Some("low"));
+        assert!(main.overridden() && aux.overridden());
+        assert_eq!(
+            main.configured().as_deref(),
+            Some("high"),
+            "the file still says high for the route that declares nothing"
+        );
+        assert_eq!(
+            aux.configured().as_deref(),
+            Some("off"),
+            "and off for the route that does"
+        );
+
+        // `/reasoning default` — back to each route's own answer, not one for the process.
+        main.clear_session();
+        assert_eq!(main.effort().as_deref(), Some("high"));
+        assert_eq!(aux.effort().as_deref(), Some("off"));
+
+        // `--global medium` — the file's default moves, and the route that declares its own
+        // level ignores it. This is the half a single dial could not express.
+        session.set_default(Some("medium"));
+        assert_eq!(main.effort().as_deref(), Some("medium"));
+        assert_eq!(aux.effort().as_deref(), Some("off"));
+    }
+
+    /// A dial with no session behind it still reads one level: what every provider built without a
+    /// chain and every test writes.
+    #[test]
+    fn a_dial_built_alone_reads_the_level_it_was_given() {
+        let dial = Dial::new(Some("low".into()));
+        assert_eq!(dial.effort().as_deref(), Some("low"));
+        dial.set_configured(Some("medium"));
+        assert_eq!(
+            dial.effort().as_deref(),
+            Some("medium"),
+            "`#604`: a global write is what this dial reads next"
+        );
     }
 }
