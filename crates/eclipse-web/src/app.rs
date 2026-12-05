@@ -1197,32 +1197,32 @@ impl LoginThrottle {
         }
     }
 
-    /// How many seconds until another attempt is worth making, or `None` when it may be tried now.
-    /// Callers ask *before* comparing the token: a locked-out guess must cost nothing to refuse.
-    fn wait_for(&self) -> Option<u64> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let until = g.until?;
-        let now = Instant::now();
-        if now >= until {
-            return None;
-        }
-        Some((until - now).as_secs().max(1))
-    }
-
-    /// A wrong token: count it, and once the free ones are gone make the next attempt wait —
-    /// doubling up to the cap, so a run of guesses slows to one a minute.
-    fn fail(&self) {
+    /// Claim this attempt: `Ok(())` when it may be made, `Err(secs)` when the caller has to wait.
+    ///
+    /// `#876`: the check and the count are one decision. A client could send N guesses at once and
+    /// every one of them passed the "may I try" question before any of them recorded a failure, so
+    /// the free tries and the doubling delay did not apply to a burst — the shape a guesser
+    /// actually uses. The attempt is counted from the moment it is allowed; a right credential
+    /// resets the counter in `reset` below.
+    fn attempt(&self) -> std::result::Result<(), u64> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(until) = g.until {
+            if now < until {
+                return Err((until - now).as_secs().max(1));
+            }
+        }
         g.wrong = g.wrong.saturating_add(1);
         if g.wrong <= self.free {
-            return;
+            return Ok(());
         }
         let step = g.wrong - self.free - 1;
         let delay = self
             .base
             .saturating_mul(1u32.checked_shl(step.min(16)).unwrap_or(u32::MAX))
             .min(self.cap);
-        g.until = Some(Instant::now() + delay);
+        g.until = Some(now + delay);
+        Ok(())
     }
 
     /// A right token: whatever was counted is no longer this caller's problem.
@@ -1269,8 +1269,9 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    // Asked before the comparison, so a locked-out guess costs a comparison nothing.
-    if let Some(secs) = st.throttle.wait_for() {
+    // Claimed before the comparison, so a locked-out guess costs a comparison nothing — and claimed
+    // rather than merely asked, so a burst of guesses cannot all get a free try (`#876`).
+    if let Err(secs) = st.throttle.attempt() {
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             login_html(
@@ -1312,7 +1313,9 @@ async fn login(
         .await
         .unwrap_or(false);
     if !passed {
-        st.throttle.fail();
+        // The attempt was counted when it was allowed (`Throttle::attempt`), which is what makes a
+        // concurrent burst obey the delay at all (`#876`).
+
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
         // well be right, and the cookie is what will not survive.
         let hint = match frame_hint(&headers) {
