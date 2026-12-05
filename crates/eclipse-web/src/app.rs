@@ -629,6 +629,8 @@ pub struct AppState {
     /// drops the earlier one — the value the user saw confirmed is simply gone. Held inside the
     /// blocking closure, never across an await.
     pub config_writes: Arc<std::sync::Mutex<()>>,
+    /// One cron-file writer at a time, on the same principle as `config_writes` (`#852`).
+    pub cron_writes: Arc<std::sync::Mutex<()>>,
     /// Last model-reachability probe, cached so /healthz is not a slow request every hit.
     /// `(when, reachable)`; `None` when no probe has run yet.
     pub model_probe: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
@@ -686,6 +688,7 @@ impl AppState {
             cron_root: None,
             task_root: None,
             config_writes: Arc::new(std::sync::Mutex::new(())),
+            cron_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
             ticking: Mutex::default(),
             update: None,
@@ -3777,6 +3780,24 @@ fn cron_root(st: &AppState) -> Result<std::path::PathBuf, Refusal> {
     ))
 }
 
+/// One cron write at a time: the read, the edit and the rewrite happen inside one blocking call
+/// with the lock held. Two of them overlapping read the same snapshot, and the later rename drops
+/// the earlier edit while both requests answer `200` (`#852`).
+async fn cron_write<T, F>(st: &AppState, work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let writes = Arc::clone(&st.cron_writes);
+    blocking(move || {
+        let _one_writer = writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        work()
+    })
+    .await
+}
+
 /// The job called `name`, or a 404 naming it.
 fn cron_job(root: &std::path::Path, name: &str) -> Result<eclipse_core::cron::Job, Refusal> {
     let jobs = eclipse_core::cron::load(root)
@@ -3837,29 +3858,24 @@ async fn create_cron(
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
     // `#775`: the jobs file and the run logs behind it are disk reads. `list_cron` already moved
-    // `views` off the worker (#425); the three writes here are the same work and go the same way.
-    let reader = root.clone();
-    let Some(loaded) = blocking(move || eclipse_core::cron::load(&reader)).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the jobs file could not be read: the blocking pool is gone",
-        )
-        .into_response();
-    };
-    let existing = match loaded {
-        Ok(jobs) => jobs,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    if existing.iter().any(|j| j.name == job.name) {
-        return error(
-            StatusCode::CONFLICT,
-            format!("a job named `{}` already exists", job.name),
-        )
-        .into_response();
-    }
+    // `views` off the worker (#425); the writes here are the same work and go the same way.
+    // `#852`: the read, the duplicate check and the append are one critical section, or two
+    // creates racing each other each read a file the other has not written yet.
     let writer = root.clone();
     let written = job.clone();
-    let Some(appended) = blocking(move || eclipse_core::cron::append_job(&writer, &written)).await
+    let Some(outcome) = cron_write(&st, move || -> Result<(), (StatusCode, String)> {
+        let existing = eclipse_core::cron::load(&writer)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if existing.iter().any(|j| j.name == written.name) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("a job named `{}` already exists", written.name),
+            ));
+        }
+        eclipse_core::cron::append_job(&writer, &written)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await
     else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3867,8 +3883,8 @@ async fn create_cron(
         )
         .into_response();
     };
-    if let Err(e) = appended {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    if let Err((status, why)) = outcome {
+        return error(status, why).into_response();
     }
     // Loading it back is the check that what was written is what this build reads.
     let now = eclipse_core::session::now_ms() as i64;
@@ -3918,26 +3934,23 @@ async fn update_cron(
         )
         .into_response();
     }
-    // Every one of these is a disk read or write (`#775`), so all of them run off the worker.
-    let reader = root.clone();
-    let wanted = name.clone();
-    let Some(exists) = blocking(move || cron_job(&reader, &wanted)).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the jobs file could not be read: the blocking pool is gone",
-        )
-        .into_response();
-    };
-    if let Err((status, why)) = exists {
-        return error(status, why).into_response();
-    }
     let job = match draft.to_job() {
         Ok(job) => job,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
+    // Every one of these is a disk read or write (`#775`), and `#852` makes the check and the
+    // replace one critical section: an edit racing a delete would otherwise rewrite a job that is
+    // no longer there, or drop an edit made between the check and the write.
     let writer = root.clone();
     let written = job.clone();
-    let Some(replaced) = blocking(move || eclipse_core::cron::replace_job(&writer, &written)).await
+    let Some(outcome) = cron_write(&st, move || -> Result<(), (StatusCode, String)> {
+        if let Err((status, why)) = cron_job(&writer, &written.name) {
+            return Err((status, why));
+        }
+        eclipse_core::cron::replace_job(&writer, &written)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await
     else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3945,8 +3958,8 @@ async fn update_cron(
         )
         .into_response();
     };
-    if let Err(e) = replaced {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    if let Err((status, why)) = outcome {
+        return error(status, why).into_response();
     }
     let now = eclipse_core::session::now_ms() as i64;
     let reader = root.clone();
@@ -3992,7 +4005,21 @@ async fn set_cron_enabled(
         Ok(root) => root,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    let job = match eclipse_core::cron::set_enabled(&root, &name, body.enabled) {
+    let writer = root.clone();
+    let wanted = name.clone();
+    let enabled = body.enabled;
+    let Some(toggled) = cron_write(&st, move || {
+        eclipse_core::cron::set_enabled(&writer, &wanted, enabled)
+    })
+    .await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be written: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    let job = match toggled {
         Ok(Some(job)) => job,
         Ok(None) => {
             return error(StatusCode::NOT_FOUND, format!("no job named `{name}`")).into_response()
@@ -4013,7 +4040,10 @@ async fn delete_cron(State(st): State<Shared>, Path(name): Path<String>) -> Resp
     // A read-modify-write of the jobs file (`#775`): off the worker, like the rest of cron.
     let writer = root.clone();
     let wanted = name.clone();
-    let Some(removed) = blocking(move || eclipse_core::cron::remove_job(&writer, &wanted)).await
+    let Some(removed) = cron_write(&st, move || {
+        eclipse_core::cron::remove_job(&writer, &wanted)
+    })
+    .await
     else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -12816,6 +12846,38 @@ mod tests {
             "{msgs:?}"
         );
         assert_eq!(msgs[1].content.as_deref(), Some("slow reply"), "{msgs:?}");
+    }
+
+    /// `#852`: two cron writes must not overlap. The lock is taken inside the blocking call, so a
+    /// second write waits for the first's rename to land instead of reading the snapshot it is
+    /// about to overwrite.
+    #[tokio::test]
+    async fn two_cron_writes_do_not_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = cron_state(dir.path());
+        let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mark =
+            |o: Arc<std::sync::Mutex<Vec<&'static str>>>, a: &'static str, b: &'static str| {
+                move || {
+                    o.lock().unwrap().push(a);
+                    std::thread::sleep(Duration::from_millis(60));
+                    o.lock().unwrap().push(b);
+                }
+            };
+        let (one, two) = (
+            cron_write(&st, mark(order.clone(), "one start", "one end")),
+            cron_write(&st, mark(order.clone(), "two start", "two end")),
+        );
+        let (a, b) = tokio::join!(one, two);
+        assert!(a.is_some() && b.is_some(), "both writes ran");
+
+        let seen = order.lock().unwrap().clone();
+        assert!(
+            seen == ["one start", "one end", "two start", "two end"]
+                || seen == ["two start", "two end", "one start", "one end"],
+            "the writes interleaved: {seen:?}"
+        );
     }
 
     #[test]
