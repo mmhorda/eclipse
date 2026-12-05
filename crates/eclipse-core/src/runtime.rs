@@ -280,6 +280,10 @@ pub struct Agent {
     /// provider asks this on every body it builds. Shared with every route this agent opened, so a
     /// fallback hop does not revert to the configured level halfway through a turn.
     reasoning: crate::reasoning::Shared,
+    /// One dial per route, in chain order (`#830`): the level a route's own `reasoning_effort`
+    /// declares. `reasoning()` answers with the selected route's, so a report and a rebuilt provider
+    /// describe the endpoint the run is about to talk to rather than the process's first route.
+    route_dials: Vec<crate::reasoning::Shared>,
     /// A route chosen at runtime, by `/model`'s provider step: the next run starts from it and
     /// the rest of the chain follows in configured order. `None` means the first route, which is
     /// what a chain is without anyone choosing.
@@ -748,6 +752,7 @@ impl Agent {
             model_override: Arc::default(),
             route_override: Arc::default(),
             reasoning: std::sync::Arc::new(crate::reasoning::Dial::new(None)),
+            route_dials: Vec::new(),
             aux: Arc::clone(&provider),
             aux_name: None,
             vision: crate::config::VisionConfig::default(),
@@ -1547,7 +1552,7 @@ impl Agent {
             OpenAiProvider::with_dial(
                 &cfg,
                 &self.plugins.provider_profiles(),
-                Some(std::sync::Arc::clone(&self.reasoning)),
+                Some(self.reasoning()),
             )?;
         }
         if let Ok(mut slot) = self.model_override.lock() {
@@ -1584,7 +1589,7 @@ impl Agent {
                     OpenAiProvider::with_dial(
                         &cfg,
                         &self.plugins.provider_profiles(),
-                        Some(std::sync::Arc::clone(&self.reasoning)),
+                        Some(self.reasoning()),
                     )
                     .map_err(|e| self.name_route(chosen, e))?,
                 );
@@ -1769,27 +1774,33 @@ impl Agent {
         skills: Option<Vec<String>>,
     ) -> Result<Self> {
         let chain = cfg.chain()?;
-        // One dial for the whole session, built before any route is: every provider below reads the
-        // effort from it, so `/reasoning` reaches a fallback hop as readily as the first route.
-        let reasoning = std::sync::Arc::new(crate::reasoning::Dial::new(
-            cfg.provider.reasoning_effort.clone(),
-        ));
+        // `#830`: one session, one dial per route. The session carries the two levels that are not
+        // per route — the file's default and `/reasoning`'s override — so an override still reaches
+        // a fallback hop as readily as the first route. The dial carries that route's own
+        // `reasoning_effort`, which is a fact about the endpoint and outranks the default: a route
+        // that says `off` must send `off` even when `[provider]` says `high`.
+        let reasoning_session =
+            crate::reasoning::Session::new(cfg.provider.reasoning_effort.clone());
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env))
             .with_mcp(plugins::McpSettings::from_config(cfg))
             .with_config_mcp(cfg);
         let mut routes = Vec::with_capacity(chain.routes.len());
+        let mut route_dials: Vec<crate::reasoning::Shared> = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {
+            let dial =
+                std::sync::Arc::new(reasoning_session.dial(route.config.reasoning_effort.clone()));
             let provider = OpenAiProvider::with_dial(
                 &route.config,
                 &loaded.provider_profiles(),
-                Some(std::sync::Arc::clone(&reasoning)),
+                Some(std::sync::Arc::clone(&dial)),
             )
             .map_err(|e| match (chain.source, e) {
                 (crate::config::ChainSource::Default, e) => e,
                 (_, Error::Config(m)) => Error::Config(format!("route `{}`: {m}", route.name)),
                 (_, e) => e,
             })?;
+            route_dials.push(dial);
             routes.push(AgentRoute {
                 name: route.name.clone(),
                 label: route.label.clone(),
@@ -1797,6 +1808,12 @@ impl Agent {
                 provider: Arc::new(provider),
             });
         }
+        // The dial `/reasoning` reports on and a rebuilt provider reads: the selected route's. Fixed
+        // per route rather than one for the process, for the same reason as above.
+        let reasoning = route_dials
+            .first()
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(reasoning_session.dial(None)));
         // The first route's settings govern what is per-agent rather than per-request: the
         // context budget and whether trimmed turns are summarised.
         let selected = chain
@@ -1841,7 +1858,11 @@ impl Agent {
                 let provider = OpenAiProvider::with_dial(
                     &route.config,
                     &loaded.provider_profiles(),
-                    Some(std::sync::Arc::clone(&reasoning)),
+                    // `#830`: the aux route's own level, not the top-level one. This is the dial the
+                    // title upgrade, the compaction judgement and the smart-approval judge read.
+                    Some(std::sync::Arc::new(
+                        reasoning_session.dial(route.config.reasoning_effort.clone()),
+                    )),
                 )
                 .map_err(|e| match e {
                     Error::Config(m) => Error::Config(format!("aux route `{}`: {m}", route.name)),
@@ -1876,7 +1897,10 @@ impl Agent {
                 let provider = OpenAiProvider::with_dial(
                     &route.config,
                     &loaded.provider_profiles(),
-                    Some(std::sync::Arc::clone(&reasoning)),
+                    // `#830`: the vision route's own level, on the same session cells.
+                    Some(std::sync::Arc::new(
+                        reasoning_session.dial(route.config.reasoning_effort.clone()),
+                    )),
                 )
                 .map_err(|e| match e {
                     Error::Config(m) => {
@@ -1938,6 +1962,7 @@ impl Agent {
         .with_hooks(loop_hooks)
         .with_plugins(loaded)
         .with_reasoning(reasoning)
+        .with_route_dials(route_dials)
         .with_trace_content(cfg.agent.trace_content)
         .with_sight(cfg.vision.clone(), sight);
         Ok(match aux {
@@ -1946,9 +1971,17 @@ impl Agent {
         })
     }
 
-    /// The session's reasoning dial: `/reasoning` sets it, every request reads it.
+    /// The reasoning dial of the route the next run will start from.
+    ///
+    /// `#830`: not one dial for the process. A route that declares `reasoning_effort = "off"` sends
+    /// `off`, so a report, a `/model` probe and a rebuilt provider all have to read the dial that
+    /// belongs to the route in question — the selected one, falling back to the agent's own when a
+    /// chain is not in use.
     pub fn reasoning(&self) -> crate::reasoning::Shared {
-        std::sync::Arc::clone(&self.reasoning)
+        self.route_dials
+            .get(self.selected_index())
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning))
     }
 
     /// What a level becomes on the route the next request will use, in words.
@@ -1994,6 +2027,13 @@ impl Agent {
     /// every route, so the fronts and the providers are looking at the same number.
     pub fn with_reasoning(mut self, dial: crate::reasoning::Shared) -> Self {
         self.reasoning = dial;
+        self
+    }
+
+    /// One dial per route, in chain order (`#830`). The builder fills this from the session it made;
+    /// an agent built by hand has none, and every route then reads the one dial it was given.
+    pub fn with_route_dials(mut self, dials: Vec<crate::reasoning::Shared>) -> Self {
+        self.route_dials = dials;
         self
     }
 
