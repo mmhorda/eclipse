@@ -3546,6 +3546,7 @@ max_concurrent = 4     # global ceiling for one run
 max_iterations = 6     # per flare, when the job does not say
 total_iterations = 24  # the run's own budget, and not count x max_iterations
 # total_tokens = 400000
+# routes = ["local"]   # the lanes a fan-out may use, in order; unset = every declared route
 
 [[provider.route]]
 name = "local"
@@ -3554,6 +3555,30 @@ model = "qwen"
 max_parallel = 1       # how many flares this route holds at once
 group = "gpu0"         # routes that share a server share its bound
 ```
+
+**Which routes a fan-out may use.** By default every declared route is a flare lane, which means
+a route added for something else — a cloud lane kept for `fallback`, a route only `/model` should
+reach — is handed to a fan-out the moment it exists. `[flares] routes` narrows that to a list, in
+your order:
+
+```toml
+[flares]
+routes = ["local", "pc1"]
+```
+
+- A job may only name a route in the pool; one that names anything else is refused, and the
+  sentence lists the pool.
+- A job that names nothing runs on `[provider] delegate` when the pool holds that route, else on
+  the **first** entry. It is a rule, not a round-robin: the same prompt on the same run never
+  lands on a different model because a lane happened to be busy.
+- `routes = []` is refused at load (a fan-out with no lane is a typo, not a policy), and so is a
+  name that is not a declared route — as is naming one twice.
+- Unset means every declared route, so an existing config keeps its behaviour.
+- Under `--route NAME` the pool is that one route: a pin says where text may go, and a fan-out
+  preference does not widen it.
+
+This key says *may*; `max_parallel` and `group` say *how many at once*. Two routes behind one
+llama-swap still need a shared `group`, or the run believes it has two servers.
 
 Effective concurrency is `min(max_concurrent, the sum of the group bounds)`, where a route's bound
 is its `max_parallel` (unset: **1** for a local server, **4** for an OpenAI-compatible API). A
