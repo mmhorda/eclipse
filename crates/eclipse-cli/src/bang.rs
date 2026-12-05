@@ -192,14 +192,15 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
     let mut cmd = tokio::process::Command::new(&plan.program);
     cmd.args(&plan.args)
         .current_dir(cwd)
-        // Rebuilt, not inherited: a provider key in the environment is for the agent to use, not
-        // for a command the person typed to read back.
-        .env_clear()
-        .envs(environment(cwd))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Rebuilt, not inherited: a provider key in the environment is for the agent to use, not
+    // for a command the person typed to read back. One list for every child (#842).
+    eclipse_core::childenv::scrub(&mut cmd);
+    // `PWD` names the directory the shell is in, so it is set from the one the command runs in.
+    cmd.env("PWD", cwd);
     // `#583`: its own process group, so the ceiling can stop the command *and the children it
     // started*. `sh -c "sleep 30"` may fork rather than exec; killing `sh` alone left `sleep`
     // holding the write end of the pipe, and the readers then waited the full thirty seconds.
@@ -367,20 +368,6 @@ async fn stop(child: &mut tokio::process::Child) {
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
-}
-
-/// The environment a bang command gets: what a shell needs to work, and nothing the agent holds.
-fn environment(cwd: &Path) -> Vec<(String, String)> {
-    const KEEP: [&str; 12] = [
-        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TMP", "LANG", "LC_ALL",
-        "LC_CTYPE", "TZ",
-    ];
-    let mut env: Vec<(String, String)> = KEEP
-        .iter()
-        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
-        .collect();
-    env.push(("PWD".to_string(), cwd.display().to_string()));
-    env
 }
 
 fn trim_trailing(text: &str) -> String {

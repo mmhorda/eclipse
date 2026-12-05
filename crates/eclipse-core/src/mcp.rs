@@ -999,15 +999,12 @@ impl Server {
         let mut cmd = Command::new(&self.spec.command);
         cmd.args(&self.spec.args)
             .current_dir(self.cwd())
-            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for key in crate::plugins::INHERITED_ENV {
-            if let Ok(v) = std::env::var(key) {
-                cmd.env(key, v);
-            }
-        }
+        // The server's environment is an allowlist (#842): the same one every other child gets,
+        // plus whatever this server's own config names.
+        crate::childenv::scrub(&mut cmd);
         for key in &self.spec.env {
             if let Ok(v) = std::env::var(key) {
                 cmd.env(key, v);

@@ -1880,6 +1880,9 @@ impl Shell {
         let plan = self.sandbox.plan(&program, &args, dir)?;
         let mut c = tokio::process::Command::new(plan.program);
         c.args(plan.args);
+        // `#842`: the command is not the agent. It gets a cleared environment and the named few,
+        // so `env` in an approved command cannot print the provider key.
+        crate::childenv::scrub(&mut c);
         if let Some(dir) = &self.scripts_dir {
             c.env(crate::tools_script::ENV_SCRIPTS_DIR, dir);
             // With an allowlist, a script named after an allowed program would run in its
@@ -4595,6 +4598,53 @@ time.sleep(300)
         assert_eq!(
             r.policy_and_disabled("execute_code"),
             Some((Policy::Ask, false))
+        );
+    }
+
+    /// `#842`, the acceptance criterion: an approved `shell` command could print the provider key
+    /// with `env`, because the child inherited this process's whole environment. It gets an
+    /// allowlist now — and this asserts it by running `env`, not by reading the builder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approved_command_cannot_print_the_provider_key() {
+        // Set here, and expected in no child: the environment is rebuilt, not inherited.
+        std::env::set_var("ECLIPSE_API_KEY", "sk-live-but-not-for-the-child");
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: Some(std::fs::canonicalize(&scripts).unwrap()),
+                timeout: Duration::from_secs(15),
+                allowlist: Vec::new(),
+                max_bytes: 64 * 1024,
+                kill_grace: SHELL_KILL_GRACE,
+                sandbox: crate::sandbox::Sandbox::off(),
+                ask: crate::config::ShellAsk::Dangerous,
+            }),
+            Policy::Allow,
+        );
+        // `env` is the command from the issue: it prints everything the child was given.
+        let out = r
+            .dispatch("shell", &json!({"command": "env"}).to_string(), &DenyAll)
+            .await;
+        std::env::remove_var("ECLIPSE_API_KEY");
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            !out.output.contains("sk-live-but-not-for-the-child")
+                && !out.output.contains("ECLIPSE_API_KEY"),
+            "`env` printed the provider key: {}",
+            out.output
+        );
+        // Not vacuous: the command ran and had an environment of its own.
+        assert!(out.output.contains("PATH="), "{}", out.output);
+        assert!(
+            out.output.contains("ECLIPSE_SCRIPTS_DIR="),
+            "the command still gets its scripts directory: {}",
+            out.output
         );
     }
 }

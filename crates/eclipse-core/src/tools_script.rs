@@ -356,7 +356,12 @@ impl Run {
 /// The environment a run gets: the scripts directory by name, and on `PATH` after the real
 /// commands. Shared so `execute_code` — which builds its own command over the same directory —
 /// cannot drift from what `script` gives one (#550).
+///
+/// The inherited half comes from [`crate::childenv::scrub`] and nowhere else: `script` and
+/// `execute_code` run whatever the model wrote, and `env` in one of them used to print the
+/// provider key (#842).
 pub fn apply_env(cmd: &mut tokio::process::Command, dir: &Path) {
+    crate::childenv::scrub(cmd);
     cmd.env(ENV_SCRIPTS_DIR, dir);
     if let Some(path) = path_with(dir) {
         cmd.env("PATH", path);
@@ -667,6 +672,28 @@ mod tests {
             !entries.contains(&PathBuf::from("/usr/bin")) || entries[0] != dir,
             "the scripts directory is not first"
         );
+    }
+
+    /// `#842`: `script` runs whatever the model wrote, and its environment used to be this
+    /// process's. `env` in a script printed the provider key; it prints the allowlist now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_cannot_print_the_provider_key() {
+        std::env::set_var("ECLIPSE_API_KEY", "sk-live-but-not-for-the-script");
+        let dir = tempfile::tempdir().unwrap();
+        let scripts = dir.path().join("scripts");
+        write_script(&scripts, "env.sh", "#!/bin/sh\nenv\n", 0o700);
+        let out = call_retrying(&tool(&scripts), json!({"name": "env.sh"}))
+            .await
+            .unwrap();
+        std::env::remove_var("ECLIPSE_API_KEY");
+        assert!(
+            !out.contains("sk-live-but-not-for-the-script") && !out.contains("ECLIPSE_API_KEY"),
+            "the key reached the script: {out}"
+        );
+        // Not vacuous: the script ran, and still has the directory it was told about.
+        assert!(out.contains("ECLIPSE_SCRIPTS_DIR="), "{out}");
+        assert!(out.contains("PATH="), "{out}");
     }
 
     fn write_script(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
