@@ -115,13 +115,21 @@ impl Approver for TtyApprover {
                 menu(&style, &tool_owned, &summary_owned)
                     // A terminal that cannot be put in raw mode is not a reason to refuse:
                     // ask the plain question instead.
-                    .unwrap_or_else(|| line_prompt(&style, &tool_owned, &summary_owned))
+                    .or_else(|| line_prompt(&style, &tool_owned, &summary_owned))
             } else {
                 line_prompt(&style, &tool_owned, &summary_owned)
             }
         })
         .await
-        .unwrap_or(Choice::Deny);
+        .ok()
+        .flatten();
+
+        // `#869`: no answer at all — the input ended, or there was never a keyboard — is not a
+        // refusal. The call is recorded undecided and the run stops (exit 3), the same shape a
+        // background run takes, so a script cannot be told a person refused something.
+        let Some(choice) = choice else {
+            return Decision::Defer;
+        };
 
         if choice == Choice::Session {
             self.session.insert(tool);
@@ -190,9 +198,9 @@ fn question_line(
     );
     let _ = err.flush();
     match answer_line() {
-        Ok(line) => read_answer(asked, &line),
+        Ok(Some(line)) => read_answer(asked, &line),
         // No terminal, or one that closed: nobody answered, and saying so is not a lie.
-        Err(_) => eclipse_core::question::Answer::Declined(
+        Ok(None) | Err(_) => eclipse_core::question::Answer::Declined(
             "nobody was at the terminal to answer".to_string(),
         ),
     }
@@ -245,20 +253,23 @@ fn read_answer(
 /// (`#594`). When stdin is not a terminal but the process has one, the question goes to `/dev/tty`
 /// and the answer comes from there. With no terminal at all the read returns nothing, which is a
 /// refusal for the right reason: nobody was asked.
-fn answer_line() -> std::io::Result<String> {
+fn answer_line() -> std::io::Result<Option<String>> {
     let mut line = String::new();
     if !std::io::stdin().is_terminal() {
         if let Ok(tty) = std::fs::File::open("/dev/tty") {
-            std::io::BufReader::new(tty).read_line(&mut line)?;
-            return Ok(line);
+            let read = std::io::BufReader::new(tty).read_line(&mut line)?;
+            return Ok((read > 0).then_some(line));
         }
     }
-    std::io::stdin().lock().read_line(&mut line)?;
-    Ok(line)
+    let read = std::io::stdin().lock().read_line(&mut line)?;
+    // `#869`: the end of the input is not an empty line. A pipe that closed, `/dev/null` and a
+    // background task with no keyboard all read zero bytes, and reading that as "enter alone" told
+    // the model a person had refused a call nobody was asked about.
+    Ok((read > 0).then_some(line))
 }
 
 /// The `[y/s/N]` question, for a pipe or a terminal without raw mode.
-fn line_prompt(style: &Style, tool: &str, summary: &str) -> Choice {
+fn line_prompt(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
     let prompt = format!(
         "{} {} {} {} ",
         style.yellow("?"),
@@ -270,11 +281,11 @@ fn line_prompt(style: &Style, tool: &str, summary: &str) -> Choice {
     let _ = write!(err, "{prompt}");
     let _ = err.flush();
     match answer_line() {
-        // A line, or the end of one: a person who pressed enter without a word is a refusal, and
-        // `from_line` says so.
-        Ok(line) => Choice::from_line(&line),
-        // No answer readable (no terminal, a script that died): refusal, never consent.
-        Err(_) => Choice::Deny,
+        // A line: a person who pressed enter without a word is a refusal, and `from_line` says so.
+        Ok(Some(line)) => Some(Choice::from_line(&line)),
+        // `#869`: nobody answered. `None` is not a refusal — the caller records the call and stops
+        // instead of telling the model a person declined.
+        Ok(None) | Err(_) => None,
     }
 }
 
