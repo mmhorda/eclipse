@@ -6,6 +6,85 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.19.2] — 2026-12-05
+
+The audit list, landed. Twenty-one commits, no new setting, and nothing that was right before was
+changed: a day of the fan-out found defects in every crate — a panic behind `execute_code`'s retry, a
+session delete that could take a session a live run was holding, a streamed retry that paid twice, a
+Telegram bot anyone who could message it could run — and one that a person could see, where a
+provider row in the dashboard shut the model menu it was drawn in. Each fix carries the test that
+failed without it.
+
+### Fixed
+
+- **The dashboard's provider step no longer closes the menu it is drawn in** (`#731`, PR `#817`).
+  `loadModels` emptied `#modellist` before its only `await`, so the `<button>` whose click was still
+  bubbling left the document; the document-level dismissal read that as a click outside, shut the
+  menu and bumped `modelSeq`, and the fetch's answer was thrown away by its own guard. The dismissal
+  now ignores a target the page has already replaced and a row's own redraw runs one task later, so
+  `‹ providers` works on the way back for the same reason a provider row works on the way in.
+- **A named first route** (`#735`, PR `#736`). `[provider] name` was a key nothing read, so the first
+  provider was always called `default`; it is named now, and `default` stays its id.
+- **Provider retries and deadlines keep their promises** (`#746` `#747` `#756`, PR `#801`). A streamed
+  retry honours `retry_after_send = false` instead of repeating a billed request, a non-streamed reply
+  is no longer killed at `timeout_secs` of generation time, and `/v1/chat/completions` acts on
+  `max_tokens` / `max_completion_tokens` instead of ignoring them.
+- **The tool surface** (`#740` `#741` `#743` `#744` `#778` `#791`, PR `#792`). The `ETXTBSY` retry
+  retried by panicking, the bridge served one request at a time so a slow call became a "closed
+  connection" while the tool still ran, the risk classifier missed the program after a wrapper's flag
+  (`xargs -n 1 rm`), `patch` read a whole file before any size or type check, `bash -o pipefail -c …`
+  was never classified, and `execute_code` dropped non-string `args` entries.
+- **A delete cannot take a session a run is holding** (`#748` `#751`, PR `#796`). Deleting a running
+  session unlinked its lock, let a second run start, and the old run re-created the row; `DELETE` is
+  refused while a run holds it.
+- **Search answers what was asked** (`#781` `#782` `#783`, PR `#807`). A named session is no longer
+  answered from a global top-10, the 50,000-entry cap is reported instead of silently truncating, and
+  `files_only` / `count` paging no longer mixes match units with file units.
+- **Config and doctor honesty** (`#749` `#750` `#764` `#765` `#766` `#786`, PR `#806`). A set
+  `ECLIPSE_CONFIG` pointing at a missing file is no longer ignored, an unreadable context file is
+  reported rather than dropped, `doctor` respects `--no-mcp` and `mcp_timeout_secs` instead of running
+  every server twice, checks the `.env` belonging to the config it was given, the dashboard's Problems
+  report carries MCP start failures and tool rejections, and an I/O write failure is no longer
+  reported as "failed to read".
+- **`doctor` resolves `~` against the injected env** (`#737`, PR `#738`), so a test no longer asserts
+  a property of the machine it runs on.
+- **`doctor`'s tools warning measures what plugins and MCP add** (`#727`, PR `#739`), not the stock
+  install's own built-in tools.
+- **A frame lays out the turn in flight, not the whole session** (`#758`, PR `#805`), so every streamed
+  token no longer re-lays out the transcript twice.
+- **The full-screen interface's own defects** (`#759` `#760` `#761` `#762` `#785`, PR `#804`). The run
+  clock measures the run rather than the launch, `/new`, `/resume` and `/clear` have the busy guard
+  they were missing, `/cron` and `/gateway` no longer run synchronously on the event-loop thread with
+  no timeout, cron rows are printed once instead of twice, and `!cmd &` no longer holds the composer
+  until the background process exits.
+- **A loop tick that never ran no longer says its condition was met** (`#742` `#752`, PR `#798`), and
+  the gateway's sweeper stops retrying a failing turn every five seconds for ever.
+- **A Telegram bot answers only the chats its owner listed** (`#753` `#754`, PR `#797`), and a failed
+  turn tells the sender instead of only the log.
+- **Flares** (`#755` `#780` `#784`, PR `#794`). Unspent iterations are refunded instead of dropping
+  jobs 5..N under the default config, `speak` / `transcribe` no longer bypass the `write_file` /
+  `read_file` policy, and a refused merge keeps the work it would have deleted.
+- **A `git` that hangs is bounded** (`#757`, PR `#809`): 120 s and a named `TimedOut`, and the worktree
+  phases leave the runtime worker so a stuck run cannot stall `/healthz`.
+- **`find_mvhd_duration` caps `moov` nesting** (`#763`, PR `#795`), so a crafted MP4 cannot walk the
+  stack off its end.
+- **`replace_markers` no longer slices a multi-byte character** (`#745`, PR `#793`), or the text after
+  a marker.
+- **MCP, plugins, hooks and skills, eleven defects** (`#352` `#768`, PR `#815`): a recall on the
+  blocking pool, a failing `after_tool` hook named instead of ignored, a hook with no `command`
+  dropped at load, an inline `[[prompt]]` text cut to a bound and the bound said, a multibyte body
+  split across reads arriving whole, a `tools/list` cursor that repeats an error rather than a silent
+  cutoff, a blocked stdio write bounded by the call deadline, and a symlinked skills directory walked
+  with the cap reported.
+- **Config and routing, three defects** (`#770`, PR `#816`): a reused stream index no longer merges two
+  parallel tool calls' arguments, the `shown` counter counts every delta rather than only `Text`, and
+  `latency_ms` includes time-to-first-byte.
+- **Five small defects in audio, flares and worktrees** (PR `#814`). The flare ledger stops calling a
+  dropped run `cancelled` and checks `failed` first, a one-to-three byte upload no longer panics the
+  upload check, a streamed WAV header no longer makes a ten-second clip 6.7 hours long, an unreachable
+  host is no longer reported as a timeout, and `CallCgroup::drop` stops blocking an async thread for
+  200 ms and claiming it cleaned a directory it did not.
+
 ## [0.19.1] — 2026-12-04
 
 Two things about the top of the screen, both of which were true before only in the narrowest
