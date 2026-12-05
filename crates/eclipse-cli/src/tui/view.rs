@@ -81,10 +81,13 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
         // `#714`: the question takes the frame before the picker and the approval, because it is
         // the only one of the three a run can be stopped on with no other key meaning anything.
         asking(f, area, a);
+    } else if let Some(a) = &app.approval {
+        // `#857`: the approval is drawn before the picker because keys go to the approval first
+        // (`act()`). Drawing a picker on top of a card that is receiving `y`/`s`/`N` hid the call
+        // while the keystroke granted it.
+        approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(p) = &app.picker {
         picker(f, area, p);
-    } else if let Some(a) = &app.approval {
-        approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(m) = &app.menu {
         menu(f, area, rows[3], m);
     }

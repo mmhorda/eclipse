@@ -624,10 +624,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 summary,
                 reply,
             }) => {
+                // `#857`: a card that receives `y`/`s`/`N` must be the only thing on the frame. A
+                // picker left open over it hid the call while the keystroke granted it.
+                app.picker = None;
                 app.approval = Some(Approval::new(tool, summary, reply));
                 redraw = true;
             }
             Ok(UiEvent::Question { asked, reply }) => {
+                app.picker = None;
                 app.asking = Some(app::Asking::new(asked, reply));
                 redraw = true;
             }
@@ -1496,6 +1500,16 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 }
                 return Action::None;
             }
+            // `#855`: a letter or digit typed in the first moments of a card's life belongs to the
+            // sentence the person was writing, not to a card they have not seen yet. It goes into
+            // the composer, where the steer it was meant to be is still there once the card is
+            // answered. Esc and Enter stay live: both mean "no" by default.
+            KeyCode::Char(c @ ('1' | '2' | '3' | 'y' | 'Y' | 'n' | 'N'))
+                if !app.approval.as_ref().is_some_and(|a| a.settled()) =>
+            {
+                app.input.push(c);
+                return Action::None;
+            }
             KeyCode::Char('1') => {
                 app.answer_approval(Choice::Once);
                 return Action::None;
@@ -1514,6 +1528,17 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 app.answer_approval(Choice::Deny);
+                return Action::None;
+            }
+            // Type-ahead is not dropped: every other printable key lands in the composer, so the
+            // words typed at a card are still there to send once it is answered.
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.input.push(c);
                 return Action::None;
             }
             _ => return Action::None,
@@ -1693,7 +1718,10 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             // as a second run. The loop decides: a run in flight takes the words as a steer, and
             // with nothing running this is the ordinary submit it always was.
             let text = app.take();
-            let trimmed = text.trim().to_string();
+            // `#860`: a chip is what the composer draws; the paste behind it is what the line
+            // means. Expanding here covers every way a line is consumed — a turn, a steer, a slash
+            // command's argument, a `!` line the shell would otherwise be handed `[Pasted #1: …]`.
+            let trimmed = app.expand_pastes(text.trim());
             if trimmed.is_empty() {
                 // A list that is still on its way is not a keystroke that did nothing.
                 if app.listing_models {
@@ -1706,6 +1734,8 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             }
             if let Some(cmd) = trimmed.strip_prefix('/') {
                 let cmd = format!("/{cmd}");
+                // The paste has been put back into the command, so nothing is left to restore.
+                app.pastes.clear();
                 // Echo the command, the way a shell shows what it ran.
                 app.blocks.push(Block::User(trimmed));
                 return Action::Command(cmd);
@@ -1992,6 +2022,20 @@ fn submit_as(
     yolo: &crate::yolo::Yolo,
     how: Sent,
 ) {
+    // `#854`: one run per session. Overwriting `running` here lost the live run's cancel and steer
+    // and left two loops appending to one history; the commands that get here refuse while busy, so
+    // this is the backstop, not the user-facing guard.
+    debug_assert!(
+        running.is_none(),
+        "a run was started while another was in flight"
+    );
+    if running.is_some() {
+        app.note(
+            NoteKind::Warn,
+            "a run is in flight — /stop it (or esc) before sending again",
+        );
+        return;
+    }
     // The line carried chips where the paste was; the model gets the paste. A retry's text comes
     // back from the store already expanded, and the chips it belonged to are long gone.
     let text = app.expand_pastes(&text);
@@ -2372,7 +2416,19 @@ fn command(app: &mut App, cmd: &str) -> Command {
             }
             app.clear_transcript();
         }
-        "/retry" => return Command::Retry,
+        // `#854`: a retry starts a run. With one in flight it overwrote the live `Running`, so the
+        // first run's cancel and steer were lost (esc and `/stop` could no longer reach it) and two
+        // loops wrote one history.
+        "/retry" => {
+            if app.busy() {
+                app.note(
+                    NoteKind::Warn,
+                    "a run is in flight — /stop it (or esc) before retrying",
+                );
+                return Command::Keep;
+            }
+            return Command::Retry;
+        }
         "/stop" => return Command::Stop,
         // The spawn and the registry read are the loop's: it owns the handles a child inherits,
         // and the same one `/tasks` reads back. A missing argument is said here, where the
@@ -2446,7 +2502,17 @@ fn command(app: &mut App, cmd: &str) -> Command {
             );
             return Command::Keep;
         }
-        "/compress" => return Command::Compress,
+        // `#854`: compaction rewrites the session a run is writing to.
+        "/compress" => {
+            if app.busy() {
+                app.note(
+                    NoteKind::Warn,
+                    "a run is in flight — /stop it (or esc) before compacting",
+                );
+                return Command::Keep;
+            }
+            return Command::Compress;
+        }
         // `#240`: the same three words the REPL answers, from the same renderer for `list`. The
         // store is opened for the one `UPDATE`; the interface holds no handle to it.
         "/archive" => match app.place.as_ref().and_then(|p| p.sessions.clone()) {
@@ -2722,15 +2788,71 @@ mod tests {
     fn an_approval_owns_the_keyboard() {
         let mut a = app();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        a.approval = Some(Approval::new("shell".into(), "rm -rf".into(), tx));
-        // A normal character is swallowed, not typed into the composer.
+        let mut card = Approval::new("shell".into(), "rm -rf".into(), tx);
+        card.backdate();
+        a.approval = Some(card);
+        // `#855`: a character that is not an answer goes into the composer — the steer the person
+        // was writing is kept, not dropped on the floor as it used to be.
         assert_eq!(act(&mut a, key(KeyCode::Char('x'))), Action::None);
-        assert!(a.input.is_empty());
+        assert_eq!(a.input, "x", "type-ahead lands in the composer");
         assert!(a.approval.is_some());
         // `y` answers and clears the modal.
         assert_eq!(act(&mut a, key(KeyCode::Char('y'))), Action::None);
         assert!(a.approval.is_none());
         assert_eq!(rx.try_recv(), Ok(Choice::Once));
+    }
+
+    /// `#860`: a slash command's argument is the paste, not the chip that stands for it. `!` too:
+    /// the shell was being handed `[Pasted #1: 3 line(s), 120 chars]` and ran it.
+    #[test]
+    fn a_slash_command_and_a_bang_line_carry_the_paste_not_the_chip() {
+        let mut a = app();
+        a.pastes.push(app::Paste {
+            chip: "[Pasted #1: 2 line(s), 9 chars]".into(),
+            text: "one\ntwo".into(),
+        });
+        a.input = "/bg [Pasted #1: 2 line(s), 9 chars]".into();
+        a.cursor = a.input.chars().count();
+        let action = act(&mut a, key(KeyCode::Enter));
+        assert_eq!(
+            action,
+            Action::Command("/bg one\ntwo".into()),
+            "the paste is the line"
+        );
+        assert!(
+            a.pastes.is_empty(),
+            "the paste was consumed, not left to rot"
+        );
+
+        // A bang line is a `Submit`, and it is expanded by the time the shell parses it.
+        let mut a = app();
+        a.pastes.push(app::Paste {
+            chip: "[Pasted #1: 2 line(s), 9 chars]".into(),
+            text: "one\ntwo".into(),
+        });
+        a.input = "! echo [Pasted #1: 2 line(s), 9 chars]".into();
+        a.cursor = a.input.chars().count();
+        assert_eq!(
+            act(&mut a, key(KeyCode::Enter)),
+            Action::Submit("! echo one\ntwo".into())
+        );
+    }
+
+    /// `#855`: a `y` typed before the card has been on screen is not an answer to it — it is the
+    /// tail of the sentence somebody was writing when the card appeared.
+    #[test]
+    fn a_letter_typed_before_the_card_appeared_is_not_an_answer() {
+        let mut a = app();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "rm -rf".into(), tx));
+        assert_eq!(act(&mut a, key(KeyCode::Char('y'))), Action::None);
+        assert!(a.approval.is_some(), "the card is still waiting");
+        assert_eq!(a.input, "y", "the key went into the composer");
+        assert!(rx.try_recv().is_err(), "nothing was answered");
+
+        // Esc is always live: it means no, and no is the safe reading.
+        assert_eq!(act(&mut a, key(KeyCode::Esc)), Action::None);
+        assert_eq!(rx.try_recv(), Ok(Choice::Deny));
     }
 
     #[test]
@@ -2764,7 +2886,9 @@ mod tests {
     fn the_second_answer_is_the_one_that_lasts() {
         let mut a = app();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        a.approval = Some(Approval::new("shell".into(), "date".into(), tx));
+        let mut card = Approval::new("shell".into(), "date".into(), tx);
+        card.backdate();
+        a.approval = Some(card);
         // `2` is the session answer, reachable without counting arrows.
         assert_eq!(act(&mut a, key(KeyCode::Char('2'))), Action::None);
         assert_eq!(rx.try_recv(), Ok(Choice::Session));
@@ -3675,10 +3799,12 @@ mod tests {
     fn the_menu_stays_shut_while_an_approval_or_a_picker_is_up() {
         let mut a = app();
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        a.approval = Some(Approval::new("shell".into(), "date".into(), tx));
+        let mut card = Approval::new("shell".into(), "date".into(), tx);
+        card.backdate();
+        a.approval = Some(card);
         typed(&mut a, "/");
-        assert!(a.menu.is_none());
-        assert!(a.input.is_empty(), "the approval swallowed the key");
+        assert!(a.menu.is_none(), "no menu over an approval");
+        assert_eq!(a.input, "/", "the key is kept, not swallowed (`#855`)");
 
         let mut a = app();
         a.set_sessions(vec![app::Picked {
