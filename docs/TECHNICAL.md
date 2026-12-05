@@ -3962,6 +3962,13 @@ rather than reflowing the column it reports on. The rows are `role="menuitem"` b
 `focusRow` walks exactly what Tab would reach, and `Escape` is one level at a time (submenu → list →
 closed, focus back on the button).
 
+**A menu row may redraw the menu, but nothing it does may make its own click look like a click
+outside (#731).** Emptying `#modellist` in a row's own handler detaches the very `<button>` whose
+click is still bubbling, and `contains` is false for a node that is in neither the panel nor the
+document — so the dismissal ignores a detached target before it judges the panel, and a row's own
+redraw runs one task later (`redrawAfterClick`) rather than during the click, which leaves
+`modelSeq` meaning "a newer open won" and not "the row I clicked deleted itself".
+
 **The submenu turns the dial rather than describing it (#275).** It used to be honest and useless:
 the effort rows were drawn disabled because the dashboard builds its agent once at startup, so a
 click could only have changed the next process. `POST /api/reasoning` closes that — it calls the
