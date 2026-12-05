@@ -5098,6 +5098,14 @@ the top of this file).
 
 ### Using it
 
+- **The page can read what the agent wrote.** A file the agent saved into the workspace is
+  listed, previewed and downloaded from the dashboard — read-only, and confined to
+  `[tools] workspace_root` by the same rule the file tools obey, so `..`, an absolute path
+  outside the root, and a symlink that leaves it are refused. `.env` (and `.env.*`, `.envrc`)
+  is never listed or read, and neither is anything under `[tools] shell_isolate_hide`
+  (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A preview is capped at 256 KiB
+  and a download at 64 MiB; a binary file says so rather than showing you mojibake. The
+  attachments you sent are not reachable this way: they live outside the workspace.
 - The page lists your sessions, lets you open one, and starts new chats. An answer is drawn
   as markdown, by the same parse the terminal uses: headings, bullets, quotes, bold and
   italic, links, and fenced code blocks with the language in a header row, a **copy** button,
