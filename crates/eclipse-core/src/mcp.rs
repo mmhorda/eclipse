@@ -1028,6 +1028,14 @@ impl Server {
         // pipe and blocking on its own writes, and keeps the tail for the error message when
         // something goes wrong.
         if let Some(mut err) = child.stderr.take() {
+            // `#879`: one buffer per server, appended to by every child it ever had — so after a
+            // crash and a respawn the new failure could quote the dead process's stderr, and
+            // `stderr_tail_soon` stops waiting as soon as the tail is non-empty, which cut the wait
+            // for the real message short. Each connection gets a clean story.
+            self.stderr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             let keep = Arc::clone(&self.stderr);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 1024];
