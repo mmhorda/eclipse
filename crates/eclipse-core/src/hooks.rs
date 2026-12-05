@@ -454,23 +454,37 @@ impl LoopHooks {
         tool: &str,
         arguments: &str,
     ) -> Result<Option<DispatchRepair>, String> {
+        // `#879`: the first repair used to end the loop, so every hook after the repairing one — a
+        // guard that would have stopped the rewritten call, for instance — never saw the call that
+        // was actually going to run. The rest are consulted on the repaired call now, and the last
+        // rewrite wins: a later hook saw everything the earlier one decided.
+        let mut repaired: Option<DispatchRepair> = None;
+        let (mut tool, mut arguments) = (tool.to_string(), arguments.to_string());
         for hook in &self.hooks {
             match hook
                 .on_dispatch(Dispatch {
                     session,
-                    tool,
-                    arguments,
+                    tool: &tool,
+                    arguments: &arguments,
                 })
                 .await
             {
                 DispatchAction::Proceed => {}
-                DispatchAction::Repair { name, arguments } => {
-                    return Ok(Some(DispatchRepair { name, arguments }))
+                DispatchAction::Repair {
+                    name: rewritten_name,
+                    arguments: rewritten_arguments,
+                } => {
+                    tool = rewritten_name;
+                    arguments = rewritten_arguments;
+                    repaired = Some(DispatchRepair {
+                        name: tool.clone(),
+                        arguments: arguments.clone(),
+                    });
                 }
                 DispatchAction::Stop(reason) => return Err(reason),
             }
         }
-        Ok(None)
+        Ok(repaired)
     }
 
     pub async fn outcome(

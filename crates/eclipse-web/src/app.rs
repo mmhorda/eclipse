@@ -298,6 +298,29 @@ impl Drop for TickedRun {
     }
 }
 
+/// `#868`: a run started outside this crate — a Telegram turn — registered under the same
+/// `LiveRun` row a chat and a tick use, so `/stop` and `POST /api/runs/:id/cancel` can reach it
+/// instead of answering "nothing is running" while it spends tokens.
+///
+/// Held for the run's lifetime; dropping it removes the row, exactly as `TickedRun` does.
+pub struct ForeignRun(TickedRun);
+
+impl ForeignRun {
+    /// Register `session`'s run and hand back its `Cancel`.
+    pub fn register(state: &Shared, session: &str) -> (Self, Cancel) {
+        let (inner, cancel) = TickedRun::register(state, session);
+        (Self(inner), cancel)
+    }
+}
+
+impl Drop for ForeignRun {
+    fn drop(&mut self) {
+        // The row leaves the map when the inner `TickedRun` drops; naming it here is what makes
+        // this type a guard rather than a wrapper the compiler calls dead.
+        std::hint::black_box(&self.0);
+    }
+}
+
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
@@ -1174,32 +1197,32 @@ impl LoginThrottle {
         }
     }
 
-    /// How many seconds until another attempt is worth making, or `None` when it may be tried now.
-    /// Callers ask *before* comparing the token: a locked-out guess must cost nothing to refuse.
-    fn wait_for(&self) -> Option<u64> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let until = g.until?;
-        let now = Instant::now();
-        if now >= until {
-            return None;
-        }
-        Some((until - now).as_secs().max(1))
-    }
-
-    /// A wrong token: count it, and once the free ones are gone make the next attempt wait —
-    /// doubling up to the cap, so a run of guesses slows to one a minute.
-    fn fail(&self) {
+    /// Claim this attempt: `Ok(())` when it may be made, `Err(secs)` when the caller has to wait.
+    ///
+    /// `#876`: the check and the count are one decision. A client could send N guesses at once and
+    /// every one of them passed the "may I try" question before any of them recorded a failure, so
+    /// the free tries and the doubling delay did not apply to a burst — the shape a guesser
+    /// actually uses. The attempt is counted from the moment it is allowed; a right credential
+    /// resets the counter in `reset` below.
+    fn attempt(&self) -> std::result::Result<(), u64> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(until) = g.until {
+            if now < until {
+                return Err((until - now).as_secs().max(1));
+            }
+        }
         g.wrong = g.wrong.saturating_add(1);
         if g.wrong <= self.free {
-            return;
+            return Ok(());
         }
         let step = g.wrong - self.free - 1;
         let delay = self
             .base
             .saturating_mul(1u32.checked_shl(step.min(16)).unwrap_or(u32::MAX))
             .min(self.cap);
-        g.until = Some(Instant::now() + delay);
+        g.until = Some(now + delay);
+        Ok(())
     }
 
     /// A right token: whatever was counted is no longer this caller's problem.
@@ -1246,8 +1269,9 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    // Asked before the comparison, so a locked-out guess costs a comparison nothing.
-    if let Some(secs) = st.throttle.wait_for() {
+    // Claimed before the comparison, so a locked-out guess costs a comparison nothing — and claimed
+    // rather than merely asked, so a burst of guesses cannot all get a free try (`#876`).
+    if let Err(secs) = st.throttle.attempt() {
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             login_html(
@@ -1289,7 +1313,9 @@ async fn login(
         .await
         .unwrap_or(false);
     if !passed {
-        st.throttle.fail();
+        // The attempt was counted when it was allowed (`Throttle::attempt`), which is what makes a
+        // concurrent burst obey the delay at all (`#876`).
+
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
         // well be right, and the cookie is what will not survive.
         let hint = match frame_hint(&headers) {
@@ -1671,10 +1697,10 @@ async fn index(
         .unwrap_or("");
     // `#340`: read per page, not cached at startup — the word on the row must be the mode in
     // force now, and a config edit is exactly the kind of thing a reload is for.
-    let judged = st
-        .reload_config()
-        .map(|c| c.cli.approval == eclipse_core::config::Approval::Smart)
-        .unwrap_or(false);
+    // `#868`: the badge describes the agent that is answering. Reading it from a config reload was
+    // file I/O on a runtime worker for every page load, and a config that stopped parsing read as
+    // "smart approval is off" while the running agent was still judging.
+    let judged = st.agent.as_ref().is_some_and(|a| a.approval_judge());
     let model = st.current_model();
     let model = model.as_deref().unwrap_or("(not configured)");
     // The effort in force is a fact about the process rather than about a turn, so it is rendered
@@ -4763,6 +4789,17 @@ const MAX_ATTACHED_CHARS: usize = 192 * 1024;
 ///
 /// `Err` is a sentence for the operator, not a 500: every refusal here is something the page could
 /// have prevented, and the point of the sentence is that it says which item and why.
+/// A bounded, single-line attachment label (`#868`): `None` when the page sent something that
+/// cannot be a name — empty, over 120 characters, or carrying a control character.
+fn one_line_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 120 || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn compose_attachments(
     message: &str,
     items: &[Attachment],
@@ -4780,11 +4817,19 @@ fn compose_attachments(
     let mut pictures: Vec<eclipse_core::message::ImagePart> = Vec::new();
     let mut added = 0usize;
     for item in items {
-        let name = if item.name.trim().is_empty() {
-            item.value.trim().to_string()
-        } else {
-            item.name.trim().to_string()
-        };
+        // `#868`: the name is the client's and it is quoted twice in the block below and kept in
+        // the transcript, so it is one bounded line. It never falls back to the body — a blank
+        // name on a 64 KB `text` item used to inline that body three more times — and a name with
+        // a newline in it could forge the delimiters the model reads as structure.
+        let name = one_line_name(&item.name).unwrap_or_else(|| {
+            match item.kind.as_str() {
+                // For these two the value is the name; it is validated in its own arm below.
+                "path" | "url" => one_line_name(&item.value).unwrap_or_else(|| "attachment".into()),
+                _ => "attachment".to_string(),
+            }
+        });
+        // The label is part of what the turn adds, so it is part of the cap.
+        added = added.saturating_add(name.chars().count());
         let block = match item.kind.as_str() {
             "text" => {
                 // One trailing newline is the file's, not a second blank line inside the block.
@@ -5358,6 +5403,11 @@ async fn chat(
     let run_id = eclipse_core::token::random_hex(16)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cancel = Cancel::new();
+    // `#851`: the page hanging up is a cancellation, not a silent background turn. The guard is a
+    // clone taken here because `cancel` itself moves into the spawned run below; it rides in the
+    // stream's own state, so dropping the body — a tab closed, a reload, a lost connection — fires
+    // it, and the run stops at its next boundary instead of spending the rest of its budget.
+    let hangup = CancelOnDrop(cancel.clone());
     // `#646`: one queue per run, handed to the run and kept here so a POST that arrives while the
     // page is streaming can reach it. A turn with no keyboard never fills it.
     let steer = eclipse_core::steer::Steer::new();
@@ -5440,16 +5490,18 @@ async fn chat(
         ))
     });
     // Closing the response (the browser went away, reloaded or navigated) drops this stream and
-    // with it `rx` — the events stop reaching the page, but the run is not cancelled: the
-    // gateway carries the turn to the end, and the store keeps the rows it wrote. The page has no
-    // run id after a reload, so nothing here can name what to stop.
-    // Both ride in the stream's own state rather than in the closure's captures: `unfold` hands its
-    // state back to itself, so the reading costs no clone per event and the body below keeps the
-    // indentation it had.
-    let state = (rx, rail, report, plan_store, plan_session);
+    // with it `rx`. `#643` let the run carry on at that point, on the premise that the tab could
+    // come back and read the answer — but a reload drops the run id, so nothing can reattach: the
+    // turn kept calling the provider to the end of its iteration budget and held one of the
+    // `MAX_CONCURRENT_CHATS` slots, with no Stop button on the page that asked for it (`#851`).
+    // The state now carries the guard, so the drop is the cancellation.
+    // All of it rides in the stream's own state rather than in the closure's captures: `unfold`
+    // hands its state back to itself, so the reading costs no clone per event and the body below
+    // keeps the indentation it had.
+    let state = (rx, rail, report, plan_store, plan_session, hangup);
     let rest = stream::unfold(
         state,
-        |(mut rx, rail, report, plan_store, plan_session)| async move {
+        |(mut rx, rail, report, plan_store, plan_session, hangup)| async move {
             let item = rx.recv().await?;
             let ev = match item {
                 Out::Event(AgentEvent::ToolCall {
@@ -5633,11 +5685,25 @@ async fn chat(
             };
             Some((
                 Ok::<_, Infallible>(ev),
-                (rx, rail, report, plan_store, plan_session),
+                (rx, rail, report, plan_store, plan_session, hangup),
             ))
         },
     );
     Ok(Sse::new(first.chain(rest).boxed()).keep_alive(KeepAlive::default()))
+}
+
+/// `#851`: cancels the run when the response body is dropped.
+///
+/// The run is spawned detached so it outlives no request in particular, which left nothing to fire
+/// `Cancel` when the browser went away: a closed tab, a reload, a lost connection. The dashboard
+/// has no re-attach route — the run id dies with the page — so a dropped stream can only mean
+/// nobody is reading, and the honest thing to do with a turn nobody is reading is to stop it.
+struct CancelOnDrop(Cancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 #[cfg(test)]
@@ -5774,29 +5840,6 @@ mod tests {
             let _dropped = MarkDropped(self.dropped.clone());
             tokio::time::sleep(Duration::from_secs(600)).await;
             Ok(Message::assistant("too late"))
-        }
-    }
-
-    /// Answers after a moment, so a test can prove a run is in flight when the connection goes
-    /// away and then carries it to the end. `entered` is set when the model call starts.
-    struct Slow {
-        entered: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    #[async_trait]
-    impl ChatProvider for Slow {
-        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
-            unreachable!()
-        }
-        async fn chat_stream(
-            &self,
-            _: &[Message],
-            _: &[ToolSpec],
-            _: eclipse_core::stream::DeltaFn<'_>,
-        ) -> CoreResult<Message> {
-            self.entered.store(true, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            Ok(Message::assistant("slow reply"))
         }
     }
 
@@ -12790,66 +12833,47 @@ mod tests {
         assert!(st.store.list().unwrap().is_empty(), "no turn was written");
     }
 
-    /// `#643`: a reload mid-run does not cancel the run — the run belongs to the gateway, not to
-    /// the tab that happened to ask for it. The browser drops its body mid-turn and the store
-    /// still ends up with the user row and the answer: the turn completes server-side.
+    /// `#851`: a closed connection cancels the run.
+    ///
+    /// `#643` deliberately let the run finish, on the premise that the tab could come back for it.
+    /// It cannot — a reload drops the run id, so the page has no way to reattach and no Stop button
+    /// — which made the old contract a turn spending the rest of its budget, and holding one of the
+    /// `MAX_CONCURRENT_CHATS` slots, for nobody. The body going away now fires `Cancel`, the model
+    /// call's future is dropped, and its slot comes back.
     #[tokio::test]
-    async fn a_closed_connection_leaves_the_run_to_finish() {
+    async fn a_closed_connection_cancels_the_run_instead_of_spending_its_whole_budget() {
         use futures_util::StreamExt;
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path().join("sessions"));
-        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let agent = Agent::new(
-            Arc::new(Slow {
-                entered: entered.clone(),
-            }),
-            Arc::new(ToolRegistry::default()),
-            store.clone(),
-            "sys".into(),
-            3,
-        );
-        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+        let (st, entered, dropped) = hanging_state(dir.path());
         let resp = router(st.clone())
             .oneshot(chat_req(json!({"message": "hang"})))
             .await
             .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
         let mut body = resp.into_body().into_data_stream();
         body.next().await.unwrap().unwrap();
         assert!(
             wait_for(&entered, 2000).await,
             "the model call never started"
         );
+        assert!(!dropped.load(Ordering::SeqCst), "still in flight");
         // The browser reloads: the response body goes away mid-run.
         drop(body);
-        // The run is the gateway's, not this tab's: it finishes and the store keeps both rows.
-        let mut stored = 0usize;
+        assert!(
+            wait_for(&dropped, 2000).await,
+            "the model call outlived the page that asked for it"
+        );
         for _ in 0..100 {
-            stored = st
-                .store
-                .list()
-                .unwrap()
-                .first()
-                .map(|s| s.messages)
-                .unwrap_or(0);
-            if stored >= 2 {
+            if st.chat_slots.available_permits() == MAX_CONCURRENT_CHATS {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(
-            stored, 2,
-            "the run must finish server-side after the connection drops"
+            st.chat_slots.available_permits(),
+            MAX_CONCURRENT_CHATS,
+            "a cancelled run gives its chat slot back"
         );
-        let id = st.store.list().unwrap().first().unwrap().id.clone();
-        let msgs = st.store.load(&id).unwrap();
-        assert_eq!(msgs.len(), 2, "{msgs:?}");
-        assert_eq!(msgs[0].role, eclipse_core::message::Role::User, "{msgs:?}");
-        assert_eq!(
-            msgs[1].role,
-            eclipse_core::message::Role::Assistant,
-            "{msgs:?}"
-        );
-        assert_eq!(msgs[1].content.as_deref(), Some("slow reply"), "{msgs:?}");
     }
 
     /// `#852`: two cron writes must not overlap. The lock is taken inside the blocking call, so a

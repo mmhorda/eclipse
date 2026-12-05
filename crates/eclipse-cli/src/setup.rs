@@ -825,17 +825,40 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
             .with_context(|| format!("writing {}", dotenv.display()))?;
         made_token = true;
     }
+    // `#869`: kept so a config that will not load can be put back. `parse_text` above proves the
+    // file parses; only a load proves the install still starts.
+    let previous_text = std::fs::read_to_string(config_path).ok();
     config::save_config_text(config_path, &text)
         .with_context(|| format!("writing {}", config_path.display()))?;
 
     // Seed the context files (AGENT.md, USER.md, MEMORY.md) in the effective profile's memory
     // directory: an install whose agent cannot say who it is talking to is not finished.
-    let saved = config::Config::load_with_profile(
+    // `#869`: the read-back is the proof, not a decoration. A file that parses but does not load
+    // used to be discovered by the next command, with the wizard's own output saying it worked —
+    // so a failure here puts the previous file back and says why.
+    let saved = match config::Config::load_with_profile(
         target.config_base(),
         target.profile.as_deref(),
         &config::process_env,
-    )
-    .ok();
+    ) {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            match &previous_text {
+                Some(previous) => {
+                    let _ = config::save_config_text(config_path, previous);
+                }
+                None => {
+                    let _ = std::fs::remove_file(config_path);
+                }
+            }
+            return Err(e).with_context(|| {
+                format!(
+                    "the setup result does not load, so {} was left as it was",
+                    config_path.display()
+                )
+            });
+        }
+    };
     if let Some(cfg) = saved
         .as_ref()
         .and_then(|c| c.memory_dir(&config::process_env))

@@ -199,8 +199,14 @@ fn check_config_version(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) 
     if cfg.config_version >= built {
         return;
     }
-    // A run against built-in defaults has no file to migrate, and says nothing about it.
-    let Some(path) = crate::config::config_path(env) else {
+    // A run against built-in defaults has no file to migrate, and says nothing about it. The file
+    // is the one that was loaded — `--config work.toml` used to be judged against the default
+    // file, so an old `work.toml` went unmentioned and a fresh one was blamed for it (`#867`).
+    let Some(path) = cfg
+        .source_path
+        .clone()
+        .or_else(|| crate::config::config_path(env))
+    else {
         return;
     };
     if !path.exists() {

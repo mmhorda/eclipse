@@ -1028,6 +1028,14 @@ impl Server {
         // pipe and blocking on its own writes, and keeps the tail for the error message when
         // something goes wrong.
         if let Some(mut err) = child.stderr.take() {
+            // `#879`: one buffer per server, appended to by every child it ever had — so after a
+            // crash and a respawn the new failure could quote the dead process's stderr, and
+            // `stderr_tail_soon` stops waiting as soon as the tail is non-empty, which cut the wait
+            // for the real message short. Each connection gets a clean story.
+            self.stderr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             let keep = Arc::clone(&self.stderr);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 1024];
@@ -1079,11 +1087,11 @@ impl Server {
                             break;
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.send(json!({
-                            "eclipse_unparsable": format!("{e}: {}", clip(&line, 200))
-                        }));
-                    }
+                    // `#872`: a launcher that prints a banner or a log line to stdout is common
+                    // (npm and python wrappers both do it) and it is not a protocol error. The line
+                    // is skipped; a server that never answers still fails, on the timeout, with its
+                    // stderr tail — which is the diagnosis that was actually wanted.
+                    Err(_) => continue,
                 }
             }
         });
@@ -1379,7 +1387,8 @@ fn wait_for(
         let left = deadline.saturating_duration_since(Instant::now());
         match pipe.rx.recv_timeout(left) {
             Ok(value) => {
-                eprintln!("[wait_for] got id={:?}", value.get("id"));
+                // `#872`: this printed on every server start and crash-respawn, and inside the TUI's
+                // alternate screen a raw stderr write corrupts the display.
                 if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
                     return Err(format!("the server wrote a line that is not JSON: {why}"));
                 }

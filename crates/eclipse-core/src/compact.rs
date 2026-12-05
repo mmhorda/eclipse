@@ -2488,7 +2488,10 @@ pub fn verbatim_users(messages: &[Message], max_chars: usize) -> String {
             continue;
         }
         let remaining = max_chars.saturating_sub(used);
-        if remaining <= 80 {
+        // `#878`: a small budget broke before the newest message was added, so a handoff of ~80
+        // characters carried no user words at all. The newest one is what a handoff cannot do
+        // without, so only the *later* ones may be dropped.
+        if remaining <= 80 && !chunks.is_empty() {
             break;
         }
         let text = if text.chars().count() > remaining {
@@ -2496,8 +2499,11 @@ pub fn verbatim_users(messages: &[Message], max_chars: usize) -> String {
         } else {
             text.to_string()
         };
-        chunks.push(format!("> {}", text.replace('\n', "\n> ")));
-        used += text.chars().count() + 3;
+        // What costs the budget is the formatted chunk — `> ` plus two characters per newline — not
+        // the message, so a multi-line paste overran `max_chars` by about 2 × lines (`#878`).
+        let chunk = format!("> {}", text.replace('\n', "\n> "));
+        used += chunk.chars().count() + 2;
+        chunks.push(chunk);
     }
     chunks.join("\n\n")
 }

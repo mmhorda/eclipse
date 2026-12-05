@@ -827,6 +827,11 @@ fn names_a_route_path(path: &str) -> bool {
             "provider.aux"
                 | "provider.delegate"
                 | "provider.fallback"
+                // `validate_routes` rejects these three by name, so a writer that skipped the
+                // check saved a typo that broke every later load (`#867`).
+                | "provider.approver"
+                | "provider.title"
+                | "provider.judge"
                 | "vision.route"
                 | "audio.transcribe"
                 | "audio.speak"
