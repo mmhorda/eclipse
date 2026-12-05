@@ -1848,6 +1848,12 @@ eclipse cron install-timer # a systemd user timer that ticks once a minute
 much of the text was left on disk. `eclipse cron list --json | jq '.jobs[] | select(.enabled)'` is
 one way to ask what will fire tonight.
 
+**A job's record belongs to its name.** `cron remove` deletes the job's entry in `state/cron.json`
+with the job, so a job added again under the same name starts from its own schedule instead of
+inheriting the anchor of the one before it — and retiming a job from `every 30m` to `daily 07:30`
+re-anchors it at the edit, because a calendar job measured from an interval's last run was due the
+instant it was edited, while one that had never run could never fall due at all (`#771`).
+
 Schedules, in **local** time:
 
 | Form | Meaning |
