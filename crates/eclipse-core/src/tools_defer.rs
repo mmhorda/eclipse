@@ -108,9 +108,11 @@ impl Tool for ToolSearch {
     }
 
     fn description(&self) -> &str {
+        // The registered names, not a reading of them (`#772`): the model calls what this text
+        // names, and `tool describe` was a name no session has.
         "Find tools this session has but does not describe: keyword search over their names and \
-         descriptions. Use it when the tool you want is not in your list — then `tool describe` \
-         it and `tool call` it. A tool you can already see needs neither."
+         descriptions. Use it when the tool you want is not in your list — then `tool_describe` \
+         it and `tool_call` it. A tool you can already see needs neither."
     }
 
     fn parameters(&self) -> Value {
@@ -813,5 +815,16 @@ mod tests {
         let out = run(&r, CALL, json!({"name": "nothing_here"}), &AllowAll).await;
         assert!(out.is_error);
         assert!(out.output.contains("unknown tool"), "{}", out.output);
+    }
+
+    /// `#772`: the description told the model to "`tool describe`" and "`tool call`" — names no
+    /// session has. A model follows this text literally, so it has to name the registered tools.
+    #[test]
+    fn the_search_description_names_the_tools_it_is_telling_the_model_to_call() {
+        let text = ToolSearch.description();
+        assert!(text.contains(DESCRIBE), "{text}");
+        assert!(text.contains(CALL), "{text}");
+        assert!(!text.contains("`tool describe`"), "{text}");
+        assert!(!text.contains("`tool call`"), "{text}");
     }
 }
