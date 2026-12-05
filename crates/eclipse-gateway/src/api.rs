@@ -295,6 +295,19 @@ pub async fn chat_completions(
         )
             .into_response();
     }
+    // Refused rather than ignored: the run produces the model's whole reply, so a cap here would
+    // be honoured by nothing and the client would read `finish_reason: "stop"` on an answer it
+    // asked to be shorter (`#756`). Saying no is the same treatment `n` and `stream` get.
+    if let Some(cap) = body.max_completion_tokens.or(body.max_tokens) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!(
+                "max_tokens = {cap} is not supported: this build returns the model's whole reply, \
+                 so a cap here would be ignored — omit it and cap the output on your side"
+            ), "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
     let Some(agent) = st.agent.clone() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,

@@ -1339,11 +1339,22 @@ What you are told, and what gets retried:
 |---|---|
 | Could not be sent at all: refused, DNS, TLS | yes, with backoff |
 | Sent, then reset or silent for `timeout_secs` | only with `retry_after_send = true` |
+| A streamed reply that went silent after the request went out | same rule: `retry_after_send` |
 | 408, 429, 5xx | yes, with backoff |
 | 401, 403 (wrong or missing key) | no |
 | 400, 404, 422 (a field or model the server rejects) | no |
 | The reply broke off before it finished | once, and only if no text had been shown yet |
 | A reply we cannot read | no |
+
+A streamed turn applies the same rule as a single request (`#746`): "nothing was shown yet" is
+not the same question as "nothing was sent", and a stream that was already written to the socket
+is billed even when it dies before its first token.
+
+`timeout_secs` is a *silence* budget. A streaming reply produces silences of a few hundred
+milliseconds between tokens; a non-streamed one produces none at all until the whole generation
+is ready, so a non-streamed call (the `--until` judge, compaction, vision, any `chat` that is not
+streamed) is given a generation floor of 15 minutes instead of dying at `timeout_secs` with the
+reply already billed (`#747`).
 
 A request that was already written to the socket is not repeated by default, even though the
 connection error looks the same: `/chat/completions` is billed and not idempotent, so a reset
@@ -2129,10 +2140,12 @@ curl -H "Authorization: Bearer <web.auth_token>" \
 - Auth is the same `web.auth_token`, as `Authorization: Bearer <token>`, compared in
   constant time. A browser cookie does **not** ride an API call.
 - `stream` is refused (HTTP 400) — a partial stream wearing an OpenAI shape is worse than a
-  flat one. `max_completion_tokens`/`max_tokens` are accepted and ignored rather than
-  mis-mapped onto the iteration budget; `model` is accepted and the configured model answers.
-  `n` is refused unless it is 1: this build answers one choice, and a client that reads
-  `choices[0]` after asking for three has no way to notice it got one (`#425`).
+  flat one. `max_completion_tokens`/`max_tokens` are refused the same way: the run answers with
+  the model's whole reply, so a cap here would be honoured by nothing while the client read
+  `finish_reason: "stop"` on an answer it asked to be shorter (`#756`). `model` is accepted and
+  the configured model answers. `n` is refused unless it is 1: this build answers one choice, and
+  a client that reads `choices[0]` after asking for three has no way to notice it got one
+  (`#425`).
 - **The reply carries no `usage`, and `finish_reason` is always `"stop"`.** Both are said
   plainly because both are places a client could be misled: the call drives a whole agent run
   — several requests, tool calls, maybe a compaction — so there is no single completion's token
