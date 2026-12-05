@@ -6,6 +6,59 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+The audit list, second pass. Four branches off one verified state, one CI round each: the scheduler
+stops leaving a removed job's anchor behind and re-anchors one that is retimed; a replayed call that
+defers again ends the run instead of walking on with a dangling `tool_call`; `doctor` names the
+fields that actually differ, and every declared route that nothing can reach; the update badge stops
+starting a `git` process per render; a deleted session takes its pictures with it; HTML extraction is
+linear again; and the pane stops dropping live blocks on `^L`. Every fix carries the test that
+failed without it. One issue (#775) is partially landed and stays open for the four handlers that
+still do their store work on an async worker.
+
+### Fixed
+
+- **The scheduler and the runtime edges** (`#771` `#773` `#790`, PR `#820`). A removed cron job
+  forgets its anchor, so a job created later under the same name does not inherit a `next_due`
+  computed for the old one, and a job retimed from an interval to a calendar schedule is anchored at
+  the edit rather than at the interval's last run. The goal judge and `--gate` take the run's
+  `Cancel`: a stop during a slow judgement ends the run instead of waiting out the model's timeout.
+  `tasks::write` names its own scratch file and installs with a link, so two entries written at once
+  cannot share a temp name. `loops::clear` and its helpers are gone — nothing called them. A replayed
+  call that defers a second time ends the replay in `AwaitingApproval` instead of returning `Ok`
+  with a `tool_calls` no tool will answer.
+- **The report and setup surfaces** (`#728` `#730` `#772`, PR `#821`). `doctor`'s profile-drift note
+  names the fields that differ — including `name` and the model ids — instead of an empty list, from
+  one walk that also derives the whole-struct comparison. `[provider] fallback` *is* the chain, so a
+  route declared beside it is reported: a note in `doctor` with no repair, and a finding in
+  `eclipse config check` text and `--json`, never an automatic append to the chain. Eleven smaller
+  defects in `doctor`, `update` and the problems report: a missing `sessions/` no longer prints an Ok
+  line beside its own warning, the tool-load problems `_skipped` was discarding are reported, a
+  missing enabled plugin is reported once with its repair, one malformed `SKILL.md` is counted once,
+  `Version` parses and orders pre-releases, the ancestry answer behind the update badge is memoised
+  instead of running `git` per render, the exit wait uses the check's 2 s budget rather than the
+  download's 20 s, and two dead public functions are gone.
+- **The data path** (`#774` `#788`, PR `#822`). The attachments budget refusal no longer underflows
+  (a debug panic, ~17 trillion MB in release) and names a command that exists; the note names the
+  edge the copy really has instead of the step's limit; a resize helper is killed at a deadline
+  instead of blocking the turn for ever; the helper is probed on first use rather than in every
+  `Store::new`; originals and copies are written whole or not at all; and every deletion path — the
+  dashboard, a prune pass, the API pruner — removes a session's pictures, not just the CLI's own
+  command. `StaleLock` is no longer `cfg(unix)`, so a non-unix target builds; one bot row is read
+  instead of the whole session list per message; and a judgement or goal row that will not decode is
+  an error instead of a silently dropped row. `html::skip_element` is one case-insensitive byte
+  search instead of lowercasing the remainder per skipped element; the `tool_search` description
+  names `tool_describe` and `tool_call` rather than the phrase it was reading as; and `provider
+  report` says `think: false` for an Ollama-native host instead of the cloud's `reasoning_effort`.
+- **The pane, and five dashboard defects** (`#777`, part of `#775`, PR `#823`). `/new` clears the
+  delegated children of the session it left; `^L` refuses to clear a transcript a run is still
+  writing to; `wrap()` cuts a long unbroken token in one pass (7.24 s to 0.01 s on a 200 KB token)
+  instead of re-measuring the tail inside every frame; and the `~` abbreviation requires a directory
+  boundary, so `HOME=/home/bob` no longer turns `/home/bobby/proj` into `~by/proj`. In the dashboard:
+  the MCP rename refusal lost its 22-space gap, a config that will not parse is reported as itself
+  instead of "`[audio] transcribe` is not set", the per-turn attachment cap holds across a turn that
+  also carries audio, provider probes run at once instead of one after another, and a store that
+  cannot be read puts its own sentence on the page instead of rendering an empty sidebar.
+
 ## [0.19.2] — 2026-12-05
 
 The audit list, landed. Twenty-one commits, no new setting, and nothing that was right before was
