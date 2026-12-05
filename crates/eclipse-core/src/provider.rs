@@ -398,6 +398,16 @@ impl ProviderProfile {
 /// treated as a final failure rather than stalling the agent.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// The least time a non-streamed reply is allowed to take.
+///
+/// `timeout_secs` is a *silence* budget, sized for streaming: a stream says its first word in
+/// milliseconds and then keeps talking. A non-streamed endpoint says nothing at all until the
+/// whole generation is ready, so the same budget became an accidental cap on the generation
+/// itself — every judge, compaction and vision call against a slow local model died at 120 s
+/// having been billed for a reply it never received (`#747`). This is the floor for that case;
+/// the wait for headers is still `timeout_secs`.
+const NON_STREAMED_REPLY_BUDGET: Duration = Duration::from_secs(900);
+
 /// Wait before retry number `retry` (1-based): base, 2x base, 4x base, ...
 fn backoff_delay(base: Duration, retry: u32) -> Duration {
     base.saturating_mul(1u32 << (retry - 1).min(16))
@@ -884,20 +894,21 @@ impl OpenAiProvider {
     /// with in [`OpenAiProvider::stream_with`], which knows whether the reader has already
     /// been shown text.
     async fn send(&self, body: &Value) -> Result<reqwest::Response> {
+        let wait = self.reply_wait(body);
         let mut retries = 0u32;
         loop {
             let mut req = self.client.post(&self.url).json(body);
             if let Some(k) = &self.api_key {
                 req = req.bearer_auth(k);
             }
-            let sent = match tokio::time::timeout(self.idle, req.send()).await {
+            let sent = match tokio::time::timeout(wait, req.send()).await {
                 Ok(sent) => sent,
                 Err(_) => {
-                    // The server accepted the connection and said nothing for a whole idle
-                    // budget. That is the one wait worth giving up on.
+                    // The server accepted the connection and said nothing for a whole budget.
+                    // That is the one wait worth giving up on.
                     return Err(Error::Provider(ProviderFailure::Transport {
                         url: self.url.clone(),
-                        message: format!("the endpoint said nothing for {} s", self.idle.as_secs()),
+                        message: format!("the endpoint said nothing for {} s", wait.as_secs()),
                         sent: true,
                     }));
                 }
@@ -918,6 +929,20 @@ impl OpenAiProvider {
                 }
                 None => return Err(Error::Provider(with_attempts(failure, retries + 1))),
             }
+        }
+    }
+
+    /// How long one request may go without an answer.
+    ///
+    /// For a streamed reply this is the wait for the first byte and then the between-bytes
+    /// budget. For a non-streamed one there are no between-bytes: the endpoint is silent until
+    /// the whole generation is ready, so the same number would be a cap on the generation rather
+    /// than on a silence (`#747`).
+    fn reply_wait(&self, body: &Value) -> Duration {
+        if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
+            self.idle
+        } else {
+            self.idle.max(NON_STREAMED_REPLY_BUDGET)
         }
     }
 
@@ -1164,10 +1189,16 @@ impl OpenAiProvider {
                     return Ok((msg, Some(usage)));
                 }
                 Err(e) => {
+                    // The same rule `wait_before_retry` applies to a single request, applied to
+                    // the whole turn: a stream that was already sent and then went silent was
+                    // billed, and repeating it pays twice. Nothing shown yet is not the same
+                    // question as nothing sent (`#746`).
                     let retry = attempts == 0
                         && self.max_retries > 0
                         && shown.load(std::sync::atomic::Ordering::Relaxed) == 0
-                        && e.provider_failure().is_some_and(|f| f.is_retryable());
+                        && e.provider_failure().is_some_and(|f| {
+                            f.is_retryable() && (!f.after_send() || self.retry_after_send)
+                        });
                     if !retry {
                         return Err(e);
                     }
@@ -2079,6 +2110,108 @@ mod tests {
     }
 
     const OK_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+
+    /// A server that accepts the connection, reads the request, and says nothing at all —
+    /// not even headers — while counting how many times it was asked. This is the state the
+    /// request-level idle timeout exists for; a mid-reply silence is a different failure.
+    async fn serve_silent_counting(silence: Duration) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut seen = 0usize;
+            let deadline = tokio::time::Instant::now() + silence;
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok((mut s, _))) =
+                    tokio::time::timeout(Duration::from_millis(200), listener.accept()).await
+                {
+                    read_request(&mut s).await;
+                    seen += 1;
+                    held.push(s);
+                }
+            }
+            seen
+        });
+        (base, h)
+    }
+
+    /// A non-streamed endpoint that answers nothing until the whole reply is ready.
+    async fn serve_json_after(delay: Duration) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            read_request(&mut s).await;
+            tokio::time::sleep(delay).await;
+            let body =
+                r#"{"choices":[{"message":{"role":"assistant","content":"late but whole"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        (base, h)
+    }
+
+    /// `#746`: the stream retry looked only at "nothing was shown yet", so a stream that was sent
+    /// and then went silent — the one case `send()` refuses to repeat because it is billed — was
+    /// re-sent by this path anyway, up to `max_retries + 1` times per turn.
+    #[tokio::test]
+    async fn a_stream_that_goes_silent_after_it_was_sent_is_not_repeated_by_default() {
+        let (base, server) = serve_silent_counting(Duration::from_secs(4)).await;
+        let mut c = cfg(&base);
+        c.timeout_secs = 1;
+        c.retry_after_send = false;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let err = p
+            .chat_stream(&[Message::user("x")], &[], &|_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("said nothing"),
+            "expected the silence failure, got: {err}"
+        );
+        assert_eq!(
+            server.await.unwrap(),
+            1,
+            "a request that had already gone out was paid for twice"
+        );
+    }
+
+    /// `#747`: `timeout_secs` bounds a *silence*, which a streaming reply produces constantly and
+    /// a non-streamed one never does — it is silent until the last token. The same number was
+    /// therefore a cap on the generation, and every judge, compaction and vision call against a
+    /// slow local model died having been billed for the whole reply.
+    #[tokio::test]
+    async fn a_non_streamed_reply_that_takes_longer_than_the_silence_budget_still_arrives() {
+        let (base, h) = serve_json_after(Duration::from_secs(3)).await;
+        let mut c = cfg(&base);
+        c.timeout_secs = 1;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let reply = p
+            .chat(&[Message::user("think about it")], &[])
+            .await
+            .expect("3 s of generation under a 1 s silence budget");
+        assert_eq!(reply.content.as_deref(), Some("late but whole"));
+        h.await.unwrap();
+    }
+
+    #[test]
+    fn a_non_streamed_request_gets_a_generation_budget_and_a_streamed_one_the_silence_budget() {
+        let mut c = cfg("http://127.0.0.1:9/v1");
+        c.timeout_secs = 120;
+        let p = OpenAiProvider::new(&c).unwrap();
+        assert_eq!(
+            p.reply_wait(&json!({"stream": true})),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            p.reply_wait(&json!({"messages": []})),
+            NON_STREAMED_REPLY_BUDGET
+        );
+        assert!(NON_STREAMED_REPLY_BUDGET > Duration::from_secs(120));
+    }
 
     #[test]
     fn backoff_doubles_from_the_base() {
