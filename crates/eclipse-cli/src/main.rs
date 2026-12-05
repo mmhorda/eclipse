@@ -1959,6 +1959,7 @@ fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
 fn windows_for(
     cfg: &Config,
     ctx: &context_files::Context,
+    fragments: &[String],
     id: &str,
     budget: usize,
 ) -> Result<String> {
@@ -1967,7 +1968,7 @@ fn windows_for(
         anyhow::bail!("no such session");
     }
     let history = store.load(id)?;
-    let prompt = context_files::assemble(&cfg.agent.system_prompt, ctx, &[]);
+    let prompt = context_files::assemble(&cfg.agent.system_prompt, ctx, fragments);
     let system = eclipse_core::message::Message::system(&prompt);
     let fixed = Agent::from_config(cfg)
         .map(|a| a.tool_spec_tokens())
@@ -2084,7 +2085,14 @@ fn warn_about_plugins(agent: &Agent) {
 /// the agent carries on without them, and `eclipse skills list` shows the detail.
 fn warn_about_skills(agent: &Agent) {
     let style = Style::for_stderr();
-    for note in &agent.context().skill_notes {
+    let ctx = agent.context();
+    // `#867`: a whole `AGENT.md`/`USER.md`/`MEMORY.md` layer dropped to fit the budget was only
+    // ever reported by `context show` and the problems pane, so a run could go on with its
+    // broadest instruction file silently missing.
+    for note in &ctx.notes {
+        eprintln!("{} {note}", style.yellow("context:"));
+    }
+    for note in &ctx.skill_notes {
         eprintln!("{} {note}", style.yellow("skills:"));
     }
 }
@@ -4335,7 +4343,7 @@ async fn real_main() -> Result<()> {
                 );
                 // With a session named (`-s <id>`), what the next request would keep.
                 if let Some(id) = cli.session.as_deref() {
-                    match windows_for(&cfg, &ctx, id, budget) {
+                    match windows_for(&cfg, &ctx, &loaded.prompts(), id, budget) {
                         Ok(line) => println!("# session {id}: {line}"),
                         Err(why) => println!("# session {id}: {why}"),
                     }
@@ -4373,9 +4381,11 @@ async fn real_main() -> Result<()> {
                     println!("# {note}");
                 }
                 println!();
+                // `#867`: the run passes the plugins' fragments, so "what gets injected" has to
+                // pass them too — it never showed an enabled plugin's prompt text.
                 println!(
                     "{}",
-                    context_files::assemble(&cfg.agent.system_prompt, &ctx, &[])
+                    context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts())
                 );
             }
         },

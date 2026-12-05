@@ -41,7 +41,9 @@ pub fn window(cfg: &Config, session: &str, chars: Option<usize>) -> Result<Windo
     let agent = Agent::from_config(cfg)?;
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled);
     let ctx = context_files::for_config(cfg, &process_env, &loaded);
-    let prompt = context_files::assemble(&cfg.agent.system_prompt, &ctx, &[]);
+    // `#867`: the run sends the plugins' fragments, so a window planned without them is planned
+    // against a shorter system prompt than the request will carry.
+    let prompt = context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts());
     let system = Message::system(&prompt);
     let windows = eclipse_core::context::plan_windows(
         &system,

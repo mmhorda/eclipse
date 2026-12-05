@@ -359,8 +359,12 @@ impl Dotenv {
         let mut values = BTreeMap::new();
         let mut files = Vec::new();
         for path in candidates {
-            if !path.exists() {
-                continue;
+            // Same rule as the config file: only `NotFound` is "no `.env` here", so an unreadable
+            // one is said out loud instead of yielding no secrets (`#867`).
+            match path.try_exists() {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => return Err(Error::io(&path, e)),
             }
             // Later files win, so a profile can override one key without restating the rest.
             // An empty value is *not* a value: the shipped file names every variable and sets
@@ -1641,6 +1645,12 @@ pub struct Config {
     /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
     pub profile: Option<String>,
+    /// The file this was loaded from, when there was one. Not part of the file either: it is how
+    /// `memory/`, `scripts/` and the global `AGENT.md` follow `--config`, which the environment
+    /// alone cannot see — `$ECLIPSE_CONFIG` and a command-line path mean the same directory
+    /// (`#867`).
+    #[serde(skip)]
+    pub source_path: Option<std::path::PathBuf>,
     /// The route a run is pinned to (`--route`, else `ECLIPSE_ROUTE`). Not part of the file:
     /// pinning is a decision about one invocation. Set through [`Config::pin_route`].
     #[serde(skip)]
@@ -2033,9 +2043,22 @@ impl Config {
                 // A set variable that points nowhere is not a config that falls back to the
                 // defaults: it is a typo, and the loader should say which file it could not read.
                 Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
-                _ => config_path(env).filter(|p| p.exists()),
+                // `exists()` answers `false` for every stat failure, which made an unreadable
+                // `config.toml` load as the built-in defaults with nothing said (`#867`). Only
+                // `NotFound` is "there is no file".
+                _ => match config_path(env) {
+                    Some(p) => match p.try_exists() {
+                        Ok(true) => Some(p),
+                        Ok(false) => None,
+                        Err(e) => return Err(Error::io(&p, e)),
+                    },
+                    None => None,
+                },
             },
         };
+        // Kept before the value below takes `base_path` for its own error message: this is what
+        // the config's directories follow (`#867`).
+        let source_path = base_path.clone();
         // The file a `[hooks]` mistake is blamed on: the overlay when the profile has one.
         let mut hooks_path = base_path.clone();
         let mut value = match &base_path {
@@ -2050,7 +2073,7 @@ impl Config {
         if let Some(name) = &profile {
             if let Some(dir) = profile_dir(env, name) {
                 let overlay = dir.join("config.toml");
-                if overlay.exists() {
+                if overlay.try_exists().map_err(|e| Error::io(&overlay, e))? {
                     let mut over = read_toml(&overlay)?;
                     // The profile's own `.env` is already in `lookup`, so a `${VAR}` here can
                     // refer to a secret only that profile has.
@@ -2069,6 +2092,7 @@ impl Config {
                 message: e.to_string(),
             })?;
         cfg.profile = profile;
+        cfg.source_path = source_path;
         cfg.apply_env(lookup);
         cfg.dotenv = dotenv;
         // At load, so a typo in the route table is the first thing said and not the thing a
@@ -2150,6 +2174,12 @@ impl Config {
             }
             if let Some(v) = env("ECLIPSE_MODEL") {
                 self.provider.model = v;
+            }
+            // `#867`: shipped in `ENV_TEMPLATE`, described in `ENV_ABOUT`, and read by nothing —
+            // so the file promised a knob that changed no request. It describes the `default`
+            // route like the three above it, and is guarded the same way.
+            if let Some(v) = env("ECLIPSE_REASONING_EFFORT") {
+                self.provider.reasoning_effort = Some(v);
             }
             apply_key_env(&mut self.provider, env, env("ECLIPSE_API_KEY"));
         }
@@ -2750,10 +2780,20 @@ impl Config {
             // The backstop for a `Config` built without going through the loader: `default` means
             // the base config here too, which is what [`state_dir_for`] already says (#544).
             Some(name) if name != "default" => profile_dir(env, name),
-            _ => config_path(env)
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-                .or_else(|| config_dir(env)),
+            _ => self.config_file_dir(env),
         }
+    }
+
+    /// The directory the config in force lives in: the file this was loaded from first, because
+    /// `--config /etc/e/config.toml` and `$ECLIPSE_CONFIG=/etc/e/config.toml` are the same
+    /// install and used to mean different ones (`#867`), then the environment's answer for a
+    /// `Config` built without the loader.
+    fn config_file_dir(&self, env: EnvFn) -> Option<PathBuf> {
+        self.source_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| config_path(env).and_then(|p| p.parent().map(Path::to_path_buf)))
+            .or_else(|| config_dir(env))
     }
 
     /// Where this profile's scripts live: `scripts/` under [`Self::context_dir`], so the
@@ -2785,9 +2825,7 @@ impl Config {
 
     /// Where the global `AGENT.md` lives (the config directory, whatever `--config` says).
     pub fn global_context_dir(&self, env: EnvFn) -> Option<PathBuf> {
-        config_path(env)
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .or_else(|| config_dir(env))
+        self.config_file_dir(env)
     }
 
     pub fn home(&self, env: EnvFn) -> Option<PathBuf> {
@@ -2857,8 +2895,32 @@ fn merge_toml(base: &mut toml::Value, over: toml::Value) {
                 }
             }
         }
+        // `#867`: every other value replaced wholesale, so one `[[mcp]]` or `[[provider.route]]`
+        // in a profile dropped every shared entry and said nothing. Arrays of tables that all
+        // carry a `name` (the shape both of those have) merge entry by entry; a list of strings
+        // or a scalar still replaces, because there is no key to merge on.
+        (toml::Value::Array(base), toml::Value::Array(over)) if merged_by_name(base, &over) => {
+            for entry in over {
+                let name = entry.get("name").and_then(toml::Value::as_str);
+                match base
+                    .iter_mut()
+                    .find(|slot| slot.get("name").and_then(toml::Value::as_str) == name)
+                {
+                    Some(slot) => merge_toml(slot, entry),
+                    None => base.push(entry),
+                }
+            }
+        }
         (slot, over) => *slot = over,
     }
+}
+
+/// Whether two arrays are the named-tables shape `merge_toml` can join on `name`: both sides are
+/// tables and every overlay entry carries a `name`.
+fn merged_by_name(base: &[toml::Value], over: &[toml::Value]) -> bool {
+    base.iter()
+        .chain(over)
+        .all(|v| v.get("name").and_then(toml::Value::as_str).is_some())
 }
 
 /// Replace secret-looking values with `<redacted>`.
@@ -7339,5 +7401,84 @@ policy = "allow"
         assert!(rendered.contains("failed to write"), "{rendered}");
         assert!(rendered.contains("config.toml"), "{rendered}");
         assert!(!rendered.contains("failed to read"), "{rendered}");
+    }
+}
+
+/// `#867`: the config layer's own regressions — a named-array overlay, and a variable the shipped
+/// `.env` advertises.
+#[cfg(test)]
+mod audit_867 {
+    use super::*;
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    }
+
+    #[test]
+    fn an_overlay_merges_named_arrays_instead_of_dropping_the_base_entries() {
+        let mut base: toml::Value = toml::from_str(
+            "[[mcp]]\nname = \"one\"\ncommand = \"a\"\n\n[[mcp]]\nname = \"two\"\ncommand = \"b\"\n",
+        )
+        .unwrap();
+        let over: toml::Value =
+            toml::from_str("[[mcp]]\nname = \"two\"\ncommand = \"B\"\n").unwrap();
+        merge_toml(&mut base, over);
+        let servers = base["mcp"].as_array().unwrap();
+        assert_eq!(servers.len(), 2, "the base server survived the overlay");
+        assert_eq!(servers[0]["command"].as_str(), Some("a"));
+        assert_eq!(
+            servers[1]["command"].as_str(),
+            Some("B"),
+            "and the overlay won on its own"
+        );
+
+        // A list of strings has no key to merge on, so it still replaces: the overlay's list is
+        // the list.
+        let mut base: toml::Value = toml::from_str("enabled = [\"a\", \"b\"]\n").unwrap();
+        let over: toml::Value = toml::from_str("enabled = [\"c\"]\n").unwrap();
+        merge_toml(&mut base, over);
+        let listed = base["enabled"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "an unnamed list replaces");
+        assert_eq!(listed[0].as_str(), Some("c"));
+    }
+
+    #[test]
+    fn eclipse_reasoning_effort_reaches_the_request_and_not_just_the_status_line() {
+        let mut cfg = Config {
+            provider: ProviderConfig {
+                reasoning_effort: Some("medium".into()),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let env = env_of(&[("ECLIPSE_REASONING_EFFORT", "high")]);
+        cfg.apply_env(&env);
+        assert_eq!(
+            cfg.provider.reasoning_effort.as_deref(),
+            Some("high"),
+            "the variable is applied by the loader, which is what a request reads"
+        );
+    }
+
+    #[test]
+    fn the_directories_follow_the_config_file_the_loader_was_given() {
+        let cfg = Config {
+            source_path: Some(std::path::PathBuf::from("/etc/e/config.toml")),
+            ..Config::default()
+        };
+        let env = env_of(&[("HOME", "/home/nobody")]);
+        assert_eq!(
+            cfg.context_dir(&env),
+            Some(std::path::PathBuf::from("/etc/e")),
+            "`--config /etc/e/config.toml` moves `memory/` and `scripts/` with it"
+        );
+        assert_eq!(
+            cfg.global_context_dir(&env),
+            Some(std::path::PathBuf::from("/etc/e"))
+        );
     }
 }

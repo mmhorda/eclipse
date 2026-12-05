@@ -4169,7 +4169,9 @@ fn text_reply(content: &str) -> serde_json::Value {
 fn a_run_writes_a_script_and_a_later_run_calls_it_by_name() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
-    let scripts = home.path().join(".eclipse/scripts");
+    // `#867`: the scripts directory follows the config that was loaded, and this harness passes
+    // `--config <home>/c.toml` — so it is `<home>/scripts`, not the default `<home>/.eclipse`.
+    let scripts = home.path().join("scripts");
     let target = scripts.join("greet.sh");
     let config = "[cli]\napproval = \"auto\"\n";
 
