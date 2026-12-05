@@ -283,16 +283,34 @@ impl ChildApprover<'_> {
             call.args.clone(),
         )
     }
+
+    /// `Defer` means "nobody has answered yet" and a child's call has nowhere to wait (#866): the
+    /// parent is inside its own `delegate` call, so there is no boundary at which the run can stop
+    /// and no process that could resume *this* child later. Recorded as deferred, it wrote a durable
+    /// pending approval against the child's session, failed the child and left the row unreachable.
+    /// A bridge call from inside a script is refused for the same reason (`#453`).
+    fn no_waiting(decision: crate::approvals::Decision) -> crate::approvals::Decision {
+        match decision {
+            crate::approvals::Decision::Defer => crate::approvals::Decision::Deny(
+                "nobody could answer this: a subagent's call cannot wait for an approval. Make it \
+                 from your own turn, where the run can pause and ask"
+                    .to_string(),
+            ),
+            other => other,
+        }
+    }
 }
 
 #[async_trait]
 impl Approver for ChildApprover<'_> {
     async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
-        self.inner.decide(&self.marked(call)).await
+        Self::no_waiting(self.inner.decide(&self.marked(call)).await)
     }
 
     async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
-        self.inner.answer(&self.marked(call)).await
+        let mut answered = self.inner.answer(&self.marked(call)).await;
+        answered.decision = Self::no_waiting(answered.decision);
+        answered
     }
 
     fn can_ask(&self) -> bool {
@@ -663,29 +681,34 @@ impl DelegateTool {
         let canon =
             std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
         let max_bytes = self.tools.max_output_bytes();
-        let allowed_for_worktree = |name: &str| {
-            !matches!(
-                self.tools.policy_and_disabled(name),
-                Some((crate::config::Policy::Deny, _)) | Some((_, true))
-            )
+        // The lead's answer for `name`, and `None` unless the lead actually has the tool: `None` used
+        // to read as "not denied", so a lead with `write_file` filtered out or never registered
+        // handed the flare one anyway — with no prompt (#845).
+        let lead_policy = |name: &str| match self.tools.policy_and_disabled(name) {
+            Some((crate::config::Policy::Deny, _)) | Some((_, true)) | None => None,
+            Some((policy, false)) => Some(policy),
         };
-        if reg.policy_and_disabled("read_file").is_some() && allowed_for_worktree("read_file") {
+        // The readers are re-rooted at the worktree and keep the lead's policy. They were re-registered
+        // `Allow`, so an operator who set `read_file = ask` had a flare reading files nobody approved
+        // (#845).
+        if let Some(policy) = lead_policy("read_file") {
             reg.register(
                 Arc::new(crate::tools::ReadFile::new(canon.clone(), max_bytes)),
-                crate::config::Policy::Allow,
+                policy,
             );
         }
-        if reg.policy_and_disabled("search_files").is_some() && allowed_for_worktree("search_files")
-        {
+        if let Some(policy) = lead_policy("search_files") {
             reg.register(
                 Arc::new(crate::tools_search::SearchFiles::new(
                     canon.clone(),
                     max_bytes,
                 )),
-                crate::config::Policy::Allow,
+                policy,
             );
         }
-        if allowed_for_worktree("write_file") {
+        // The write tools stay `Allow` — the run was approved once, on the `flares` call, and a prompt
+        // per file would train the answer `y` — but only when the lead has them at all.
+        if lead_policy("write_file").is_some() {
             reg.register(
                 Arc::new(
                     crate::tools::WriteFile::new(canon.clone(), None)
@@ -694,7 +717,7 @@ impl DelegateTool {
                 crate::config::Policy::Allow,
             );
         }
-        if allowed_for_worktree("patch") {
+        if lead_policy("patch").is_some() {
             reg.register(
                 Arc::new(crate::tools_patch::Patch::new(
                     crate::tools::WriteFile::new(canon, None),
@@ -1610,6 +1633,125 @@ mod tests {
         assert!(
             big.texts().iter().any(|t| t.contains("declined")),
             "the child read the refusal as a tool result"
+        );
+    }
+
+    /// A lead whose registry holds the readers and nothing else, so `policy_and_disabled` answers
+    /// `None` for `write_file` and `patch` — the state the flare registry read as "allowed".
+    fn readers_only(dir: &std::path::Path, policy: Policy) -> DelegateTool {
+        let mut tools = crate::tools::ToolRegistry::new(4096);
+        tools.register(
+            Arc::new(crate::tools::ReadFile::new(dir.to_path_buf(), 4096)),
+            policy,
+        );
+        tools.register(
+            Arc::new(crate::tools_search::SearchFiles::new(
+                dir.to_path_buf(),
+                4096,
+            )),
+            policy,
+        );
+        let providers = Fixed {
+            routes: vec![(
+                "big".to_string(),
+                Recording::new(vec![], None) as Arc<dyn ChatProvider>,
+            )],
+            default: "big".to_string(),
+        };
+        DelegateTool::new(
+            Arc::new(providers),
+            Arc::new(tools),
+            SessionStore::new(dir.join("sessions")),
+            DelegateSettings {
+                max_output_bytes: 4096,
+                max_malformed_calls: 3,
+                tool_concurrency: 1,
+                lock_wait: Duration::from_secs(1),
+            },
+        )
+    }
+
+    /// `#845`: `allowed_for_worktree` treated `None` — a tool the lead does not have at all — as
+    /// allowed, so a lead registry without `write_file` and `patch` minted both for every flare, with
+    /// no prompt and no way for the operator to have said no.
+    #[test]
+    fn a_flare_gets_no_write_tool_the_lead_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = readers_only(dir.path(), Policy::Allow);
+        let reg = tool.flare_write_registry(dir.path(), 0);
+        let names = reg.names();
+        assert!(
+            !names.iter().any(|n| n == "write_file"),
+            "a lead without `write_file` cannot hand a flare one: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "patch"),
+            "a lead without `patch` cannot hand a flare one: {names:?}"
+        );
+        // The readers it does have are still there.
+        assert!(names.iter().any(|n| n == "read_file"), "{names:?}");
+    }
+
+    /// The other half of `#845`: a re-rooted reader was registered `Allow` whatever the lead said, so
+    /// `read_file = ask` became a flare reading files with nobody asked.
+    #[test]
+    fn a_flare_reader_keeps_the_leads_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = readers_only(dir.path(), Policy::Ask);
+        let reg = tool.flare_write_registry(dir.path(), 0);
+        assert_eq!(
+            reg.policy_and_disabled("read_file"),
+            Some((Policy::Ask, false))
+        );
+        assert_eq!(
+            reg.policy_and_disabled("search_files"),
+            Some((Policy::Ask, false))
+        );
+    }
+
+    /// An approver that never answers, the way an unattended run or a closed dashboard does.
+    struct Deferring;
+
+    #[async_trait]
+    impl Approver for Deferring {
+        async fn decide(&self, _call: &crate::approvals::Pending) -> crate::approvals::Decision {
+            crate::approvals::Decision::Defer
+        }
+    }
+
+    /// `#866`: a deferred call inside a child recorded a durable approval against the child's session
+    /// and failed the child, while the parent's `delegate` call had no way to resume either. The child
+    /// is told no, in words it can act on, and nothing is left waiting.
+    #[tokio::test]
+    async fn a_childs_call_that_nobody_answers_is_refused_instead_of_left_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(
+            vec![
+                Ok(assistant_calling(
+                    "shell",
+                    r#"{"command":"rm -rf the-build"}"#,
+                )),
+                Ok(Message::assistant("it was declined")),
+            ],
+            None,
+        );
+        let tool = tool_with(vec![("big", big.clone())], "big", dir.path());
+        let run = crate::tools::RunScope::new("p");
+        let out = call(&tool, &run, &Deferring, json!({"prompt": "x"}))
+            .await
+            .expect("the parent's delegate call finishes");
+        assert!(out.starts_with("it was declined"), "{out}");
+        assert!(
+            big.texts().iter().any(|t| t.contains("cannot wait")),
+            "the child is told why: {:?}",
+            big.texts()
+        );
+        let id = run.children.runs()[0].session_id.clone();
+        let waiting = tool.store.pending_calls(&id).unwrap();
+        assert_eq!(
+            waiting.iter().filter(|row| row.is_waiting()).count(),
+            0,
+            "no approval row is left for a child nothing can resume"
         );
     }
 
