@@ -1469,13 +1469,16 @@ prompt_blocks = "auto"     # the default
 # prompt_blocks = ["task-completion", "parallel-tool-calls"]
 ```
 
-`auto` takes every block whose gate matches `[provider] model`: `task-completion` and
-`parallel-tool-calls` for every model, then `tool-use-enforcement` and `execution-guidance` for the
-families they were written for (gpt/codex, qwen, deepseek, glm, grok, muse), and
-`google-operational` instead of `execution-guidance` for Gemini and Gemma. A model no block claims
-gets the first two and nothing else. A list takes exactly the names it holds, whatever the model; a
-name this build does not ship is a config error rather than a silent no-op. `off` sends neither —
-the prompt is then the sentence and the files, which is what it was before these blocks existed.
+`auto` takes every block whose gate matches `[provider] model`: `task-completion`,
+`parallel-tool-calls` and `tool-use-enforcement` for every model — the rules that hold for any
+reader, including "facts come from a tool, and one of those facts is what your own commands,
+flags and config keys actually are" — then `execution-guidance` for the families it was written
+for (gpt/codex, qwen, deepseek, glm, grok, muse), and `google-operational` instead of
+`execution-guidance` for Gemini and Gemma. A model no family claims still gets the three ungated
+blocks, so an unfamiliar name is never left without the instruction to look. A list takes exactly
+the names it holds, whatever the model; a name this build does not ship is a config error rather
+than a silent no-op. `off` sends none of them — the prompt is then the sentence and the files,
+which is what it was before these blocks existed.
 `eclipse config check` prints the line that answers "what is my model being told", by name.
 
 **The gate is read once, when the session starts.** `auto` is resolved against the model the config

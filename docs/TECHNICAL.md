@@ -3894,7 +3894,12 @@ asked for it. `Choice::{Auto, Off, List}` is the whole surface, one key rather t
 block: the question worth answering is "what is my model being told", and a list of booleans answers
 it badly. The gate is a case-insensitive substring of the model name because that is all a request
 knows before it is asked anything — safe here and not in `#245`, where the subject was a *host* and
-`contains("ollama")` matched `ollama.com`; a model name is not a URL. Resolution happens once, in
+`contains("ollama")` matched `ollama.com`; a model name is not a URL. Three blocks carry an empty
+gate — `task-completion`, `parallel-tool-calls` and `tool-use-enforcement` — because they are rules
+about being an agent rather than about being a particular model, and a name no family matches is
+exactly the model nobody wrote a gate for (#904); the enforcement block's own scope names the agent
+itself next to the machine and the repository, and forbids handing back a lookup it could perform.
+Resolution happens once, in
 `context_files::Context::with_guidance`, from `[provider] model`; `assemble` puts the text straight
 after the configured sentence and before the `AGENT.md` layers, so `off` leaves exactly the prompt
 plus the files. The whole library is held under `MAX_CHARS` (4000) by a test because it rides in the
