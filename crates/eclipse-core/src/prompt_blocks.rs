@@ -98,11 +98,6 @@ pub fn names() -> Vec<&'static str> {
     BLOCKS.iter().map(|block| block.name).collect()
 }
 
-/// The block `name`, if this build ships it.
-pub fn block(name: &str) -> Option<&'static Block> {
-    BLOCKS.iter().find(|b| b.name == name.trim())
-}
-
 /// Whether `block` was written for `model`.
 ///
 /// An empty gate is every model. Otherwise the match is a case-insensitive substring of the model

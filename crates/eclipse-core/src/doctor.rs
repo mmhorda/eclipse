@@ -178,6 +178,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_vision(cfg, env, &mut found);
     check_provider_keys(cfg, env, &mut found);
     check_profile_drift(cfg, env, &mut found);
+    check_route_reach(cfg, &mut found);
     check_superseded_profiles(cfg, env, &mut found);
     check_audio(cfg, &mut found);
     check_shell(cfg, env, &mut found);
@@ -294,7 +295,7 @@ fn check_tasks(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                 Level::Warn,
                 "tasks",
                 format!(
-                    "background task {} died and its entry was never closed: it was last seen {}                      ({})",
+                    "background task {} died and its entry was never closed: it was last seen {} ({})",
                     task.session,
                     crate::session::ago_words(task.updated_ms),
                     task.last
@@ -336,18 +337,22 @@ fn check_tasks(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 
 /// The directories an install is supposed to have. A missing `skills/` is harmless; a missing
 /// state directory is a run that will fail on its first write, which is why it is a problem.
+///
+/// The "everything is here" line is emitted only when nothing else was pushed (`#772`): it used to
+/// be gated on the four notes alone, so a missing `sessions/` printed a Warn and then, directly
+/// under it, an Ok that said the session directory exists.
 fn check_layout(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
-    let mut made_note = Vec::new();
+    let before = found.len();
     if let Some(dir) = cfg.global_context_dir(env) {
-        for name in ["memory", "skills", "plugins", "scripts"] {
+        // `scripts/` is not here: `eclipse config init` does not create it, so the note's own fix
+        // told the reader to run something that would not produce the directory (`#772`).
+        for name in ["memory", "skills", "plugins"] {
             let path = dir.join(name);
             if path.is_dir() {
                 continue;
             }
-            // `skills/`, `plugins/` and `scripts/` are created on demand by the thing that
-            // writes them; only `memory/` is expected from an install, and even that is created
-            // on first write. So these are notes, not problems.
-            made_note.push(name);
+            // `skills/` and `plugins/` are created on demand by the thing that writes them; even
+            // `memory/` is created on first write. So these are notes, not problems.
             found.push(
                 Finding::new(
                     Level::Note,
@@ -357,8 +362,25 @@ fn check_layout(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                         path.display()
                     ),
                 )
-                .fix("nothing to do: `eclipse config init` creates the layout")
+                .fix("nothing to do: the thing that writes there creates it")
                 .repair(Repair::MakeDir(path.clone())),
+            );
+        }
+    }
+    // The function's own doc calls a missing state directory a problem, and nothing checked it.
+    if let Ok(dir) = cfg.state_dir(env) {
+        if !dir.is_dir() {
+            found.push(
+                Finding::new(
+                    Level::Problem,
+                    "layout",
+                    format!(
+                        "{} does not exist: every write of a record lands here",
+                        dir.display()
+                    ),
+                )
+                .fix("`eclipse doctor --fix` creates it, or `eclipse config init`")
+                .repair(Repair::MakeDir(dir.clone())),
             );
         }
     }
@@ -378,7 +400,7 @@ fn check_layout(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             );
         }
     }
-    if made_note.is_empty() {
+    if found.len() == before {
         found.push(Finding::ok(
             "layout",
             "the config, state and session directories exist",
@@ -567,31 +589,50 @@ fn check_plugins(
 ) {
     let dirs = cfg.plugins_dirs(env);
 
+    // A plugin that is enabled and has no directory is one finding, not two (`#772`): `plugins::load`
+    // already says "enabled but was not found", and the loop below said the same thing as a Problem
+    // with the repair attached — so the same cause was reported twice, once without the fix.
+    let missing: Vec<&String> = cfg
+        .plugins
+        .enabled
+        .iter()
+        .filter(|name| !dirs.iter().any(|d| d.join(name).is_dir()))
+        .collect();
     for problem in &loaded.problems {
+        if missing
+            .iter()
+            .any(|name| problem.contains(&format!("`{name}`")))
+        {
+            continue;
+        }
         found.push(
             Finding::new(Level::Warn, "plugins", problem.clone())
                 .fix("fix the manifest, or remove the plugin from [plugins] enabled"),
         );
     }
-    for name in &cfg.plugins.enabled {
-        if !dirs.iter().any(|d| d.join(name).is_dir()) {
-            found.push(
-                Finding::new(
-                    Level::Problem,
-                    "plugins",
-                    format!("`{name}` is enabled but its directory is not there"),
-                )
-                .fix("remove it from [plugins] enabled, or restore the directory")
-                .repair(Repair::DisablePlugin(name.clone())),
-            );
-        }
+    for name in &missing {
+        found.push(
+            Finding::new(
+                Level::Problem,
+                "plugins",
+                format!("`{name}` is enabled but its directory is not there"),
+            )
+            .fix("remove it from [plugins] enabled, or restore the directory")
+            .repair(Repair::DisablePlugin((*name).clone())),
+        );
     }
     // The tool count is what a listing would show, so the doctor and `eclipse tools list` agree
     // about whether a plugin contributes anything.
     let workspace = cfg.workspace_root(env);
-    let (tools, _skipped) = loaded.tools(&workspace, 1024, &[]);
+    let (tools, skipped) = loaded.tools(&workspace, 1024, &[]);
+    // A tool the loader rejected is the thing `doctor` exists to find, and its reasons used to be
+    // thrown away: the count printed as Ok next to a missing `command` or a name that collides
+    // with a built-in (`#772`).
+    for why in &skipped {
+        found.push(Finding::new(Level::Warn, "plugins", why.clone()).fix("see the manifest"));
+    }
     let tools = tools.len();
-    if loaded.problems.is_empty() && !cfg.plugins.enabled.is_empty() {
+    if loaded.problems.is_empty() && skipped.is_empty() && !cfg.plugins.enabled.is_empty() {
         found.push(Finding::ok(
             "plugins",
             format!("{} enabled, {tools} tool(s)", cfg.plugins.enabled.len()),
@@ -674,6 +715,11 @@ fn check_tool_schemas(
     let workspace = cfg.workspace_root(env);
     let mut problems = Vec::new();
     let registry = crate::runtime::registry_for(cfg, loaded, &workspace, &env, &mut problems);
+    // A tool the registry refused is a schema the model never sees, and `problems` was filled and
+    // never read (`#772`). Each one is a warning with a pointer at the manifest that declared it.
+    for problem in &problems {
+        found.push(Finding::new(Level::Warn, "tools", problem.clone()).fix("see the manifest"));
+    }
     let described = registry.descriptors();
     let offered: Vec<&crate::tools::ToolDescriptor> =
         described.iter().filter(|d| d.advertised).collect();
@@ -970,6 +1016,31 @@ fn check_provider_keys(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     }
 }
 
+/// A declared route that `[provider] fallback` does not name (`#730`).
+///
+/// A note, not a warning: keeping a cloud route out of the fallback on purpose is exactly what a
+/// privacy-minded config looks like. It must be visible once, and it must not fail a CI doctor —
+/// and nothing here changes the config: appending a hop to a chain is a decision about money and
+/// about where text is allowed to go, and `doctor --fix` must not make it.
+fn check_route_reach(cfg: &Config, found: &mut Vec<Finding>) {
+    for name in cfg.routes_outside_chain() {
+        found.push(
+            Finding::new(
+                Level::Note,
+                "provider",
+                format!(
+                    "route `{name}` is declared but `[provider] fallback` does not name it — it is \
+                     reachable only with `--route {name}`"
+                ),
+            )
+            .fix(format!(
+                "add `\"{name}\"` to `[provider] fallback` to make it part of the chain, or leave \
+                 it as a route you reach by name"
+            )),
+        );
+    }
+}
+
 /// A shipped profile manifest that disagrees with the built-in of the same name (#642).
 ///
 /// The built-in is what `setup` writes and what an install with no plugin directory uses; the
@@ -977,6 +1048,71 @@ fn check_provider_keys(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 /// wins for a request (the standing rule, so a backend quirk needs no code change), which is why a
 /// disagreement is a note rather than an error — but it is the one thing a reader cannot see
 /// anywhere else, so it is named, field by field.
+///
+/// One walk answers both questions (#728). The note is emitted only when something is named, and
+/// the whole-struct check that used to gate it was a second opinion that could disagree with the
+/// list — and did: `ProviderProfile` compares `name` and `models` too, the walk named neither, so
+/// the shipped manifests printed `the built-in ()`.
+fn profile_differences(
+    installed: &crate::provider::ProviderProfile,
+    builtin: &crate::provider::ProviderProfile,
+) -> Vec<String> {
+    let mut fields: Vec<String> = Vec::new();
+    if installed.name != builtin.name {
+        fields.push("name".to_string());
+    }
+    for (name, differs) in [
+        ("tool_choice", installed.tool_choice != builtin.tool_choice),
+        (
+            "stream_usage",
+            installed.stream_usage != builtin.stream_usage,
+        ),
+        (
+            "max_tokens_field",
+            installed.max_tokens_field != builtin.max_tokens_field,
+        ),
+        (
+            "supports_tools",
+            installed.supports_tools != builtin.supports_tools,
+        ),
+        (
+            "send_reasoning",
+            installed.send_reasoning != builtin.send_reasoning,
+        ),
+        ("vision", installed.vision != builtin.vision),
+        ("reasoning", installed.reasoning != builtin.reasoning),
+        ("request", installed.request != builtin.request),
+        ("body", installed.body != builtin.body),
+    ] {
+        if differs {
+            fields.push(name.to_string());
+        }
+    }
+    // The per-model table is the thing nobody can see anywhere else, so it is named by the model
+    // ids that differ rather than as one more boolean: "this box now talks to these models
+    // differently" is the sentence a reader needs.
+    let models: std::collections::BTreeSet<&String> = installed
+        .models
+        .keys()
+        .chain(builtin.models.keys())
+        .filter(|id| installed.models.get(*id) != builtin.models.get(*id))
+        .collect();
+    if !models.is_empty() {
+        let ids: Vec<&str> = models.into_iter().map(String::as_str).collect();
+        fields.push(format!("models ({})", ids.join(", ")));
+    }
+    // The invariant this walk exists to keep: every field is named, so "no field differs" and "the
+    // structs are equal" are the same answer. A field added to `ProviderProfile` and forgotten here
+    // fails the suite instead of going back to printing `()`.
+    debug_assert_eq!(
+        fields.is_empty(),
+        installed == builtin,
+        "the field walk and the whole-struct comparison disagree for `{}`",
+        installed.name
+    );
+    fields
+}
+
 fn check_profile_drift(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     let plugins = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled);
     let resolved = plugins.provider_profiles();
@@ -996,36 +1132,9 @@ fn check_profile_drift(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             let Some(installed) = resolved.iter().find(|p| p.name == declared.name) else {
                 continue;
             };
-            if installed == &builtin {
+            let fields = profile_differences(installed, &builtin);
+            if fields.is_empty() {
                 continue;
-            }
-            let mut fields = Vec::new();
-            for (name, differs) in [
-                ("tool_choice", installed.tool_choice != builtin.tool_choice),
-                (
-                    "stream_usage",
-                    installed.stream_usage != builtin.stream_usage,
-                ),
-                (
-                    "max_tokens_field",
-                    installed.max_tokens_field != builtin.max_tokens_field,
-                ),
-                (
-                    "supports_tools",
-                    installed.supports_tools != builtin.supports_tools,
-                ),
-                (
-                    "send_reasoning",
-                    installed.send_reasoning != builtin.send_reasoning,
-                ),
-                ("vision", installed.vision != builtin.vision),
-                ("reasoning", installed.reasoning != builtin.reasoning),
-                ("request", installed.request != builtin.request),
-                ("body", installed.body != builtin.body),
-            ] {
-                if differs {
-                    fields.push(name);
-                }
             }
             let dir = plugin
                 .dir
@@ -1336,7 +1445,9 @@ mod tests {
         };
         let findings = check(&cfg, &both);
         assert!(
-            areas(&findings, "provider").is_empty(),
+            areas(&findings, "provider")
+                .iter()
+                .all(|f| f.level != Level::Warn),
             "both routes have their key: {findings:#?}"
         );
 
@@ -1348,12 +1459,179 @@ mod tests {
             }
         };
         let findings = check(&cfg, &only_one);
-        let warns = areas(&findings, "provider");
+        let warns: Vec<&Finding> = areas(&findings, "provider")
+            .into_iter()
+            .filter(|f| f.level == Level::Warn)
+            .collect();
         assert_eq!(warns.len(), 1, "only the route without a key: {warns:#?}");
         assert!(
             warns[0].detail.contains("WORK_KEY") && warns[0].detail.contains("route `work`"),
             "{}",
             warns[0].detail
+        );
+    }
+
+    /// `#772`: a missing `sessions/` printed a Warn and, directly under it, an Ok line saying the
+    /// session directory exists — the "everything is here" line was gated on the four notes and not
+    /// on anything else the function pushed.
+    #[test]
+    fn a_missing_sessions_directory_does_not_print_an_ok_beside_it() {
+        let (dir, env) = temp();
+        for d in ["memory", "skills", "plugins"] {
+            std::fs::create_dir_all(dir.path().join(".eclipse").join(d)).unwrap();
+        }
+        let layout: Vec<Finding> = check(&Config::default(), &env)
+            .into_iter()
+            .filter(|f| f.area == "layout")
+            .collect();
+        assert!(
+            layout
+                .iter()
+                .any(|f| f.level == Level::Warn && f.detail.contains("does not exist")),
+            "the missing directory is a warning: {layout:#?}"
+        );
+        assert!(
+            !layout
+                .iter()
+                .any(|f| f.level == Level::Ok && f.detail.contains("session directories exist")),
+            "an Ok line next to a warning about the same thing: {layout:#?}"
+        );
+    }
+
+    /// `#772`: `plugins::load` says a missing enabled plugin "was not found", and the directory loop
+    /// said the same cause again as a Problem. One finding, and it is the Problem — that is the one
+    /// that carries the repair.
+    #[test]
+    fn a_missing_enabled_plugin_is_reported_once_with_the_repair() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str("[plugins]\nenabled = [\"gone\"]\n").unwrap();
+        let findings = check(&cfg, &env);
+        let about: Vec<&Finding> = areas(&findings, "plugins")
+            .into_iter()
+            .filter(|f| f.detail.contains("`gone`"))
+            .collect();
+        assert_eq!(about.len(), 1, "one cause, one finding: {about:#?}");
+        assert_eq!(about[0].level, Level::Problem);
+        assert!(
+            matches!(&about[0].repair, Some(Repair::DisablePlugin(name)) if name == "gone"),
+            "the finding that survives must be the one with the repair: {about:#?}"
+        );
+    }
+
+    /// `#730`: a route declared beside `[provider] fallback` is reachable only by `--route NAME`.
+    /// A note, not a warning, and no repair: appending a cloud hop to a chain is a decision about
+    /// money and about where text may go, and `doctor --fix` must not make it.
+    #[test]
+    fn a_route_the_chain_does_not_name_is_a_note_and_nothing_offers_to_fix_it() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+
+[[provider.route]]
+name = "pc1"
+base_url = "https://pc1.example/v1"
+model = "m"
+"#,
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let note = areas(&findings, "provider")
+            .into_iter()
+            .find(|f| f.detail.contains("route `pc1`"))
+            .unwrap_or_else(|| panic!("no note about the route: {findings:#?}"));
+        assert_eq!(note.level, Level::Note, "{}", note.detail);
+        assert!(
+            note.detail.contains("`--route pc1`"),
+            "it says how to reach it: {}",
+            note.detail
+        );
+        assert!(
+            note.repair.is_none(),
+            "nothing here edits the chain: {note:#?}"
+        );
+    }
+
+    /// `#728`: the drift note fired on the manifests the install ships and printed nothing after
+    /// "the built-in" — a bare `()` — because the field walk compared nine fields and `ProviderProfile`
+    /// carries eleven. `models` is the one a reader cannot see anywhere else, so it is the one that
+    /// has to be named.
+    #[test]
+    fn a_manifest_whose_only_difference_is_a_per_model_entry_is_named_by_its_model_id() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugin = dir.path().join(".eclipse/plugins/provider-profile-custom");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let shipped = include_str!("../../../plugins/provider-profile-custom/plugin.toml");
+        std::fs::write(plugin.join("plugin.toml"), shipped).unwrap();
+
+        let findings = check(&Config::default(), &env);
+        let note = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("differently from the built-in"))
+            .unwrap_or_else(|| panic!("no drift note for the shipped manifest: {findings:#?}"));
+        assert!(
+            note.detail.contains("models (") && note.detail.contains("mmnuc/inkling-2-mini"),
+            "the per-model table is what differs, so it must be named: {}",
+            note.detail
+        );
+        assert!(
+            !note.detail.contains("()"),
+            "a note with no field named answers nothing: {}",
+            note.detail
+        );
+    }
+
+    /// The two answers come from one walk: a profile that matches the built-in everywhere has no
+    /// finding, and a single differing field is named and nothing else (#728).
+    #[test]
+    fn the_field_list_and_the_whole_struct_comparison_cannot_disagree() {
+        let builtin = crate::provider::ProviderProfile::builtin("custom").unwrap();
+        assert!(profile_differences(&builtin, &builtin).is_empty());
+        let mut one = builtin.clone();
+        one.vision = Some(true);
+        assert_eq!(
+            profile_differences(&one, &builtin),
+            vec!["vision".to_string()]
+        );
+    }
+
+    /// A manifest that resolves to a different profile name than the built-in it collides with is a
+    /// real difference (`llamacpp` vs `custom` is the live case), and it used to print as `()` for
+    /// the same reason (#728).
+    #[test]
+    fn a_manifest_under_the_old_profile_name_is_named_by_that_name() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugin = dir
+            .path()
+            .join(".eclipse/plugins/provider-profile-llamacpp");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let shipped = include_str!("../../../plugins/provider-profile-custom/plugin.toml");
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            shipped
+                .replace(
+                    "name = \"provider-profile-custom\"",
+                    "name = \"provider-profile-llamacpp\"",
+                )
+                .replace("name = \"custom\"", "name = \"llamacpp\""),
+        )
+        .unwrap();
+        let findings = check(&Config::default(), &env);
+        let note = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("differently from the built-in"))
+            .unwrap_or_else(|| panic!("no drift note: {findings:#?}"));
+        assert!(
+            note.detail.contains("name"),
+            "the profile's own name is a difference: {}",
+            note.detail
         );
     }
 

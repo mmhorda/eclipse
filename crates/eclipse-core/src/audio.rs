@@ -680,11 +680,18 @@ pub async fn speak_bytes(
 /// Generate a valid 1-second silent PCM WAV clip (16 kHz, 16-bit mono, 32,044 bytes).
 /// Used by `eclipse setup` and `eclipse doctor` to probe `/audio/transcriptions`.
 pub fn silent_wav_one_second() -> Vec<u8> {
-    silent_wav_seconds(1)
+    wav(1)
+}
+
+/// Longer clips are a fixture, not a product: nothing asks the endpoint for more than a second, and
+/// a public function with no caller outside the tests is surface nobody can use (#772).
+#[cfg(test)]
+pub fn silent_wav_seconds(seconds: u32) -> Vec<u8> {
+    wav(seconds)
 }
 
 /// Generate a valid silent PCM WAV clip of `seconds` duration (16 kHz, 16-bit mono).
-pub fn silent_wav_seconds(seconds: u32) -> Vec<u8> {
+fn wav(seconds: u32) -> Vec<u8> {
     let sample_rate: u32 = 16_000;
     let channels: u16 = 1;
     let bits_per_sample: u16 = 16;
