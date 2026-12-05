@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 4;
+pub const CONFIG_VERSION: u32 = 5;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1297,6 +1297,26 @@ pub struct CliConfig {
     /// stays in the session. `/reasoning` still overrides it for the process, and never writes
     /// back to the file.
     pub reasoning_display: ReasoningDisplay,
+    /// `#825`: how long a card waits for a person before the answer is a refusal by rule. `0`
+    /// waits forever. One number for every surface that shows a card — the interface's modal, the
+    /// browser's, and the plain terminal prompt — because "how long until nobody answers" is a
+    /// property of the person, not of the front they happen to be sitting at.
+    pub approval_timeout_secs: u64,
+}
+
+/// The default ceiling on a card, in seconds. Matches the constant the dashboard carried before
+/// the key existed (`#825`), so a config that sets nothing behaves exactly as it did.
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
+
+impl CliConfig {
+    /// [`approval_timeout_secs`](Self::approval_timeout_secs) as a duration, `None` for forever.
+    ///
+    /// The `0` spelling is the usual one in this file: a limit of zero is "no limit", not "give up
+    /// immediately" — the latter is what a gate nobody wants would look like.
+    pub fn approval_timeout(&self) -> Option<std::time::Duration> {
+        (self.approval_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.approval_timeout_secs))
+    }
 }
 
 impl Default for CliConfig {
@@ -1309,6 +1329,7 @@ impl Default for CliConfig {
             history_size: 1000,
             clear_on_exit: ClearOnExit::Screen,
             reasoning_display: ReasoningDisplay::default(),
+            approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
         }
     }
 }
@@ -5060,6 +5081,32 @@ timeout_secs = 900
         assert_eq!(c.markdown, Some(true));
         assert_eq!(c.approval, Approval::Auto);
         assert_eq!(c.history_size, 50);
+    }
+
+    /// `#825`: the ceiling on a card is a setting, and `0` is "no ceiling" — the spelling every
+    /// other limit in this file uses — not "give up immediately". Before the key, only the
+    /// dashboard had one (120 s) and the terminal had none.
+    #[test]
+    fn the_approval_timeout_is_a_setting_where_zero_waits_forever() {
+        let d = CliConfig::default();
+        assert_eq!(d.approval_timeout_secs, DEFAULT_APPROVAL_TIMEOUT_SECS);
+        assert_eq!(
+            d.approval_timeout(),
+            Some(std::time::Duration::from_secs(120))
+        );
+
+        let c = Config::from_toml_str("[cli]\napproval_timeout_secs = 45\n")
+            .unwrap()
+            .cli;
+        assert_eq!(
+            c.approval_timeout(),
+            Some(std::time::Duration::from_secs(45))
+        );
+
+        let c = Config::from_toml_str("[cli]\napproval_timeout_secs = 0\n")
+            .unwrap()
+            .cli;
+        assert_eq!(c.approval_timeout(), None, "0 is no ceiling, not a no");
     }
 
     #[test]

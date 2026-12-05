@@ -2029,10 +2029,34 @@ Decisions the shape is built around:
   is only reached from `ToolRegistry::dispatch_scoped`, which already required `ask` + 
   `needs_approval`. A `deny` policy never reaches it: a judge that can override the registry turns
   the registry into advice.
-- **It is installed per run, not per gate.** `Agent::run_checked` wraps the caller's approver when
-  `judge_approvals` is set, because the context the judge needs — the user's ask — is a run's, and
-  because every front (REPL, interface, dashboard, gateway, a loop tick) then gets the same
-  behaviour with an escalate landing on that front's own card.
+- **A consequential call is never the judge's to refuse (`#825`).** `deny` is terminal — nobody is
+  asked and the call does not run — so the prompt reserves it for what needs no person: a call that
+  is dishonest, or clearly outside the ask. Anything that deletes, overwrites or discards work,
+  sends data off the machine, touches credentials, spends money or changes the system outside the
+  working directory is `escalate`, and so is a call whose effect the judge cannot read. Both
+  answers used to name a destructive call, and the live route split that class both ways:
+  `rmdir <dir>` escalated while `rm -rf <dir>` was denied, three times out of three.
+- **It is installed per run, and only where a card can appear (`#826`).**
+  `Agent::run_checked` wraps the caller's approver when `judge_approvals` is set — because the
+  context the judge needs, the user's ask, is a run's, and because every front (REPL, interface,
+  dashboard, gateway, a loop tick) then gets the same behaviour with an escalate landing on that
+  front's own card. The gate has to be one that can ask: `Approver::can_ask` is `false` for
+  `AllowAll` and `DenyAll`, so a cron tick (which runs with `AllowAll`) spends no verdict on a call
+  that was already approved, and a judge can no longer overturn a gate that refuses everything.
+- **The refusal names its decider (`#825`).** `Approver::answer` returns the `Decision` *and* a
+  `Decider` (`user` / `judge` / `policy`), and `approvals::declined` builds the one sentence the
+  model reads — `the judge declined to run …`. It used to be ``the user declined …`` for every
+  denial, so a judged refusal reached the transcript as the person's and the model repeated it.
+  A timer is `policy`: "an approval rule declined" is a different fact from "you did". An escalate
+  also carries the judge's sentence onto the card, since that sentence is why a person is being
+  asked.
+- **A card has a ceiling (`#825`).** `[cli] approval_timeout_secs` (120 by default, `0` waits
+  forever) is carried on the `Agent` and read by every surface that draws a card — the interface's
+  modal and the dashboard's, which used to hold its own 120 s `const`. A lapse is
+  `Answered::timed_out()`: a `Deny` whose decider is `policy`. The plain terminal prompt is the one
+  exception: its reader *is* the person, and abandoning a blocked `read_line` would eat the next
+  line they type.
+
 - **The judge sees the call, not the session.** Tool name, arguments (bounded), the summary the
   person would have seen, and the ask (bounded). A judge fed the transcript is a second model
   billing for context and a new place private content goes.

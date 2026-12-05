@@ -341,6 +341,9 @@ pub struct Agent {
     /// needs approval is put to the aux route before a person sees a card. Off in [`Agent::new`]
     /// and off unless the config asks for it: a mode that can skip cards is never a default.
     judge_approvals: bool,
+    /// `#825`: how long a card waits for a person before the refusal is a rule's, not theirs.
+    /// `None` waits forever, which is what every surface did before the key existed.
+    approval_timeout: Option<std::time::Duration>,
     /// Name a session from its opening message on the turn's own path, and allow one small call
     /// to replace that name. Off in [`Agent::new`] and on from the config: a test that builds an
     /// agent by hand expects the requests it wrote to be the only ones its provider sees.
@@ -414,6 +417,17 @@ impl Approver for SerialApprover<'_> {
     async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
         let _held = self.gate.lock().await;
         self.inner.decide(call).await
+    }
+
+    /// Held, then answered: two cards at once over one terminal is two people answering one
+    /// question (`#825`) — and the decider travels through, so a judge inside still says so.
+    async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
+        let _held = self.gate.lock().await;
+        self.inner.answer(call).await
+    }
+
+    fn can_ask(&self) -> bool {
+        self.inner.can_ask()
     }
 }
 
@@ -755,6 +769,7 @@ impl Agent {
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             judge: true,
             judge_approvals: false,
+            approval_timeout: None,
             autotitle: false,
             compact_forced: std::sync::atomic::AtomicBool::new(false),
             judge_timeout: std::time::Duration::from_secs(20),
@@ -1079,6 +1094,19 @@ impl Agent {
     /// cards cannot be on without saying so.
     pub fn approval_judge(&self) -> bool {
         self.judge_approvals
+    }
+
+    /// `#825`: how long a card waits for a person, or `None` for as long as it takes.
+    ///
+    /// Carried on the agent so every surface draws the same ceiling without a second config read:
+    /// the terminal's modal, the browser's card, and the plain prompt all ask this one question.
+    pub fn approval_timeout(&self) -> Option<std::time::Duration> {
+        self.approval_timeout
+    }
+
+    pub fn with_approval_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.approval_timeout = timeout;
+        self
     }
 
     /// Let sessions be named: the derived name on the turn's own path, and at most one small call
@@ -1894,6 +1922,8 @@ impl Agent {
         )
         // `#340`: the third approval mode, off unless the config names it.
         .with_approval_judge(cfg.cli.approval == crate::config::Approval::Smart)
+        // `#825`: how long a card waits for a person, wherever it is drawn. `None` waits forever.
+        .with_approval_timeout(cfg.cli.approval_timeout())
         .with_context_policy(
             cfg.context.compact_at,
             cfg.context.protect_last_n,
@@ -2935,7 +2965,9 @@ Rules, and an answer that breaks them is thrown away whole:
         // and an escalate lands on that front's own card. It lives here, and not in `tools.rs`,
         // because the ask it needs as context — the user's prompt — is a run's, not a call's.
         let judgement;
-        let approver = if self.judge_approvals {
+        // `#826`: only where a card can actually appear. A tick runs with `AllowAll`, a resumed
+        // turn with its recorded answers — a verdict there settles nothing and costs a request.
+        let approver = if self.judge_approvals && approver.can_ask() {
             // Best effort: a bookkeeping failure must never turn an approval into a refusal.
             let store = self.store.clone();
             let logged_session = session_id.clone();
@@ -6395,6 +6427,82 @@ mod tests {
             log[1].decision
         );
         assert_eq!(log[1].by, crate::approvals::DECIDED_BY_JUDGE);
+    }
+
+    /// `#825`: a judge's refusal is the judge's. The sentence used to read "the user declined"
+    /// for every denial, and the model repeated it to the person — who had never seen the call.
+    #[tokio::test]
+    async fn a_judges_denial_is_told_to_the_model_as_the_judges() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![Ok("deny: that deletes the tree".into())]);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+        a.run(Some("s1"), "write one file", &Defer, &|_| {})
+            .await
+            .unwrap();
+
+        let history = a.store().load("s1").unwrap();
+        let result = history
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .find(|c| c.contains("that deletes the tree"))
+            .unwrap_or_else(|| panic!("the denial is in the transcript: {history:#?}"));
+        assert!(
+            result.contains("the judge declined to run `write_file`: that deletes the tree"),
+            "{result}"
+        );
+        assert!(!result.contains("the user declined"), "{result}");
+    }
+
+    /// `#826`: a gate that answers `allow` for every call has nobody to escalate to, so a verdict
+    /// spent on it is a request bought for a decision already made — the cron tick's `AllowAll`.
+    /// The same rule closes a hole: a judge over `DenyAll` could otherwise run what the run refuses
+    /// everything.
+    #[tokio::test]
+    async fn an_approver_that_cannot_ask_is_never_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![Ok("deny: no".into())]);
+        let probe = Arc::clone(&aux);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+        a.run(Some("s1"), "write one file", &AllowAll, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(probe.asked(), 0, "a tick's gate asks nobody");
+        assert!(dir.path().join("ws/one.txt").exists());
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![Ok("allow".into())]);
+        let probe = Arc::clone(&aux);
+        let b = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+        b.run(Some("s2"), "write one file", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.asked(),
+            0,
+            "a gate that refuses everything has nothing to escalate to"
+        );
+        assert!(
+            !dir.path().join("ws/one.txt").exists(),
+            "the judge must not be able to overturn DenyAll"
+        );
     }
 
     /// A route that is not there is not permission. Three calls in one turn, every one of them a

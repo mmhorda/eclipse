@@ -34,6 +34,81 @@ use crate::Result;
 pub const DECIDED_BY_USER: &str = "user";
 /// The aux route in `smart` mode (`#340`).
 pub const DECIDED_BY_JUDGE: &str = "judge";
+/// A rule settled the call without a person and without the judge — today a card whose timer
+/// ran out (`#825`), whose answer is a refusal by policy rather than by anybody's choice.
+pub const DECIDED_BY_POLICY: &str = "policy";
+
+/// Who refused a call, so the sentence the model reads names the right decider (`#825`).
+///
+/// The row has recorded this in its `by` column since `#340`, but the *tool result* did not:
+/// every denial was spelled ``the user declined to run `shell`: …`` whichever approver produced
+/// it, so a judge's refusal reached the transcript as a person's. A model told that reads it to
+/// the person as fact, and the person has to work out for himself that nobody asked him.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decider {
+    User,
+    Judge,
+    Policy,
+}
+
+impl Decider {
+    /// The `by` column's word, which is also the vocabulary `approvals` has always stored.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Decider::User => DECIDED_BY_USER,
+            Decider::Judge => DECIDED_BY_JUDGE,
+            Decider::Policy => DECIDED_BY_POLICY,
+        }
+    }
+
+    /// The subject of the sentence the model reads. A timer is not a person, and saying so is
+    /// the whole point: "an approval rule declined" is a different fact from "the user declined".
+    fn actor(self) -> &'static str {
+        match self {
+            Decider::User => "the user",
+            Decider::Judge => "the judge",
+            Decider::Policy => "an approval rule",
+        }
+    }
+}
+
+/// One answer, and who gave it (`#825`).
+///
+/// [`Approver::decide`](crate::tools::Approver::decide) stays the three-valued answer it always
+/// was; this is the same answer with the one fact the tool result needs to tell the truth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    pub decision: Decision,
+    pub by: Decider,
+}
+
+impl Answered {
+    /// The answer a timer gives: a refusal nobody made (`#825`).
+    ///
+    /// A card that lapses is not the person saying no — a fact the model used to be told backwards,
+    /// and one that matters, because "you declined" is a sentence the model repeats to the person.
+    pub fn timed_out() -> Self {
+        Self {
+            decision: Decision::Deny("the request timed out before anyone answered".to_string()),
+            by: Decider::Policy,
+        }
+    }
+}
+
+/// The sentence a refused call returns to the model (`#825`).
+///
+/// One constructor, because `eclipse-web`'s call row marks a refusal by its opening: when the
+/// judge's refusals were spelled differently, every judged denial drew as a call that succeeded.
+pub fn declined(tool: &str, by: Decider, reason: &str) -> String {
+    format!("{} declined to run `{tool}`: {reason}", by.actor())
+}
+
+/// Whether a tool result is a refusal, for the surfaces that mark one.
+pub fn is_declined(result: &str) -> bool {
+    [Decider::User, Decider::Judge, Decider::Policy]
+        .iter()
+        .any(|by| result.starts_with(&format!("{} declined to run `", by.actor())))
+}
 
 /// One call the model made, as the gate sees it: enough to ask, enough to re-run it later.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -276,15 +351,37 @@ impl<'a> Recorded<'a> {
 #[async_trait::async_trait]
 impl crate::tools::Approver for Recorded<'_> {
     async fn decide(&self, call: &Pending) -> Decision {
+        self.answer(call).await.decision
+    }
+
+    /// The stored answer, with the decider the row does not carry (`#825`).
+    ///
+    /// Every row that reaches here was written by `eclipse approve` or a card — that is, by a
+    /// person — so the default decider is right; a call with no row at all is a new question and
+    /// goes to the live gate, which answers for itself.
+    async fn answer(&self, call: &Pending) -> crate::approvals::Answered {
         match decision_for(self.store, self.session, &call.call_id) {
-            Ok(Some(Some(decision))) => decision,
+            Ok(Some(Some(decision))) => Answered {
+                decision,
+                by: Decider::User,
+            },
             // The row exists and has no answer: the transcript says a person was asked, so nothing
             // else may answer for them (#556).
-            Ok(Some(None)) => Decision::Defer,
+            Ok(Some(None)) => Answered {
+                decision: Decision::Defer,
+                by: Decider::User,
+            },
             // No row at all: a call the resumed tool made itself, which is a new question.
-            Ok(None) => self.inner.decide(call).await,
-            Err(_) => Decision::Defer,
+            Ok(None) => self.inner.answer(call).await,
+            Err(_) => Answered {
+                decision: Decision::Defer,
+                by: Decider::User,
+            },
         }
+    }
+
+    fn can_ask(&self) -> bool {
+        self.inner.can_ask()
     }
 }
 
