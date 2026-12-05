@@ -4531,6 +4531,11 @@ terminal scrolls it, selects it and copies it, and the right-click menu is your 
  · inkling-2-mini          768/328K ▏░░░░░░░░░ 0% · 137 t/s · ⚡95% · Σ 1.5K/132 · /help · ⌃D quit
 ```
 
+A long answer does not wait for the run to end to reach you: as it grows past the few rows the
+region above the composer can show, its finished part is handed to the scrollback and the newest lines
+stay in view — the screen moves the way a command's output does, and nothing arrives in one jump when
+the turn ends.
+
 Tool calls appear as they happen, with their arguments and the first lines of their output
 (the full text is in the session). A tool that needs permission opens a box in the middle of
 the screen instead of a `[y/N]` prompt on stderr — `y` allows, `n` refuses, `esc` refuses and

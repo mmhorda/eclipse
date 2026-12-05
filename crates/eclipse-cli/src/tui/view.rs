@@ -295,6 +295,122 @@ pub fn transcript_lines_between(
     build_lines_from(&app.blocks[..to], from.min(to), app, width, height)
 }
 
+/// The block the printer is inside, when that block is an answer (`#837`).
+///
+/// Only a reply is handed over while it grows. Reasoning is folded to a preview and a count, and a
+/// tool call is a handful of lines: neither can outgrow the window, and both would lose their own
+/// shape (a fold, a verdict) if part of them were printed mid-flight.
+pub fn tail_reply(app: &App) -> Option<(&str, bool)> {
+    match app.blocks.get(app.printed) {
+        Some(Block::Reply { text, done }) => Some((text.as_str(), *done)),
+        _ => None,
+    }
+}
+
+/// The rule and the name a reply opens with, for the first chunk handed over (`#837`). The rule is
+/// left out when the block above already ended on one, exactly as the block renderer does.
+fn reply_head(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let on_rule = app.printed > 0 && ends_on_rule(&app.blocks[app.printed - 1]);
+    if !on_rule {
+        out.push(rule_line(width));
+    }
+    out.push(Line::from(vec![
+        Span::styled("◐ ", Style::default().fg(ACCENT)),
+        Span::styled("eclipse", Style::default().fg(ACCENT)),
+    ]));
+    out
+}
+
+/// The rest of a reply after `from` characters: what the window still shows, and what the printer
+/// still owes when the block finishes (`#837`).
+pub fn reply_rest(text: &str, from: usize) -> String {
+    text.chars().skip(from).collect()
+}
+
+/// The rule and the empty line a finished answer ends with, for a block whose head was handed over
+/// while it streamed (`#837`): its closer still has to come from somewhere, and the block renderer
+/// never reaches it.
+pub fn reply_close(width: usize) -> Vec<Line<'static>> {
+    vec![rule_line(width), Line::from("")]
+}
+
+/// Indented, wrapped lines of a piece of answer text — no rule, no name, no cursor line: the head of
+/// the block already carried those (`#837`).
+pub fn reply_fragment(text: &str, width: usize) -> Vec<Line<'static>> {
+    let body = text.trim_start_matches('\n');
+    // Nothing to say is nothing to print: `wrap("")` is one empty line, which would put an indented
+    // blank under the chunk that does not correspond to anything in the answer.
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    wrap(body, width.saturating_sub(2))
+        .into_iter()
+        .map(|line| {
+            Line::from(vec![
+                Span::styled("  ".to_string(), Style::default()),
+                Span::styled(line, Style::default()),
+            ])
+        })
+        .collect()
+}
+
+/// The next slice of a still-growing answer for the scrollback, and the character count it brings
+/// the hand-over to (`#837`).
+///
+/// `None` when the answer still fits the window. Otherwise the slice is the front of what is left,
+/// cut at whitespace so neither side of the cut holds half a word, and wrapped at the width in force
+/// now: a chunk that is already printed keeps its own wrapping, which is what every program that
+/// writes while it runs does with a terminal.
+pub fn tail_chunk(
+    app: &App,
+    text: &str,
+    from: usize,
+    width: usize,
+    keep: usize,
+) -> Option<(usize, Vec<Line<'static>>)> {
+    let chars: Vec<char> = text.chars().skip(from).collect();
+    let rest: String = chars.iter().collect();
+    let (_, starts) = wrap_spans(&rest, width.saturating_sub(2));
+    // The name is a row of the window until it scrolls away, so it is spent from the budget: a
+    // chunk that ignored it left the answer one line too tall on the frame it was printed.
+    let head = !app.tail_header;
+    let room = keep.saturating_sub(usize::from(head)).max(1);
+    if starts.len() <= room {
+        return None;
+    }
+    // Everything before the line that will start the window is handed over, and the cut is exactly
+    // where that line begins — a cut at the nearest separator was short of the line and left the
+    // window overflowing, or past it and printed the answer's tail before its middle.
+    let want = starts.len() - room;
+    let cut = starts
+        .get(want)
+        .copied()
+        .unwrap_or(chars.len())
+        .min(chars.len());
+    if cut == 0 {
+        return None;
+    }
+    let mut out = if head {
+        reply_head(app, width)
+    } else {
+        Vec::new()
+    };
+    let piece: String = chars[..cut].iter().collect();
+    out.extend(reply_fragment(&piece, width));
+    Some((from + cut, out))
+}
+
+/// How many rows of the live region the transcript may use (`#837`): the viewport less the rule, the
+/// composer and the read-out, and less the badge and the plan panel when they are drawn.
+pub fn live_keep(app: &App, width: usize) -> usize {
+    (super::LIVE_HEIGHT as usize)
+        .saturating_sub(3)
+        .saturating_sub(usize::from(app.update.is_some()))
+        .saturating_sub(panel_lines(app, width, panel_budget(super::LIVE_HEIGHT)).len())
+        .max(1)
+}
+
 /// The last reasoning block that is already in the scrollback, folded, and longer than its
 /// preview — the one `^T` can no longer open in place.
 ///
@@ -474,17 +590,29 @@ fn build_lines_from(
                 if text.trim().is_empty() && *done {
                     continue;
                 }
-                // The answer gets a rule and a name, the way the question got a frame: the two are
-                // different voices in one column, and the eye should not have to work that out from
-                // colour alone. After a question or a tool call the rule is already there.
-                if !on_rule {
-                    out.push(rule_line(width));
+                // `#837`: a still-growing answer may already have been handed to the scrollback as
+                // it streamed, and the rule and the name went with its first chunk. What is left on
+                // screen is the text after the hand-over — drawing the head again would put two
+                // copies of it on the screen, one above the window and one in it.
+                let handed_over = !*done && out_block_index == app.printed && app.tail_header;
+                if !handed_over {
+                    // The answer gets a rule and a name, the way the question got a frame: the two
+                    // are different voices in one column, and the eye should not have to work that
+                    // out from colour alone. After a question or a tool call the rule is there.
+                    if !on_rule {
+                        out.push(rule_line(width));
+                    }
+                    out.push(Line::from(vec![
+                        Span::styled("◐ ", Style::default().fg(ACCENT)),
+                        Span::styled("eclipse", Style::default().fg(ACCENT)),
+                    ]));
                 }
-                out.push(Line::from(vec![
-                    Span::styled("◐ ", Style::default().fg(ACCENT)),
-                    Span::styled("eclipse", Style::default().fg(ACCENT)),
-                ]));
-                let wrapped = wrap(text, width.saturating_sub(2));
+                let shown: std::borrow::Cow<'_, str> = if handed_over {
+                    std::borrow::Cow::Owned(text.chars().skip(app.tail_chars).collect())
+                } else {
+                    std::borrow::Cow::Borrowed(text.as_str())
+                };
+                let wrapped = wrap(&shown, width.saturating_sub(2));
                 for l in &wrapped {
                     out.push(Line::from(vec![
                         Span::styled(indent.to_string(), Style::default()),
@@ -1727,15 +1855,33 @@ fn truncate(s: &str, width: usize) -> String {
 /// Word-wrap to `width`, honouring existing newlines and cutting words that are longer
 /// than a line rather than letting them overflow.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_spans(text, width).0
+}
+
+/// The wrapped lines of `text`, and the character offset in `text` where each one starts (`#837`).
+///
+/// The hand-over cut needs a *position*, not a count of characters guessed from the width — a guess
+/// that is short leaves the window overflowing and one that is long prints the tail of the answer
+/// before its middle. Sharing the walk with [`wrap`] is what keeps the two from disagreeing by a
+/// word, which would print one line twice and drop the next.
+fn wrap_spans(text: &str, width: usize) -> (Vec<String>, Vec<usize>) {
     let width = width.max(1);
     let mut out = Vec::new();
+    let mut starts = Vec::new();
+    // Where the paragraph being walked begins, in characters of `text`.
+    let mut base = 0usize;
     for para in text.split('\n') {
         if para.is_empty() {
             out.push(String::new());
+            starts.push(base);
+            base += 1; // the newline that ended it
             continue;
         }
         let mut line = String::new();
         let mut used = 0usize;
+        // Where in `text` the current output line began, and where the word being read begins.
+        let mut line_at = base;
+        let mut word_at = base;
         for word in para.split(' ') {
             // Cells, not chars: a paragraph of CJK wrapped by `chars().count()` came out twice as
             // wide as the pane and was clipped at the right edge (`#409`).
@@ -1745,41 +1891,199 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
                     line.push(' ');
                     line.push_str(word);
                     used += 1 + w;
+                    word_at += word.chars().count() + 1; // the space and the word
                     continue;
                 }
                 out.push(std::mem::take(&mut line));
+                starts.push(line_at);
                 used = 0;
+                line_at = word_at;
             }
             if w <= width {
                 line.push_str(word);
                 used = w;
+                word_at += word.chars().count() + 1;
                 continue;
             }
             // A word longer than the line — a base64 blob, a minified JSON line — is cut where the
             // cells run out, walking it once (`#777`). Measuring and re-copying the remainder on
             // every step made this quadratic, and it runs over the whole transcript every frame.
             let mut start = 0usize;
+            let mut piece_at = word_at;
             for (at, ch) in word.char_indices() {
                 let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
                 if used > 0 && used + cw > width {
                     out.push(word[start..at].to_string());
+                    starts.push(piece_at);
+                    piece_at += word[start..at].chars().count();
                     start = at;
                     used = 0;
                 }
                 used += cw;
             }
             line = word[start..].to_string();
+            line_at = piece_at;
+            word_at += word.chars().count() + 1;
         }
         if !line.is_empty() {
             out.push(line);
+            starts.push(line_at);
         }
+        // The newline that ended the paragraph: the next one starts after it.
+        base += para.chars().count() + 1;
     }
-    out
+    (out, starts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#837`: a turn that streams taller than the window used to be cropped to its last lines for
+    /// the whole run — the screen did not move, the head of the answer was unreachable, and then the
+    /// finished block arrived in one jump. The front of the answer is handed to the scrollback as it
+    /// grows, and the window keeps the rest.
+    #[test]
+    fn a_streaming_answer_hands_its_head_over_as_it_outgrows_the_window() {
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.clear();
+        a.blocks.push(Block::User("write me a long one".into()));
+        let text = (0..40)
+            .map(|i| format!("line {i} of an answer that is longer than the window"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        a.blocks.push(Block::Reply {
+            text: text.clone(),
+            done: false,
+        });
+        a.printed = 1;
+
+        let keep = live_keep(&a, 80);
+        let (next, chunk) = tail_chunk(&a, &text, 0, 80, keep).expect("the head has to leave");
+        let chunk_text = text_of(&chunk);
+        assert!(
+            chunk_text.contains("eclipse"),
+            "the first chunk carries the name the block would otherwise never get: {chunk_text}"
+        );
+        assert!(
+            chunk_text.contains("line 0 "),
+            "and it starts at the head: {chunk_text}"
+        );
+        assert!(!chunk_text.contains("line 39 "), "not the tail");
+
+        // What the printer does with it: the count moves, the head is marked as gone.
+        a.tail_chars = next;
+        a.tail_header = true;
+        let window = build_lines_from(&a.blocks, a.printed, &a, 80, 24);
+        let shown = text_of(&window);
+        assert!(
+            !shown.contains("eclipse"),
+            "the name is in the scrollback, not drawn again: {shown}"
+        );
+        assert!(
+            !shown.contains("line 0 of"),
+            "the head is above the window, not repeated in it: {shown}"
+        );
+        assert!(
+            wrap(&reply_rest(&text, a.tail_chars), 78).len() <= keep,
+            "what is left fits the window"
+        );
+    }
+
+    /// The other half: an answer that fits is never handed over. Printing part of a short reply and
+    /// then the whole block would be two copies of it.
+    #[test]
+    fn an_answer_that_fits_the_window_is_not_handed_over() {
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.clear();
+        a.blocks.push(Block::User("q".into()));
+        a.blocks.push(Block::Reply {
+            text: "two\nlines".into(),
+            done: false,
+        });
+        a.printed = 1;
+        assert!(tail_chunk(&a, "two\nlines", 0, 80, live_keep(&a, 80)).is_none());
+    }
+
+    /// What the printer hands over, frame after frame, is the answer exactly once: the offsets only
+    /// move forward, and what is left at the end is what the window shows — nothing printed twice,
+    /// nothing skipped (`#837`).
+    #[test]
+    fn the_hand_over_walks_the_answer_once() {
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.clear();
+        a.blocks.push(Block::Reply {
+            text: String::new(),
+            done: false,
+        });
+        let text = (0..200)
+            .map(|i| format!("paragraph {i}: a line of an answer long enough to need handing over"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let total = text.chars().count();
+        let keep = 9;
+
+        let mut from = 0usize;
+        let mut frames = 0;
+        while let Some((next, _)) = tail_chunk(&a, &text, from, 80, keep) {
+            assert!(next > from, "the offset moves forward");
+            assert!(next < total, "a chunk is never the whole answer");
+            from = next;
+            frames += 1;
+            assert!(frames < 200, "it converges");
+        }
+        assert!(from > 0, "a long answer is handed over at all");
+        assert_eq!(
+            text.chars().skip(from).collect::<String>(),
+            reply_rest(&text, from),
+            "the window starts where the last chunk ended"
+        );
+        assert!(
+            wrap(&reply_rest(&text, from), 78).len() <= keep,
+            "and what is left fits"
+        );
+    }
+
+    /// The cut lands on whitespace, so no word is split across the scrollback and the window: a
+    /// terminal cannot be asked to glue the two halves back together.
+    #[test]
+    fn the_hand_over_cuts_at_a_word_boundary() {
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.clear();
+        a.blocks.push(Block::Reply {
+            text: String::new(),
+            done: false,
+        });
+        let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda".repeat(12);
+        let (next, _) = tail_chunk(&a, &text, 0, 40, 4).expect("it leaves");
+        let cut: Vec<char> = text.chars().collect();
+        assert!(
+            cut[next - 1].is_whitespace(),
+            "the chunk ends after a separator, not inside a word: {:?}",
+            &cut[next.saturating_sub(8)..next]
+        );
+        assert!(next > 0);
+    }
 
     /// `#777`: a token longer than the pane was wrapped by measuring and re-copying the whole
     /// remainder at every step, which is quadratic — and this runs over the entire transcript on

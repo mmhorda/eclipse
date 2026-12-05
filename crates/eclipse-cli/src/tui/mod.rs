@@ -1832,11 +1832,51 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     // and a line count would then point into a transcript rearranged around it — printing again
     // what is already in the scrollback, and later skipping lines nobody saw.
     let finished = view::finished_blocks(app);
+    // `#837`: the next slice of a still-growing answer for the scrollback, taken before anything is
+    // written so that the borrow of `app.blocks` ends at this binding.
+    let hand_over = match view::tail_reply(app) {
+        Some((text, false)) => view::tail_chunk(
+            app,
+            text,
+            app.tail_chars,
+            width,
+            view::live_keep(app, width),
+        ),
+        _ => None,
+    };
     if finished > app.printed {
+        // `#837`: an answer whose head was handed to the scrollback while it streamed owes only its
+        // remainder here. Printed first, and the block then counts as finished, so the range below
+        // starts after it instead of printing the whole block a second time.
+        let (handed, mut chunk) = {
+            match view::tail_reply(app) {
+                Some((text, true)) if app.tail_header => {
+                    // The remainder, then the rule and the blank line the block renderer would have
+                    // drawn after it — the head that carried the name is already in the scrollback.
+                    let mut lines =
+                        view::reply_fragment(&view::reply_rest(text, app.tail_chars), width);
+                    lines.extend(view::reply_close(width));
+                    (true, lines)
+                }
+                _ => (false, Vec::new()),
+            }
+        };
+        // The watermark moves even when nothing is left: the whole answer was handed over, and
+        // leaving the block here would print it a second time, whole.
+        if handed {
+            app.printed += 1;
+            app.forget_tail();
+        }
         // `#758`: only the blocks being printed are laid out. The prefix is in the scrollback and
         // its height is never needed — `app.printed` and `finished` are block counts, which is why
         // they survive a `^T` or a resize without being recomputed into lines.
-        let chunk: Vec<_> = view::transcript_lines_between(app, app.printed, finished, width, room);
+        chunk.extend(view::transcript_lines_between(
+            app,
+            app.printed,
+            finished,
+            width,
+            room,
+        ));
         // Frozen at the fold state it is printed with, so the next frame cannot change its height.
         app.freeze_printed(finished);
         if !chunk.is_empty() {
@@ -1846,6 +1886,19 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
                     .render(buf.area, buf);
             })?;
         }
+    } else if let Some(chunk) = hand_over {
+        // `#837`: a turn that streams taller than the window used to be cropped to its last lines
+        // for the whole run — nothing scrolled, the head of the answer was unreachable, and then
+        // the finished block arrived in one jump. Now the front of the answer leaves the window as
+        // it grows, the way a shell's output moves, and the frame the turn ends on is the frame it
+        // was already on.
+        app.tail_chars = chunk.0;
+        app.tail_header = true;
+        let height = chunk.1.len() as u16;
+        terminal.insert_before(height, move |buf| {
+            ratatui::widgets::Paragraph::new(ratatui::text::Text::from(chunk.1))
+                .render(buf.area, buf);
+        })?;
     }
     // `^T` for history: a block that is already in the scrollback cannot be opened in place, so
     // it is printed again below — a copy under a rule, appended, never an edit of what is above.
