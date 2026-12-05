@@ -1735,43 +1735,40 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
             continue;
         }
         let mut line = String::new();
+        let mut used = 0usize;
         for word in para.split(' ') {
             // Cells, not chars: a paragraph of CJK wrapped by `chars().count()` came out twice as
             // wide as the pane and was clipped at the right edge (`#409`).
             let w = UnicodeWidthStr::width(word);
-            if line.is_empty() {
-                let mut word = word.to_string();
-                while UnicodeWidthStr::width(word.as_str()) > width {
-                    let (head, rest) = split_at_cells(&word, width);
-                    if head.is_empty() {
-                        // A character wider than the whole line (a lone wide char in a 1-cell
-                        // pane): put it on its own line rather than looping forever.
-                        out.push(word.clone());
-                        word = String::new();
-                        break;
-                    }
-                    out.push(head);
-                    word = rest;
+            if !line.is_empty() {
+                if used + 1 + w <= width {
+                    line.push(' ');
+                    line.push_str(word);
+                    used += 1 + w;
+                    continue;
                 }
-                line = word;
-            } else if UnicodeWidthStr::width(line.as_str()) + 1 + w <= width {
-                line.push(' ');
-                line.push_str(word);
-            } else {
                 out.push(std::mem::take(&mut line));
-                let mut word = word.to_string();
-                while UnicodeWidthStr::width(word.as_str()) > width {
-                    let (head, rest) = split_at_cells(&word, width);
-                    if head.is_empty() {
-                        out.push(word.clone());
-                        word = String::new();
-                        break;
-                    }
-                    out.push(head);
-                    word = rest;
-                }
-                line = word;
+                used = 0;
             }
+            if w <= width {
+                line.push_str(word);
+                used = w;
+                continue;
+            }
+            // A word longer than the line — a base64 blob, a minified JSON line — is cut where the
+            // cells run out, walking it once (`#777`). Measuring and re-copying the remainder on
+            // every step made this quadratic, and it runs over the whole transcript every frame.
+            let mut start = 0usize;
+            for (at, ch) in word.char_indices() {
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used > 0 && used + cw > width {
+                    out.push(word[start..at].to_string());
+                    start = at;
+                    used = 0;
+                }
+                used += cw;
+            }
+            line = word[start..].to_string();
         }
         if !line.is_empty() {
             out.push(line);
@@ -1783,6 +1780,31 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#777`: a token longer than the pane was wrapped by measuring and re-copying the whole
+    /// remainder at every step, which is quadratic — and this runs over the entire transcript on
+    /// every frame, so one base64 blob stalled the UI for as long as it stayed on screen. The bound
+    /// is loose enough for a loaded machine and still red on the old code, which took tens of
+    /// seconds on this input.
+    #[test]
+    fn a_long_unbroken_token_is_wrapped_in_one_pass() {
+        let token = "a".repeat(200_000);
+        let started = std::time::Instant::now();
+        let lines = wrap(&token, 80);
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "wrapping took {took:?}: the tail is being measured again"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|l| UnicodeWidthStr::width(l.as_str()) <= 80),
+            "a line wider than the pane"
+        );
+        assert_eq!(lines.concat(), token, "nothing was dropped or duplicated");
+        assert_eq!(lines.len(), 200_000 / 80);
+    }
 
     /// `#409`: a CJK character or an emoji is one `char` and two terminal cells. Counting chars
     /// made the wrapper produce lines twice as wide as the pane, which were then clipped at the

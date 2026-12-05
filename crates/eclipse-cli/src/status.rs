@@ -402,7 +402,9 @@ impl Status {
 
     fn workspace_short(&self) -> String {
         match std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
-            Some(home) if !home.is_empty() && self.workspace.starts_with(&home) => {
+            // The same boundary rule as the header's (`#777`): a home is a directory, not a
+            // string prefix.
+            Some(home) if crate::tui::app::abbreviates_to_home(&self.workspace, &home) => {
                 format!("~{}", &self.workspace[home.len()..])
             }
             _ => self.workspace.clone(),

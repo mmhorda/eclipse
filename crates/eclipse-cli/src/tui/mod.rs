@@ -1692,7 +1692,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                         let keep: String = app.input.chars().take(app.cursor).collect();
                         app.input = keep;
                     }
-                    'l' => app.clear_transcript(),
+                    // `^L` clears an idle screen — the watermark reprint exists for that. Mid-run it
+                    // dropped live tool blocks, whose later results then found no block to land in,
+                    // so it takes the same guard `/clear` does (`#777`).
+                    'l' => {
+                        if app.busy() {
+                            app.note(
+                                NoteKind::Warn,
+                                "a run is in flight — /stop it (or esc) before clearing",
+                            );
+                        } else {
+                            app.clear_transcript();
+                        }
+                    }
                     // Folding reasoning lives here because this is where the control keys are
                     // dispatched; an arm after this one would never be reached. When everything
                     // is already printed there is nothing to open in place, so the next paint
@@ -2797,6 +2809,70 @@ mod tests {
             printed > 0,
             "the first line after a clear has to reach the screen"
         );
+    }
+
+    /// `#777`: `^L` was the one door that cleared the transcript *under a run*. The blocks a run is
+    /// still writing into vanished, and the tool result that arrived later found no block to land in.
+    #[test]
+    fn ctrl_l_does_not_clear_a_transcript_a_run_is_writing_to() {
+        let mut a = app();
+        a.running = true;
+        a.blocks.push(Block::User("old".into()));
+        a.printed = 7;
+        assert_eq!(
+            act(
+                &mut a,
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)
+            ),
+            Action::None
+        );
+        assert!(
+            !a.blocks.is_empty(),
+            "the transcript was cleared under a run that is still writing to it"
+        );
+        assert_eq!(a.printed, 7, "the watermark went with blocks that stayed");
+        match a.blocks.last() {
+            Some(Block::Note { kind, text }) => {
+                assert_eq!(*kind, app::NoteKind::Warn);
+                assert!(text.contains("in flight"), "{text}");
+            }
+            other => panic!("a note explains why nothing happened: {other:?}"),
+        }
+    }
+
+    /// `#777`: `/new` cleared the plan but not the delegated children, so a session that had never
+    /// delegated opened with the previous session's children in the panel.
+    #[test]
+    fn a_new_session_does_not_inherit_the_children_of_the_old_one() {
+        let mut a = app();
+        let child = eclipse_core::tools_delegate::ChildRun {
+            route: "pc1".into(),
+            session_id: "s1".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            iterations: 1,
+            failed: false,
+        };
+        a.children.push(child);
+        a.start_new_session(None);
+        assert!(
+            a.children.is_empty(),
+            "the children of a session that ended"
+        );
+    }
+
+    /// `#777`: `HOME=/home/bob` abbreviated `/home/bobby/proj` to `~by/proj` — a path that does not
+    /// exist, and one that looks like it sits under a home it does not sit under.
+    #[test]
+    fn the_tilde_abbreviation_stops_at_a_directory_boundary() {
+        assert!(!app::abbreviates_to_home("/home/bobby/proj", "/home/bob"));
+        assert!(app::abbreviates_to_home("/home/bob/proj", "/home/bob"));
+        assert!(app::abbreviates_to_home("/home/bob", "/home/bob"));
+        assert!(
+            !app::abbreviates_to_home("/srv/x", "/"),
+            "a home of `/` abbreviates nothing"
+        );
+        assert!(!app::abbreviates_to_home("/srv/x", ""));
     }
 
     /// Ctrl+L is the same clear by another door, and it went through the same non-reset.
