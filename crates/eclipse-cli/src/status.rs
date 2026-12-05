@@ -818,7 +818,7 @@ mod tests {
     }
 
     fn roles(aux: Option<&str>) -> Vec<RoleRoute> {
-        eclipse_core::router::role_table(aux, None, "local", false)
+        eclipse_core::router::role_table(aux, None, None, None, None, "local", false)
     }
 
     /// `#226`: the panel is where a `--yes` run admits it, and `ask` is said plainly while `auto`
@@ -900,7 +900,9 @@ mod tests {
         s.routes = chain();
         s.roles = roles(Some("cheap"));
         assert!(
-            flat(&s.detail(&plain())).contains("roles judgement \u{2192} cheap"),
+            flat(&s.detail(&plain())).contains(
+                "roles approver \u{2192} cheap, title \u{2192} cheap, judgement \u{2192} cheap"
+            ),
             "{}",
             s.detail(&plain())
         );
@@ -930,7 +932,9 @@ mod tests {
             plugin_problems: Vec::new(),
         };
         assert!(
-            flat(&panel.render(&plain())).contains("roles judgement \u{2192} cheap"),
+            flat(&panel.render(&plain())).contains(
+                "roles approver \u{2192} cheap, title \u{2192} cheap, judgement \u{2192} cheap"
+            ),
             "{}",
             panel.render(&plain())
         );
@@ -940,12 +944,38 @@ mod tests {
 
     #[test]
     fn the_roles_row_lists_only_the_roles_with_a_route_of_their_own() {
-        let both = eclipse_core::router::role_table(Some("cheap"), Some("big"), "local", false);
+        // `#799`: one row per job. `aux` is the fallback for the three that can have a key of
+        // their own, so a config that sets only `aux` says all three go there — which is true, and
+        // is the fact a person needs before splitting them.
+        let both = eclipse_core::router::role_table(
+            Some("cheap"),
+            Some("big"),
+            None,
+            None,
+            None,
+            "local",
+            false,
+        );
         assert_eq!(
             roles_line(&both).unwrap(),
-            "judgement \u{2192} cheap, delegate \u{2192} big"
+            "approver \u{2192} cheap, title \u{2192} cheap, judgement \u{2192} cheap, delegate \u{2192} big"
         );
-        let delegate_only = eclipse_core::router::role_table(None, Some("big"), "local", false);
+        // A split: the verdicts stay on the housekeeping route, titles go somewhere cheaper.
+        let split = eclipse_core::router::role_table(
+            Some("cheap"),
+            Some("big"),
+            None,
+            Some("tiny"),
+            None,
+            "local",
+            false,
+        );
+        assert_eq!(
+            roles_line(&split).unwrap(),
+            "approver \u{2192} cheap, title \u{2192} tiny, judgement \u{2192} cheap, delegate \u{2192} big"
+        );
+        let delegate_only =
+            eclipse_core::router::role_table(None, Some("big"), None, None, None, "local", false);
         assert_eq!(roles_line(&delegate_only).unwrap(), "delegate \u{2192} big");
         assert_eq!(roles_line(&roles(None)), None);
     }
@@ -954,10 +984,18 @@ mod tests {
     fn a_pinned_run_says_its_roles_are_pinned_rather_than_configured() {
         // The config asks for `cheap` and `big`; `--route local` wins, and the line must say so
         // rather than quietly reporting the routes that were overruled.
-        let pinned = eclipse_core::router::role_table(Some("cheap"), Some("big"), "local", true);
+        let pinned = eclipse_core::router::role_table(
+            Some("cheap"),
+            Some("big"),
+            None,
+            None,
+            None,
+            "local",
+            true,
+        );
         assert_eq!(
             roles_line(&pinned).unwrap(),
-            "judgement \u{2192} local (pinned), delegate \u{2192} local (pinned)"
+            "approver \u{2192} local (pinned), title \u{2192} local (pinned), judgement \u{2192} local (pinned), delegate \u{2192} local (pinned)"
         );
         assert!(pinned.iter().all(|r| !r.set && r.pinned));
     }

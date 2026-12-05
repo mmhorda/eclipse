@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 5;
+pub const CONFIG_VERSION: u32 = 6;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -487,6 +487,29 @@ pub struct ProviderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(deserialize_with = "empty_is_none")]
     pub aux: Option<String>,
+    /// The route that answers a smart-approval verdict (`[cli] approval = "smart"`). Only
+    /// meaningful directly under `[provider]`; a route that carries one is a config error.
+    ///
+    /// Unset falls back to [`aux`](Self::aux), and then to the route this run is on, so a file
+    /// that does not know this key behaves exactly as one that set `aux` and nothing else.
+    /// `#799`: the reason for a key per role is that a verdict is a ~25-token question and a
+    /// session title is another, while the route that answers them best is rarely the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "empty_is_none")]
+    pub approver: Option<String>,
+    /// The route that rewrites a session's title — one call per new session, at most. Only
+    /// meaningful directly under `[provider]`; a route that carries one is a config error.
+    /// Unset falls back to [`aux`](Self::aux), and then to the route this run is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "empty_is_none")]
+    pub title: Option<String>,
+    /// The route that answers the judgement questions: the verdict on a compaction, a `/goal`
+    /// turn's, and a `/loop --until` check. Only meaningful directly under `[provider]`; a route
+    /// that carries one is a config error. Unset falls back to [`aux`](Self::aux), then to the
+    /// route this run is on. (`[context] judge_timeout_secs` is still the ceiling on all three.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "empty_is_none")]
+    pub judge: Option<String>,
     /// The route a `delegate` call's child agent runs on unless the call names one. Only
     /// meaningful directly under `[provider]`; a route that carries one is a config error.
     /// Unset means "the route this run is on".
@@ -736,6 +759,12 @@ pub struct Chain {
     pub aux: Option<NamedRoute>,
     /// The route `[provider] delegate` names; `None` when unset, which means the first of `routes`.
     pub delegate: Option<NamedRoute>,
+    /// The route `[provider] approver` names (`#799`); `None` means `aux`, then the first route.
+    pub approver: Option<NamedRoute>,
+    /// The route `[provider] title` names (`#799`); `None` means `aux`, then the first route.
+    pub title: Option<NamedRoute>,
+    /// The route `[provider] judge` names (`#799`); `None` means `aux`, then the first route.
+    pub judge: Option<NamedRoute>,
 }
 
 impl Chain {
@@ -744,6 +773,9 @@ impl Chain {
         crate::router::role_table(
             self.aux.as_ref().map(|r| r.name.as_str()),
             self.delegate.as_ref().map(|r| r.name.as_str()),
+            self.approver.as_ref().map(|r| r.name.as_str()),
+            self.title.as_ref().map(|r| r.name.as_str()),
+            self.judge.as_ref().map(|r| r.name.as_str()),
             self.routes.first().map_or("", |r| r.name.as_str()),
             self.source == ChainSource::Pinned,
         )
@@ -789,6 +821,9 @@ impl Default for ProviderConfig {
             extra_body: None,
             fallback: None,
             aux: None,
+            approver: None,
+            title: None,
+            judge: None,
             delegate: None,
             route: Vec::new(),
         }
@@ -2273,12 +2308,16 @@ impl Config {
             }
             if r.config.fallback.is_some()
                 || r.config.aux.is_some()
+                || r.config.approver.is_some()
+                || r.config.title.is_some()
+                || r.config.judge.is_some()
                 || r.config.delegate.is_some()
                 || !r.config.route.is_empty()
             {
                 return Err(Error::Config(format!(
-                    "route `{name}` has its own `fallback`, `aux`, `delegate` or `route`; those \
-                     belong directly under [provider], not inside a route"
+                    "route `{name}` has its own `fallback`, `aux`, `approver`, `title`, `judge`, \
+                     `delegate` or `route`; those belong directly under [provider], not inside a \
+                     route"
                 )));
             }
             if r.config.base_url.trim().is_empty() {
@@ -2373,6 +2412,28 @@ impl Config {
                 )));
             }
         }
+        // `#799`: one route per housekeeping job, refused by name when it names nothing — the same
+        // rule `aux` follows, and for the same reason: a role that silently fell back would send a
+        // verdict, a title or a goal judgement to a route nobody chose.
+        for (key, value) in [
+            ("approver", &p.approver),
+            ("title", &p.title),
+            ("judge", &p.judge),
+        ] {
+            let Some(name) = value else { continue };
+            if name.trim().is_empty() {
+                return Err(Error::Config(format!(
+                    "provider.{key} is empty; name the route that answers it, or remove the key \
+                     to fall back to `aux` and then to the route the run is on"
+                )));
+            }
+            if self.route_named(name).is_none() {
+                return Err(Error::Config(format!(
+                    "provider.{key} names `{name}`, which is not a route. Routes that exist: {}",
+                    self.route_names()
+                )));
+            }
+        }
         // `[vision] route` is checked here for the same reason `aux` is: a name that matches no
         // route would otherwise be a picture described by the fallback route the run happens to be
         // on, which is a picture sent somewhere nobody chose (`#346`).
@@ -2451,6 +2512,17 @@ impl Config {
         ))
     }
 
+    /// `#799`: `[provider] aux` is dead weight when every job that falls back to it names a route
+    /// of its own — `approver`, `title` and `judge` all set. Not an error, and not a warning: the
+    /// key still says what the fallback *would* be. But a key that changes nothing is the kind of
+    /// thing `config check` exists to name, in the same voice as a declared route `fallback` does
+    /// not reach.
+    pub fn aux_is_shadowed(&self) -> Option<&str> {
+        let p = &self.provider;
+        let aux = p.aux.as_deref()?;
+        (p.approver.is_some() && p.title.is_some() && p.judge.is_some()).then_some(aux)
+    }
+
     /// The routes a run will use, in order, checked.
     ///
     /// A pinned run gets exactly one route and [`ChainSource::Pinned`]: pinning means pinned,
@@ -2488,25 +2560,48 @@ impl Config {
         // being unset, with `ChainSource::Pinned` saying why.
         let pinned = source == ChainSource::Pinned;
         let only = routes.first().cloned();
-        let (aux, delegate) = if pinned {
-            (only.clone(), only)
+        let (aux, delegate, approver, title, judge) = if pinned {
+            let only = only.clone();
+            (only.clone(), only.clone(), only.clone(), only.clone(), only)
         } else {
+            let aux = self.provider.aux.as_deref().and_then(find);
+            // `#799`: own key, else `aux`, else the run's route — the three-step order that a
+            // config setting nothing already followed, so no existing file changes meaning.
+            let housekeeping = aux.clone();
+            let role = |own: Option<&String>| {
+                own.and_then(|name| find(name))
+                    .or_else(|| housekeeping.clone())
+            };
             (
-                self.provider.aux.as_deref().and_then(find),
+                aux,
                 self.provider.delegate.as_deref().and_then(find),
+                role(self.provider.approver.as_ref()),
+                role(self.provider.title.as_ref()),
+                role(self.provider.judge.as_ref()),
             )
         };
-        if let Some(aux) = &aux {
-            aux.require_endpoint(source)?;
-        }
-        if let Some(delegate) = &delegate {
-            delegate.require_endpoint(source)?;
+        for (name, route) in [
+            ("aux", &aux),
+            ("delegate", &delegate),
+            ("approver", &approver),
+            ("title", &title),
+            ("judge", &judge),
+        ] {
+            if let Some(route) = route {
+                route.require_endpoint(source).map_err(|e| match e {
+                    Error::Config(m) => Error::Config(format!("`[provider] {name}`: {m}")),
+                    e => e,
+                })?;
+            }
         }
         Ok(Chain {
             routes,
             source,
             aux,
             delegate,
+            approver,
+            title,
+            judge,
         })
     }
 
@@ -6486,11 +6581,19 @@ model = \"cm\"
         let chain = parse(WITH_AUX).chain().unwrap();
         assert_eq!(chain.aux.as_ref().map(|r| r.name.as_str()), Some("cheap"));
         assert_eq!(chain.aux.unwrap().config.model, "cm");
+        // `#799`: four rows, one per job. `aux` is the answer for the three that fall back to it.
         let roles = parse(WITH_AUX).chain().unwrap().roles();
-        assert_eq!(roles.len(), 2, "only roles that exist get a row");
-        assert_eq!(roles[0].to_string(), "judgement \u{2192} cheap");
+        assert_eq!(roles.len(), 4, "one row per job");
+        for row in ["approver", "title", "judgement"] {
+            assert!(
+                roles
+                    .iter()
+                    .any(|r| r.to_string() == format!("{row} \u{2192} cheap")),
+                "{roles:?}"
+            );
+        }
         assert_eq!(
-            roles[1].to_string(),
+            roles[3].to_string(),
             "delegate \u{2192} default (no delegate route set)"
         );
     }
@@ -6507,9 +6610,13 @@ model = \"cm\"
         let roles = chain.roles();
         assert_eq!(
             roles[0].to_string(),
+            "approver \u{2192} default (no aux route set)"
+        );
+        assert_eq!(
+            roles[2].to_string(),
             "judgement \u{2192} default (no aux route set)"
         );
-        assert_eq!(roles[1].to_string(), "delegate \u{2192} cheap");
+        assert_eq!(roles[3].to_string(), "delegate \u{2192} cheap");
     }
 
     #[test]
@@ -6582,12 +6689,12 @@ model = \"cm\"
         let chain = parse(TWO_ROUTES).chain().unwrap();
         assert!(chain.aux.is_none());
         assert_eq!(
-            chain.roles()[0].to_string(),
+            chain.roles()[2].to_string(),
             "judgement \u{2192} local (no aux route set)"
         );
         let bare = parse("[provider]\nbase_url=\"u\"\nmodel=\"m\"\n");
         assert_eq!(
-            bare.chain().unwrap().roles()[0].to_string(),
+            bare.chain().unwrap().roles()[2].to_string(),
             "judgement \u{2192} default (no aux route set)"
         );
     }

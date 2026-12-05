@@ -2081,6 +2081,33 @@ Decisions the shape is built around:
   instead of putting words in a person's mouth. A deferral is not logged twice: the waiting row is
   the loop's, and the decision is written when `eclipse approve` answers it.
 
+## One route per housekeeping job (#799)
+
+`[provider] approver`, `title` and `judge` are three flat `Option<String>` keys on
+`ProviderConfig`, next to `aux` — flat rather than a `[provider.roles]` table because the settings
+catalogue is derived from the struct, and a nested table is excluded from it by design.
+
+- **Resolution is `own → aux → the run's route`**, done once in `Config::chain`, which returns
+  `Chain { approver, title, judge }` as `Option<NamedRoute>` beside `aux` and `delegate`. A pin
+  collapses all five onto the pinned route, for the reason the pin exists: this run's text may not
+  go anywhere else.
+- **Each role gets its own provider**, built from its own route config by the same `role_route`
+  closure the aux provider uses — so a role's `reasoning_effort`, `timeout_secs`, `max_retries`
+  and usage counter are its route's (`#799`, `#830`, `#558`).
+- **`Agent::approver_provider` / `title_provider` / `judge_provider`** answer with the role's
+  provider, else `aux`. A hand-built agent has no role routes and behaves exactly as before.
+- **The call sites are the five jobs the issue named**: `Judge::new` (approvals) reads the approver,
+  `upgrade_title` and the spawned task read the title route, and the compaction judgement,
+  `goal_after_turn` and `until_reached` read the judge route.
+- **`[provider] aux` is not dead**: it is the fallback for all three and the compaction summary's
+  own route. `Config::aux_is_shadowed` reports the one case where nothing falls back to it (all
+  three keys set), and `config check` prints that note in text and in `--json`.
+- **A route may not carry any of them** — `validate_routes` refuses `fallback`, `aux`, `approver`,
+  `title`, `judge`, `delegate` and `route` inside a `[[provider.route]]`, because a role inside a
+  route is a role per attempt rather than a decision.
+- Shape v6: `CONFIG_VERSION`, `starter-v6.keys`, and the three keys are in `ABSENT_BY_DEFAULT`
+  (written commented in the starter), `KNOWN_WHEN_EMPTY` and the settings catalogue's `about`.
+
 ## The loaders' report (#505)
 
 Every manifest, skill and context warning this build produced went to stderr and nowhere else: the

@@ -1247,6 +1247,27 @@ approval, and never appears in the transcript. The turn itself is unchanged. Not
 of the older turns is sent to the aux route, so do not point `aux` at a cloud route if your turns
 must stay on your own box.
 
+**A route per job, when one route is not the right answer for all of them** (`#799`). `aux` is the
+fallback for three jobs, and each of them can name a route of its own:
+
+```toml
+[provider]
+aux = "cheap"          # what these three fall back to, and the compaction summary's route
+approver = "verdicts"  # the smart-approval verdict ([cli] approval = "smart")
+title = "tiny"         # the one call that rewrites a session's name
+judge = "cheap"        # the compaction verdict, a /goal turn's, and a /loop --until check
+```
+
+Resolution is own key → `aux` → the route the run is on, so a file that sets only `aux` behaves
+exactly as it did before the keys existed. A route named here that does not exist fails at load,
+naming the key and listing the routes that do. Use the split when the jobs disagree about what
+they need: a verdict is a ~25-token question that wants the model which reads a call best, a title
+wants the cheapest thing on the box, and a compaction judgement wants one that can hold a
+paragraph. Each role gets its own provider, so each sends *its* route's `reasoning_effort`,
+`timeout_secs` and `max_retries` — a route that says `reasoning_effort = "off"` really is off.
+With all three set, `aux` still decides where the compaction summary goes; `config check` says so
+if nothing at all falls back to it.
+
 **With none.** Without `aux` the judgement call goes to the route the run is on (the first route
 of the chain, or the pinned one) and nothing new is printed. A config without routes needs no
 change.
