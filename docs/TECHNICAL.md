@@ -4245,6 +4245,15 @@ the dashboard used to print in full are folds now, and neither touches what is s
   call that could not be parsed is shown as it came, cut.
 - `tool_call_delta` no longer streams argument bytes into a bubble: the row says it is working a
   call out and is then replaced by the real one.
+- **A written file is a card (`#812`).** `calls::deliverable(name, arguments)` is the one rule
+  that decides what a call row may hand over: `write_file` and `patch` answer the `path` they
+  wrote, and `read_file`, `shell` and `script` answer nothing — reading a file is not producing
+  one, and `script` names a script in the scripts directory rather than a file it produced. The
+  path travels as `file` beside the result, and in `GET /api/sessions/:id` beside the stored call,
+  and only when the outcome is `ok`: a row that refused offers nothing. The card fetches
+  `/api/fs/list` once for the size and kind and `/api/fs/read-text` at the click, so reachability is
+  answered by the route rather than promised at render, and both verbs go through the `#810`
+  routes — the page never names a path of its own.
 - **A result is not a block.** A stored `tool` message is the answer to the call above it, so the
   page attaches its text to that call's row (`tool_call_id` → the row) instead of printing it, and
   a turn with three calls is three lines. The row carries the terminal's mark — `⏺` running, `✓`

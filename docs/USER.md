@@ -5123,6 +5123,13 @@ the top of this file).
 
 ### Using it
 
+- **A written file arrives as a card, not a sentence.** When a turn calls `write_file` or
+  `patch` and the call worked, that row carries the file's name, its size and kind, a
+  **preview** (the first part of the text, read in place, or a line saying it is binary) and
+  a **download**. A call that failed or was refused offers nothing: "here is your file" over
+  a refusal would be a lie. Nothing is offered for `read_file` — reading a file is not
+  producing one — and the file is checked when you click, so a row replayed from a session
+  whose file has since moved says so instead of offering a dead link.
 - **The page can read what the agent wrote.** A file the agent saved into the workspace is
   listed, previewed and downloaded from the dashboard — read-only, and confined to
   `[tools] workspace_root` by the same rule the file tools obey, so `..`, an absolute path
