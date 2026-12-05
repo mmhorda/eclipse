@@ -13,6 +13,7 @@ use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::commands::{Front, Parsed};
 use eclipse_core::contextbar::Reading;
+use eclipse_core::md;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::session::{FlareJobRow, FlareRunRow};
 use eclipse_core::tools::Approver;
@@ -1635,7 +1636,9 @@ fn palette_css() -> String {
         ":root {{ color-scheme: dark; \
          --bg:{}; --panel:{}; --line:{}; --hover:{}; \
          --fg:{}; --dim:{}; --faint:{}; --rule:{}; \
-         --accent:{}; --user:{}; --ok:{}; --warn:{}; --bad:{}; --ink:{}; }}",
+         --accent:{}; --user:{}; --ok:{}; --warn:{}; --bad:{}; --ink:{}; \
+         --k-keyword:{}; --k-string:{}; --k-comment:{}; --k-number:{}; --k-func:{}; \
+         --k-type:{}; }}",
         rgb(p::BG),
         rgb(p::PANEL),
         rgb(p::LINE),
@@ -1653,6 +1656,12 @@ fn palette_css() -> String {
         rgb(p::WARN),
         rgb(p::BAD),
         rgb(p::INK),
+        rgb(p::CODE_KEYWORD),
+        rgb(p::CODE_STRING),
+        rgb(p::CODE_COMMENT),
+        rgb(p::CODE_NUMBER),
+        rgb(p::CODE_FUNC),
+        rgb(p::CODE_TYPE),
     )
 }
 
@@ -3404,6 +3413,15 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                 .iter()
                 .filter_map(|m| {
                     let mut v = serde_json::to_value(m).ok()?;
+                    // `#901`: the reply's parse travels with the stored message, so a reloaded
+                    // transcript is drawn by the same rule as the live one — a fence in a stored
+                    // answer is a fence, not a row of backticks.
+                    if m.role == eclipse_core::message::Role::Assistant {
+                        if let Some(text) = m.content.as_deref() {
+                            v["md"] = serde_json::to_value(md::parse(text))
+                                .unwrap_or(serde_json::Value::Null);
+                        }
+                    }
                     let calls: Vec<serde_json::Value> = m
                         .tool_calls
                         .iter()
@@ -5289,8 +5307,9 @@ fn notice_stream(answer: Answer) -> EventStream {
     Sse::new(stream::iter(events).boxed())
 }
 
-/// Streams agent progress as server-sent events: `session`, then `delta` (assistant text
-/// as it is generated, when the provider streams), `tool_call` / `tool_result` as they
+/// Streams agent progress as server-sent events: `session`, then `md` (the assistant's text
+/// and the lines parsed from it, as it is generated, when the provider streams),
+/// `tool_call` / `tool_result` as they
 /// happen, then `message` (the complete text, always sent) or `error`, then `done`.
 /// A tool whose policy is "ask" first sends `approval_request` `{id, tool, summary,
 /// timeout_secs}`; the UI answers via `POST /api/approvals/:id`, and `approval_resolved`
@@ -5515,10 +5534,18 @@ async fn chat(
     // All of it rides in the stream's own state rather than in the closure's captures: `unfold`
     // hands its state back to itself, so the reading costs no clone per event and the body below
     // keeps the indentation it had.
-    let state = (rx, rail, report, plan_store, plan_session, hangup);
+    let state = (
+        rx,
+        rail,
+        report,
+        plan_store,
+        plan_session,
+        hangup,
+        MdTurn::default(),
+    );
     let rest = stream::unfold(
         state,
-        |(mut rx, rail, report, plan_store, plan_session, hangup)| async move {
+        |(mut rx, rail, report, plan_store, plan_session, hangup, mut turn)| async move {
             let item = rx.recv().await?;
             let ev = match item {
                 Out::Event(AgentEvent::ToolCall {
@@ -5579,14 +5606,22 @@ async fn chat(
                     }
                     sse("tool_result", body)
                 }
-                Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
+                // `#901`: the rendered lines ride beside the raw text. A page that can draw them
+                // does; one that cannot still has the reply. Both come from the same parse, so the
+                // streamed transcript and the replayed one are the same transcript.
+                Out::Event(AgentEvent::Delta(text)) => {
+                    let lines = turn.delta(&text);
+                    sse("md", json!({ "text": text, "lines": lines }))
+                }
                 Out::Event(AgentEvent::ReasoningDelta(text)) => {
                     sse("reasoning", json!({"text": text}))
                 }
                 Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
                     sse("tool_call_delta", json!({"index": index, "json": json}))
                 }
-                Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
+                Out::Event(AgentEvent::Message(text)) => {
+                    sse("message", json!({ "text": text, "md": md::parse(&text) }))
+                }
                 Out::Event(AgentEvent::TurnStats {
                     usage,
                     context_tokens,
@@ -5702,11 +5737,35 @@ async fn chat(
             };
             Some((
                 Ok::<_, Infallible>(ev),
-                (rx, rail, report, plan_store, plan_session, hangup),
+                (rx, rail, report, plan_store, plan_session, hangup, turn),
             ))
         },
     );
     Ok(Sse::new(first.chain(rest).boxed()).keep_alive(KeepAlive::default()))
+}
+
+/// One reply's markdown, as it streams (`#901`).
+///
+/// The parse is line-oriented in core, so a completed line can be handed over the moment its
+/// newline arrives — the same rule the CLI printer follows. The partial line is held back: half of
+/// `**bold**` is not a bold span, and a page that guessed would repaint the line when it closed.
+#[derive(Default)]
+struct MdTurn {
+    parser: md::Parser,
+    pending: String,
+}
+
+impl MdTurn {
+    /// The lines completed by this chunk, parsed in order so a fence's state carries.
+    fn delta(&mut self, text: &str) -> Vec<md::Line> {
+        self.pending.push_str(text);
+        let mut out = Vec::new();
+        while let Some(nl) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=nl).collect();
+            out.push(self.parser.line(line.trim_end_matches('\n')));
+        }
+        out
+    }
 }
 
 /// `#851`: cancels the run when the response body is dropped.
@@ -9547,10 +9606,17 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("missing {needle} in {body}"))
         };
-        assert_eq!(body.matches("event: delta").count(), 2);
-        assert!(at("data: {\"text\":\"tok\"}") < at("data: {\"text\":\"ens\"}"));
-        assert!(at("event: delta") < at("event: message"));
-        assert!(body.contains("data: {\"text\":\"tokens\"}"));
+        // `#901`: the streaming event carries the raw text *and* the lines parsed from it, one
+        // event per chunk as before — the page draws the lines and ignores the text.
+        assert_eq!(body.matches("event: md").count(), 2);
+        assert!(at("\"text\":\"tok\"") < at("\"text\":\"ens\""));
+        assert!(at("event: md") < at("event: message"));
+        // The final message is authoritative and carries the whole reply's parse.
+        assert!(body.contains("\"text\":\"tokens\""));
+        assert!(
+            body.contains("\"md\":[{\"kind\":\"body\""),
+            "the reply's parse travels with it: {body}"
+        );
     }
 
     /// The footer bar reads exactly one event. It has to carry the numbers the terminal line

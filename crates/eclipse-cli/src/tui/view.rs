@@ -7,6 +7,7 @@
 use super::app::{self, Activity, App, Block, Menu, NoteKind, Picker, ToolState, Welcome};
 use crate::approve::Choice;
 use crate::status;
+use eclipse_core::md;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -350,15 +351,149 @@ pub fn reply_fragment(text: &str, width: usize) -> Vec<Line<'static>> {
     if body.trim().is_empty() {
         return Vec::new();
     }
-    wrap(body, width.saturating_sub(2))
-        .into_iter()
-        .map(|line| {
-            Line::from(vec![
-                Span::styled("  ".to_string(), Style::default()),
-                Span::styled(line, Style::default()),
-            ])
+    reply_lines(body, 0, body.chars().count(), width.saturating_sub(2), "  ")
+}
+
+/// The style one span of a reply is drawn in (`#901`).
+///
+/// The interface draws on whatever background the reader chose, so these are the colours `palette`
+/// publishes for both surfaces and no others: a token cannot be violet in the page and amber here.
+fn span_style(kind: md::Kind) -> Style {
+    match kind {
+        md::Kind::Plain => Style::default(),
+        md::Kind::Strong => Style::default().add_modifier(Modifier::BOLD),
+        md::Kind::Em => Style::default().add_modifier(Modifier::ITALIC),
+        md::Kind::Code => Style::default().fg(WARN),
+        md::Kind::Link => Style::default().fg(USER).add_modifier(Modifier::UNDERLINED),
+        md::Kind::Image => Style::default().fg(FAINT),
+        md::Kind::Bullet => Style::default().fg(USER),
+        md::Kind::Bar => Style::default().fg(DIM),
+        md::Kind::Keyword => Style::default().fg(rgb(eclipse_core::palette::CODE_KEYWORD)),
+        md::Kind::Str => Style::default().fg(rgb(eclipse_core::palette::CODE_STRING)),
+        md::Kind::Comment => Style::default().fg(rgb(eclipse_core::palette::CODE_COMMENT)),
+        md::Kind::Number => Style::default().fg(rgb(eclipse_core::palette::CODE_NUMBER)),
+        md::Kind::Func => Style::default().fg(rgb(eclipse_core::palette::CODE_FUNC)),
+        md::Kind::Type => Style::default().fg(rgb(eclipse_core::palette::CODE_TYPE)),
+    }
+}
+
+/// One line's spans, wrapped into rows of `width`, each row a list of styled runs.
+///
+/// The wrap is [`wrap_spans`]' own — the walk the scrollback hand-over measures rows with — so the
+/// rows drawn and the rows counted cannot disagree by a word (`#837`). Kinds are carried per
+/// character and sliced back out of the rows: `wrap` joins words with the spaces the source had, so
+/// a row's text is a contiguous slice of the line it came from.
+fn styled_rows(spans: &[md::Span], width: usize) -> Vec<Vec<(String, Style)>> {
+    if spans.is_empty() {
+        return vec![Vec::new()];
+    }
+    let plain: String = spans.iter().map(|s| s.text.as_str()).collect();
+    let chars: Vec<char> = plain.chars().collect();
+    let mut kinds: Vec<md::Kind> = Vec::with_capacity(chars.len());
+    for span in spans {
+        kinds.extend(std::iter::repeat_n(span.kind, span.text.chars().count()));
+    }
+    let (rows, starts) = wrap_spans(&plain, width);
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let start = starts.get(i).copied().unwrap_or(0);
+            let len = row.chars().count();
+            let mut out: Vec<(String, Style)> = Vec::new();
+            let mut k = 0;
+            while k < len {
+                let kind = kinds.get(start + k).copied().unwrap_or(md::Kind::Plain);
+                let mut j = k + 1;
+                while j < len && kinds.get(start + j).copied().unwrap_or(md::Kind::Plain) == kind {
+                    j += 1;
+                }
+                let text: String = if start + j <= chars.len() {
+                    chars[start + k..start + j].iter().collect()
+                } else {
+                    // A row the line cannot be sliced by (only reachable if a caller wraps at a
+                    // width the line was not padded for): draw what the row says, unstyled,
+                    // rather than lose it.
+                    row.chars().skip(k).take(j - k).collect()
+                };
+                out.push((text, span_style(kind)));
+                k = j;
+            }
+            out
         })
         .collect()
+}
+
+/// The rows of a reply between two character offsets, parsed from the top of the reply.
+///
+/// The parse starts at `0` even when only the tail is drawn: a chunk that begins inside a fence has
+/// no other way to know it is code. Only the *reporting* is sliced, and the parser is linear, so
+/// the price is a few hundred microseconds on a long answer.
+fn reply_lines(
+    text: &str,
+    from: usize,
+    to: usize,
+    width: usize,
+    indent: &str,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for line in md::parse_range(text, from, to) {
+        let (base, spans) = match &line.kind {
+            // The frame is the terminal's own: a left edge and a label, never a rule to the
+            // margin, because the width a line was drawn at is the width it keeps.
+            md::LineKind::Fence { info, .. } => (
+                Style::default().fg(DIM),
+                vec![md::Span {
+                    text: if info.is_empty() {
+                        "┌".to_string()
+                    } else {
+                        format!("┌ {info}")
+                    },
+                    kind: md::Kind::Bar,
+                }],
+            ),
+            md::LineKind::FenceEnd => (
+                Style::default().fg(DIM),
+                vec![md::Span {
+                    text: "└".to_string(),
+                    kind: md::Kind::Bar,
+                }],
+            ),
+            md::LineKind::Code => {
+                if line.spans.is_empty() {
+                    (Style::default(), Vec::new())
+                } else {
+                    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                    spans.push(md::Span {
+                        text: "│ ".to_string(),
+                        kind: md::Kind::Bar,
+                    });
+                    spans.extend(line.spans.iter().cloned());
+                    (Style::default(), spans)
+                }
+            }
+            md::LineKind::Heading(level) => {
+                let base = match level {
+                    1 => Style::default()
+                        .fg(ACCENT)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                    2 => Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    _ => Style::default().add_modifier(Modifier::BOLD),
+                };
+                (base, line.spans.clone())
+            }
+            md::LineKind::Body => (Style::default(), line.spans.clone()),
+        };
+        for row in styled_rows(&spans, width) {
+            let mut parts = Vec::with_capacity(row.len() + 1);
+            parts.push(Span::styled(indent.to_string(), Style::default()));
+            for (text, style) in row {
+                parts.push(Span::styled(text, base.patch(style)));
+            }
+            out.push(Line::from(parts));
+        }
+    }
+    out
 }
 
 /// The next slice of a still-growing answer for the scrollback, and the character count it brings
@@ -402,8 +537,13 @@ pub fn tail_chunk(
     } else {
         Vec::new()
     };
-    let piece: String = chars[..cut].iter().collect();
-    out.extend(reply_fragment(&piece, width));
+    out.extend(reply_lines(
+        text,
+        from,
+        from + cut,
+        width.saturating_sub(2),
+        "  ",
+    ));
     Some((from + cut, out))
 }
 
@@ -616,18 +756,17 @@ fn build_lines_from(
                         Span::styled("eclipse", Style::default().fg(ACCENT)),
                     ]));
                 }
-                let shown: std::borrow::Cow<'_, str> = if handed_over {
-                    std::borrow::Cow::Owned(text.chars().skip(app.tail_chars).collect())
-                } else {
-                    std::borrow::Cow::Borrowed(text.as_str())
-                };
-                let wrapped = wrap(&shown, width.saturating_sub(2));
-                for l in &wrapped {
-                    out.push(Line::from(vec![
-                        Span::styled(indent.to_string(), Style::default()),
-                        Span::styled(l.clone(), Style::default()),
-                    ]));
-                }
+                // `#901`: a reply is markdown, parsed once in core and painted here. The
+                // hand-over offset is a character count into the same text, so a chunk that begins
+                // inside a fence is still drawn as code.
+                let from = if handed_over { app.tail_chars } else { 0 };
+                out.extend(reply_lines(
+                    text,
+                    from,
+                    text.chars().count(),
+                    width.saturating_sub(2),
+                    indent,
+                ));
                 if !done {
                     out.push(Line::from(Span::styled(
                         format!("{indent}▌"),
@@ -1954,6 +2093,82 @@ fn wrap_spans(text: &str, width: usize) -> (Vec<String>, Vec<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#901`: a reply is markdown here too. The frame, the language and the token colour all come
+    /// from the one parse in core, so the interface and the page cannot draw two different answers.
+    #[test]
+    fn a_fenced_reply_is_framed_and_coloured_here_too() {
+        let text = "Before **bold**.\n```rust\nfn main() {\n    let x = 1;\n}\n```\nAfter.";
+        let lines = reply_lines(text, 0, text.chars().count(), 60, "  ");
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(plain[0], "  Before bold.");
+        assert_eq!(plain[1], "  ┌ rust");
+        assert_eq!(plain[2], "  │ fn main() {");
+        assert_eq!(plain[5], "  └");
+        assert!(
+            !plain.join("\n").contains("```"),
+            "no fence marker reaches the reader: {plain:?}"
+        );
+        let spans: Vec<&Span> = lines.iter().flat_map(|l| l.spans.iter()).collect();
+        let keyword = spans.iter().find(|s| s.content.as_ref() == "fn").unwrap();
+        assert_eq!(
+            keyword.style.fg,
+            Some(rgb(eclipse_core::palette::CODE_KEYWORD)),
+            "a keyword is a keyword, in the palette's colour"
+        );
+        let name = spans.iter().find(|s| s.content.as_ref() == "main").unwrap();
+        assert_eq!(name.style.fg, Some(rgb(eclipse_core::palette::CODE_FUNC)));
+    }
+
+    /// The rows drawn and the rows the hand-over counts are one walk: `wrap` is what `tail_chunk`
+    /// measures with, so the styled painter has to agree with it row for row — a long unbroken
+    /// token and a CJK line included, because those are the two cases the walk special-cases.
+    #[test]
+    fn styled_rows_agree_with_the_plain_walk() {
+        for (text, width) in [
+            ("one two three four five six", 12usize),
+            ("   indented line that has to wrap at some point", 18),
+            ("averylongunbrokentoken that has to be cut", 10),
+            ("日本語のテキストがここにあります", 8),
+            ("plain", 40),
+        ] {
+            let line = md::parse(text).remove(0);
+            let rows: Vec<String> = styled_rows(&line.spans, width)
+                .into_iter()
+                .map(|row| row.into_iter().map(|(t, _)| t).collect::<String>())
+                .collect();
+            assert_eq!(rows, wrap(text, width), "{text:?} at width {width}");
+        }
+    }
+
+    /// A chunk that begins inside a fence is still drawn as code: the parse starts at the top of the
+    /// reply and only the reporting is sliced, which is what keeps a streamed answer identical to
+    /// the same answer replayed.
+    #[test]
+    fn a_handed_over_chunk_inside_a_fence_is_still_code() {
+        let text = "head\n```python\nx = 1\ny = 2\n```";
+        let from = "head\n```python\n".chars().count();
+        let lines = reply_lines(text, from, text.chars().count(), 40, "  ");
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(plain[0], "  │ x = 1");
+        assert_eq!(plain[2], "  └");
+    }
 
     /// `#870`: indented code in a reply keeps its indentation. Splitting the paragraph on `' '`
     /// skipped the empty words before an indented line, so every reply's code came out flattened

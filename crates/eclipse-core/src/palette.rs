@@ -35,6 +35,20 @@ pub const RULE: (u8, u8, u8) = (112, 108, 102);
 /// The page's body text.
 pub const FG: (u8, u8, u8) = (230, 233, 238);
 
+/// The six token colours a fenced code block is drawn in (`#901`). They live here for the same
+/// reason the rest do: the terminal's truecolour codes and the page's CSS are built from one
+/// list, so a keyword cannot be violet in the browser and amber in the terminal. All six clear
+/// 3:1 against the page, and none of them is a decoration — a token we cannot classify is drawn
+/// in the block's own colour, never in one of these.
+pub const CODE_KEYWORD: (u8, u8, u8) = (198, 146, 214);
+pub const CODE_STRING: (u8, u8, u8) = (154, 191, 134);
+pub const CODE_COMMENT: (u8, u8, u8) = (124, 132, 120);
+pub const CODE_NUMBER: (u8, u8, u8) = (222, 176, 112);
+/// A function's name, and the type a capitalised identifier names — the same blue the person at
+/// the keyboard types in, because both are "a name someone chose".
+pub const CODE_FUNC: (u8, u8, u8) = (126, 176, 199);
+pub const CODE_TYPE: (u8, u8, u8) = (222, 200, 160);
+
 /// The dashboard's surfaces: the page, a raised block, a hairline, and the row under the pointer.
 pub const BG: (u8, u8, u8) = (17, 20, 24);
 pub const PANEL: (u8, u8, u8) = (26, 31, 38);
@@ -99,6 +113,35 @@ mod tests {
         // Text on an accent fill is the one pairing where the accent is the background.
         let ink = contrast(INK, ACCENT);
         assert!(ink >= 4.5, "text on an accent button: {ink:.2}:1");
+    }
+
+    /// A code block's colours are read as a set: each has to clear the 3:1 mark floor on the page,
+    /// and no two may be the same colour, or a keyword and a string would be one thing.
+    #[test]
+    fn the_code_tokens_are_readable_and_distinct() {
+        let tokens = [
+            ("keyword", CODE_KEYWORD),
+            ("string", CODE_STRING),
+            ("comment", CODE_COMMENT),
+            ("number", CODE_NUMBER),
+            ("func", CODE_FUNC),
+            ("type", CODE_TYPE),
+        ];
+        for (name, colour) in tokens {
+            let on_page = contrast(colour, BG);
+            assert!(on_page >= 3.0, "{name} on the page: {on_page:.2}:1");
+            let on_panel = contrast(colour, PANEL);
+            assert!(on_panel >= 3.0, "{name} on a panel: {on_panel:.2}:1");
+        }
+        for i in 0..tokens.len() {
+            for j in i + 1..tokens.len() {
+                assert_ne!(
+                    tokens[i].1, tokens[j].1,
+                    "{} and {} are the same colour",
+                    tokens[i].0, tokens[j].0
+                );
+            }
+        }
     }
 
     /// The accent is the colour the terminal draws; a second amber somewhere else is how the two
