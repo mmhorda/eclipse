@@ -2411,6 +2411,7 @@ Rules, and an answer that breaks them is thrown away whole:
         &self,
         session: &str,
         reply: &str,
+        cancel: &crate::cancel::Cancel,
     ) -> Result<Option<crate::goals::Goal>> {
         let Some(mut goal) = self.store.goal(session)? else {
             return Ok(None);
@@ -2420,27 +2421,34 @@ Rules, and an answer that breaks them is thrown away whole:
         }
         let cleaned = crate::redact::redact(reply, &[]).text;
         let request = crate::goals::judge_prompt(&goal, &cleaned);
-        let (mut verdict, mut why) =
-            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
-                Err(_) => (
-                    crate::goals::Verdict::Unreadable,
-                    Some(format!(
-                        "the judge did not answer within {}s",
-                        self.judge_timeout.as_secs()
-                    )),
-                ),
-                Ok(Err(e)) => (
-                    crate::goals::Verdict::Unreadable,
-                    Some(format!("the judge call failed: {e}")),
-                ),
-                Ok(Ok(answer)) => {
-                    crate::goals::split_reply(answer.content.as_deref().unwrap_or_default())
-                }
-            };
+        // The judgement is a request of its own, made after the turn has answered: a `/stop` that
+        // arrived during the turn must not be spent waiting for a judge nobody is listening to any
+        // more, and a verdict recorded for a run the person stopped would be a lie about the state
+        // of the work. Stopping here leaves the goal as it was; the next turn judges again.
+        let judged = tokio::select! {
+            _ = cancel.cancelled() => return Ok(None),
+            judged = tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])) => judged,
+        };
+        let (mut verdict, mut why) = match judged {
+            Err(_) => (
+                crate::goals::Verdict::Unreadable,
+                Some(format!(
+                    "the judge did not answer within {}s",
+                    self.judge_timeout.as_secs()
+                )),
+            ),
+            Ok(Err(e)) => (
+                crate::goals::Verdict::Unreadable,
+                Some(format!("the judge call failed: {e}")),
+            ),
+            Ok(Ok(answer)) => {
+                crate::goals::split_reply(answer.content.as_deref().unwrap_or_default())
+            }
+        };
         // A gate is a command, not an opinion: "done" is only done when it passes.
         if verdict == crate::goals::Verdict::Done {
             if let Some(gate) = goal.gate.clone() {
-                match self.run_gate(&gate).await {
+                match self.run_gate(&gate, cancel).await {
                     Ok(true) => {
                         let said = why.unwrap_or_else(|| "the work is finished".to_string());
                         why = Some(format!("{said} (and the gate `{gate}` passed)"));
@@ -2452,6 +2460,9 @@ Rules, and an answer that breaks them is thrown away whole:
                              goal is still open"
                         ));
                     }
+                    // The gate was cut short by the same stop: "the gate could not be run" would
+                    // turn a stopped turn into a `continue` verdict nobody asked for.
+                    Err(_) if cancel.is_cancelled() => return Ok(None),
                     Err(e) => {
                         verdict = crate::goals::Verdict::Continue;
                         why = Some(format!("the gate `{gate}` could not be run: {e}"));
@@ -2560,12 +2571,24 @@ Rules, and an answer that breaks them is thrown away whole:
     /// the same sandbox as anything else on this machine — a gate is not a way around
     /// `[tools]`. It is answered automatically: the person wrote the command into `/goal`
     /// themselves, so it is their command, not the model's.
-    async fn run_gate(&self, command: &str) -> std::result::Result<bool, String> {
+    ///
+    /// The run's cancel reaches it: the gate runs after the turn, holding the session lock, so a
+    /// `/stop` that could not interrupt it left the turn's own result unreturned for as long as
+    /// the command took (`shell_timeout_secs` at worst) — while the `shell` tool already kills its
+    /// process group when its future is dropped.
+    async fn run_gate(
+        &self,
+        command: &str,
+        cancel: &crate::cancel::Cancel,
+    ) -> std::result::Result<bool, String> {
         let args = serde_json::json!({ "command": command }).to_string();
-        let outcome = self
-            .tools
-            .dispatch("shell", &args, &crate::tools::AllowAll)
-            .await;
+        let dispatched = tokio::select! {
+            _ = cancel.cancelled() => None,
+            outcome = self.tools.dispatch("shell", &args, &crate::tools::AllowAll) => Some(outcome),
+        };
+        let Some(outcome) = dispatched else {
+            return Err("stopped before the gate finished".to_string());
+        };
         let text = outcome.output;
         if outcome.is_error {
             return Err(text.trim().to_string());
@@ -2980,7 +3003,7 @@ Rules, and an answer that breaks them is thrown away whole:
         // work that was asked for happened, and losing its answer to a bookkeeping error would be
         // the wrong trade.
         if let Ok(run) = &result {
-            if let Err(e) = self.goal_after_turn(&session_id, &run.reply).await {
+            if let Err(e) = self.goal_after_turn(&session_id, &run.reply, cancel).await {
                 tracing::debug!(session = %session_id, "could not judge the goal: {e}");
             }
         }
@@ -5518,6 +5541,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = agent(Scripted::new(vec![]), dir.path(), 3);
         assert!(a.run(Some("../x"), "x", &DenyAll, &|_| {}).await.is_err());
+    }
+
+    /// `#773`: the goal's judgement and gate run after the turn, holding the session lock, and
+    /// neither took the run's cancel — so `/stop` during a slow gate returned nothing until the
+    /// aux judge and the `shell_timeout_secs` gate had both finished.
+    #[tokio::test]
+    async fn a_stop_does_not_wait_out_a_slow_goal_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let aux = Scripted::new(vec![Message::assistant("done — the work is finished")]);
+        let a = agent(Scripted::new(vec![]), dir.path(), 3).with_aux_provider(aux);
+        let goal = crate::goals::Goal::new(
+            "s",
+            "make the tests pass",
+            Some("sleep 5".to_string()),
+            None,
+            crate::session::now_ms() as i64,
+        );
+        a.store().set_goal(&goal).unwrap();
+
+        let cancel = crate::cancel::Cancel::new();
+        let stopper = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            stopper.cancel();
+        });
+        let started = std::time::Instant::now();
+        let judged = a.goal_after_turn("s", "all green", &cancel).await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "the stop waited out the gate: {took:?}"
+        );
+        assert!(
+            judged.is_none(),
+            "a stopped judgement records no verdict for a run nobody finished"
+        );
+        let after = a.store().goal("s").unwrap().unwrap();
+        assert_eq!(
+            after.state,
+            crate::goals::State::Active,
+            "a gate cut short is not a `continue` verdict"
+        );
+        assert_eq!(after.turns, 0, "no judgement was recorded");
     }
 
     #[tokio::test]

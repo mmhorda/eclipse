@@ -1648,7 +1648,7 @@ mod tests {
         save_state(&root, &state).unwrap();
         assert!(remove_job(&root, "brief").unwrap());
         assert!(
-            load_state(&root).unwrap().jobs.get("brief").is_none(),
+            !load_state(&root).unwrap().jobs.contains_key("brief"),
             "a removed job left its anchor behind for the next job of that name"
         );
         let _ = std::fs::remove_dir_all(&root);

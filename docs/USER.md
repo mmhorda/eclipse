@@ -2042,6 +2042,10 @@ After every turn the judge (on the `aux` route: `[provider] aux`) answers one of
   answer is tolerated as "continue"; the second stops the goal as `blocked`.
 - **The budget is out loud.** The last turn it allows ends the goal with a note saying the budget
   ran out — never a silent stop.
+- **A stop ends the judgement with the turn.** The judge and the `--gate` command run after the
+  turn, so they take the run's cancel: `/stop` (or Stop in the interface) during either one returns
+  the turn at once and records no verdict, rather than leaving you waiting for the shell timeout
+  and then reading a judgement about a turn nobody finished.
 
 Goals are worked on by whichever process is running the session: the full-screen interface and the
 dashboard (with the tab closed — the gateway starts the next turn), and `eclipse --plain` at the

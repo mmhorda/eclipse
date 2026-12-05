@@ -759,16 +759,6 @@ pub fn save(root: &Path, state: &State) -> Result<()> {
     Ok(())
 }
 
-/// Forget a session's loop.
-pub fn clear(root: &Path, session: &str) -> Result<()> {
-    let path = state_path(root, session)?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::io_write(&path, e)),
-    }
-}
-
 /// Every loop this install has a record of, running or not — newest first.
 pub fn all(root: &Path) -> Result<Vec<State>> {
     let dir = dir(root);
@@ -992,10 +982,6 @@ mod tests {
         assert_eq!(back, state);
         assert_eq!(back.schedule().unwrap(), Schedule::Every(120));
         assert_eq!(back.spec().unwrap().until.as_deref(), Some("it is green"));
-        clear(dir.path(), "s1").unwrap();
-        assert!(load(dir.path(), "s1").unwrap().is_none());
-        // Clearing what is not there is not an error.
-        clear(dir.path(), "s1").unwrap();
     }
 
     #[test]
