@@ -2319,7 +2319,20 @@ impl Agent {
             {
                 crate::hooks::OutcomeAction::Proceed => outcome.output,
                 crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
-                crate::hooks::OutcomeAction::Stop(reason) => return Err(Error::Stopped(reason)),
+                crate::hooks::OutcomeAction::Stop(reason) => {
+                    // The call has already run. Returning with its row and decision intact makes
+                    // the next resume run it again, so it is answered and spent first. The hook
+                    // never produced a safe version of the output, so the model reads the reason.
+                    let msg = Message::tool_result(
+                        &call.id,
+                        format!("the call ran, but a hook stopped the run: {reason}"),
+                    );
+                    self.store.append(id, &msg)?;
+                    self.store
+                        .set_tool_outcome(id, &call.id, outcome.is_error)?;
+                    self.store.clear_call(id, &call.id)?;
+                    return Err(Error::Stopped(reason));
+                }
             };
             // `#414`: after the hooks, never before — see `dispatch_scoped`.
             let output = crate::tools::truncate(output, self.tools.max_output_bytes());
@@ -2541,19 +2554,26 @@ Rules, and an answer that breaks them is thrown away whole:
         root: &std::path::Path,
         state: &mut crate::loops::State,
         now_ms: i64,
-        result: std::result::Result<Option<String>, String>,
+        tick: crate::loops::Tick,
     ) -> crate::Result<()> {
-        let (reply, ran) = match result {
-            Ok(reply) => {
+        // `#865`: a cancelled tick and a tick parked on an approval are skipped, not failed. Only
+        // a run that could not be made to happen counts towards `MAX_CONSECUTIVE_FAILURES`, so Esc
+        // three times on slow ticks no longer ends the loop as "a turn that cannot run".
+        let (reply, ran) = match tick {
+            crate::loops::Tick::Ran(reply) => {
                 state.record(now_ms, crate::loops::Outcome::Ran);
                 (reply, true)
             }
-            Err(why) => {
+            crate::loops::Tick::Stopped(why) => {
+                state.record(now_ms, crate::loops::Outcome::Skipped(why));
+                (None, false)
+            }
+            crate::loops::Tick::Failed(why) => {
                 state.record(now_ms, crate::loops::Outcome::Failed(why));
                 (None, false)
             }
         };
-        crate::loops::save(root, state)?;
+        Self::save_tick(root, state)?;
         // A tick that never ran says nothing about the condition (#742). Asking the judge anyway
         // spent an aux call on "(the turn produced no text)" and could end the loop as "its
         // condition was met" after a tick that failed to happen at all.
@@ -2580,10 +2600,46 @@ Rules, and an answer that breaks them is thrown away whole:
                         ));
                     }
                 }
-                crate::loops::save(root, state)?;
+                Self::save_tick(root, state)?;
             }
         }
         Ok(())
+    }
+
+    /// Save a tick's record unless the person has said something about the loop since it was
+    /// loaded. The front holds its copy for the whole turn, which can last minutes, and a
+    /// `/loop stop` or `pause` written meanwhile is the later word: saving the old copy as
+    /// Running brought a stopped loop back. When the stored record is no longer this running
+    /// loop, it replaces the copy in memory and nothing is written.
+    ///
+    /// What a tick owns is what it measured — the counters, its note, when the next tick is due,
+    /// and whether the loop has ended. Everything else in the record (the prompt, the interval,
+    /// the bounds, the owner) is the other side's word and is saved as the file has it, so a
+    /// record edited during a tick is not rolled back to the copy the tick started with (#865).
+    fn save_tick(root: &std::path::Path, state: &mut crate::loops::State) -> crate::Result<()> {
+        match crate::loops::load(root, &state.session)? {
+            Some(stored)
+                if stored.created_ms != state.created_ms
+                    || stored.status != crate::loops::Status::Running =>
+            {
+                *state = stored;
+                Ok(())
+            }
+            Some(stored) => {
+                let mut merged = stored;
+                merged.fired = state.fired;
+                merged.failures = state.failures;
+                merged.skipped = state.skipped;
+                merged.note = state.note.clone();
+                merged.next_due_ms = state.next_due_ms;
+                merged.status = state.status;
+                merged.ended = state.ended;
+                crate::loops::save(root, &merged)?;
+                *state = merged;
+                Ok(())
+            }
+            None => crate::loops::save(root, state),
+        }
     }
 
     /// `#172`: judge a finished turn against the session's standing goal, and record it.
@@ -2610,6 +2666,7 @@ Rules, and an answer that breaks them is thrown away whole:
         if goal.state != crate::goals::State::Active {
             return Ok(Some(goal));
         }
+        let judged_from = goal.clone();
         let cleaned = crate::redact::redact(reply, &[]).text;
         let request = crate::goals::judge_prompt(&goal, &cleaned);
         // The judgement is a request of its own, made after the turn has answered: a `/stop` that
@@ -2660,6 +2717,12 @@ Rules, and an answer that breaks them is thrown away whole:
                     }
                 }
             }
+        }
+        // The judge and the gate run for a long time with the goal held in memory. A `/goal clear`,
+        // `pause` or a new goal typed meanwhile is the person's later word: writing the old copy
+        // back would undo it, so a goal that is no longer the one judged is left as it is.
+        if self.store.goal(session)?.as_ref() != Some(&judged_from) {
+            return Ok(None);
         }
         let now = crate::session::now_ms() as i64;
         crate::goals::apply(&mut goal, verdict, why.clone(), now);
@@ -5797,6 +5860,81 @@ mod tests {
         assert_eq!(after.turns, 0, "no judgement was recorded");
     }
 
+    /// The judge and the gate run on a copy read before them. A `/goal clear`, `pause` or a new
+    /// goal typed meanwhile was written back over.
+    #[tokio::test]
+    async fn a_goal_changed_during_the_gate_is_not_written_back_over() {
+        let now = crate::session::now_ms() as i64;
+        for said in ["clear", "pause", "write the docs"] {
+            let dir = tempfile::tempdir().unwrap();
+            let aux = Scripted::new(vec![Message::assistant("done — the work is finished")]);
+            let a = agent(Scripted::new(vec![]), dir.path(), 3).with_aux_provider(aux);
+            let goal =
+                crate::goals::Goal::new("s", "make it pass", Some("sleep 1".into()), None, now);
+            a.store().set_goal(&goal).unwrap();
+
+            let store = a.store().clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                crate::goals::manage(&store, "s", said, now + 1).unwrap();
+            });
+            a.goal_after_turn("s", "reply", &crate::cancel::Cancel::new())
+                .await
+                .unwrap();
+
+            let after = a.store().goal("s").unwrap();
+            match said {
+                "clear" => assert!(after.is_none(), "{said}: the goal came back: {after:?}"),
+                "pause" => {
+                    let g = after.expect("paused goal");
+                    assert_eq!(g.state, crate::goals::State::Paused, "{said}");
+                }
+                _ => {
+                    let g = after.expect("new goal");
+                    assert_eq!(g.text, "write the docs");
+                    assert_eq!(g.state, crate::goals::State::Active);
+                    assert_eq!(g.turns, 0, "the old goal's judgement leaked in");
+                }
+            }
+        }
+    }
+
+    /// The front holds the loop record for the whole turn. A `/loop stop` or `pause` written by
+    /// another process meanwhile was replaced by the stale copy, Running again.
+    #[tokio::test]
+    async fn a_loop_stopped_during_the_tick_stays_stopped() {
+        use crate::loops::{self, Owner, Status};
+        for line in ["stop", "pause"] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = agent(Scripted::new(vec![]), dir.path(), 3);
+            let root = dir.path();
+            loops::manage(root, "s", "2m keep going", Owner::Cli, 0).unwrap();
+            let mut held = loops::load(root, "s").unwrap().unwrap();
+
+            loops::manage(root, "s", line, Owner::Cli, 10).unwrap();
+            a.loop_tick_end(
+                root,
+                &mut held,
+                120_000,
+                crate::loops::Tick::Ran(Some("tick".into())),
+            )
+            .await
+            .unwrap();
+
+            let stored = loops::load(root, "s").unwrap().unwrap();
+            let want = if line == "stop" {
+                Status::Ended
+            } else {
+                Status::Paused
+            };
+            assert_eq!(stored.status, want, "{line}: the stale copy came back");
+            assert_eq!(
+                held.status, want,
+                "{line}: the front reports what is stored"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn interrupted_tool_call_is_answered_on_resume() {
         let dir = tempfile::tempdir().unwrap();
@@ -7653,6 +7791,74 @@ mod tests {
             !contents.iter().any(|c| c.contains("go")),
             "the original user prompt must be gone once history is replaced: {contents:?}"
         );
+    }
+
+    /// A hook `Stop` on a replayed call that already ran must spend the call: the answer goes into
+    /// the transcript and the approval row goes away, or the next resume runs it a second time.
+    #[tokio::test]
+    async fn a_hook_stop_after_a_replayed_call_ran_does_not_leave_it_replayable() {
+        struct StopOnOutcome;
+        #[async_trait]
+        impl crate::hooks::LoopHook for StopOnOutcome {
+            async fn on_outcome(
+                &self,
+                _ev: crate::hooks::Outcome<'_>,
+            ) -> crate::hooks::OutcomeAction {
+                crate::hooks::OutcomeAction::Stop("no more output".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+            let a = agent(p, dir.path(), 4);
+            assert!(a
+                .run(Some("s1"), "write it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        let store = SessionStore::new(dir.path().join("sessions"));
+        crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap();
+
+        let resume = RunOptions {
+            resume: true,
+            ..Default::default()
+        };
+        let a = agent(Scripted::new(vec![]), dir.path(), 4)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(StopOnOutcome)]));
+        let err = a
+            .run_with(Some("s1"), "", &AllowAll, &|_| {}, &resume)
+            .await
+            .expect_err("the hook stopped the run");
+        assert!(matches!(err, Error::Stopped(_)), "{err:?}");
+        let written = dir.path().join("ws/probe.txt");
+        assert!(written.exists(), "the approved call ran");
+
+        assert!(
+            a.store().pending_calls("s1").unwrap().is_empty(),
+            "the spent call is still on record and would run again"
+        );
+        let history = a.store().load("s1").unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| m.tool_call_id.as_deref() == Some("c1"))
+                .count(),
+            1,
+            "the call has one answer in the transcript"
+        );
+
+        // A second resume must not run it again.
+        std::fs::remove_file(&written).unwrap();
+        let a = agent(
+            Scripted::new(vec![Message::assistant("done")]),
+            dir.path(),
+            4,
+        );
+        a.run_with(Some("s1"), "", &AllowAll, &|_| {}, &resume)
+            .await
+            .unwrap();
+        assert!(!written.exists(), "the call ran a second time");
     }
 
     /// Cancels the run the first time a replayed call comes back.

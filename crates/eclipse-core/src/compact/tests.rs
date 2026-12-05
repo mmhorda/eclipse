@@ -1081,3 +1081,41 @@ fn a_step_cannot_open_a_section_of_its_own() {
         "one step is one line: {plan_section}"
     );
 }
+
+/// `#862`: a second compaction puts last round's entries behind this round's, and every consumer
+/// keeps the tail — so appending them dropped the work the user had just done.
+#[test]
+fn the_older_handoff_sits_behind_this_round() {
+    let limits = Limits {
+        max_constraints: 2,
+        max_threads: 2,
+        ..Limits::default()
+    };
+    let budget = 4000;
+
+    let mut proj = Projection {
+        constraints: vec!["this round: keep the port at 8787".to_string()],
+        threads: vec!["this round: #862 is the ordering".to_string()],
+        ..Projection::default()
+    };
+
+    let previous = format!(
+        "# Handoff\n\n{CONSTRAINTS_HEADING}\n- last round: never touch the port\n\n{THREADS_HEADING}\n- last round: #774 underflow\n"
+    );
+    let previous = previous.as_str();
+    merge_previous(previous, &mut proj, &limits, budget);
+
+    assert_eq!(
+        proj.constraints.last().map(String::as_str),
+        Some("this round: keep the port at 8787"),
+        "the newest constraint is the last one: {:?}",
+        proj.constraints
+    );
+    assert_eq!(
+        proj.threads.last().map(String::as_str),
+        Some("this round: #862 is the ordering"),
+        "the newest thread is the last one: {:?}",
+        proj.threads
+    );
+    assert_eq!(proj.constraints.len(), 2, "the cap keeps both at two");
+}

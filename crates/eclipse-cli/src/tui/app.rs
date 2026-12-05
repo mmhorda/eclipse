@@ -81,6 +81,9 @@ pub struct Approval {
     pub summary: String,
     /// Which of the three answers the cursor is on.
     pub choice: Choice,
+    /// When the card went up. `#855`: a `y` typed into the composer a moment before the card
+    /// appeared was read as an answer to a question the person had not seen yet.
+    pub opened: std::time::Instant,
     pub reply: tokio::sync::oneshot::Sender<Choice>,
 }
 
@@ -91,8 +94,23 @@ impl Approval {
             summary,
             // The cursor rests on Deny: an accidental Enter must not run a command.
             choice: Choice::Deny,
+            opened: std::time::Instant::now(),
             reply,
         }
+    }
+
+    /// Age the card past the grace window, for tests that press a key and mean it.
+    #[cfg(test)]
+    pub fn backdate(&mut self) {
+        self.opened = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    }
+
+    /// Whether the card has been on screen long enough for a letter to mean an answer.
+    ///
+    /// `#855`: keys typed before the card appeared belong to whatever the person was writing, not
+    /// to a question they had not seen. Enter (on the Deny row) and Esc are always live.
+    pub fn settled(&self) -> bool {
+        self.opened.elapsed() >= std::time::Duration::from_millis(300)
     }
 
     /// Move the cursor, wrapping at both ends.
@@ -187,6 +205,15 @@ impl Asking {
     /// The answer the cursor is on, or `None` while it is on a row that needs a key first (an
     /// option of a multi question, or a typed line that is still empty).
     pub fn answer(&self) -> Option<eclipse_core::question::Answer> {
+        // `#856`: `e` starts a typed answer but leaves the cursor on the decline row, so a person's
+        // own words were thrown away and the model was told they had declined. Typed text is an
+        // answer; the row it is drawn on is where it happens to fit.
+        if let Some(text) = &self.text {
+            if text.trim().is_empty() {
+                return None;
+            }
+            return Some(eclipse_core::question::Answer::answered([text.clone()]));
+        }
         if self.at == self.decline_row() {
             return Some(eclipse_core::question::Answer::Declined(
                 "declined in the panel".to_string(),
@@ -208,9 +235,6 @@ impl Asking {
             } else {
                 eclipse_core::question::Answer::Answered(picked)
             });
-        }
-        if let Some(text) = &self.text {
-            return Some(eclipse_core::question::Answer::answered([text.clone()]));
         }
         if self.asked.multi {
             // An option of a multi question is a toggle, not an answer.
@@ -295,6 +319,13 @@ impl History {
         self.at = None;
         self.draft.clear();
     }
+}
+
+/// Which family of block a settle applies to: the prose, or the thinking that precedes it.
+#[derive(Clone, Copy)]
+enum BlockKind {
+    Reply,
+    Reasoning,
 }
 
 pub struct App {
@@ -404,6 +435,12 @@ pub struct App {
     /// Pastes that were too big, or too multi-line, to sit in a one-line composer. The line shows
     /// a chip and this keeps the text, which goes back in on submit.
     pub pastes: Vec<Paste>,
+    /// The next frame clears the terminal first: `/clear` and `^L` drop what is in the scrollback,
+    /// not just the blocks that produced it (`#870`).
+    pub wipe: bool,
+    /// The number the next paste's chip carries. `#870`: never reused, so two chips in one line
+    /// cannot share a label after a paste is removed.
+    next_paste: usize,
     /// The update badge, while the installed version is behind the newest answer. This is a
     /// comparison, not a notice: it stays for as long as the install is behind, which is why it
     /// is a field the loop re-reads rather than a line pushed into the transcript.
@@ -878,6 +915,8 @@ impl App {
             yolo: crate::yolo::Yolo::new(false),
             config_path: None,
             pastes: Vec::new(),
+            next_paste: 1,
+            wipe: false,
             update: None,
             update_watch: None,
             plan: None,
@@ -1097,6 +1136,9 @@ impl App {
         self.fold.clear();
         self.echo = None;
         self.forget_tail();
+        // `#870`: dropping the blocks left what they had printed in the scrollback, so the screen a
+        // person asked to clear still showed the conversation. The next frame wipes the terminal.
+        self.wipe = true;
     }
 
     /// The block the printer was inside is finished: the hand-over state starts again for the next
@@ -1343,17 +1385,52 @@ impl App {
         );
     }
 
+    /// The reply that is still being streamed, wherever it sits in the list.
+    ///
+    /// `#858`: a note, a steer, a slash command's own blocks or a `Tool` can be appended after the
+    /// prose began, so `last_mut()` is not the reply. Scanning backwards also keeps a second reply
+    /// from being opened beside the first.
+    fn open_reply(&mut self) -> Option<&mut String> {
+        self.blocks.iter_mut().rev().find_map(|b| match b {
+            Block::Reply { text, done: false } => Some(text),
+            _ => None,
+        })
+    }
+
+    /// Close the newest unfinished block of one kind.
+    ///
+    /// `#859`: a reasoning block left open pins `printed` (`finished_blocks` stops at the first
+    /// unfinished block), which disables the streaming hand-over and re-wraps the whole tail on
+    /// every token.
+    fn settle(&mut self, kind: BlockKind) {
+        for b in self.blocks.iter_mut().rev() {
+            let done = match (b, kind) {
+                (Block::Reply { done, .. }, BlockKind::Reply) => done,
+                (Block::Reasoning { done, .. }, BlockKind::Reasoning) => done,
+                _ => continue,
+            };
+            if !*done {
+                *done = true;
+                return;
+            }
+        }
+    }
+
     pub fn on_event(&mut self, event: AgentEvent) {
         self.ticks = self.ticks.wrapping_add(1);
         match event {
             AgentEvent::Delta(text) => {
                 self.activity = Activity::Streaming;
-                match self.blocks.last_mut() {
-                    Some(Block::Reply {
-                        text: t,
-                        done: false,
-                    }) => t.push_str(&text),
-                    _ => self.blocks.push(Block::Reply { text, done: false }),
+                // `#859`: thinking is over the moment answer tokens arrive. Leaving the reasoning
+                // block open pinned `app.printed` at it (`finished_blocks` stops at the first
+                // unfinished block), which turned off `#837`'s hand-over and re-wrapped the whole
+                // reasoning tail on every token.
+                self.settle(BlockKind::Reasoning);
+                // `#858`: not `last_mut()` — a note, a steer or a slash command can sit between the
+                // reply's parts, and the reply is still the block being streamed.
+                match self.open_reply() {
+                    Some(t) => t.push_str(&text),
+                    None => self.blocks.push(Block::Reply { text, done: false }),
                 }
             }
             AgentEvent::ReasoningDelta(text) => match self.blocks.last_mut() {
@@ -1376,17 +1453,16 @@ impl App {
                 }
             }
             AgentEvent::Message(text) => {
-                if let Some(Block::Reasoning { done, .. }) = self.blocks.last_mut() {
-                    *done = true;
+                self.settle(BlockKind::Reasoning);
+                // The complete text supersedes whatever the deltas assembled — and it belongs to
+                // the reply that was streaming, wherever that block is now (`#858`): with a note
+                // in between, this used to push a second `Block::Reply` while the first stayed
+                // open, and both were flushed to scrollback.
+                match self.open_reply() {
+                    Some(t) => *t = text,
+                    None => self.blocks.push(Block::Reply { text, done: true }),
                 }
-                // The complete text supersedes whatever the deltas assembled.
-                match self.blocks.last_mut() {
-                    Some(Block::Reply { text: t, done }) => {
-                        *t = text;
-                        *done = true;
-                    }
-                    _ => self.blocks.push(Block::Reply { text, done: true }),
-                }
+                self.settle(BlockKind::Reply);
                 self.activity = Activity::Requesting;
             }
             AgentEvent::ToolCall {
@@ -1394,9 +1470,10 @@ impl App {
                 name,
                 arguments,
             } => {
-                if let Some(Block::Reasoning { done, .. }) = self.blocks.last_mut() {
-                    *done = true;
-                }
+                self.settle(BlockKind::Reasoning);
+                // `#859`: the prose before a tool call is finished prose. Left open, it kept the
+                // watermark on a block the tool call had already followed.
+                self.settle(BlockKind::Reply);
                 self.activity = Activity::Tool(name.clone());
                 self.blocks.push(Block::Tool {
                     call_id,
@@ -1533,6 +1610,10 @@ impl App {
 
     pub fn on_done(&mut self, outcome: Result<String, String>) {
         self.running = false;
+        // `#870`: a card or a question whose run ended is a card nobody can answer — its oneshot is
+        // gone. Left up, it took every key and said nothing.
+        self.approval = None;
+        self.asking = None;
         self.run_started = None;
         self.activity = Activity::Idle;
         // Whatever was still queued is no longer this run's: the loop either read it, or hands it
@@ -1607,12 +1688,18 @@ impl App {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let lines = text.lines().count().max(1);
         if lines == 1 && text.chars().count() <= PASTE_INLINE_LIMIT {
-            self.insert_str(&text);
+            // `#870`: `lines()` counts `"path\n"` as one line, and the newline then went into a
+            // composer that has one row — the cursor could not get past it.
+            self.insert_str(text.trim_end_matches('\n'));
             return;
         }
+        // `#870`: chips were numbered by `pastes.len()`, so deleting one made the next paste reuse
+        // its number and two chips in the line could carry the same label. The counter only moves
+        // forward.
+        let number = self.next_paste;
+        self.next_paste += 1;
         let chip = format!(
-            "[Pasted #{}: {lines} line(s), {} chars]",
-            self.pastes.len() + 1,
+            "[Pasted #{number}: {lines} line(s), {} chars]",
             text.chars().count()
         );
         self.insert_str(&chip);
@@ -1952,6 +2039,87 @@ mod tests {
 
     fn app() -> App {
         App::new(Status::new("m", "h:1", 1000, "/w".into()), "m", "/w", None)
+    }
+
+    /// `#858`: a note that arrives mid-stream sits between the reply's parts. The deltas that
+    /// follow belong to the reply that is streaming, and the final `Message` must complete that
+    /// block — not push a second one that also flushes to scrollback.
+    #[test]
+    fn a_note_mid_stream_does_not_open_a_second_reply() {
+        let mut a = app();
+        a.on_event(AgentEvent::Delta("Half a ".into()));
+        a.blocks.push(Block::Note {
+            kind: NoteKind::Info,
+            text: "context trimmed".into(),
+        });
+        a.on_event(AgentEvent::Delta("sentence.".into()));
+        a.on_event(AgentEvent::Message("Half a sentence.".into()));
+
+        let replies: Vec<&Block> = a
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Reply { .. }))
+            .collect();
+        assert_eq!(replies.len(), 1, "one reply, not two: {:?}", a.blocks);
+        match replies[0] {
+            Block::Reply { text, done } => {
+                assert_eq!(text, "Half a sentence.");
+                assert!(*done, "the completed reply is settled");
+            }
+            other => panic!("expected a reply: {other:?}"),
+        }
+    }
+
+    /// `#859`: answer tokens end the thinking. Left open, the reasoning block pins `printed` and
+    /// the streaming hand-over never sees the reply.
+    #[test]
+    fn answer_tokens_settle_the_thinking_above_them() {
+        let mut a = app();
+        a.on_event(AgentEvent::ReasoningDelta("weighing it".into()));
+        a.on_event(AgentEvent::Delta("Here:".into()));
+
+        let reasoning = a
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Reasoning { done, .. } => Some(*done),
+                _ => None,
+            })
+            .expect("a reasoning block");
+        assert!(
+            reasoning,
+            "the thinking is finished once answer tokens arrive"
+        );
+        let reply_done = a
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Reply { done, .. } => Some(*done),
+                _ => None,
+            })
+            .expect("a reply block");
+        assert!(!reply_done, "the reply is still streaming");
+    }
+
+    /// `#859`: prose that precedes a tool call is finished prose.
+    #[test]
+    fn a_tool_call_settles_the_reply_before_it() {
+        let mut a = app();
+        a.on_event(AgentEvent::Delta("Let me look.".into()));
+        a.on_event(AgentEvent::ToolCall {
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        });
+        let done = a
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Reply { done, .. } => Some(*done),
+                _ => None,
+            })
+            .expect("a reply block");
+        assert!(done, "the prose before a tool call is not still streaming");
     }
 
     /// `#366`: two calls of one tool in a turn are paired by id, not by name. The old match took

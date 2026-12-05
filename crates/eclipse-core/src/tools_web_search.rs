@@ -34,6 +34,11 @@ pub const MAX_RESULTS: usize = 20;
 struct Answer {
     #[serde(default)]
     results: Vec<Hit>,
+    /// The engines this instance could not get an answer from. SearXNG answers 200 with an empty
+    /// `results` and this list when its upstreams time out, are rate-limited or want a captcha —
+    /// which is not the same thing as "nothing matches", and the two used to look identical (#866).
+    #[serde(default)]
+    unresponsive_engines: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,7 +216,41 @@ async fn fetch_hits(
             "`[search] url` = {base} answered, but not the JSON `format=json` returns: {e}"
         ))
     })?;
+    // An empty list with engines named as unresponsive is not "nothing matched": the instance
+    // answered, its upstreams did not, and the model must not conclude the query has no answer
+    // (#866). A partial answer keeps its results and says nothing.
+    if answer.results.is_empty() && !answer.unresponsive_engines.is_empty() {
+        return Err(ToolError::Failed(format!(
+            "`[search] url` = {base} answered, but its engines did not: {}. This is not \
+             \"nothing matched\" — the query was never fully asked. Retry, or tell the instance's \
+             operator",
+            engines(&answer.unresponsive_engines)
+        )));
+    }
     Ok(answer.results)
+}
+
+/// The unresponsive engines as `name (reason)`. Current releases send `[name, reason]` pairs, older
+/// ones a bare list of names, so both shapes are read rather than assumed.
+fn engines(engines: &[serde_json::Value]) -> String {
+    engines
+        .iter()
+        .map(|engine| match engine {
+            serde_json::Value::Array(parts) => {
+                let name = parts
+                    .first()
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("(unnamed)");
+                match parts.get(1).and_then(|v| v.as_str()) {
+                    Some(why) => format!("{name} ({why})"),
+                    None => name.to_string(),
+                }
+            }
+            serde_json::Value::String(name) => name.clone(),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Register `web_search` when `[search] url` names an instance, and say why when it does not.
@@ -480,6 +519,44 @@ mod tests {
             out.output,
             format!("no results for \"nothing at all\" from {base}")
         );
+    }
+
+    /// `#866`: SearXNG answers 200 with an empty `results` and `unresponsive_engines` when its
+    /// upstreams time out or are rate-limited. Reported as "no results", it read as a fact about the
+    /// query and the model concluded there was nothing to find.
+    #[tokio::test]
+    async fn an_instance_whose_engines_did_not_answer_is_an_error_naming_them() {
+        let (base, _request) = mock(
+            "200 OK",
+            r#"{"query":"x","results":[],"unresponsive_engines":[["google","timeout"],["brave","captcha"]]}"#,
+        )
+        .await;
+        let out = dispatch(tool(&base), json!({"query": "x"})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("google (timeout)") && out.output.contains("brave (captcha)"),
+            "{}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("no results for"),
+            "not a fact about the query: {}",
+            out.output
+        );
+    }
+
+    /// The older shape — a bare list of engine names — is read too, and an empty list with no
+    /// unresponsive engines is still a fact about the query.
+    #[tokio::test]
+    async fn an_engine_list_in_the_older_shape_is_still_named() {
+        let (base, _request) = mock(
+            "200 OK",
+            r#"{"query":"x","results":[],"unresponsive_engines":["google"]}"#,
+        )
+        .await;
+        let out = dispatch(tool(&base), json!({"query": "x"})).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(out.output.contains("google"), "{}", out.output);
     }
 
     #[tokio::test]

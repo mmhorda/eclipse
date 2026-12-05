@@ -1866,21 +1866,38 @@ fn approval_auto_runs_a_tool_whose_policy_is_ask() {
 }
 
 /// The same tool under the default `ask` policy, with no terminal to prompt on: it must be
-/// refused, not run because nobody was there to say no.
+/// `#869`: with no keyboard the call is left undecided, not "declined". A pipe that ends,
+/// `/dev/null` and a task with no terminal all read EOF, and reading that as a refusal told the
+/// model a person had said no — the run then "succeeded" with the tool never executed.
 #[test]
-fn approval_ask_refuses_when_there_is_no_one_to_ask() {
+fn approval_ask_with_no_keyboard_defers_instead_of_declining() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("a.txt"), "FILE-CONTENT-BY-NOX").unwrap();
-    let (base, bodies, server) = serve_tool_then_reply("read_file", "{\"path\":\"a.txt\"}", "done");
+    let tool_call = serde_json::json!({"choices": [{
+        "message": {"role": "assistant", "content": null, "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"}
+        }]},
+        "finish_reason": "tool_calls"
+    }]})
+    .to_string();
+    let (base, server) = serve_bodies(vec![tool_call]);
     let out = run_against(home.path(), "[tools]\nread_file = \"ask\"\n", &base);
-    server.join().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let sent: Vec<String> = bodies.iter().collect();
-    assert!(!sent[1].contains("FILE-CONTENT-BY-NOX"), "{}", sent[1]);
+    let seen = server.join().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a call nobody answered is a run that stopped: {out:?}"
+    );
+    assert_eq!(
+        seen.len(),
+        1,
+        "the turn did not continue after the deferral"
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
     assert!(
-        sent[1].contains("declined to run"),
-        "expected a refusal, got: {}",
-        sent[1]
+        !said.contains("declined to run"),
+        "the model was told a person refused: {said}"
     );
 }
 
@@ -6144,6 +6161,14 @@ fn two_ticks_over_one_state_dir_run_each_job_once() {
     let mut writer = seen_open
         .recv_timeout(Duration::from_secs(20))
         .expect("the second tick never opened its state file");
+
+    // `#865`: a tick re-reads the state before each write now, so the *first* tick opens this path
+    // when it resumes — and a read-open on a pipe nobody is going to write again blocks for ever.
+    // The pipe has done its job: the second tick is held inside that read and its own handle still
+    // points at the pipe. The path goes back to a regular empty state, which is exactly what the
+    // second tick is about to be handed.
+    std::fs::remove_file(&state_path).unwrap();
+    std::fs::write(&state_path, "{\"jobs\":{}}").unwrap();
 
     // The first tick finishes both jobs, records them and lets go of the lock.
     signal(first.id(), libc::SIGCONT);

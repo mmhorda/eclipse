@@ -34,6 +34,7 @@ use clap::{Parser, Subcommand};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{self, process_env, Config, Policy};
 use eclipse_core::context_files;
+use eclipse_core::loops;
 use eclipse_core::message::Role;
 use eclipse_core::plugins;
 use eclipse_core::router::describe_hops;
@@ -870,6 +871,63 @@ fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
     })
 }
 
+fn moves_the_legacy_layout(command: &Option<Cmd>) -> bool {
+    !matches!(
+        command,
+        Some(Cmd::Migrate { .. })
+            | Some(Cmd::Upgrade { check: true, .. })
+            | Some(Cmd::Upgrade { dry_run: true, .. })
+    )
+}
+
+fn failed_task<T, E: Into<anyhow::Error>>(
+    task_run: &Option<bg::TaskRun>,
+    result: std::result::Result<T, E>,
+) -> Result<T> {
+    result.map_err(|e| {
+        let e: anyhow::Error = e.into();
+        if let Some(run) = task_run {
+            run.tracker.finish(tasks::State::Failed, &format!("{e:#}"));
+        }
+        e
+    })
+}
+
+fn answer_indexes(
+    store: &SessionStore,
+    session: &str,
+    waiting: &[eclipse_core::approvals::PendingCall],
+    index: &[usize],
+    decision: &eclipse_core::approvals::Decision,
+) -> Result<usize> {
+    let mut rows = Vec::new();
+    for n in index {
+        if *n == 0 || *n > waiting.len() {
+            bail!(
+                "--index {n} does not exist: {} call(s) waiting",
+                waiting.len()
+            );
+        }
+        let row = &waiting[*n - 1];
+        if !rows
+            .iter()
+            .any(|r: &&eclipse_core::approvals::PendingCall| (r.seq, r.ord) == (row.seq, row.ord))
+        {
+            rows.push(row);
+        }
+    }
+    for row in &rows {
+        store.decide_pending(
+            session,
+            row.seq,
+            row.ord,
+            decision,
+            eclipse_core::approvals::DECIDED_BY_USER,
+        )?;
+    }
+    Ok(rows.len())
+}
+
 /// Whether tools may run without asking. `--yes` is a flag you typed once; `[cli] approval =
 /// "auto"` is the same decision written down, so both end up here and neither silently wins.
 fn allow_all(cli_yes: bool, cfg: &Config) -> bool {
@@ -1551,18 +1609,22 @@ async fn repl(
                         };
                         let prompt = state.prompt.clone();
                         let outcome = run_prompt(&agent, cfg, Some(&id), &prompt, spec).await;
-                        let result = match outcome {
+                        // `#865`: what ended the turn decides how it is recorded. A cancel and a
+                        // parked approval are not failures, so neither counts towards the three
+                        // that end a loop.
+                        let tick = match outcome {
                             Ok(PromptOutcome::Replied { .. }) => {
-                                Ok(loops_cli::last_reply(&agent, &id))
+                                loops::Tick::Ran(loops_cli::last_reply(&agent, &id))
                             }
-                            Ok(PromptOutcome::Cancelled) => Err("the tick was cancelled".into()),
-                            Ok(PromptOutcome::Waiting(_)) => {
-                                Err("the tick stopped on an unanswered approval".into())
+                            Ok(PromptOutcome::Cancelled) => {
+                                loops::Tick::Stopped("the tick was cancelled".into())
                             }
-                            Err(e) => Err(format!("{e:#}")),
+                            Ok(PromptOutcome::Waiting(_)) => loops::Tick::Stopped(
+                                "the tick stopped on an unanswered approval".into(),
+                            ),
+                            Err(e) => loops::Tick::Failed(format!("{e:#}")),
                         };
-                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, result).await
-                        {
+                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, tick).await {
                             println!(
                                 "{}",
                                 out.yellow(&format!("could not record the loop tick: {why:#}"))
@@ -2989,6 +3051,27 @@ fn config_write_target(cli: &Cli) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn save_read_back(
+    path: &Path,
+    previous: &str,
+    edited: &str,
+    proved: Option<Config>,
+    read_back: impl FnOnce() -> Result<Config>,
+) -> Result<Config> {
+    let existed = path.exists();
+    config::save_config_text(path, edited)?;
+    if let Some(cfg) = proved {
+        return Ok(cfg);
+    }
+    read_back().inspect_err(|_| {
+        if existed {
+            let _ = config::save_config_text(path, previous);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+}
+
 /// The text of `path`, or empty for a file that is not there yet — an overlay is written into
 /// existence by the first `config set` that uses it.
 fn config_text_or_empty(path: &std::path::Path) -> Result<String> {
@@ -3288,7 +3371,7 @@ async fn real_main() -> Result<()> {
     // Before anything reads a path: an install from before `~/.eclipse` has its config somewhere
     // this binary will not look. Silent when there is nothing to move, which is every ordinary
     // run — and skipped for `migrate`, which prints its own plan.
-    if !matches!(cli.command, Some(Cmd::Migrate { .. })) {
+    if moves_the_legacy_layout(&cli.command) {
         let moved = eclipse_core::migrate::run(&|k: &str| std::env::var(k).ok());
         if !moved.is_empty() {
             eprintln!(
@@ -4065,11 +4148,7 @@ async fn real_main() -> Result<()> {
                     ),
                     Some(_) => None,
                 };
-                config::save_config_text(&path, &edited)?;
-                let after = match proved {
-                    Some(cfg) => cfg,
-                    None => load_config(&cli)?,
-                };
+                let after = save_read_back(&path, &text, &edited, proved, || load_config(&cli))?;
                 println!(
                     "{} {} = {} in {}",
                     style.green("set"),
@@ -4105,11 +4184,7 @@ async fn real_main() -> Result<()> {
                     ),
                     Some(_) => None,
                 };
-                config::save_config_text(&path, &edited)?;
-                let after = match proved {
-                    Some(cfg) => cfg,
-                    None => load_config(&cli)?,
-                };
+                let after = save_read_back(&path, &text, &edited, proved, || load_config(&cli))?;
                 match after.setting(key) {
                     // `now the default` when the key has one this build stands behind, rather than
                     // `(not set)`: after `#276` an absent `provider.reasoning_effort` reads as
@@ -4870,18 +4945,7 @@ async fn real_main() -> Result<()> {
             } else {
                 // Every index is checked before any is written, so `--index 1,9` cannot leave the
                 // first one approved and the run in a state nobody asked for.
-                for n in index {
-                    if *n == 0 || *n > waiting.len() {
-                        bail!(
-                            "--index {n} does not exist: {} call(s) waiting",
-                            waiting.len()
-                        );
-                    }
-                }
-                for n in index {
-                    eclipse_core::approvals::answer(&store, session, *n, &decision)?;
-                }
-                index.len()
+                answer_indexes(&store, session, &waiting, index, &decision)?
             };
             // Resuming when nothing was waiting would ask the model a question nobody asked: the
             // transcript is already answered, so there is no turn to continue. Say the one thing
@@ -5014,7 +5078,7 @@ async fn real_main() -> Result<()> {
                 Some(id) => Some(bg::TaskRun::begin(&state, id, &text)?),
                 None => None,
             };
-            let agent = Agent::from_config(&cfg)?;
+            let agent = failed_task(&task_run, Agent::from_config(&cfg))?;
             let agent = match (cassette.as_deref(), replay_cassette.as_deref()) {
                 (Some(name), _) => {
                     let path = state.join("cassettes").join(format!("{name}.json"));
@@ -5022,7 +5086,7 @@ async fn real_main() -> Result<()> {
                 }
                 (None, Some(name)) => {
                     let path = state.join("cassettes").join(format!("{name}.json"));
-                    agent.with_cassette_replay(path)?
+                    failed_task(&task_run, agent.with_cassette_replay(path))?
                 }
                 (None, None) => agent,
             };
@@ -5033,7 +5097,7 @@ async fn real_main() -> Result<()> {
                 None => agent,
             };
             if let Some(model) = cli.model.clone() {
-                agent.set_model(Some(model))?;
+                failed_task(&task_run, agent.set_model(Some(model)))?;
             }
             // `run` has its own `-s`; the global one (`--continue` resolves into it) applies when
             // the subcommand did not name a session. Without this, `-c run "…"` quietly started a
@@ -5043,7 +5107,8 @@ async fn real_main() -> Result<()> {
             warn_about_skills(&agent);
             startup_auto_prune(&cfg, session.as_deref());
             let started = std::time::Instant::now();
-            let shape = resolve_schema(schema.as_deref(), &cfg)?.map(Shape::parse_json);
+            let shape = failed_task(&task_run, resolve_schema(schema.as_deref(), &cfg))?
+                .map(Shape::parse_json);
             let gate = if allow_all(cli.yes, &cfg) {
                 Gate::Everything
             } else if approvals_out.is_some() || task_run.is_some() {
@@ -5072,7 +5137,7 @@ async fn real_main() -> Result<()> {
                 Ok(outcome) => Ok(outcome),
                 Err(e) => match e.downcast::<Error>() {
                     Ok(core) => Err(core),
-                    Err(e) => return Err(e),
+                    Err(e) => return failed_task(&task_run, Err(e)),
                 },
             };
             let outcome = match prompt_result {
@@ -5411,6 +5476,115 @@ fn migration_json(plan: &config::Plan) -> String {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// `#869`: `upgrade --check` and `upgrade --dry-run` promise to change nothing, so the automatic
+    /// move of a legacy install must not run ahead of them; every other command still runs it.
+    #[test]
+    fn upgrade_check_and_dry_run_do_not_move_a_legacy_install() {
+        let command = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("eclipse").chain(args.iter().copied()))
+                .unwrap()
+                .command
+        };
+        assert!(!moves_the_legacy_layout(&command(&["upgrade", "--check"])));
+        assert!(!moves_the_legacy_layout(&command(&[
+            "upgrade",
+            "--dry-run"
+        ])));
+        assert!(!moves_the_legacy_layout(&command(&["migrate"])));
+        assert!(moves_the_legacy_layout(&command(&["upgrade"])));
+        assert!(moves_the_legacy_layout(&command(&["doctor"])));
+        assert!(moves_the_legacy_layout(&command(&[])));
+    }
+
+    /// `#869`: with `--profile` the edit was saved and only then read back, so a value the loader
+    /// refuses stayed on disk and broke every later load of that profile.
+    #[test]
+    fn a_profile_overlay_that_does_not_read_back_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let refuse = || -> Result<Config> { bail!("does not load") };
+
+        std::fs::write(&path, "[provider]\nmodel = \"kept\"\n").unwrap();
+        let err = save_read_back(
+            &path,
+            "[provider]\nmodel = \"kept\"\n",
+            "bad\n",
+            None,
+            refuse,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("does not load"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[provider]\nmodel = \"kept\"\n",
+            "the overlay holds what it held"
+        );
+
+        let fresh = dir.path().join("fresh.toml");
+        assert!(save_read_back(&fresh, "", "bad\n", None, refuse).is_err());
+        assert!(
+            !fresh.exists(),
+            "an overlay that never existed is not left behind"
+        );
+    }
+
+    /// `#877`: a run that fails after `TaskRun::begin` and before the prompt returned without
+    /// finishing the row, so the task read `died` with none of the reason.
+    #[test]
+    fn a_background_run_that_fails_before_the_prompt_records_why() {
+        use eclipse_core::tasks::{Registry, State, Task, Tracker};
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path());
+        registry.write(&Task::begun("t1", "a prompt")).unwrap();
+        let run = bg::TaskRun {
+            tracker: Tracker::new(registry.clone(), "t1"),
+            cancel: Cancel::new(),
+        };
+
+        let err = failed_task(
+            &Some(run),
+            Err::<(), _>(anyhow::anyhow!("no such cassette")),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "no such cassette");
+        let row = registry.load("t1").unwrap();
+        assert_eq!(row.state, State::Failed);
+        assert!(row.detail.contains("no such cassette"), "{}", row.detail);
+    }
+
+    /// `#853`: `--index 1,2` of three waiting calls answers calls 1 and 2, not 1 and the call that
+    /// slid into position 2 once call 1 had its answer; `--index 1,1` answers one call once.
+    #[test]
+    fn approve_index_answers_the_calls_named_not_the_ones_that_slid_into_their_place() {
+        use eclipse_core::approvals::{self, Decision, Pending};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let id = store.new_id();
+        store
+            .append(&id, &eclipse_core::message::Message::user("go"))
+            .unwrap();
+        let calls: Vec<Pending> = (1..=3)
+            .map(|n| Pending::new(format!("c{n}"), "shell", format!("call {n}"), "{}".into()))
+            .collect();
+        approvals::record(&store, &id, 1, &calls).unwrap();
+
+        let waiting = approvals::waiting(&store, &id).unwrap();
+        let answered = answer_indexes(&store, &id, &waiting, &[1, 2], &Decision::Allow).unwrap();
+        assert_eq!(answered, 2);
+        let left: Vec<String> = approvals::waiting(&store, &id)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.call.call_id)
+            .collect();
+        assert_eq!(left, vec!["c3".to_string()], "call 3 was never named");
+
+        let waiting = approvals::waiting(&store, &id).unwrap();
+        let answered = answer_indexes(&store, &id, &waiting, &[1, 1], &Decision::Allow).unwrap();
+        assert_eq!(answered, 1, "the same call named twice is answered once");
+    }
 
     /// A value with a backslash, a newline, a tab or a quote must round-trip through the
     /// machine-readable output. Previously only `"` was escaped, so the JSON did not parse.

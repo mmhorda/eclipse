@@ -149,6 +149,18 @@ impl Store {
         restrict(&dir, 0o700);
         if !original.exists() {
             let need = bytes.len() as u64;
+            // `#861`: a picture bigger than the whole budget used to be "made room for" by pruning
+            // every other file — including the ones live transcripts point at — and then refused
+            // anyway, because it could never fit. Refusing first costs nothing and deletes nothing.
+            if need > self.max_total_bytes {
+                return Err(format!(
+                    "the picture is {} MB and the whole `[attachments] max_total_bytes` budget is \
+                     {} MB — it cannot fit at any age, so nothing was deleted. Raise the budget or \
+                     shrink the picture",
+                    (need / (1024 * 1024)).max(1),
+                    (self.max_total_bytes / (1024 * 1024)).max(1)
+                ));
+            }
             let total = self.total_bytes();
             if total + need > self.max_total_bytes {
                 let freed = self.prune(need)?;
@@ -1172,6 +1184,31 @@ mod tests {
                 .unwrap()
                 .count()
                 > 0
+        );
+    }
+
+    /// `#861`: a picture that cannot fit the whole budget was "made room for" by pruning every
+    /// other file — live sessions included — and then refused anyway. Nothing is deleted now.
+    #[test]
+    fn a_picture_bigger_than_the_budget_deletes_nothing_to_make_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = png(32, 32, [9, 9, 9]);
+        let store = Store::new(dir.path().join("a"), 4096);
+        let kept = store.keep("s1", "small.png", "image/png", &small).unwrap();
+        assert!(kept.original.exists());
+
+        let huge = png(1200, 1200, [1, 2, 3]);
+        assert!(
+            huge.len() as u64 > 4096,
+            "the fixture has to exceed the budget"
+        );
+        let why = store
+            .keep("s2", "huge.png", "image/png", &huge)
+            .expect_err("cannot fit at any age");
+        assert!(why.contains("cannot fit"), "{why}");
+        assert!(
+            kept.original.exists(),
+            "the picture a transcript points at is still on disk"
         );
     }
 

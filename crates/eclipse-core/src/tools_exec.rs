@@ -38,6 +38,15 @@ const LANGUAGES: &[(&str, &str)] = &[
 /// The default when `language` is not given: the one interpreter a Unix host is certain to have.
 const DEFAULT_LANGUAGE: &str = "sh";
 
+/// The largest program this tool will write out. The code is a tool argument that stays in the
+/// conversation, and a file that big is a job for `script`; without a ceiling the write was bounded
+/// only by the model's own output limit (#866).
+const MAX_CODE_BYTES: usize = 1024 * 1024;
+
+/// How much of the program the approval card shows before it keeps only the head and the tail.
+const SUMMARY_CHARS: usize = 1200;
+const SUMMARY_TAIL: usize = 300;
+
 pub struct ExecuteCode {
     /// Where the temporary file goes: the scripts directory, the one place the agent may put an
     /// executable.
@@ -81,13 +90,19 @@ impl ExecuteCode {
     /// Where the file goes, and what to call it. A generated name so that two runs cannot
     /// collide and so that the leftovers of a killed run cannot be mistaken for a script.
     fn target(&self) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
+        // A counter as well as the clock (#866): two calls in the same clock tick — parallel tool
+        // calls, or a coarse clock — generated one name, and `create_new` then refused the second
+        // with `EEXIST` instead of writing it.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         self.dir
-            .join(format!(".exec-{}-{nanos}.sh", std::process::id()))
+            .join(format!(".exec-{}-{nanos}-{serial}.sh", std::process::id()))
     }
 }
 
@@ -123,6 +138,36 @@ fn script_text(language: &str, code: &str) -> Result<String, ToolError> {
     Ok(text)
 }
 
+/// A short fingerprint of the code, so a card and a transcript name the same text without printing
+/// a megabyte of it.
+fn digest(code: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut hasher);
+    format!("{:08x}", hasher.finish() as u32)
+}
+
+/// The code as the approval card shows it: whole while it is short, else its head and its tail with
+/// the cut named. Control characters are dropped so a card cannot be driven by what the model wrote.
+fn shown_code(code: &str) -> String {
+    let clean: String = code
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect();
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= SUMMARY_CHARS + SUMMARY_TAIL {
+        return clean.trim_end().to_string();
+    }
+    let head: String = chars[..SUMMARY_CHARS].iter().collect();
+    let tail: String = chars[chars.len() - SUMMARY_TAIL..].iter().collect();
+    format!(
+        "{}\n… {} chars not shown …\n{}",
+        head.trim_end(),
+        chars.len() - SUMMARY_CHARS - SUMMARY_TAIL,
+        tail.trim_start()
+    )
+}
+
 #[async_trait]
 impl Tool for ExecuteCode {
     fn name(&self) -> &str {
@@ -148,21 +193,15 @@ impl Tool for ExecuteCode {
     fn describe_call(&self, args: &Value) -> String {
         let code = args["code"].as_str().unwrap_or("");
         let language = args["language"].as_str().unwrap_or(DEFAULT_LANGUAGE);
-        let first = code
-            .lines()
-            .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-            .unwrap_or("")
-            .trim();
+        let lines = code.lines().count();
         let chars = code.chars().count();
+        // The program, not its first line (#866): `import os` followed by forty lines of anything
+        // used to be what a person approved, with the rest behind an ellipsis. Long code keeps its
+        // head and its tail, and the hash names the exact text that was approved.
         format!(
-            "execute_code {language}: {} line(s), {chars} chars — {}{}",
-            code.lines().count(),
-            crate::tools::truncate(first.to_string(), 60),
-            if first.len() > 60 || code.lines().count() > 1 {
-                "…"
-            } else {
-                ""
-            }
+            "execute_code {language}: {lines} line(s), {chars} chars, {} —\n{}",
+            digest(code),
+            shown_code(code)
         )
     }
 
@@ -178,6 +217,15 @@ impl Tool for ExecuteCode {
         let code = str_arg(&args, "code")?;
         if code.trim().is_empty() {
             return Err(ToolError::InvalidArgs("`code` is empty".into()));
+        }
+        // The program rides in the tool argument and in the conversation, so it is bounded here
+        // rather than by whatever the model's own output limit happens to be (#866).
+        if code.len() > MAX_CODE_BYTES {
+            return Err(ToolError::InvalidArgs(format!(
+                "`code` is {} bytes, over the {MAX_CODE_BYTES}-byte limit for `execute_code`. Write \
+                 the program to a file with `write_file` and run it with `script`",
+                code.len()
+            )));
         }
         let language = args["language"].as_str().unwrap_or(DEFAULT_LANGUAGE);
         // A wrong type is refused, not dropped: `{"args": ["a", 7]}` used to run with only `["a"]`
@@ -209,6 +257,11 @@ impl Tool for ExecuteCode {
         let bridge = crate::tools_bridge::Bridge::bind()?;
         let path = self.target();
         write_private(&path, &text)?;
+        // Removed when this scope ends however it ends — `?` on a refusal, a panic, or the call
+        // future being dropped by a cancelled turn. The explicit `remove_file` after the `.await`
+        // only ran when the call returned (#874), and a cancelled `execute_code` left a `0700`
+        // executable in a directory that is on `PATH`.
+        let _temp = TempFile(path.clone());
 
         // The same policy `shell` gets, planned against the directory the code will run in
         // (#550): under `fs` this either wraps the run in bubblewrap or refuses, and under
@@ -223,18 +276,10 @@ impl Tool for ExecuteCode {
             &self.workspace,
             &[bridge.dir().to_path_buf()],
         );
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(why) => {
-                // The temp file is removed either way: the next call gets a fresh name, and a
-                // refusal must not leave an executable behind.
-                let _ = std::fs::remove_file(&path);
-                return Err(why);
-            }
-        };
+        let plan = plan?;
         // Built inside the closure, not before it: a start refused with `ETXTBSY` is retried, and
         // the retry needs a fresh `Command` (#740).
-        let result = crate::tools_bridge::run_with_bridge(
+        crate::tools_bridge::run_with_bridge(
             || {
                 let mut cmd = tokio::process::Command::new(&plan.program);
                 cmd.args(&plan.args);
@@ -249,11 +294,19 @@ impl Tool for ExecuteCode {
             &self.sandbox,
             scope,
         )
-        .await;
-        // Removed whether or not it ran: the point of this tool over `script` is that nothing is
-        // left behind for the next listing to describe.
-        let _ = std::fs::remove_file(&path);
-        result
+        .await
+    }
+}
+
+/// The program file, removed when it goes out of scope.
+///
+/// `Drop` is the only hook that runs on every path — a return, a `?`, a panic and a dropped future —
+/// and a dropped future is what a cancelled turn does.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -361,6 +414,30 @@ mod tests {
         assert!(out.contains("exit code: 0"), "{out}");
     }
 
+    /// `#842`: `execute_code` builds its own command over the scripts directory, so it had its own
+    /// copy of the environment rules. It uses the shared one now, and `env` in generated code
+    /// prints the allowlist rather than this process's environment.
+    #[tokio::test]
+    async fn code_cannot_print_the_provider_key() {
+        std::env::set_var("ECLIPSE_API_KEY", "sk-live-but-not-for-the-code");
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let out = tool(dir.path())
+            .call_scoped(json!({"code": "env", "language": "sh"}), &s)
+            .await
+            .unwrap();
+        std::env::remove_var("ECLIPSE_API_KEY");
+        assert!(
+            !out.contains("sk-live-but-not-for-the-code") && !out.contains("ECLIPSE_API_KEY"),
+            "the key reached the code: {out}"
+        );
+        // Not vacuous: it ran, and still reaches the bridge it was given.
+        assert!(out.contains("ECLIPSE_TOOL_SOCKET="), "{out}");
+        assert!(out.contains("PATH="), "{out}");
+    }
+
     #[tokio::test]
     async fn the_file_is_gone_afterwards() {
         let dir = tempfile::tempdir().unwrap();
@@ -401,6 +478,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cancelled_call_leaves_no_executable_behind() {
+        // The cleanup used to sit after the `.await`, so only a call that *returned* ever reached
+        // it: a cancelled turn dropped the future and left a 0700 `.exec-*.sh` in a directory that
+        // is on `PATH` (#874).
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let elapsed = tokio::time::timeout(
+            Duration::from_millis(150),
+            tool(dir.path()).call_scoped(json!({"code": "sleep 5"}), &s),
+        )
+        .await;
+        assert!(elapsed.is_err(), "the call was cancelled, not finished");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "{} left behind", left.len());
+    }
+
+    #[test]
+    fn the_approval_summary_shows_the_program_and_not_just_its_first_line() {
+        // Under the default `ask` policy this summary *is* what a person approves, and it used to be
+        // the first non-comment line plus an ellipsis: a harmless `import os` followed by anything at
+        // all was approved unseen (#866).
+        let dir = tempfile::tempdir().unwrap();
+        let mut code = String::from("import os\n");
+        for i in 0..40 {
+            code.push_str(&format!("print('step {i}')\n"));
+        }
+        let args = json!({ "code": code });
+        let summary = tool(dir.path()).describe_call(&args);
+        assert!(
+            summary.contains("print('step 20')"),
+            "the line in the middle is on the card: {summary}"
+        );
+        assert!(summary.contains("41 line(s)"), "{summary}");
+    }
+
+    #[tokio::test]
     async fn an_empty_program_is_refused_rather_than_run_for_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let registry = crate::tools::ToolRegistry::new(4096);
@@ -412,5 +527,21 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("empty"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_program_too_big_to_be_an_argument_is_refused_with_the_way_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let e = tool(dir.path())
+            .call_scoped(json!({ "code": "x".repeat(MAX_CODE_BYTES + 1) }), &s)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("over the") && e.contains("`script`"), "{e}");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "{} left behind", left.len());
     }
 }

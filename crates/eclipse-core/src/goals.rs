@@ -115,8 +115,8 @@ impl Verdict {
             .to_ascii_lowercase();
         match word.as_str() {
             "continue" | "keep going" | "keep" | "going" | "more" => Verdict::Continue,
-            "done" | "complete" | "completed" | "finished" | "yes" => Verdict::Done,
-            "blocked" | "block" | "stuck" | "no" => Verdict::Blocked,
+            "done" | "complete" | "completed" | "finished" => Verdict::Done,
+            "blocked" | "block" | "stuck" => Verdict::Blocked,
             _ => Verdict::Unreadable,
         }
     }
@@ -662,6 +662,15 @@ mod tests {
         assert!(parse("x --budget many").is_err());
         assert!(parse("x --budget 101").is_err());
         assert!(parse("--gate make smoke").is_err(), "a gate is not a goal");
+    }
+
+    /// The prompt asks for continue, done or blocked. "No, more work remains" ended the goal as
+    /// Blocked and "Yes, keep going" as Done: neither is one of the three words.
+    #[test]
+    fn yes_and_no_are_not_a_verdict() {
+        for reply in ["no", "No — more work remains", "yes", "Yes, keep going"] {
+            assert_eq!(Verdict::parse(reply), Verdict::Unreadable, "{reply:?}");
+        }
     }
 
     #[test]
