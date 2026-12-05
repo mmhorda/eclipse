@@ -275,6 +275,9 @@ pub async fn run(
                 "cron: another tick took the lock while this one was working; stopping before `{}`",
                 job.name
             );
+            // `#877`: this tick did not do the work it was started for, so it is a failure and
+            // the process says so — an exit 0 here told a timer the minute was handled.
+            failures += 1;
             break;
         }
         let started = now_ms() as i64;
@@ -545,10 +548,17 @@ pub fn add(
     }
     // One rule for both front ends: the page submits the same `Draft` and gets the same sentences.
     .to_job()?;
-    // Validate by round-tripping through the loader, so `add` cannot write a file `list` would
-    // refuse to read.
+    // The file's parse is proved inside `append_job` before the write (`ensure_parses`), so a
+    // broken block can never replace a file that works. What is left to prove here is that the job
+    // reads back as a job: a block that parses but is not a valid entry is skipped by the loader
+    // (`#405`), and `add` must not report success for one of those (`#877`).
     cron::append_job(root, &job)?;
-    cron::load(root)?;
+    if !cron::load(root)?.iter().any(|j| j.name == job.name) {
+        bail!(
+            "the job was written to {} but the loader does not read it back as a job",
+            cron::jobs_path(root).display()
+        );
+    }
     println!(
         "{} {} ({}) → {}",
         style.green("added"),
