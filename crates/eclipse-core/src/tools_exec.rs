@@ -28,11 +28,11 @@ use std::time::Duration;
 /// A closed list, deliberately. The model names a language it knows rather than inventing an
 /// interpreter path, and an unknown name is refused with the list rather than guessed at — the
 /// one guess that would be a privilege escalation is "run this file with whatever it says".
-const LANGUAGES: &[(&str, &str, &str)] = &[
-    ("sh", "#!/bin/sh", "a.sh"),
-    ("bash", "#!/usr/bin/env bash", "a.bash"),
-    ("python", "#!/usr/bin/env python3", "a.py"),
-    ("python3", "#!/usr/bin/env python3", "a.py"),
+const LANGUAGES: &[(&str, &str)] = &[
+    ("sh", "#!/bin/sh"),
+    ("bash", "#!/usr/bin/env bash"),
+    ("python", "#!/usr/bin/env python3"),
+    ("python3", "#!/usr/bin/env python3"),
 ];
 
 /// The default when `language` is not given: the one interpreter a Unix host is certain to have.
@@ -95,14 +95,14 @@ impl ExecuteCode {
 fn script_text(language: &str, code: &str) -> Result<String, ToolError> {
     let shebang = LANGUAGES
         .iter()
-        .find(|(name, _, _)| name.eq_ignore_ascii_case(language))
-        .map(|(_, shebang, _)| *shebang)
+        .find(|(name, _)| name.eq_ignore_ascii_case(language))
+        .map(|(_, shebang)| *shebang)
         .ok_or_else(|| {
             ToolError::InvalidArgs(format!(
                 "unknown language {language:?}; this tool runs {}",
                 LANGUAGES
                     .iter()
-                    .map(|(name, _, _)| *name)
+                    .map(|(name, _)| *name)
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
@@ -203,6 +203,10 @@ impl Tool for ExecuteCode {
 
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| ToolError::Failed(format!("cannot create {}: {e}", self.dir.display())))?;
+        // The bridge is bound before the file is written (#779). Bound after, a `Bridge::bind`
+        // failure returned through `?` and left the executable it had already written behind —
+        // an executable in the scripts directory that `script` listing then described.
+        let bridge = crate::tools_bridge::Bridge::bind()?;
         let path = self.target();
         write_private(&path, &text)?;
 
@@ -213,7 +217,6 @@ impl Tool for ExecuteCode {
             script_args.iter().map(std::ffi::OsString::from).collect();
         // The bridge is bound before the plan so the run can mount its directory: under
         // `shell_isolate = "fs"` the child gets a fresh `/tmp` and would not see it (#550).
-        let bridge = crate::tools_bridge::Bridge::bind()?;
         let plan = self.sandbox.plan_with(
             path.as_os_str(),
             &argv,
@@ -255,22 +258,20 @@ impl Tool for ExecuteCode {
 }
 
 /// Write an executable that nobody else can read. Mode 0700 from the moment it exists: `write`
-/// then `chmod` leaves a window in which the file is world-readable.
+/// then `chmod` leaves a window in which the file is world-readable (#779 — and `set_permissions`
+/// that follows `create_new` is exactly that window, since `create_new` takes the umask).
 fn write_private(path: &Path, text: &str) -> Result<(), ToolError> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| ToolError::Failed(format!("cannot create {}: {e}", path.display())))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| {
-                ToolError::Failed(format!("cannot set mode on {}: {e}", path.display()))
-            })?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o700);
     }
+    let mut file = options
+        .open(path)
+        .map_err(|e| ToolError::Failed(format!("cannot create {}: {e}", path.display())))?;
     file.write_all(text.as_bytes())
         .map_err(|e| ToolError::Failed(format!("cannot write {}: {e}", path.display())))
 }

@@ -72,6 +72,16 @@ impl WebSearch {
             return Err("`[search] url` is empty, so `web_search` is not registered".into());
         }
         endpoint(base, "eclipse", &[], 0, "")?;
+        // #779: a bad `[search] time_range` used to be caught on every call, so the model's own
+        // query failed with a complaint about a key it never passed. It is a config mistake, and a
+        // config mistake is said once — here, where `doctor` and the problems pane read it.
+        let time_range = cfg.time_range.trim().to_string();
+        if !matches!(time_range.as_str(), "" | "day" | "week" | "month" | "year") {
+            return Err(format!(
+                "`[search] time_range` = {time_range:?} is not `day`, `week`, `month` or `year`, \
+                 so `web_search` is not registered"
+            ));
+        }
         let results = cfg.results.clamp(1, MAX_RESULTS);
         let description = format!(
             "Search the web through SearXNG at {base}. Returns up to {results} result(s) by default \
@@ -83,7 +93,7 @@ impl WebSearch {
             results,
             categories: cfg.categories.clone(),
             safesearch: cfg.safesearch.min(2),
-            time_range: cfg.time_range.trim().to_string(),
+            time_range,
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
             description,
         })
@@ -158,10 +168,17 @@ async fn fetch_hits(
     )
     .await
     .map_err(|e| {
-        ToolError::Failed(format!(
-            "`[search] url` = {base} did not answer within {} s: {e}",
-            timeout.as_secs()
-        ))
+        // #779: a refused connection, an unknown host or a bad certificate used to be reported as
+        // "did not answer within N s" — the one message that sends a person to the timeout setting
+        // instead of to the URL. `HttpError` keeps what `reqwest` knew.
+        ToolError::Failed(if e.timed_out() {
+            format!(
+                "`[search] url` = {base} did not answer within {} s: {e}",
+                timeout.as_secs()
+            )
+        } else {
+            format!("`[search] url` = {base} could not be reached: {e}")
+        })
     })?;
     let status = resp.status();
     if !status.is_success() {

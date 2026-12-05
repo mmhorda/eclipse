@@ -104,7 +104,21 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let name = str_arg(&args, "name")?;
-        let report = skills::discover_only(&self.roots, self.only.as_deref());
+        // `#779`: `discover_only` re-reads every `SKILL.md` under every root. On a slow or network
+        // filesystem that is a worker held for the length of the walk, and the TUI shares this
+        // runtime — so the walk goes to the blocking pool and only the answer comes back.
+        let report = {
+            let roots = self.roots.clone();
+            let only = self.only.clone();
+            match tokio::task::spawn_blocking(move || {
+                skills::discover_only(&roots, only.as_deref())
+            })
+            .await
+            {
+                Ok(report) => report,
+                Err(e) => return Err(failed(format!("the skill library could not be read: {e}"))),
+            }
+        };
         let found = report.get(name).ok_or_else(|| {
             failed(format!(
                 "no skill named {name:?}. Available: {}",
@@ -283,8 +297,20 @@ name, description and tags. Use it when the index says skills were left out, the
             .unwrap_or(SEARCH_DEFAULT_LIMIT);
 
         // Fresh on every call, like `skill_view`: a skill created a moment ago is findable, and
-        // the index in the prompt (built once per agent) is the only thing that waits.
-        let report = skills::discover_only(&self.roots, self.only.as_deref());
+        // the index in the prompt (built once per agent) is the only thing that waits. Off the
+        // worker for the reason `skill_view` gives (`#779`).
+        let report = {
+            let roots = self.roots.clone();
+            let only = self.only.clone();
+            match tokio::task::spawn_blocking(move || {
+                skills::discover_only(&roots, only.as_deref())
+            })
+            .await
+            {
+                Ok(report) => report,
+                Err(e) => return Err(failed(format!("the skill library could not be read: {e}"))),
+            }
+        };
         let active: Vec<(&Found, &skills::Skill)> = report.active().collect();
         if active.is_empty() {
             return Ok(format!(
@@ -318,6 +344,7 @@ name, description and tags. Use it when the index says skills were left out, the
 
 /// `skill_manage`: create a skill, patch one, or write a file under its `references/`,
 /// `scripts/` or `templates/`.
+#[derive(Clone)]
 pub struct SkillManageTool {
     roots: Vec<Root>,
     /// See [`SkillViewTool::only`]. A skill this tool creates is not in the list, so it is written
@@ -334,6 +361,18 @@ impl SkillManageTool {
     pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
         self.only = only;
         self
+    }
+
+    /// The action itself, synchronous: `call` runs it on the blocking pool (`#779`).
+    fn dispatch(&self, args: &Value) -> Result<String, ToolError> {
+        match str_arg(args, "action")? {
+            "create" => self.create(args),
+            "patch" => self.patch(args),
+            "write_file" => self.write_file(args),
+            other => Err(invalid(format!(
+                "unknown action {other:?}: use create, patch or write_file"
+            ))),
+        }
     }
 
     fn create(&self, args: &Value) -> Result<String, ToolError> {
@@ -545,8 +584,8 @@ Use `patch` to change it, or choose another name",
             )));
         }
         let refuse = |why: &str| failed(format!("skill {name:?}: refused {rel:?}: {why}"));
-        let normalised = rel.replace('\\', "/");
-        let mut parts = normalised.split('/').filter(|p| !p.is_empty() && *p != ".");
+        let normalised = normalised_rel(rel);
+        let mut parts = normalised.split('/').filter(|p| !p.is_empty());
         let first = parts.next().unwrap_or("");
         let rest = parts.count();
         let allowed =
@@ -645,7 +684,11 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
                 let content = args["content"].as_str().unwrap_or("");
                 // A file under `scripts/` is a program `shell` will run later with no prompt, so
                 // its opening line is the thing the person is actually approving (`#427`).
-                let runs = if path.starts_with("scripts/") || path.ends_with(".sh") {
+                // Normalised first (#779): `./scripts/run.py` and `scripts\run.py` do land in
+                // `scripts/`, and the raw string check missed exactly the case the prompt exists
+                // to warn about.
+                let normalised = normalised_rel(path);
+                let runs = if normalised.starts_with("scripts/") || normalised.ends_with(".sh") {
                     " — a script: `shell` can run it without asking again"
                 } else {
                     ""
@@ -661,12 +704,13 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
-        match str_arg(&args, "action")? {
-            "create" => self.create(&args),
-            "patch" => self.patch(&args),
-            "write_file" => self.write_file(&args),
-            other => Err(invalid(format!(
-                "unknown action {other:?}: use create, patch or write_file"
+        // `#779`: every action here walks the skill library and then writes, all of it synchronous.
+        // One hop to the blocking pool, so a slow disk cannot hold the runtime a TUI frame shares.
+        let this = self.clone();
+        match tokio::task::spawn_blocking(move || this.dispatch(&args)).await {
+            Ok(result) => result,
+            Err(e) => Err(failed(format!(
+                "the skill library could not be written: {e}"
             ))),
         }
     }
@@ -684,6 +728,18 @@ fn opening(content: &str, max: usize) -> String {
         clipped.push('…');
     }
     clipped
+}
+
+/// A skill file path as `writable` sees it: `\` is a separator and `.`/empty segments fold away,
+/// so `./scripts/x` and `scripts\x` name the same file as `scripts/x`. `..` is kept, because it is
+/// refused rather than folded: a path that climbs out of the skill is not silently repaired into
+/// one that stays inside it.
+fn normalised_rel(rel: &str) -> String {
+    rel.replace('\\', "/")
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn validate_name(name: &str) -> Result<(), ToolError> {
