@@ -43,6 +43,9 @@ pub enum UiEvent {
     /// The reader thread is finished: no keystroke is ever going to arrive, so the interface must
     /// not keep drawing a prompt it cannot hear (`#413`).
     Quit,
+    /// The terminal changed size: the layout and the live region have to be recomputed now, not at
+    /// the next keystroke (`#870`).
+    Resized,
     Agent(AgentEvent),
     /// A run ended: the session id, or a message for the transcript.
     Done(Result<String, String>),
@@ -467,6 +470,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             // channel connected forever, so `Disconnected` never arrives and the old loop spun at
             // 90 ms a tick with no input and no way out; the thread says so instead.
             Ok(UiEvent::Quit) => break,
+            // `#870`: a resize is a repaint, not a keystroke. `paint` recomputes the viewport and
+            // the live window from the terminal it is handed.
+            Ok(UiEvent::Resized) => redraw = true,
             Ok(UiEvent::LoopNote(said)) => {
                 let kind = if said.starts_with("loop ended") || said.contains("skipped") {
                     NoteKind::Warn
@@ -716,6 +722,15 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Paste(text)) => {
+                // `#870`: the composer is not on screen while a card, a question or a picker is up,
+                // so a paste landed in a line nobody could see. It is refused with a note instead.
+                if app.approval.is_some() || app.asking.is_some() || app.picker.is_some() {
+                    app.note(
+                        NoteKind::Info,
+                        "a paste arrived while a dialog was open — nothing was inserted",
+                    );
+                    continue; // the arms below set `redraw` for the frame
+                }
                 app.take_paste(&text);
                 redraw = true;
             }
@@ -1369,9 +1384,16 @@ fn spawn_input(tx: Sender<UiEvent>) {
                         break;
                     }
                 }
+                // `#870`: a resize cannot wait for the next key. Nothing here redraws on its own
+                // while the prompt is idle, so the reflowed live region stayed garbled until a key
+                // arrived. The loop repaints on this event.
+                Ok(event::Event::Resize(_, _)) => {
+                    if tx.send(UiEvent::Resized).is_err() {
+                        break;
+                    }
+                }
                 // A mouse report can still arrive — a terminal that re-enabled reporting itself,
                 // say — and there is nothing for it to mean here: the pointer is the terminal's.
-                // Resize is handled by the next draw: the layout is recomputed anyway.
                 Ok(_) => {}
                 // `#413`: crossterm failed, so this thread is done and no key will ever arrive
                 // again. Tell the loop rather than leaving it to spin: it holds a sender of its
@@ -1421,7 +1443,15 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                         text.pop();
                     }
                 }
-                KeyCode::Char(c) if !ctrl => {
+                // `#870`: `ESC <char>` and Alt+<char> arrive as `KeyModifiers::ALT`. Typing them
+                // into the box put the escape sequence's letter in a person's answer.
+                KeyCode::Char(c)
+                    if !ctrl
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
                     if let Some(text) = app.asking.as_mut().and_then(|a| a.text.as_mut()) {
                         text.push(c);
                     }
@@ -1529,6 +1559,16 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 app.answer_approval(Choice::Deny);
                 return Action::None;
+            }
+            // `#870`: the modal used to swallow these. Ctrl+C means the same thing here as
+            // everywhere else in the interface: refuse the call and stop the run.
+            KeyCode::Char('c') if ctrl => {
+                app.answer_approval(Choice::Deny);
+                return Action::CancelRun;
+            }
+            KeyCode::Char('d') if ctrl => {
+                app.answer_approval(Choice::Deny);
+                return Action::Quit;
             }
             // Type-ahead is not dropped: every other printable key lands in the composer, so the
             // words typed at a card are still there to send once it is answered.
@@ -1742,6 +1782,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             }
             Action::Submit(trimmed)
         }
+        // `#870`: an Alt sequence is not typing. `Esc` followed quickly by a letter is how a
+        // terminal sends Alt+<letter>, and it used to insert the letter.
+        KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::ALT) => Action::None,
         KeyCode::Char(ch) => {
             if ctrl {
                 match ch {
@@ -1849,15 +1892,23 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 /// printed while it is still changing. `stable_line_count` says where the finished lines end, and
 /// the watermark in `App` says where printing left off.
 fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
+    // `#870`: `/clear` and `^L` ask for the screen to go, not just for the blocks behind it. The
+    // wipe happens here, once, because this is the only place that owns the terminal.
+    if app.wipe {
+        app.wipe = false;
+        terminal.clear()?;
+    }
     // Every repaint re-reads the dial (`#264`): `/reasoning high` has to reach the read-out on the
     // same frame it reaches the dial, and there is no other place every path goes through.
     app.refresh_effort();
     let width = terminal.size()?.width as usize;
     // What the pane may occupy above the window, with one row for the header printed under it. A
     // pane that asked for more would still be printed, and its top would scroll off the screen.
-    let room = (terminal.size()?.height as usize)
-        .saturating_sub(LIVE_HEIGHT as usize)
-        .saturating_sub(1);
+    // `#870`: a terminal shorter than the live window clips it, so the rows that are really there
+    // are what the layout may use.
+    let rows = terminal.size()?.height as usize;
+    let live_rows = rows.min(LIVE_HEIGHT as usize);
+    let room = rows.saturating_sub(live_rows).saturating_sub(1);
     // The watermark is a block count: `^T` and a resize both change how tall the printed part is,
     // and a line count would then point into a transcript rearranged around it — printing again
     // what is already in the scrollback, and later skipping lines nobody saw.
@@ -1870,7 +1921,7 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
             text,
             app.tail_chars,
             width,
-            view::live_keep(app, width),
+            view::live_keep(app, width, live_rows),
         ),
         _ => None,
     };
@@ -4406,6 +4457,41 @@ mod wheel_and_paste_tests {
             "nothing is hidden, so nothing is counted"
         );
         assert!(!all.contains("^T"), "and there is nothing left to open");
+    }
+
+    /// `#870`: a one-line paste that ends in a newline must not put the newline into a one-row
+    /// composer, and two chips must never share a number after one is deleted.
+    #[test]
+    fn a_one_line_paste_drops_its_trailing_newline_and_chips_never_reuse_a_number() {
+        let mut first_app = app();
+        first_app.take_paste("path/to/thing\n");
+        assert_eq!(first_app.input, "path/to/thing", "no newline in the line");
+
+        // A chip, removed, then another paste: the second chip is #2, not #1 again.
+        let mut b = app();
+        b.take_paste("line one\nline two\nline three");
+        let first = b.input.clone();
+        assert!(first.contains("[Pasted #1:"), "{first}");
+        b.pastes.clear();
+        b.input.clear();
+        b.take_paste("other one\nother two\nother three");
+        assert!(
+            b.input.contains("[Pasted #2:"),
+            "the number only moves forward: {}",
+            b.input
+        );
+    }
+
+    /// `#870`: `/clear` and `^L` drop what is on the screen, not only the blocks behind it.
+    #[test]
+    fn clearing_the_transcript_asks_for_the_screen_to_go() {
+        let mut a = app();
+        a.blocks.push(app::Block::User("old".into()));
+        a.wipe = false;
+        a.clear_transcript();
+        assert!(a.wipe, "the next frame wipes the terminal");
+        assert!(a.blocks.is_empty());
+        assert_eq!(a.printed, 0);
     }
 
     #[test]

@@ -435,6 +435,12 @@ pub struct App {
     /// Pastes that were too big, or too multi-line, to sit in a one-line composer. The line shows
     /// a chip and this keeps the text, which goes back in on submit.
     pub pastes: Vec<Paste>,
+    /// The next frame clears the terminal first: `/clear` and `^L` drop what is in the scrollback,
+    /// not just the blocks that produced it (`#870`).
+    pub wipe: bool,
+    /// The number the next paste's chip carries. `#870`: never reused, so two chips in one line
+    /// cannot share a label after a paste is removed.
+    next_paste: usize,
     /// The update badge, while the installed version is behind the newest answer. This is a
     /// comparison, not a notice: it stays for as long as the install is behind, which is why it
     /// is a field the loop re-reads rather than a line pushed into the transcript.
@@ -909,6 +915,8 @@ impl App {
             yolo: crate::yolo::Yolo::new(false),
             config_path: None,
             pastes: Vec::new(),
+            next_paste: 1,
+            wipe: false,
             update: None,
             update_watch: None,
             plan: None,
@@ -1128,6 +1136,9 @@ impl App {
         self.fold.clear();
         self.echo = None;
         self.forget_tail();
+        // `#870`: dropping the blocks left what they had printed in the scrollback, so the screen a
+        // person asked to clear still showed the conversation. The next frame wipes the terminal.
+        self.wipe = true;
     }
 
     /// The block the printer was inside is finished: the hand-over state starts again for the next
@@ -1599,6 +1610,10 @@ impl App {
 
     pub fn on_done(&mut self, outcome: Result<String, String>) {
         self.running = false;
+        // `#870`: a card or a question whose run ended is a card nobody can answer — its oneshot is
+        // gone. Left up, it took every key and said nothing.
+        self.approval = None;
+        self.asking = None;
         self.run_started = None;
         self.activity = Activity::Idle;
         // Whatever was still queued is no longer this run's: the loop either read it, or hands it
@@ -1673,12 +1688,18 @@ impl App {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let lines = text.lines().count().max(1);
         if lines == 1 && text.chars().count() <= PASTE_INLINE_LIMIT {
-            self.insert_str(&text);
+            // `#870`: `lines()` counts `"path\n"` as one line, and the newline then went into a
+            // composer that has one row — the cursor could not get past it.
+            self.insert_str(text.trim_end_matches('\n'));
             return;
         }
+        // `#870`: chips were numbered by `pastes.len()`, so deleting one made the next paste reuse
+        // its number and two chips in the line could carry the same label. The counter only moves
+        // forward.
+        let number = self.next_paste;
+        self.next_paste += 1;
         let chip = format!(
-            "[Pasted #{}: {lines} line(s), {} chars]",
-            self.pastes.len() + 1,
+            "[Pasted #{number}: {lines} line(s), {} chars]",
             text.chars().count()
         );
         self.insert_str(&chip);
