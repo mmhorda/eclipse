@@ -806,6 +806,11 @@ answer unblocks it; the inner tool leaves no row of its own (`#369`). Before tha
 call's "not answered" was collapsed into an ordinary failure: the turn carried on, nothing appeared
 in `eclipse approve`, and the model was told something was waiting when nothing was.
 
+**A resumed run that is still waiting says so.** If a replayed call comes back waiting again — its
+row answered and then gone, or half-written — the resume ends the run in the waiting state with the
+row still there. It does not fall through to the model with a call that has no answer: the provider
+refuses that history, and the error it returned named the wrong problem entirely (`#790`).
+
 **Where a pause is possible, and where it is not.** A pause needs a turn that can stop and a later
 process that can pick it up:
 
@@ -1848,6 +1853,12 @@ eclipse cron install-timer # a systemd user timer that ticks once a minute
 much of the text was left on disk. `eclipse cron list --json | jq '.jobs[] | select(.enabled)'` is
 one way to ask what will fire tonight.
 
+**A job's record belongs to its name.** `cron remove` deletes the job's entry in `state/cron.json`
+with the job, so a job added again under the same name starts from its own schedule instead of
+inheriting the anchor of the one before it — and retiming a job from `every 30m` to `daily 07:30`
+re-anchors it at the edit, because a calendar job measured from an interval's last run was due the
+instant it was edited, while one that had never run could never fall due at all (`#771`).
+
 Schedules, in **local** time:
 
 | Form | Meaning |
@@ -2034,6 +2045,10 @@ After every turn the judge (on the `aux` route: `[provider] aux`) answers one of
   answer is tolerated as "continue"; the second stops the goal as `blocked`.
 - **The budget is out loud.** The last turn it allows ends the goal with a note saying the budget
   ran out — never a silent stop.
+- **A stop ends the judgement with the turn.** The judge and the `--gate` command run after the
+  turn, so they take the run's cancel: `/stop` (or Stop in the interface) during either one returns
+  the turn at once and records no verdict, rather than leaving you waiting for the shell timeout
+  and then reading a judgement about a turn nobody finished.
 
 Goals are worked on by whichever process is running the session: the full-screen interface and the
 dashboard (with the tab closed — the gateway starts the next turn), and `eclipse --plain` at the
