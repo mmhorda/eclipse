@@ -629,6 +629,8 @@ pub struct AppState {
     /// drops the earlier one — the value the user saw confirmed is simply gone. Held inside the
     /// blocking closure, never across an await.
     pub config_writes: Arc<std::sync::Mutex<()>>,
+    /// One cron-file writer at a time, on the same principle as `config_writes` (`#852`).
+    pub cron_writes: Arc<std::sync::Mutex<()>>,
     /// Last model-reachability probe, cached so /healthz is not a slow request every hit.
     /// `(when, reachable)`; `None` when no probe has run yet.
     pub model_probe: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
@@ -686,6 +688,7 @@ impl AppState {
             cron_root: None,
             task_root: None,
             config_writes: Arc::new(std::sync::Mutex::new(())),
+            cron_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
             ticking: Mutex::default(),
             update: None,
@@ -716,7 +719,17 @@ impl AppState {
         &self,
         session: &str,
     ) -> std::result::Result<Option<Arc<Agent>>, String> {
-        let origin = self.store.origin(session).ok().flatten();
+        // No id means no row to read: the dashboard's own agent, which is the ordinary case for a
+        // turn that has not been given a session yet. Anything else that goes wrong is reported,
+        // because folding it into "this session has no origin" runs a bot's conversation on the
+        // person's agent with the person's instructions and tools (`#850`).
+        if session.is_empty() {
+            return Ok(self.agent.clone());
+        }
+        let origin = self
+            .store
+            .origin(session)
+            .map_err(|e| format!("could not read the origin of session {session}: {e}"))?;
         let Some(name) = origin.as_deref().and_then(|o| o.strip_prefix("bot:")) else {
             return Ok(self.agent.clone());
         };
@@ -1398,28 +1411,65 @@ fn arrival_refusal(
     }
 
     let stated = origin.map(authority_of);
-    let same_origin = match stated {
-        None => true, // no Origin at all: a form post from a page that declines to say, not a cross-site one
+    let same_or_silent = match stated {
+        None => true,
         Some(authority) => authority.eq_ignore_ascii_case(host),
     };
-    if same_origin {
-        return None;
+
+    // Signing in is the one mutation with no session behind it: the credential is in the body, so
+    // there is no session token to ask for. It is still refused when the origin names another
+    // site, and when it will not name itself at all: a sandboxed frame can post here without a
+    // cookie, and unauthenticated the only thing it could do is spend the login throttle.
+    if session.is_none() && path == "/login" {
+        return match stated {
+            None => None,
+            Some(authority) if authority.eq_ignore_ascii_case(host) => None,
+            Some(_) => Some(
+                "this is a sign-in post from a page that is not this dashboard or will not say \
+                 which one it is (Origin \"null\" is a sandboxed frame). The credential is in the \
+                 body, so a foreign page gains nothing by sending it — but every attempt spends \
+                 this dashboard's single login throttle, so it is refused before it is counted"
+                    .to_string(),
+            ),
+        };
     }
 
-    // Signing in: the credential is in the body, so an anonymous sender can do nothing a guesser
-    // could not, and refusing here only locks out a browser whose pane reports no origin.
-    let anonymous_but_harmless = path == "/login" && stated == Some("null");
-    if anonymous_but_harmless {
-        return None;
-    }
-
-    // The origin was useless. Ask for the one thing a foreign page cannot produce.
-    if let (Some(id), Some(presented)) = (session, csrf) {
-        if logins.csrf_ok(id, presented) {
-            return None;
+    // Everything else that changes something needs this session's token. An origin that matches
+    // proves the browser was on this page, not that the person meant to send this: a pane, an
+    // extension, or markup the model wrote can all post from here, and a form post carrying no
+    // Origin at all is exactly what a forged cross-site submission looks like.
+    // A cookie that names a session this process does not know is not a session: the route
+    // answers 401 for it, which is the honest refusal, and a made-up cookie must not turn an
+    // anonymous request into a "missing token" one.
+    let session = session.filter(|id| logins.csrf_for(id).is_some());
+    if session.is_some() {
+        // A named foreign origin is refused even when the token is right: the token cannot have
+        // come from a page on another site, so the pair means something else went wrong, and the
+        // two checks together cost nothing. `null` is left to the token, because a pane or an
+        // extension that cannot name itself is the one case the token exists for.
+        if let Some(authority) = stated {
+            if authority != "null" && !authority.eq_ignore_ascii_case(host) {
+                return Some(refusal_in_words(host, stated));
+            }
         }
+        if let (Some(id), Some(presented)) = (session, csrf) {
+            if logins.csrf_ok(id, presented) {
+                return None;
+            }
+        }
+        return Some(refusal_in_words(host, stated));
     }
 
+    // No session and not a sign-in: nothing here can change anything (the route answers 401
+    // itself), but a foreign origin is still refused with the sentence that says what arrived.
+    if same_or_silent {
+        return None;
+    }
+    Some(refusal_in_words(host, stated))
+}
+
+/// The sentence a refused write gets, naming whichever check it failed before it failed the token.
+fn refusal_in_words(host: &str, stated: Option<&str>) -> String {
     let what = match stated {
         Some("null") => {
             "Origin \"null\" means the browser would not name the page that sent this request: a \
@@ -1433,12 +1483,12 @@ fn arrival_refusal(
         ),
         None => "the request says nothing about where it came from".to_string(),
     };
-    Some(format!(
+    format!(
         "{what}. This request also carried no valid {CSRF_HEADER} token for its session, and a page \
          served from here always does. Open the dashboard in a normal browser tab at \
          http://127.0.0.1:<port>: a frame that cannot name its origin cannot keep the session \
          cookie either, so signing in from one would bounce straight back to the form"
-    ))
+    )
 }
 
 /// Defends the local dashboard against DNS-rebinding and cross-site requests: the `Host` header
@@ -3734,6 +3784,24 @@ fn cron_root(st: &AppState) -> Result<std::path::PathBuf, Refusal> {
     ))
 }
 
+/// One cron write at a time: the read, the edit and the rewrite happen inside one blocking call
+/// with the lock held. Two of them overlapping read the same snapshot, and the later rename drops
+/// the earlier edit while both requests answer `200` (`#852`).
+async fn cron_write<T, F>(st: &AppState, work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let writes = Arc::clone(&st.cron_writes);
+    blocking(move || {
+        let _one_writer = writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        work()
+    })
+    .await
+}
+
 /// The job called `name`, or a 404 naming it.
 fn cron_job(root: &std::path::Path, name: &str) -> Result<eclipse_core::cron::Job, Refusal> {
     let jobs = eclipse_core::cron::load(root)
@@ -3794,29 +3862,24 @@ async fn create_cron(
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
     // `#775`: the jobs file and the run logs behind it are disk reads. `list_cron` already moved
-    // `views` off the worker (#425); the three writes here are the same work and go the same way.
-    let reader = root.clone();
-    let Some(loaded) = blocking(move || eclipse_core::cron::load(&reader)).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the jobs file could not be read: the blocking pool is gone",
-        )
-        .into_response();
-    };
-    let existing = match loaded {
-        Ok(jobs) => jobs,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
-    if existing.iter().any(|j| j.name == job.name) {
-        return error(
-            StatusCode::CONFLICT,
-            format!("a job named `{}` already exists", job.name),
-        )
-        .into_response();
-    }
+    // `views` off the worker (#425); the writes here are the same work and go the same way.
+    // `#852`: the read, the duplicate check and the append are one critical section, or two
+    // creates racing each other each read a file the other has not written yet.
     let writer = root.clone();
     let written = job.clone();
-    let Some(appended) = blocking(move || eclipse_core::cron::append_job(&writer, &written)).await
+    let Some(outcome) = cron_write(&st, move || -> Result<(), (StatusCode, String)> {
+        let existing = eclipse_core::cron::load(&writer)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if existing.iter().any(|j| j.name == written.name) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("a job named `{}` already exists", written.name),
+            ));
+        }
+        eclipse_core::cron::append_job(&writer, &written)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await
     else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3824,8 +3887,8 @@ async fn create_cron(
         )
         .into_response();
     };
-    if let Err(e) = appended {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    if let Err((status, why)) = outcome {
+        return error(status, why).into_response();
     }
     // Loading it back is the check that what was written is what this build reads.
     let now = eclipse_core::session::now_ms() as i64;
@@ -3875,26 +3938,23 @@ async fn update_cron(
         )
         .into_response();
     }
-    // Every one of these is a disk read or write (`#775`), so all of them run off the worker.
-    let reader = root.clone();
-    let wanted = name.clone();
-    let Some(exists) = blocking(move || cron_job(&reader, &wanted)).await else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the jobs file could not be read: the blocking pool is gone",
-        )
-        .into_response();
-    };
-    if let Err((status, why)) = exists {
-        return error(status, why).into_response();
-    }
     let job = match draft.to_job() {
         Ok(job) => job,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
+    // Every one of these is a disk read or write (`#775`), and `#852` makes the check and the
+    // replace one critical section: an edit racing a delete would otherwise rewrite a job that is
+    // no longer there, or drop an edit made between the check and the write.
     let writer = root.clone();
     let written = job.clone();
-    let Some(replaced) = blocking(move || eclipse_core::cron::replace_job(&writer, &written)).await
+    let Some(outcome) = cron_write(&st, move || -> Result<(), (StatusCode, String)> {
+        if let Err((status, why)) = cron_job(&writer, &written.name) {
+            return Err((status, why));
+        }
+        eclipse_core::cron::replace_job(&writer, &written)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await
     else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3902,8 +3962,8 @@ async fn update_cron(
         )
         .into_response();
     };
-    if let Err(e) = replaced {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    if let Err((status, why)) = outcome {
+        return error(status, why).into_response();
     }
     let now = eclipse_core::session::now_ms() as i64;
     let reader = root.clone();
@@ -3949,7 +4009,21 @@ async fn set_cron_enabled(
         Ok(root) => root,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    let job = match eclipse_core::cron::set_enabled(&root, &name, body.enabled) {
+    let writer = root.clone();
+    let wanted = name.clone();
+    let enabled = body.enabled;
+    let Some(toggled) = cron_write(&st, move || {
+        eclipse_core::cron::set_enabled(&writer, &wanted, enabled)
+    })
+    .await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the jobs file could not be written: the blocking pool is gone",
+        )
+        .into_response();
+    };
+    let job = match toggled {
         Ok(Some(job)) => job,
         Ok(None) => {
             return error(StatusCode::NOT_FOUND, format!("no job named `{name}`")).into_response()
@@ -3970,7 +4044,10 @@ async fn delete_cron(State(st): State<Shared>, Path(name): Path<String>) -> Resp
     // A read-modify-write of the jobs file (`#775`): off the worker, like the rest of cron.
     let writer = root.clone();
     let wanted = name.clone();
-    let Some(removed) = blocking(move || eclipse_core::cron::remove_job(&writer, &wanted)).await
+    let Some(removed) = cron_write(&st, move || {
+        eclipse_core::cron::remove_job(&writer, &wanted)
+    })
+    .await
     else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -5763,6 +5840,7 @@ mod tests {
         HttpRequest::post(format!("/api/runs/{run_id}/cancel"))
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .body(Body::empty())
             .unwrap()
     }
@@ -5900,6 +5978,7 @@ mod tests {
         let post = HttpRequest::post("/api/update")
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .header("origin", "http://127.0.0.1:8787")
             .body(Body::empty())
             .unwrap();
@@ -6348,11 +6427,56 @@ mod tests {
         // A cross-site GET changes nothing, and `SameSite=Strict` means it does not even carry the
         // cookie; refusing it would only break the page that a browser renders inside a frame.
         assert!(at(Method::GET, "/api/sessions", Some("https://evil.example")).is_none());
-        // Signing in: the token in the body is the credential, so a sender with no origin gains
-        // nothing a guesser could not, and refusing it locks out an embedded pane for no reason.
-        assert!(at(Method::POST, "/login", Some("null")).is_none());
+        // Signing in: the token in the body is the credential, so a sender that names no origin
+        // gains nothing a guesser could not.
+        assert!(at(Method::POST, "/login", None).is_none());
+        assert!(at(Method::POST, "/login", Some("http://127.0.0.1:8787")).is_none());
         // A named foreign origin on the login route is still refused: nothing legitimate does that.
         assert!(at(Method::POST, "/login", Some("https://evil.example")).is_some());
+        // `Origin: null` is a sandboxed frame, and it can post here without a cookie — the one thing
+        // it could do is spend the single global login throttle (`#849`).
+        assert!(at(Method::POST, "/login", Some("null")).is_some());
+    }
+
+    #[test]
+    fn a_matching_origin_does_not_stand_in_for_the_token() {
+        let logins = Logins::new(Duration::from_secs(60));
+        let (id, csrf) = logins.create().expect("session");
+        let at = |origin: Option<&str>, presented: Option<&str>| {
+            arrival_refusal(
+                &logins,
+                &Method::POST,
+                "/api/chat",
+                Some("127.0.0.1:8787"),
+                origin,
+                presented,
+                Some(&id),
+            )
+        };
+        // The defect `#849` is about: an origin matching the Host used to be the whole check, and a
+        // form post carrying no Origin at all was let through untouched.
+        assert!(
+            at(Some("http://127.0.0.1:8787"), None).is_some(),
+            "the same origin alone is not this session's token"
+        );
+        assert!(
+            at(None, None).is_some(),
+            "no Origin at all is exactly what a forged cross-site form sends"
+        );
+        // With the token it is allowed from either origin, which is the path the page itself takes.
+        assert!(at(Some("http://127.0.0.1:8787"), Some(&csrf)).is_none());
+        assert!(at(None, Some(&csrf)).is_none());
+        // Reading is still free.
+        assert!(arrival_refusal(
+            &logins,
+            &Method::GET,
+            "/api/sessions",
+            Some("127.0.0.1:8787"),
+            None,
+            None,
+            Some(&id)
+        )
+        .is_none());
     }
 
     #[test]
@@ -6374,7 +6498,9 @@ mod tests {
             at("null", Some(&csrf), &id).is_none(),
             "the session token is the second lock"
         );
-        assert!(at("https://evil.example", Some(&csrf), &id).is_none());
+        // A named foreign origin is refused even with the right token: the token cannot have come
+        // from a page on another site, so the pair means something else went wrong.
+        assert!(at("https://evil.example", Some(&csrf), &id).is_some());
         assert!(at("null", None, &id).is_some(), "no token, no entry");
         assert!(at("null", Some("not-the-token"), &id).is_some());
         assert!(at("null", Some(&csrf), "some-other-session").is_some());
@@ -7102,11 +7228,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_browser_that_reports_no_origin_can_sign_in_and_then_act() {
+    async fn signing_in_from_a_page_that_will_not_name_itself_is_refused_but_the_session_still_works(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let app = router(state(dir.path(), true));
 
-        // The sign-in form post from a pane that reports `Origin: null`: the token decides.
+        // `#849`: a sandboxed frame can post to `/login` with no cookie at all, so the one thing it
+        // could do is spend the single global login throttle. It is refused before it is counted.
         let r = app
             .clone()
             .oneshot(
@@ -7119,20 +7247,19 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            r.status(),
-            StatusCode::SEE_OTHER,
-            "not refused at the guard"
-        );
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "a frame cannot sign in");
+        let said = body_text(r).await;
+        assert!(said.contains("throttle"), "{said}");
+
+        // A real tab signs in normally, and the page hands out this session's token.
+        let r = app.clone().oneshot(login_req(TOKEN)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "the ordinary sign-in");
         let cookie = r
             .headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
             .expect("a session cookie")
             .to_string();
-
-        // The page the browser lands on hands out this session's token; that token, not an Origin
-        // header, is what carries every later request from a pane that reports `null`.
         let jar = cookie.split(';').next().unwrap().to_string();
         let page = body_text(
             app.clone()
@@ -7150,6 +7277,8 @@ mod tests {
         let csrf = csrf_of(&page);
         assert_eq!(csrf.len(), 64, "a real token, not an empty meta tag");
 
+        // That token, not an Origin header, is what carries a later request from a pane that
+        // reports `null`.
         let r = app
             .clone()
             .oneshot(
@@ -7166,8 +7295,8 @@ mod tests {
             .unwrap();
         assert_ne!(r.status(), StatusCode::FORBIDDEN, "the token opened it");
 
-        // The same request with another session's token is refused, so the token is bound to the
-        // cookie rather than being a shared secret handed to any page that asks.
+        // Another session's token — or none at all — is refused, so the token is bound to the
+        // cookie rather than being a secret handed to any page that asks.
         let r = app
             .clone()
             .oneshot(
@@ -7188,16 +7317,15 @@ mod tests {
             "a foreign token is no token"
         );
 
-        // And without the token it is refused, with the reason on the screen.
         let r = app
             .clone()
             .oneshot(
-                HttpRequest::post("/api/model")
+                HttpRequest::post("/api/chat")
                     .header("host", "127.0.0.1:8787")
                     .header("origin", "null")
-                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header("cookie", &jar)
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "model": "picked" }).to_string()))
+                    .body(Body::from(json!({ "message": "hi" }).to_string()))
                     .unwrap(),
             )
             .await
@@ -7341,6 +7469,7 @@ mod tests {
         HttpRequest::post("/api/model")
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -7403,6 +7532,7 @@ mod tests {
         HttpRequest::post("/api/chat")
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -7412,6 +7542,7 @@ mod tests {
         HttpRequest::post(format!("/api/runs/{run_id}/steer"))
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .header("content-type", "application/json")
             .body(Body::from(json!({ "message": message }).to_string()))
             .unwrap()
@@ -7886,6 +8017,21 @@ mod tests {
         assert!(!set.contains(TOKEN), "the cookie must not carry the token");
 
         let cookie = set.split(';').next().unwrap();
+        // The session's own token, read off the page the browser lands on: `/logout` is a write.
+        let page = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let csrf = csrf_of(&page);
         let r = app
             .clone()
             .oneshot(
@@ -7904,6 +8050,7 @@ mod tests {
             .oneshot(
                 anon("POST", "/logout")
                     .header("cookie", cookie)
+                    .header(CSRF_HEADER, &csrf)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -9101,6 +9248,7 @@ mod tests {
             .header("host", "127.0.0.1:8787")
             .header("origin", "http://127.0.0.1:9999")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .header("content-type", "application/json")
             .body(Body::from(json!({ "model": "picked" }).to_string()))
             .unwrap();
@@ -9285,6 +9433,7 @@ mod tests {
                 HttpRequest::post("/api/chat")
                     .header("host", "127.0.0.1:8787")
                     .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header(CSRF_HEADER, TEST_CSRF)
                     .header("content-type", "application/json")
                     .header("content-length", too_big.to_string())
                     .body(Body::empty())
@@ -9725,6 +9874,7 @@ mod tests {
         HttpRequest::post(format!("/api/approvals/{id}"))
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -9961,6 +10111,7 @@ mod tests {
         HttpRequest::post(format!("/api/questions/{id}"))
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -11043,6 +11194,7 @@ mod tests {
         HttpRequest::post("/api/reasoning")
             .header("host", "127.0.0.1:8787")
             .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header(CSRF_HEADER, TEST_CSRF)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -12700,6 +12852,62 @@ mod tests {
         assert_eq!(msgs[1].content.as_deref(), Some("slow reply"), "{msgs:?}");
     }
 
+    /// `#852`: two cron writes must not overlap. The lock is taken inside the blocking call, so a
+    /// second write waits for the first's rename to land instead of reading the snapshot it is
+    /// about to overwrite.
+    #[tokio::test]
+    async fn two_cron_writes_do_not_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = cron_state(dir.path());
+        let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mark =
+            |o: Arc<std::sync::Mutex<Vec<&'static str>>>, a: &'static str, b: &'static str| {
+                move || {
+                    o.lock().unwrap().push(a);
+                    std::thread::sleep(Duration::from_millis(60));
+                    o.lock().unwrap().push(b);
+                }
+            };
+        let (one, two) = (
+            cron_write(&st, mark(order.clone(), "one start", "one end")),
+            cron_write(&st, mark(order.clone(), "two start", "two end")),
+        );
+        let (a, b) = tokio::join!(one, two);
+        assert!(a.is_some() && b.is_some(), "both writes ran");
+
+        let seen = order.lock().unwrap().clone();
+        assert!(
+            seen == ["one start", "one end", "two start", "two end"]
+                || seen == ["two start", "two end", "one start", "one end"],
+            "the writes interleaved: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_origin_lookup_is_an_error_and_not_the_human_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        // `#850`: a lookup that could not answer used to be folded into "this session has no
+        // origin", which runs the turn on the person's own agent with the person's instructions
+        // and tools. A malformed id is the one reachable way to make `origin` fail without
+        // breaking the file underneath it.
+        let got = st.agent_for("has/a/slash");
+        assert!(got.is_err(), "the failure is reported, not swallowed");
+        let said = got.err().unwrap_or_default();
+        assert!(said.contains("origin"), "{said}");
+
+        // No id at all is not a failure: a turn that has not been given a session yet runs on the
+        // dashboard's agent, and an unknown-but-well-formed id reads as no origin.
+        for session in ["", "an-unknown-session"] {
+            let picked = st.agent_for(session).expect("the dashboard's agent");
+            assert!(
+                picked.is_some(),
+                "`{session:?}` fell back to the dashboard's agent"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cancel_rejects_malformed_and_unknown_run_ids() {
         let dir = tempfile::tempdir().unwrap();
@@ -12712,6 +12920,7 @@ mod tests {
                 .oneshot(
                     anon("POST", uri)
                         .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .header(CSRF_HEADER, TEST_CSRF)
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -14337,6 +14546,7 @@ adapter = "telegram"
                     HttpRequest::post("/api/bots/nox/open")
                         .header("host", "127.0.0.1:8787")
                         .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .header(CSRF_HEADER, TEST_CSRF)
                         .header("content-type", "application/json")
                         .body(Body::from("{}"))
                         .unwrap(),
@@ -14394,6 +14604,7 @@ adapter = "telegram"
                 HttpRequest::post("/api/bots/nox/open")
                     .header("host", "127.0.0.1:8787")
                     .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header(CSRF_HEADER, TEST_CSRF)
                     .header("content-type", "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -14465,6 +14676,7 @@ adapter = "telegram"
                     HttpRequest::post(uri)
                         .header("host", "127.0.0.1:8787")
                         .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .header(CSRF_HEADER, TEST_CSRF)
                         .header("content-type", "application/json")
                         .body(Body::from("{}"))
                         .unwrap(),
@@ -14686,6 +14898,7 @@ adapter = "telegram"
                 HttpRequest::post("/api/flares/run-1/cancel")
                     .header("host", "127.0.0.1:8787")
                     .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header(CSRF_HEADER, TEST_CSRF)
                     .header("content-type", "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
@@ -15020,6 +15233,7 @@ adapter = "telegram"
                 HttpRequest::post("/api/tasks/900-1-0/kill")
                     .header("host", "127.0.0.1:8787")
                     .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header(CSRF_HEADER, TEST_CSRF)
                     .header("content-type", "application/json")
                     .body(Body::from("{}"))
                     .unwrap(),
