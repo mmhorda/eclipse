@@ -345,6 +345,10 @@ pub struct App {
     /// does, and only one of the two can be up at a time — the loop asks nothing else mid-turn.
     pub asking: Option<Asking>,
     pub running: bool,
+    /// When the run now in flight started, for the status bar's timer (`#759`). Cleared when the
+    /// run ends, so a second run in one session counts from its own start rather than from the
+    /// moment the TUI was launched — which is what `Status::started` means.
+    pub run_started: Option<std::time::Instant>,
     /// `#646`: messages typed into the composer while this run is working and not yet read by it.
     /// The words themselves, not a count: the panel above the composer lists what is waiting
     /// (`#723`), and a message leaves this list at the moment the run reads it. Painted in the
@@ -842,6 +846,7 @@ impl App {
             approval: None,
             asking: None,
             running: false,
+            run_started: None,
             queued: Vec::new(),
             profile,
             model: model.to_string(),
@@ -1501,6 +1506,7 @@ impl App {
 
     pub fn on_done(&mut self, outcome: Result<String, String>) {
         self.running = false;
+        self.run_started = None;
         self.activity = Activity::Idle;
         // Whatever was still queued is no longer this run's: the loop either read it, or hands it
         // to the next turn. Either way the readout stops counting it here.

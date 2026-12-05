@@ -275,6 +275,7 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
         }));
     }
 
+    let leader = child.id();
     let ended = tokio::time::timeout(ceiling, child.wait()).await;
     // `#583` / `#242`: stop it, *then* drain. With a cgroup, `cgroup.kill` stops every child on
     // exit or timeout (including any double-forked daemon reparented to init).
@@ -290,11 +291,21 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
     } else {
         if let Some(mut cg) = cgroup.take() {
             cg.kill_and_remove_async().await;
+        } else {
+            // `#785`: `sh` exiting is not the pipes closing. `!sleep 999 &` leaves the grandchild
+            // holding the inherited stdout, so `sh` returns at once and the readers wait for an
+            // EOF that arrives when the *background* process ends — the composer froze for as
+            // long as the command the user deliberately backgrounded. Nothing of the group is
+            // ours to keep once `sh` has returned, so stop it and let the readers see the close.
+            if let Some(pid) = leader {
+                kill_group(pid);
+            }
         }
         false
     };
+    // Belt and braces: even a reader whose pipe is somehow still open must not hold the pane.
     for reader in readers {
-        let _ = reader.await;
+        let _ = tokio::time::timeout(DRAIN_GRACE, reader).await;
     }
     let output = seen.lock().map(|t| t.clone()).unwrap_or_default();
     let truncated = cut.load(std::sync::atomic::Ordering::Relaxed);
@@ -324,6 +335,25 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
         }
     }
 }
+
+/// Kill the process group a finished command left behind (`#785`).
+///
+/// The leader is already reaped by the time this runs, so `child.id()` is gone and `stop()` would
+/// find nothing to signal — the group is named by the pid the spawn handed us.
+fn kill_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        // SAFETY: a negative pid names a process *group*, and this is the group the child led
+        // (`process_group(0)` at the spawn). Nothing else of ours is in it.
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// How long a reader may take to see EOF after the command's group has been stopped. A pipe held
+/// open by something outside the group is not worth freezing the pane for.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// Stop the command and everything it started, then reap it (`#583`).
 async fn stop(child: &mut tokio::process::Child) {
@@ -498,6 +528,31 @@ mod tests {
             "a 200 ms ceiling took {:?}: the readers were awaited before the child was stopped",
             started.elapsed()
         );
+    }
+
+    /// `#785`: `!sleep 999 &` returns from `sh` at once but the grandchild keeps the inherited
+    /// stdout open, and the drain had no ceiling — so the composer waited for the *background*
+    /// process. Measured, because "it returns" is the whole point: five seconds of background sleep
+    /// under a ten-second ceiling must come back in well under a second.
+    #[test]
+    fn a_backgrounded_command_does_not_hold_the_composer() {
+        let started = std::time::Instant::now();
+        let ran = tokio::runtime::Runtime::new().unwrap().block_on(run_within(
+            "sleep 5 & echo started",
+            Path::new("/tmp"),
+            &Sandbox::off(),
+            Duration::from_secs(10),
+        ));
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(2),
+            "`sleep 5 &` held the call for {took:?}: the drain waited for the background process"
+        );
+        assert!(
+            !ran.timed_out,
+            "the ceiling was not the thing that ended it"
+        );
+        assert!(ran.output.contains("started"), "{:?}", ran.output);
     }
 
     #[test]
