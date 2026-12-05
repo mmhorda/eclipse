@@ -1,6 +1,7 @@
 mod approve;
 mod bang;
 mod bg;
+mod checkpoints_cli;
 mod compact_cli;
 mod cron_cli;
 mod docs_cli;
@@ -238,6 +239,11 @@ enum Cmd {
         #[command(subcommand)]
         action: SkillsCmd,
     },
+    /// The files the agent edits, snapped before and restorable after: list, diff, roll back
+    Checkpoints {
+        #[command(subcommand)]
+        action: Option<CheckpointsCmd>,
+    },
     /// The scripts the agent has written: list them, run one, read one
     Scripts {
         #[command(subcommand)]
@@ -356,6 +362,53 @@ enum SkillsCmd {
     View { name: String },
     /// Exit non-zero if any skill is broken, naming each one
     Validate,
+}
+
+/// `eclipse checkpoints …`: the shadow-git store the runtime snapshots into (`#897`).
+#[derive(Subcommand)]
+enum CheckpointsCmd {
+    /// What the store holds: its size, the projects in it, and how many snapshots each has
+    Status {
+        /// Machine-readable: one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// One project's snapshots, newest first. The numbers here are what `rollback` takes
+    List {
+        /// The project directory; defaults to the current directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Machine-readable: one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put a snapshot back. Files edited by hand after the agent wrote them are kept
+    Rollback {
+        /// The snapshot number `list` prints (1 = newest), or a hash prefix
+        n: String,
+        /// The project directory; defaults to the current directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Overwrite hand-edits too, restoring the tree as it was
+        #[arg(long)]
+        all: bool,
+        /// Restore only this file, relative to the project
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Show what a snapshot would change, as a unified diff
+    Diff {
+        /// The snapshot number `list` prints (1 = newest), or a hash prefix
+        n: String,
+        /// The project directory; defaults to the current directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Show only this file, relative to the project
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Drop snapshots past the caps and reclaim the space
+    Prune,
 }
 
 /// `eclipse web …`: the dashboard's own verbs, as opposed to the server it runs.
@@ -3680,6 +3733,26 @@ async fn real_main() -> Result<()> {
                 SkillsCmd::List { json } => skills_cli::list(&cfg, &style, *json)?,
                 SkillsCmd::View { name } => skills_cli::view(&cfg, &style, name)?,
                 SkillsCmd::Validate => skills_cli::validate(&cfg, &style)?,
+            }
+        }
+        Some(Cmd::Checkpoints { action }) => {
+            let cfg = load_config(&cli)?;
+            let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+            match action.as_ref() {
+                None => checkpoints_cli::status(&cfg, &style, false)?,
+                Some(CheckpointsCmd::Status { json }) => {
+                    checkpoints_cli::status(&cfg, &style, *json)?
+                }
+                Some(CheckpointsCmd::List { dir, json }) => {
+                    checkpoints_cli::list(&cfg, &style, dir.clone(), *json)?
+                }
+                Some(CheckpointsCmd::Rollback { n, dir, all, file }) => {
+                    checkpoints_cli::rollback(&cfg, &style, n, dir.clone(), *all, file.clone())?
+                }
+                Some(CheckpointsCmd::Diff { n, dir, file }) => {
+                    checkpoints_cli::diff(&cfg, &style, n, dir.clone(), file.clone())?
+                }
+                Some(CheckpointsCmd::Prune) => checkpoints_cli::prune(&cfg, &style)?,
             }
         }
         Some(Cmd::ToolCall { name, arguments }) => {

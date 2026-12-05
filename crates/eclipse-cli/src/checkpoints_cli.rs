@@ -1,0 +1,250 @@
+//! `eclipse checkpoints status | list | rollback | diff | prune`: the snapshots taken before the
+//! agent edits a file (`#897`).
+//!
+//! The store these verbs read is the one the runtime writes, so a listing cannot describe
+//! something the agent never took. They exist because a safety net whose only way back is a
+//! command that is not there is not a safety net: `rollback` is the one a person reaches for at
+//! 23:00 after the model has rewritten `config.toml`.
+
+use crate::ui::Style;
+use anyhow::{Context, Result};
+use eclipse_core::checkpoints::Checkpoints;
+use eclipse_core::config::{process_env, Config};
+use eclipse_core::session::format_utc;
+use serde_json::json;
+use std::path::PathBuf;
+
+/// The store this config points at. Built even when `enabled = false`: a person who turned the
+/// net off may still want back what it caught, and reading a store is not taking a snapshot.
+fn open(cfg: &Config) -> Result<Checkpoints> {
+    let base = cfg
+        .state_dir(&process_env)
+        .context("no state directory: `$ECLIPSE_HOME` and `$HOME` are both unset")?
+        .join("checkpoints");
+    Ok(Checkpoints::new(
+        &cfg.checkpoints,
+        base,
+        cfg.workspace_root(&process_env),
+    ))
+}
+
+/// The project to act on: `--dir`, else the shell's own directory, which is the one a person
+/// means when they type `eclipse checkpoints list` after a bad edit.
+fn project(cfg: &Config, dir: Option<PathBuf>) -> PathBuf {
+    dir.or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| cfg.workspace_root(&process_env))
+}
+
+fn human(mut n: u64) -> String {
+    for unit in ["B", "KB", "MB", "GB"] {
+        if n < 1024 || unit == "GB" {
+            return if unit == "B" {
+                format!("{n} B")
+            } else {
+                format!("{n:.1} {unit}")
+            };
+        }
+        n /= 1024;
+    }
+    format!("{n} B")
+}
+
+/// `eclipse checkpoints` / `eclipse checkpoints status`.
+pub fn status(cfg: &Config, style: &Style, as_json: bool) -> Result<()> {
+    let cp = open(cfg)?;
+    let projects = cp.projects();
+    let bytes = cp.size_bytes();
+    if as_json {
+        let document = json!({
+            "store": cp.store(),
+            "bytes": bytes,
+            "enabled": cfg.checkpoints.enabled,
+            "projects": projects
+                .iter()
+                .map(|(dir, count)| json!({"dir": dir, "snapshots": count}))
+                .collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&document)?);
+        return Ok(());
+    }
+    println!("{} {}", style.dim("store:"), cp.store().display());
+    println!(
+        "{} {} across {} project(s)",
+        style.dim("size: "),
+        human(bytes),
+        projects.len()
+    );
+    if !cfg.checkpoints.enabled {
+        println!(
+            "{}",
+            style.yellow(
+                "checkpoints are off (`[checkpoints] enabled = false`): nothing new is being kept"
+            )
+        );
+    }
+    if projects.is_empty() {
+        println!(
+            "{}",
+            style.dim("no snapshots yet — one is taken before the first edit")
+        );
+        return Ok(());
+    }
+    for (dir, count) in projects {
+        println!("  {:<4} {}", style.cyan(&count.to_string()), dir.display());
+    }
+    println!(
+        "{}",
+        style.dim(
+            "`eclipse checkpoints list` numbers the snapshots for one project; `--dir` picks it."
+        )
+    );
+    Ok(())
+}
+
+/// `eclipse checkpoints list`.
+pub fn list(cfg: &Config, style: &Style, dir: Option<PathBuf>, as_json: bool) -> Result<()> {
+    let cp = open(cfg)?;
+    let dir = project(cfg, dir);
+    let entries = cp.list(&dir);
+    if as_json {
+        let rows: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                json!({
+                    "n": i + 1,
+                    "hash": entry.hash,
+                    "short": entry.short,
+                    "taken_at": entry.taken_at,
+                    "reason": entry.reason,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"dir": dir, "snapshots": rows}))?
+        );
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!(
+            "{}",
+            style.dim(&format!(
+                "no snapshots for {} — the net keeps them per project, and this one has none yet",
+                dir.display()
+            ))
+        );
+        return Ok(());
+    }
+    println!("{}", style.dim(&dir.display().to_string()));
+    for (i, entry) in entries.iter().enumerate() {
+        println!(
+            "{:>3}  {}  {}  {}",
+            i + 1,
+            style.dim(&format_utc(entry.taken_at.max(0) as u64 * 1000)),
+            style.cyan(&entry.short),
+            entry.reason
+        );
+    }
+    println!(
+        "{}",
+        style.dim("1 is the newest. `eclipse checkpoints diff N` shows what changed; `rollback N` puts it back.")
+    );
+    Ok(())
+}
+
+/// `eclipse checkpoints rollback`.
+pub fn rollback(
+    cfg: &Config,
+    style: &Style,
+    rev: &str,
+    dir: Option<PathBuf>,
+    all: bool,
+    file: Option<String>,
+) -> Result<()> {
+    let cp = open(cfg)?;
+    let dir = project(cfg, dir);
+    let report = cp
+        .restore(&dir, rev, file.as_deref(), all)
+        .map_err(|why| anyhow::anyhow!(why))?;
+    if report.restored.is_empty() && report.skipped.is_empty() {
+        println!(
+            "{}",
+            style.dim("nothing differed at that snapshot: the working tree already matches it")
+        );
+        return Ok(());
+    }
+    if !report.restored.is_empty() {
+        println!(
+            "{} {} file(s) from snapshot {} in {}",
+            style.green("restored"),
+            report.restored.len(),
+            rev,
+            dir.display()
+        );
+        for path in &report.restored {
+            println!("  {path}");
+        }
+    }
+    if !report.skipped.is_empty() {
+        println!(
+            "{} {} file(s) changed since the agent wrote them, so they were left alone:",
+            style.yellow("skipped"),
+            report.skipped.len()
+        );
+        for path in &report.skipped {
+            println!("  {path}");
+        }
+        println!(
+            "{}",
+            style.dim("`--all` restores those too, and overwrites what was typed into them since.")
+        );
+    }
+    Ok(())
+}
+
+/// `eclipse checkpoints diff`.
+pub fn diff(
+    cfg: &Config,
+    style: &Style,
+    rev: &str,
+    dir: Option<PathBuf>,
+    file: Option<String>,
+) -> Result<()> {
+    let cp = open(cfg)?;
+    let dir = project(cfg, dir);
+    let text = cp
+        .diff(&dir, rev, file.as_deref())
+        .map_err(|why| anyhow::anyhow!(why))?;
+    if text.trim().is_empty() {
+        println!(
+            "{}",
+            style.dim("no difference between that snapshot and the working tree")
+        );
+        return Ok(());
+    }
+    print!("{text}");
+    Ok(())
+}
+
+/// `eclipse checkpoints prune`.
+pub fn prune(cfg: &Config, style: &Style) -> Result<()> {
+    let cp = open(cfg)?;
+    let before = cp.size_bytes();
+    let dropped = cp.prune();
+    let after = cp.size_bytes();
+    if dropped == 0 {
+        println!(
+            "{}",
+            style.dim("nothing to prune: the store is inside its caps")
+        );
+        return Ok(());
+    }
+    println!(
+        "{} {dropped} snapshot(s); {} -> {}",
+        style.green("dropped"),
+        human(before),
+        human(after)
+    );
+    Ok(())
+}

@@ -638,6 +638,31 @@ pub fn about(path: &str) -> &'static str {
             "attachments.max_total_bytes",
             "Ceiling for every picture kept on disk, in bytes; the oldest are pruned when an attach would exceed it, and only then is an attach refused (0 = no ceiling)"
         ),
+        // [checkpoints]
+        (
+            "checkpoints.enabled",
+            "Snapshot the working directory before the agent edits a file, so the edit can be undone; the model is never told this exists"
+        ),
+        (
+            "checkpoints.max_snapshots",
+            "Snapshots kept per project; the oldest are dropped past this"
+        ),
+        (
+            "checkpoints.max_total_size_mb",
+            "Ceiling for the whole snapshot store in MB; the oldest snapshots go first (0 = no ceiling)"
+        ),
+        (
+            "checkpoints.max_file_size_mb",
+            "A single file larger than this is left out of a snapshot"
+        ),
+        (
+            "checkpoints.retention_days",
+            "Drop snapshots older than this many days; 0 keeps them until the caps push them out"
+        ),
+        (
+            "checkpoints.min_interval_hours",
+            "How often the store-wide sweep may run; the per-project cap runs after every snapshot"
+        ),
         // [search]
         ("search.url", "Base URL of the SearXNG `web_search` asks; empty means there is no search tool"),
         ("search.results", "How many results `web_search` asks for when the model does not say"),

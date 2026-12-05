@@ -2775,6 +2775,63 @@ outside the workspace and the scripts directory. Ask-on-top-of-refusal was a pro
 and its cost was the habit of answering `y`. `[tools] shell_ask = "always"` keeps the old
 ask-about-everything mode for a machine where that is the point.
 
+## Checkpoints: the net under every edit (#897)
+
+`crates/eclipse-core/src/checkpoints.rs`, plus one call site in
+[`ToolRegistry::dispatch_scoped`](crates/eclipse-core/src/tools.rs) and the `eclipse checkpoints`
+verbs in `checkpoints_cli.rs`.
+
+**Not a tool, on purpose.** The model is never given a verb to take a snapshot and is never told
+one was taken. A safety property that depends on the model's cooperation is not a safety property;
+this one has to hold when the model is wrong, which is the only time it matters. The trigger sits
+beside the approval gate for the same reason the gate does — under the model, not inside it.
+
+**Where it fires.** `dispatch_scoped`, after the approval gate and before
+`entry.tool.call_scoped`. That is the one place every call passes, so no tool can forget it, and a
+`Decision::Deny` or `Defer` never reaches it. The set is `write_file`, `patch`, and `shell` when
+and only when [`crate::risk::danger`] returns `Some` — the existing classifier, not a second list
+that would drift from the one driving the prompts.
+
+**The store.** `state/checkpoints/store` is one bare-ish git repository driven by `--git-dir`,
+`--work-tree` and `GIT_INDEX_FILE`, so every project shares an object database and git deduplicates
+blobs across projects and snapshots. Per project, keyed by `sha256(canonical dir)[:16]`: an index
+under `indexes/`, history at `refs/eclipse/<hash>`, and the agent-write ledger under `ledgers/`.
+The project's own `.git` is never read or written.
+
+**The unit is a working directory.** A snapshot of a single file is cheap and useless: what a person
+wants back is the project the edit was part of. `workdir_for` walks up to the nearest marker
+(`.git`, `Cargo.toml`, `pyproject.toml`, …); `/`, `$HOME` and its ancestors are refused as too
+broad, so a file in an unmarked directory never turns the home directory into a "project".
+
+**What keeps it cheap.** `new_turn()` clears the per-round dedup at the top of each iteration
+(`runtime.rs`, next to the tool gate), so five `patch` calls in one directory in one reply cost one
+snapshot. A snapshot stages into a throwaway index seeded from the ref tip and compares with
+`diff-index --cached --quiet`: no change, no commit, no cost. `info/exclude` holds the exclusions so
+`git add` never reads build output, dependency trees, VCS metadata, media, `.env*` or caches; a
+directory over 50,000 files is declined and a single file over `max_file_size_mb` is dropped from
+the index before the tree is written. The per-project cap runs after every snapshot (one `log`),
+and the store-wide sweep — retention, size cap, `gc` — is throttled by `min_interval_hours`.
+
+**Why the agent-write ledger exists.** A safe restore has to tell "the agent's content" from "what
+the person typed afterwards", and no file can answer that on its own. After a landed call,
+`record_agent_write` stores the sha256 of what the tool wrote; `restore` in safe mode rewrites only
+paths whose current hash still matches, and names the ones it skipped. An empty ledger (a store with
+no recorded writes) falls back to restoring the tree, because the question has no answer there.
+
+**Why a throwaway index per snapshot.** A long-lived per-project index drifts as soon as an
+exclusion changes, and a stale index stages nothing while reporting success — the failure mode that
+looks like "the net is on and there is nothing to catch". `read-tree <tip>` into a fresh index also
+makes the no-change comparison honest.
+
+**The exclusion that is easy to miss.** The store lives under `state/`, which is inside
+`~/.eclipse` — so a workspace that is the home directory itself would stage the previous snapshot's
+packfiles into the next one and grow by its own size every time. `add_args` adds `:(exclude)` for
+the checkpoint base whenever it lies inside the directory being snapshotted.
+
+**Shape.** `[checkpoints]` is a new section, so `CONFIG_VERSION` moved 6 → 7 and
+`tests/fixtures/starter-v7.keys` records the shape. `config migrate` adds the section at the
+shipped defaults; `enabled = false` leaves no store and no branch behind.
+
 ## The interface: the one terminal mode it needs
 
 The interface is an **inline viewport**, not a full-screen one: `init_with_options` with
