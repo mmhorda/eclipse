@@ -569,6 +569,10 @@ pub fn about(path: &str) -> &'static str {
             "cli.approval",
             "What an `ask` policy does: `ask` prompts, `auto` never does, `smart` asks a cheap model first and escalates when it is unsure",
         ),
+        (
+            "cli.approval_timeout_secs",
+            "How long a card waits for a person before the refusal is a rule's, in seconds; 0 waits forever",
+        ),
         ("cli.clear_on_exit", "What an interactive exit does to the screen: `screen`, `all` or `off`"),
         ("cli.color", "Colour on a terminal; unset means decide from the stream, and from `NO_COLOR`"),
         ("cli.history_size", "How many commands the REPL remembers for arrow-up"),

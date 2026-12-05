@@ -238,12 +238,26 @@ struct Unattended;
 
 #[async_trait::async_trait]
 impl Approver for Unattended {
-    async fn decide(&self, _call: &Pending) -> Decision {
-        Decision::Deny(
-            "a `/loop` tick in the gateway runs with nobody watching, so this call is refused: \
-             approvals need a person, and a person is at the terminal, not on a timer"
-                .to_string(),
-        )
+    async fn decide(&self, call: &Pending) -> Decision {
+        self.answer(call).await.decision
+    }
+
+    /// `#826`: nothing here can ask a person, so a judge over this gate settles nothing — and its
+    /// `allow` would be worse than nothing, because it would overturn a refusal that is the whole
+    /// point of running a tick unattended.
+    async fn answer(&self, _call: &Pending) -> eclipse_core::approvals::Answered {
+        eclipse_core::approvals::Answered {
+            decision: Decision::Deny(
+                "a `/loop` tick in the gateway runs with nobody watching, so this call is \
+                 refused: approvals need a person, and a person is at the terminal, not on a timer"
+                    .to_string(),
+            ),
+            by: eclipse_core::approvals::Decider::Policy,
+        }
+    }
+
+    fn can_ask(&self) -> bool {
+        false
     }
 }
 

@@ -95,14 +95,27 @@ struct UiApprover {
     tx: Sender<UiEvent>,
     /// Tools already allowed for this session: answered without a modal.
     allows: SessionAllows,
+    /// `#825`: how long the modal waits for a person, `None` for as long as they take.
+    timeout: Option<std::time::Duration>,
 }
 
 #[async_trait::async_trait]
 impl Approver for UiApprover {
     async fn decide(&self, call: &Pending) -> Decision {
+        self.answer(call).await.decision
+    }
+
+    /// The modal's answer, and whose it is (`#825`). A card nobody answers is a rule's refusal,
+    /// not the person's: the model repeats this sentence to them, and "you declined" when they
+    /// were away is a lie it has already told once.
+    async fn answer(&self, call: &Pending) -> eclipse_core::approvals::Answered {
+        use eclipse_core::approvals::{Answered, Decider};
         let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         if self.allows.contains(tool) {
-            return Decision::Allow;
+            return Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            };
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self
@@ -116,15 +129,32 @@ impl Approver for UiApprover {
         {
             // The interface is gone and nobody can answer it here: the run stops with the call
             // on record rather than denying something the user never saw.
-            return Decision::Defer;
+            return Answered {
+                decision: Decision::Defer,
+                by: Decider::User,
+            };
         }
-        let choice = rx.await.unwrap_or(Choice::Deny);
+        let choice = match self.timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(Ok(choice)) => choice,
+                // The card was dropped: nobody answered it either.
+                Ok(Err(_)) => return Answered::timed_out(),
+                Err(_) => return Answered::timed_out(),
+            },
+            None => rx.await.unwrap_or(Choice::Deny),
+        };
         if choice == Choice::Session {
             self.allows.insert(tool);
         }
         match choice {
-            Choice::Deny => Decision::Deny("declined in the panel".to_string()),
-            _ => Decision::Allow,
+            Choice::Deny => Answered {
+                decision: Decision::Deny("declined in the panel".to_string()),
+                by: Decider::User,
+            },
+            _ => Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            },
         }
     }
 
@@ -1940,6 +1970,9 @@ fn submit_as(
     });
 
     let agent = Arc::clone(&l.agent);
+    // `#825`: the ceiling on a card, read from the same agent every other surface reads it from,
+    // so the modal and the browser cannot disagree about how long a person has.
+    let approval_timeout = agent.approval_timeout();
     let tx = l.tx.clone();
     let allows = l.allows.clone();
     // The spawned task owns the switch: it is an `Arc` inside, so this is the same flag the
@@ -1958,6 +1991,7 @@ fn submit_as(
         let ask = UiApprover {
             tx: tx.clone(),
             allows,
+            timeout: approval_timeout,
         };
         // Read once, at the moment the turn starts: a `/yolo` typed while this turn is running
         // applies to the next one, which is exactly what "the next turn" means.

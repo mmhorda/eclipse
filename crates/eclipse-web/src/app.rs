@@ -149,8 +149,16 @@ const MAX_LOGINS: usize = 32;
 /// are the only caller.
 pub const MAX_CONCURRENT_CHATS: usize = 4;
 
-/// How long a tool approval may stay unanswered before it counts as declined.
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// `#825`: wait up to the configured ceiling, or as long as it takes when there is none.
+///
+/// The dashboard's card and its question card both select on this, so "no ceiling" is one spelling
+/// rather than a large number pretending to be forever.
+async fn bounded(limit: Option<Duration>) {
+    match limit {
+        Some(limit) => tokio::time::sleep(limit).await,
+        None => std::future::pending().await,
+    }
+}
 
 struct Pending {
     run: u64,
@@ -284,10 +292,21 @@ impl Approver for WebApprover {
         &self,
         call: &eclipse_core::approvals::Pending,
     ) -> eclipse_core::approvals::Decision {
-        use eclipse_core::approvals::Decision;
+        self.answer(call).await.decision
+    }
+
+    /// The card's answer, and whose it is (`#825`): a lapse is the timer's, not the person's.
+    async fn answer(
+        &self,
+        call: &eclipse_core::approvals::Pending,
+    ) -> eclipse_core::approvals::Answered {
+        use eclipse_core::approvals::{Answered, Decider, Decision};
         let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         let Ok(id) = eclipse_core::token::random_hex(16) else {
-            return Decision::Defer;
+            return Answered {
+                decision: Decision::Defer,
+                by: Decider::User,
+            };
         };
         // `#285`: `/yolo` is on, so this call runs and nobody is asked. Counted, because "approvals
         // are off" is a claim about a run that has already done things — the page shows the number.
@@ -295,7 +314,10 @@ impl Approver for WebApprover {
             self.state
                 .unasked
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Decision::Allow;
+            return Answered {
+                decision: Decision::Allow,
+                by: Decider::Policy,
+            };
         }
         let (decide, answer) = oneshot::channel();
         // Registered before the event goes out so the answer can never beat it.
@@ -310,7 +332,11 @@ impl Approver for WebApprover {
             id: id.clone(),
             tool: tool.to_string(),
             summary: summary.to_string(),
-            timeout_secs: self.state.approval_timeout.as_secs(),
+            timeout_secs: self
+                .state
+                .approval_timeout
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
         };
         let verdict = if self.events.send(request).is_err() {
             Verdict::Cancelled
@@ -321,7 +347,7 @@ impl Approver for WebApprover {
                     Ok(false) => Verdict::Denied,
                     Err(_) => Verdict::Cancelled,
                 },
-                _ = tokio::time::sleep(self.state.approval_timeout) => Verdict::TimedOut,
+                _ = bounded(self.state.approval_timeout) => Verdict::TimedOut,
                 // The browser went away; nobody is left to answer.
                 _ = self.events.closed() => Verdict::Cancelled,
             }
@@ -329,13 +355,24 @@ impl Approver for WebApprover {
         self.state.approvals.lock().remove(&id);
         let _ = self.events.send(Out::ApprovalResolved { id, verdict });
         match verdict {
-            Verdict::Approved => Decision::Allow,
-            // A prompt somebody had in front of them and let lapse is a "no" — fail-closed, and the
-            // model reads it as one. The browser going away is different: nobody saw the question,
-            // so the call stays on record and the panel shows it waiting when someone returns.
-            Verdict::TimedOut => Decision::Deny("the approval request timed out".to_string()),
-            Verdict::Cancelled => Decision::Defer,
-            Verdict::Denied => Decision::Deny("declined in the panel".to_string()),
+            Verdict::Approved => Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            },
+            // A prompt somebody had in front of them and let lapse is a "no" — fail-closed, and
+            // the model reads it as one. The browser going away is different: nobody saw the
+            // question, so the call stays on record and the panel shows it waiting when someone
+            // returns. `#825`: the lapse is the timer's refusal, and the sentence says so rather
+            // than telling the model the person declined.
+            Verdict::TimedOut => Answered::timed_out(),
+            Verdict::Cancelled => Answered {
+                decision: Decision::Defer,
+                by: Decider::User,
+            },
+            Verdict::Denied => Answered {
+                decision: Decision::Deny("declined in the panel".to_string()),
+                by: Decider::User,
+            },
         }
     }
 
@@ -363,14 +400,18 @@ impl Approver for WebApprover {
             question: asked.question.clone(),
             options: asked.options.clone(),
             multi: asked.multi,
-            timeout_secs: self.state.approval_timeout.as_secs(),
+            timeout_secs: self
+                .state
+                .approval_timeout
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
         };
         let outcome = if self.events.send(request).is_err() {
             Some(Answer::Deferred)
         } else {
             tokio::select! {
                 r = answer => Some(r.unwrap_or(Answer::Deferred)),
-                _ = tokio::time::sleep(self.state.approval_timeout) => None,
+                _ = bounded(self.state.approval_timeout) => None,
                 // The browser went away; nobody is left to answer, and the run stops waiting.
                 _ = self.events.closed() => Some(Answer::Deferred),
             }
@@ -484,7 +525,9 @@ pub struct AppState {
     /// connection) can stop one. Removed when the run ends. Each entry carries the session it is
     /// running for, because `/stop` is typed into a transcript and names no run id (`#645`).
     cancels: Mutex<HashMap<String, LiveRun>>,
-    approval_timeout: Duration,
+    /// `#825`: how long a card waits for a person, from the agent the whole process runs on.
+    /// `None` waits forever — the behaviour every surface had before the key existed.
+    approval_timeout: Option<Duration>,
     /// `#285`: `/yolo` for this dashboard process. One server, many tabs — so the switch is the
     /// server's, read per run when the approver decides, and every tab sees the same state after a
     /// reload. That is the opposite of the terminal's rule, and the reason is in the sentence the
@@ -559,6 +602,9 @@ impl AppState {
         auth_token: String,
         login_ttl: Duration,
     ) -> Self {
+        // `#825`: read before the agent moves into the struct, so the card's ceiling is the one the
+        // process runs on rather than a constant the dashboard keeps for itself.
+        let approval_timeout = agent.as_ref().and_then(|a| a.approval_timeout());
         Self {
             agent,
             store,
@@ -568,7 +614,7 @@ impl AppState {
             approvals: Approvals::default(),
             questions: Questions::default(),
             cancels: Mutex::default(),
-            approval_timeout: APPROVAL_TIMEOUT,
+            approval_timeout,
             // The dashboard decides its policy per call through `WebApprover`, so it starts at
             // "ask": nothing in the config can have turned approvals off behind this switch.
             yolo: eclipse_core::yolo::Yolo::new(false),
@@ -775,7 +821,7 @@ impl AppState {
 
     #[cfg(test)]
     fn with_approval_timeout(mut self, timeout: Duration) -> Self {
-        self.approval_timeout = timeout;
+        self.approval_timeout = Some(timeout);
         self
     }
 }

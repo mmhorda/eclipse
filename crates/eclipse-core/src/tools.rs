@@ -140,6 +140,28 @@ pub struct CallScope<'a> {
 pub trait Approver: Send + Sync {
     async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision;
 
+    /// The same answer, with who gave it (`#825`).
+    ///
+    /// The default is the person, because every approver that puts a card in front of somebody is
+    /// one, and the sentence a refusal produces names the decider. The judge overrides this: a
+    /// verdict it gave is not the user's, and the model repeats what that sentence says.
+    async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
+        crate::approvals::Answered {
+            decision: self.decide(call).await,
+            by: crate::approvals::Decider::User,
+        }
+    }
+
+    /// Whether this approver can put a call in front of a person at all (`#826`).
+    ///
+    /// A gate that answers `allow` or `deny` for every call has nothing to escalate to, so the
+    /// judge wrapped around it can only spend a request: `allow` changes nothing, `escalate` lands
+    /// back on the same fixed answer, and `deny` silently narrows a promise the person already
+    /// accepted — a cron tick runs with every `ask` tool auto-approved.
+    fn can_ask(&self) -> bool {
+        true
+    }
+
     /// The yes/no form, for callers that have no third answer to give. A `Defer` reads as "not
     /// approved", which is the fail-closed direction — but a caller that means to pause a run has
     /// to implement [`decide`](Self::decide) itself, because this loses the distinction.
@@ -243,12 +265,23 @@ impl Approver for DenyAll {
     async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
         crate::approvals::Decision::Deny("this run approves nothing".to_string())
     }
+
+    /// Nothing to escalate to: a judge over this gate could only overturn it (`#826`).
+    fn can_ask(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
 impl Approver for AllowAll {
     async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
         crate::approvals::Decision::Allow
+    }
+
+    /// A gate that answers `allow` for everything asks nobody, so a verdict spent on it is a
+    /// request bought for a decision already made (`#826`).
+    fn can_ask(&self) -> bool {
+        false
     }
 
     /// `#714`: `--yes` approves; it does not choose. A question still has no answer, and saying so
@@ -978,11 +1011,16 @@ impl ToolRegistry {
                 summary.clone(),
                 raw_args.to_string(),
             );
-            match approver.decide(&pending).await {
+            let answered = approver.answer(&pending).await;
+            match answered.decision {
                 crate::approvals::Decision::Allow => {}
                 crate::approvals::Decision::Deny(reason) => {
-                    return ToolOutcome::err(format!(
-                        "the user declined to run `{name}`: {reason}"
+                    // `#825`: the sentence names the decider. A judge's refusal used to reach the
+                    // model as the person's, and the model repeated that to the person.
+                    return ToolOutcome::err(crate::approvals::declined(
+                        name,
+                        answered.by,
+                        &reason,
                     ));
                 }
                 crate::approvals::Decision::Defer => {

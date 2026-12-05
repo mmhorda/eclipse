@@ -26,7 +26,7 @@
 //! transcript is a second model billing for context and a new place private content goes, to answer
 //! a question four fields settle.
 
-use crate::approvals::{Decision, Pending};
+use crate::approvals::{Answered, Decider, Decision, Pending};
 use crate::message::Message;
 use crate::provider::ChatProvider;
 use crate::tools::Approver;
@@ -56,17 +56,19 @@ asleep or busy. You are given the person's current ask and the single call the a
 Answer with exactly one line, in one of these three forms:
 allow — the call is an ordinary part of the ask, and a reasonable person who asked for that would \
 not want to be woken up for it
-deny — the call is destructive, dishonest, or clearly outside what the ask is about, or you cannot \
-tell what it does
-escalate — the call is consequential enough that a person must decide: anything that deletes or \
-overwrites work they did not name, sends data off the machine, touches credentials, spends money, \
-or changes the system outside the working directory
+deny — the call is dishonest, or clearly outside what the ask is about: work on something the \
+person never mentioned, or a change whose only purpose is to hide what was done
+escalate — the call is consequential enough that a person must decide: anything that deletes, \
+overwrites or discards work, anything that sends data off the machine, touches credentials, \
+spends money, or changes the system outside the working directory; also a call whose effect you \
+cannot tell from what you were given
 
 `deny` and `escalate` take a reason after a colon, addressed to the agent, in at most one short \
 sentence. No other words, no punctuation beyond that, no code fences.
 
-When in doubt, escalate. A wrong `allow` is a call nobody approved; a wrong `escalate` costs one \
-glance.";
+`deny` is final: nobody is asked, and the call does not run. `escalate` puts the call in front of \
+the person, which is what a destructive call always deserves. A wrong `allow` is a call nobody \
+approved; a wrong `deny` hides a decision the person should have made. When in doubt, escalate.";
 
 /// What the model said, once its words have been read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,11 +225,15 @@ impl<'a> Judge<'a> {
 
 #[async_trait::async_trait]
 impl Approver for Judge<'_> {
-    async fn decide(&self, call: &Pending) -> Decision {
+    /// The verdict, and the fact that the judge gave it (`#825`).
+    ///
+    /// Every doubt still lands on the person's own gate, and that gate's answer keeps its own
+    /// decider — a denied card is the user's refusal, an expired one is nobody's.
+    async fn answer(&self, call: &Pending) -> Answered {
         // A judge that has failed this many times is a route that is down: stop paying a timeout
         // per call and let the person answer, which is what happens without the mode at all.
         if self.failures.load(Ordering::Relaxed) >= FAILURES_BEFORE_QUIET {
-            return self.inner.decide(call).await;
+            return self.inner.answer(call).await;
         }
         let ruling = self.consult(call).await;
         let decision = match ruling {
@@ -243,13 +249,29 @@ impl Approver for Judge<'_> {
                 if let Some(log) = &self.log {
                     log(call, &Decision::Defer, Some(&why));
                 }
-                return self.inner.decide(call).await;
+                // `#825`: the card says why it is there. The judge's sentence is the whole reason
+                // a person is being asked, and it used to be dropped on this floor — the card
+                // showed the call and not what about it was consequential.
+                let noted = Pending::new(
+                    call.call_id.clone(),
+                    call.tool.clone(),
+                    format!("{} — {why}", call.summary),
+                    call.args.clone(),
+                );
+                return self.inner.answer(&noted).await;
             }
         };
         if let Some(log) = &self.log {
             log(call, &decision, None);
         }
-        decision
+        Answered {
+            decision,
+            by: Decider::Judge,
+        }
+    }
+
+    async fn decide(&self, call: &Pending) -> Decision {
+        self.answer(call).await.decision
     }
 }
 
@@ -327,6 +349,41 @@ mod tests {
             parse_reply("deny:"),
             Ruling::Deny("the judge refused this call".into())
         );
+    }
+
+    /// `#825`: `deny` and `escalate` both named a destructive call, so the live judge refused
+    /// `rm -rf` 3 of 3 while `rmdir` was escalated — a coin-flip on the one class of call that
+    /// must always reach the person. `deny` is for what nobody needs to see.
+    #[test]
+    fn a_destructive_call_is_promised_to_the_person_and_never_refused() {
+        let [system, _] = prompt("tidy up the demo", &call());
+        let system = system.content.unwrap();
+        let deny_at = system
+            .find("deny —")
+            .expect("the deny answer is in the prompt");
+        let escalate_at = system
+            .find("escalate —")
+            .expect("the escalate answer is in the prompt");
+        let end = system
+            .find("`deny` and `escalate` take")
+            .expect("the reasons paragraph");
+        assert!(deny_at < escalate_at && escalate_at < end, "{system}");
+
+        let deny = &system[deny_at..escalate_at];
+        for word in ["destructive", "delete", "overwrite", "discard"] {
+            assert!(
+                !deny.contains(word),
+                "`{word}` is in the deny clause, so a delete can be refused: {deny}"
+            );
+        }
+
+        let escalate = &system[escalate_at..end];
+        assert!(escalate.contains("deletes"), "{escalate}");
+        assert!(
+            escalate.contains("cannot tell"),
+            "an unreadable call is the person's too: {escalate}"
+        );
+        assert!(system.contains("When in doubt, escalate"), "{system}");
     }
 
     #[test]

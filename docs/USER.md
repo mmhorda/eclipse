@@ -672,6 +672,7 @@ this check says nothing about them.
 # color = true        # unset: colour on a terminal, none when piped
 # markdown = true     # unset: follows colour, so piped output keeps its `**`
 approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux route first
+# approval_timeout_secs = 120   # how long a card waits for you before it is a refusal; 0 waits forever
 history_size = 1000   # arrow-up entries the REPL keeps
 
 [web]
@@ -703,6 +704,21 @@ It answers with one line:
   which is the point of a denial: it teaches the model something.
 - anything else — `escalate`, a word it was not asked for, a timeout, a route that is down — is
   **your card**, exactly as if the mode were `ask`.
+
+A **consequential** call is always `escalate`, never `deny`: anything that deletes, overwrites or
+discards work, sends data off the machine, touches credentials, spends money, or changes the system
+outside the working directory comes to you, and so does a call the judge cannot read. `deny` is for
+what needs no person — a call that is dishonest, or clearly outside what you asked for. A denial is
+final, so a destructive call the judge refused would be a decision you never saw.
+
+**A card waits `[cli] approval_timeout_secs` seconds** — 120 by default, `0` waits forever — in the
+interface's modal and in the browser's card. A card nobody answers is a refusal by rule, and the
+model is told exactly that: `an approval rule declined to run …`, not that you declined. A prompt in
+a plain terminal (`eclipse run` at a TTY) has no timer: the reader is you, and Ctrl-C is the answer.
+
+Every refusal names who gave it: `the judge declined to run …` for a verdict, `the user declined …`
+for your own answer, `an approval rule declined …` for a card that lapsed. The model reads that
+sentence, so it can no longer pass a judge's refusal off as yours.
 
 **Every doubt comes to you.** That is the design, not a fallback: this is the one call in the
 system where a timeout must never read as "carry on". After three failures in one turn the judge
