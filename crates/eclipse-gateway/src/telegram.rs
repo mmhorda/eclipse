@@ -13,7 +13,7 @@
 //!    OS thread with a private single-threaded Tokio runtime, bounded HTTP/connect timeouts,
 //!    `catch_unwind` isolation, and holds no `AppState` lock or chat slot while polling.
 
-use eclipse_core::approvals::{Decision, Pending};
+use eclipse_core::approvals::{Decider, Decision, Pending};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{Config, EnvFn};
 use eclipse_core::runtime::{AgentEvent, RunOptions};
@@ -847,6 +847,23 @@ impl Approver for TelegramApprover {
                 .to_string(),
         )
     }
+
+    /// `#848`: a Telegram turn is an unattended lane, so a refusal here is the lane's rule and not
+    /// a person saying no. The trait default reported it as [`Decider::User`], which put the
+    /// refusal in a mouth that was never shown a card.
+    async fn answer(&self, call: &Pending) -> eclipse_core::approvals::Answered {
+        eclipse_core::approvals::Answered {
+            decision: self.decide(call).await,
+            by: Decider::Policy,
+        }
+    }
+
+    /// `#848`: nothing on this lane can put a call in front of a person, so a judge wrapped around
+    /// it (`[cli] approval = \"smart\"`) has nothing to escalate to — and its `allow` would overturn
+    /// the denial that keeps an unattended Telegram message from running `shell` or `write_file`.
+    fn can_ask(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1647,5 +1664,39 @@ allowed_chats = []
         }
         adapters.shutdown();
         server.abort();
+    }
+}
+
+/// `#848`: the Telegram gate denies `ask`-policy calls because nobody on that lane can be asked.
+/// A refusal that is the lane's rule must not be readable as the user's own, and a judge wrapped
+/// around it must not be able to spend one request turning a denial into consent.
+#[cfg(test)]
+mod telegram_approver_tests {
+    use super::*;
+    use eclipse_core::approvals::Decider;
+
+    #[tokio::test]
+    async fn a_telegram_turn_cannot_ask_a_person_so_smart_approval_cannot_overturn_it() {
+        let gate = TelegramApprover;
+        assert!(
+            !gate.can_ask(),
+            "a judge over the Telegram gate would turn an unattended denial into consent"
+        );
+        let answered = gate
+            .answer(&Pending::new(
+                "",
+                "shell",
+                "rm -rf /tmp/x".to_string(),
+                String::new(),
+            ))
+            .await;
+        assert!(
+            matches!(answered.decision, Decision::Deny(_)),
+            "an unattended Telegram call must be refused"
+        );
+        assert!(
+            matches!(answered.by, Decider::Policy),
+            "the refusal is the lane's rule, not the user's answer"
+        );
     }
 }
