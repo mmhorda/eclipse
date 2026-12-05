@@ -475,6 +475,27 @@ Use `patch` to change it, or choose another name",
             return Err(invalid("`old` must not be empty".into()));
         }
         let (found, target) = self.writable(name, rel)?;
+        // `#844`: `./SKILL.md` folds to `SKILL.md` for resolution but not for this comparison, so a
+        // `./` prefix walked past the validation gate below.
+        let rel_is_skill_md = normalised_rel(rel) == SKILL_FILE;
+        // `#844`: the same reading rules `skill_view` uses. Without them a FIFO inside a skill
+        // blocked a blocking-pool thread forever and an oversized file was read whole into memory.
+        let meta = std::fs::symlink_metadata(&target)
+            .map_err(|e| failed(format!("cannot read {}: {e}", target.display())))?;
+        if !meta.is_file() {
+            return Err(failed(format!(
+                "{} is not a regular file (skill {name:?})",
+                target.display()
+            )));
+        }
+        if meta.len() > skills::MAX_SKILL_FILE_BYTES {
+            return Err(failed(format!(
+                "{} is {} bytes and the limit for a file a skill loads is {}",
+                target.display(),
+                meta.len(),
+                skills::MAX_SKILL_FILE_BYTES
+            )));
+        }
         let current = std::fs::read(&target)
             .map_err(|e| failed(format!("cannot read {}: {e}", target.display())))?;
         let current = String::from_utf8(current)
@@ -498,7 +519,7 @@ Use `patch` to change it, or choose another name",
             }
         }
         let updated = patch_tool::splice(&current, &locations, new);
-        if rel == SKILL_FILE {
+        if rel_is_skill_md {
             match skills::parse(&updated) {
                 Err(reason) if found.skill().is_some() => {
                     return Err(failed(format!(
@@ -532,7 +553,7 @@ Use `patch` to change it, or choose another name",
             )));
         }
         let (found, target) = self.writable(name, rel)?;
-        if rel == SKILL_FILE {
+        if normalised_rel(rel) == SKILL_FILE {
             return Err(invalid(
                 "use `patch` to change SKILL.md; `write_file` is for references/, scripts/ and templates/".into(),
             ));
@@ -788,6 +809,48 @@ mod tests {
 
     fn err(result: Result<String, ToolError>) -> String {
         result.unwrap_err().to_string()
+    }
+
+    /// `#844`: `./SKILL.md` resolves to `SKILL.md` and used to walk past both gates — `write_file`
+    /// overwrote the skill's own file, and `patch` skipped the parse check that stops a broken
+    /// frontmatter or a renamed skill.
+    #[tokio::test]
+    async fn a_dot_slash_skill_md_is_the_same_file_the_gates_protect() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let tool = SkillManageTool::new(root(tmp.path()));
+
+        let why = err(tool
+            .call(serde_json::json!({
+                "action": "write_file",
+                "name": "backup",
+                "path": "./SKILL.md",
+                "content": "gone"
+            }))
+            .await);
+        assert!(why.contains("use `patch`"), "{why}");
+        assert!(
+            std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md"))
+                .unwrap()
+                .contains("name: backup"),
+            "the skill's own file is untouched"
+        );
+
+        // A patch through the same path may not break the frontmatter: with the name gone the
+        // skill no longer parses, and the gate has to refuse before anything is written.
+        let before = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+        let why = err(tool
+            .call(serde_json::json!({
+                "action": "patch",
+                "name": "backup",
+                "path": "./SKILL.md",
+                "old": "name: backup",
+                "new": ""
+            }))
+            .await);
+        assert!(why.contains("refused"), "the parse gate refused: {why}");
+        let after = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+        assert_eq!(before, after, "nothing was written");
     }
 
     /// `#350`: the fourth verb. A skill the index could not name is still reachable by words from
