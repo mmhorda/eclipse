@@ -2098,9 +2098,22 @@ impl Agent {
                 .await;
             // A call that deferred again has no result and no answer: appending an error and
             // clearing its row turned a waiting call into a tool failure and destroyed the only
-            // thing that could answer it (#556). Its row stays, and the run stops here.
+            // thing that could answer it (#556). Its row stays, and the run stops here — in the
+            // awaiting-approval state, not by returning from the replay: `Ok(())` let the caller
+            // walk into a model request whose history ends in a `tool_calls` message with no
+            // result, and the provider's refusal of that history is what the user got instead of
+            // "still waiting" (#790).
             if outcome.deferred {
-                return Ok(());
+                let still = self
+                    .store
+                    .pending_calls(id)
+                    .map(|rows| rows.iter().filter(|r| r.is_waiting()).count())
+                    .unwrap_or(1)
+                    .max(1);
+                return Err(Error::AwaitingApproval(crate::approvals::Waiting {
+                    session: id.to_string(),
+                    calls: still,
+                }));
             }
             // A resumed call is the same call: the hooks run here for the same reason the live
             // loop runs them, and redaction is one of them — `RedactSecrets` is a loop hook, not
@@ -5530,6 +5543,87 @@ mod tests {
             ]
         );
         assert_eq!(sent[3].tool_call_id.as_deref(), Some("c9"));
+    }
+
+    /// `#790`: a replayed call that defers again ended the replay with `Ok(())`, and the caller went
+    /// on to the hooks and a provider request whose history ends in a `tool_calls` message with no
+    /// result. The provider refuses that history, so the user saw a provider error where the honest
+    /// answer was "this call is still waiting".
+    #[tokio::test]
+    async fn a_replayed_call_that_defers_again_ends_the_run_awaiting_approval() {
+        use crate::tools::{Tool, ToolError};
+
+        struct WaitAgain;
+        #[async_trait]
+        impl Tool for WaitAgain {
+            fn name(&self) -> &str {
+                "wait_again"
+            }
+            fn description(&self) -> &str {
+                "asks the same question again"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object" })
+            }
+            async fn call(&self, _: serde_json::Value) -> std::result::Result<String, ToolError> {
+                Err(ToolError::Deferred(
+                    "the answer is still out with someone".to_string(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("the model must not be asked")]);
+        let mut tools = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().join("ws"));
+        tools.register(Arc::new(WaitAgain), Policy::Allow);
+        let a = Agent::new(
+            p.clone(),
+            Arc::new(tools),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            3,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT);
+
+        a.store().append("s", &Message::user("go")).unwrap();
+        let seq = a
+            .store()
+            .append_seq("s", &tool_call("c1", "wait_again", "{}"))
+            .unwrap();
+        a.store()
+            .record_pending(
+                "s",
+                seq,
+                &[crate::approvals::Pending::new(
+                    "c1",
+                    "wait_again",
+                    "asks the same question again".to_string(),
+                    "{}".to_string(),
+                )],
+            )
+            .unwrap();
+        a.store()
+            .decide_pending(
+                "s",
+                seq,
+                0,
+                &crate::approvals::Decision::Allow,
+                crate::approvals::DECIDED_BY_USER,
+            )
+            .unwrap();
+
+        let err = a
+            .run(Some("s"), "again", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::AwaitingApproval(_)),
+            "a replay that defers again must end the run waiting, not carry on: {err:?}"
+        );
+        assert!(
+            p.seen.lock().unwrap().is_empty(),
+            "the run must not ask the model with a tool_calls message that has no result"
+        );
     }
 
     /// Fails the test if two `chat` calls ever overlap.

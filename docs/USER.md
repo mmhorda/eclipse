@@ -806,6 +806,11 @@ answer unblocks it; the inner tool leaves no row of its own (`#369`). Before tha
 call's "not answered" was collapsed into an ordinary failure: the turn carried on, nothing appeared
 in `eclipse approve`, and the model was told something was waiting when nothing was.
 
+**A resumed run that is still waiting says so.** If a replayed call comes back waiting again — its
+row answered and then gone, or half-written — the resume ends the run in the waiting state with the
+row still there. It does not fall through to the model with a call that has no answer: the provider
+refuses that history, and the error it returned named the wrong problem entirely (`#790`).
+
 **Where a pause is possible, and where it is not.** A pause needs a turn that can stop and a later
 process that can pick it up:
 
