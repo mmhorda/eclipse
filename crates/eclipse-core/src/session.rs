@@ -2641,12 +2641,37 @@ impl SessionStore {
         limit: usize,
         include_children: bool,
     ) -> Result<Vec<SearchHit>> {
+        self.search_scoped(query, limit, include_children, None)
+    }
+
+    /// [`search_with`](Self::search_with), with the hits restricted to one session.
+    ///
+    /// The filter lives in the query, not in a pass over a global top-N afterwards: a caller
+    /// asking about one session gets that session's hits even when the rest of the archive
+    /// fills every slot of a global page.
+    pub fn search_in_session(
+        &self,
+        query: &str,
+        limit: usize,
+        include_children: bool,
+        session: &str,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_scoped(query, limit, include_children, Some(session))
+    }
+
+    fn search_scoped(
+        &self,
+        query: &str,
+        limit: usize,
+        include_children: bool,
+        session: Option<&str>,
+    ) -> Result<Vec<SearchHit>> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 1000) as i64;
-        self.with_db(|db| Self::search_in(db, q, limit, db.fts, include_children))
+        self.with_db(|db| Self::search_in(db, q, limit, db.fts, include_children, session))
     }
 
     /// Search one backend's way.
@@ -2661,6 +2686,7 @@ impl SessionStore {
         limit: i64,
         use_fts: bool,
         include_children: bool,
+        session: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
         let children = i64::from(include_children);
         let mut out = Vec::new();
@@ -2673,9 +2699,10 @@ impl SessionStore {
             "SELECT id, title, updated_ms FROM sessions
               WHERE title LIKE '%' || ?1 || '%' ESCAPE '\\'
                 AND (?3 = 1 OR (origin NOT LIKE 'bot:%' AND origin NOT LIKE 'flare:%'))
+                AND (?4 IS NULL OR id = ?4)
               ORDER BY pinned DESC, archived ASC, updated_ms DESC LIMIT ?2",
         )?;
-        let rows = named.query_map(params![like_literal(q), limit, children], |r| {
+        let rows = named.query_map(params![like_literal(q), limit, children, session], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -2700,7 +2727,7 @@ impl SessionStore {
         let mut budget = limit.saturating_mul(4).max(limit + 8);
         loop {
             let (found, read) =
-                Self::message_hits(db, q, limit, budget, use_fts, include_children)?;
+                Self::message_hits(db, q, limit, budget, use_fts, include_children, session)?;
             let room_to_widen = read >= budget && budget < OWN_TAIL_BUDGET_CAP;
             if !found.is_empty() || !room_to_widen {
                 out.extend(found);
@@ -2725,6 +2752,7 @@ impl SessionStore {
         budget: i64,
         use_fts: bool,
         include_children: bool,
+        session: Option<&str>,
     ) -> Result<(Vec<SearchHit>, i64)> {
         let children = i64::from(include_children);
         let mut found = Vec::new();
@@ -2747,16 +2775,18 @@ impl SessionStore {
                  JOIN sessions s ON s.id = f.session_id
                  WHERE f.messages_fts MATCH ?1
                    AND (?3 = 1 OR (s.origin NOT LIKE 'bot:%' AND s.origin NOT LIKE 'flare:%'))
+                   AND (?4 IS NULL OR f.session_id = ?4)
                  ORDER BY m.at_ms DESC, m.seq DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![terms.join(" "), budget, children], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
+            let rows =
+                stmt.query_map(params![terms.join(" "), budget, children, session], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
             for row in rows {
                 let (session_id, seq, content) = row?;
                 read += 1;
@@ -2778,15 +2808,17 @@ impl SessionStore {
                  JOIN sessions s ON s.id = m.session_id
                  WHERE m.body LIKE '%' || ?1 || '%' ESCAPE '\\'
                    AND (?3 = 1 OR (s.origin NOT LIKE 'bot:%' AND s.origin NOT LIKE 'flare:%'))
+                   AND (?4 IS NULL OR m.session_id = ?4)
                  ORDER BY m.at_ms DESC, m.seq DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![like_literal(q), budget, children], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
+            let rows =
+                stmt.query_map(params![like_literal(q), budget, children, session], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
             for row in rows {
                 let (session_id, seq, body) = row?;
                 read += 1;
@@ -4310,7 +4342,7 @@ mod tests {
             // Both backends, because which one runs depends on how SQLite was compiled and the
             // two must answer the same question the same way.
             let hits = store
-                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts, false))
+                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts, false, None))
                 .unwrap();
             let named: Vec<_> = hits.iter().filter(|h| h.role == "title").collect();
             assert_eq!(named.len(), 1, "fts={fts}: {:?}", hits);
@@ -4362,7 +4394,7 @@ mod tests {
             // A limit of 1 is a budget of 9 rows, and the twenty-four own-tail rows are newer than
             // the match: without the widening this answers "no match" on both backends.
             let hits = store
-                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts, false))
+                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts, false, None))
                 .unwrap();
             assert_eq!(hits.len(), 1, "fts={fts}: {hits:?}");
             assert_eq!(hits[0].role, "user", "fts={fts}: {hits:?}");
@@ -5443,7 +5475,7 @@ mod tests {
                     if use_fts && !db.fts {
                         continue;
                     }
-                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts, false).unwrap();
+                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts, false, None).unwrap();
                     assert_eq!(hits.len(), 1, "fts={use_fts}");
                     assert_eq!(
                         hits[0].session_id, newer,
@@ -5478,7 +5510,7 @@ mod tests {
         // which is its documented behaviour, not a wildcard.)
         store
             .with_db(|db| {
-                let percent = SessionStore::search_in(db, "100%", 10, false, false).unwrap();
+                let percent = SessionStore::search_in(db, "100%", 10, false, false, None).unwrap();
                 assert_eq!(
                     percent.len(),
                     1,
@@ -5486,7 +5518,8 @@ mod tests {
                 );
                 assert!(percent[0].snippet.contains("100% full"));
 
-                let underscore = SessionStore::search_in(db, "a_b.txt", 10, false, false).unwrap();
+                let underscore =
+                    SessionStore::search_in(db, "a_b.txt", 10, false, false, None).unwrap();
                 assert_eq!(
                     underscore.len(),
                     1,
