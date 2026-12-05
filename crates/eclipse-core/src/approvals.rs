@@ -163,6 +163,25 @@ impl Decision {
         }
     }
 
+    /// How this answer is stored **in the log**, which is not the same question as
+    /// [`store`](Self::store) (`#831`).
+    ///
+    /// The pending table has no value for a deferral on purpose — a call with no decision *is*
+    /// deferred, and storing "deferred" would make a waiting row look answered. The log is the
+    /// other way round: a hand-off is the one row that says a person was asked, and `why` is the
+    /// sentence the card carried. Without it an escalated call left no trace at all, so "the judge
+    /// sent this to me and I allowed it" could not be read back afterwards.
+    pub fn store_ruling(&self, why: Option<&str>) -> Option<String> {
+        match self {
+            Decision::Allow => Some("allow".to_string()),
+            Decision::Deny(reason) => Some(format!("deny:{reason}")),
+            Decision::Defer => Some(format!(
+                "escalate:{}",
+                why.unwrap_or("the judge passed this call to you")
+            )),
+        }
+    }
+
     /// The inverse of [`store`](Self::store), for a row that has a decision column set.
     ///
     /// Fails closed (`#427`). This used to read anything without a `deny:` prefix as Allow, so a
@@ -170,6 +189,12 @@ impl Decision {
     /// `state.db` — became an approval for a call nobody approved. An unknown answer is a denial
     /// that says what it did not understand; the only way to allow is to say `allow`.
     pub fn parse(stored: &str) -> Self {
+        // `#831`: a log row for a call a judge sent to a person. The gate's answer at the moment it
+        // was written was "nobody here decided", which is what `Defer` means — the person's own row
+        // follows it in the log, and that one is an `allow` or a `deny`.
+        if stored.starts_with("escalate:") {
+            return Decision::Defer;
+        }
         match stored.strip_prefix("deny:") {
             Some(reason) => Decision::Deny(reason.to_string()),
             None if stored == "allow" => Decision::Allow,

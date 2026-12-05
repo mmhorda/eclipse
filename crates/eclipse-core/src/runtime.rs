@@ -435,6 +435,49 @@ impl Approver for SerialApprover<'_> {
     }
 }
 
+/// `#831`: the gate's answers, on the record.
+///
+/// A card a person answers in a live run never reaches `approvals::decide_pending` — that path
+/// belongs to durable approvals — so nothing wrote their decision down, and the log could only say
+/// what a model waved through. This wrapper writes every answer that came from somebody other than
+/// the judge; the judge writes its own (its allow, its deny) through `RulingLog`, and its hand-off
+/// through the same closure, so an escalation is two rows: the judge's, then the person's.
+///
+/// A deferral is not an answer: the loop records the waiting row and `eclipse approve` writes the
+/// decision when it arrives. Logging it here as well would put a second, invented answer in the log.
+struct Logging<'a> {
+    inner: &'a dyn Approver,
+    store: SessionStore,
+    session: String,
+}
+
+#[async_trait::async_trait]
+impl Approver for Logging<'_> {
+    async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+        self.inner.decide(call).await
+    }
+
+    async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
+        let answered = self.inner.answer(call).await;
+        let ours_to_write = answered.by != crate::approvals::Decider::Judge
+            && !matches!(answered.decision, crate::approvals::Decision::Defer);
+        if ours_to_write {
+            let _ = self.store.log_decision(
+                &self.session,
+                call,
+                &answered.decision,
+                None,
+                answered.by.as_str(),
+            );
+        }
+        answered
+    }
+
+    fn can_ask(&self) -> bool {
+        self.inner.can_ask()
+    }
+}
+
 /// The tool registry a configuration produces: built-ins with their policies, the tools of
 /// any enabled plugin, the `memory` tool, the two skill tools, `delegate` (policy
 /// `[tools] delegate`) and, when a scripts directory can be worked out, `script` (policy
@@ -3007,24 +3050,34 @@ Rules, and an answer that breaks them is thrown away whole:
         let judgement;
         // `#826`: only where a card can actually appear. A tick runs with `AllowAll`, a resumed
         // turn with its recorded answers — a verdict there settles nothing and costs a request.
-        let approver = if self.judge_approvals && approver.can_ask() {
+        //
+        // `#831`: whatever the mode, every answer a gate gives is a row. The wrapper sits *inside*
+        // the judge, so the person's answer to an escalated call passes through it and the judge's
+        // own verdicts do not — each is written once, by whoever gave it.
+        let logged = Logging {
+            inner: approver,
+            store: self.store.clone(),
+            session: session_id.clone(),
+        };
+        let approver = if self.judge_approvals && logged.can_ask() {
             // Best effort: a bookkeeping failure must never turn an approval into a refusal.
             let store = self.store.clone();
             let logged_session = session_id.clone();
-            let log: crate::judge::RulingLog = std::sync::Arc::new(move |call, decision, _why| {
+            let log: crate::judge::RulingLog = std::sync::Arc::new(move |call, decision, why| {
                 let _ = store.log_decision(
                     &logged_session,
                     call,
                     decision,
+                    why,
                     crate::approvals::DECIDED_BY_JUDGE,
                 );
             });
             judgement =
-                crate::judge::Judge::new(self.aux_provider(), prompt, self.judge_timeout, approver)
+                crate::judge::Judge::new(self.aux_provider(), prompt, self.judge_timeout, &logged)
                     .with_log(log);
             &judgement as &dyn Approver
         } else {
-            approver
+            &logged as &dyn Approver
         };
         let mut turns = 0usize;
         let run_provider = self.provider_for_run()?;
@@ -6453,10 +6506,11 @@ mod tests {
             other => panic!("expected the run to wait on the third call, got {other}"),
         }
 
-        // And the log says who decided. The escalated call has no ruling: escalate is a hand-off,
-        // not an answer, so it is absent rather than recorded as a decision nobody made.
+        // And the log says who decided. `#831`: the escalated call is on record too — as a
+        // hand-off from the judge, which is what happened to it — where it used to be absent
+        // because "escalate" is not one of the two words the pending table stores.
         let log = a.store().approval_log("s1").unwrap();
-        assert_eq!(log.len(), 2, "{log:#?}");
+        assert_eq!(log.len(), 3, "{log:#?}");
         assert_eq!(log[0].call_id, "c1");
         assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
         assert_eq!(log[0].by, crate::approvals::DECIDED_BY_JUDGE);
@@ -6467,6 +6521,69 @@ mod tests {
             log[1].decision
         );
         assert_eq!(log[1].by, crate::approvals::DECIDED_BY_JUDGE);
+        assert_eq!(log[2].call_id, "c3");
+        assert_eq!(
+            log[2].decision,
+            crate::approvals::Decision::Defer,
+            "the judge handed it to a person"
+        );
+        assert_eq!(log[2].by, crate::approvals::DECIDED_BY_JUDGE);
+    }
+
+    /// `#831`: a card a person answers is on the record. No `approvals` row is involved — that
+    /// table is for durable approvals — so before this wrapper the log could only say what a model
+    /// waved through, and "I allowed that, didn't I?" had no answer.
+    #[tokio::test]
+    async fn a_card_the_person_allows_is_in_the_log_as_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            Message::assistant("done"),
+        ]);
+        let a = agent_with(p, dir.path(), 4);
+
+        a.run(Some("s1"), "write it", &AllowAll, &|_| {})
+            .await
+            .expect("an approver that answers allows the call");
+
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 1, "{log:#?}");
+        assert_eq!(log[0].call_id, "c1");
+        assert_eq!(log[0].tool, "write_file");
+        assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
+        assert_eq!(
+            log[0].by,
+            crate::approvals::DECIDED_BY_POLICY,
+            "`--yes` is a rule answering, not a person"
+        );
+    }
+
+    /// The other half of `#831`: a deferral is *not* an answer. The run records the waiting row and
+    /// stops; the person's decision arrives later through `eclipse approve`, which writes the one
+    /// log row. A wrapper that logged the deferral too would invent a second, undecided answer.
+    #[tokio::test]
+    async fn a_deferred_call_is_logged_once_when_the_person_answers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            Message::assistant("done"),
+        ]);
+        let a = agent_with(p, dir.path(), 4);
+
+        a.run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .expect_err("nobody answered the gate");
+        assert!(
+            a.store().approval_log("s1").unwrap().is_empty(),
+            "nothing was decided, so the log says nothing"
+        );
+
+        crate::approvals::answer_all(&a.store().clone(), "s1", &crate::approvals::Decision::Allow)
+            .unwrap();
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 1, "{log:#?}");
+        assert_eq!(log[0].by, crate::approvals::DECIDED_BY_USER);
+        assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
     }
 
     /// `#825`: a judge's refusal is the judge's. The sentence used to read "the user declined"
@@ -6584,10 +6701,15 @@ mod tests {
                 "{name} ran although the judge could not be reached"
             );
         }
-        assert!(
-            a.store().approval_log("s1").unwrap().is_empty(),
-            "no ruling was made, so none is recorded"
-        );
+        // `#831`: no verdict was given, but three hand-offs happened, and those are the rows that
+        // say why the person is looking at three cards. Before this the log was empty and a dead
+        // aux route left no trace at all.
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 3, "{log:#?}");
+        for row in &log {
+            assert_eq!(row.decision, crate::approvals::Decision::Defer);
+            assert_eq!(row.by, crate::approvals::DECIDED_BY_JUDGE);
+        }
     }
 
     /// A judge that keeps failing stops being asked: a turn with more gated calls than the cap

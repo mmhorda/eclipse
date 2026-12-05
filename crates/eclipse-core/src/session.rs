@@ -1292,20 +1292,25 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Note a ruling that had no waiting row: a judge's allow or deny (`#340`).
+    /// Note a ruling that had no waiting row: a judge's allow or deny (`#340`), a judge's hand-off
+    /// to a person and the person's own answer to a card (`#831`).
     ///
     /// Those calls never become pending — nothing is waiting on them — so there is no row to hang
     /// the decider on, and the log is the only place the decision can live. Written best-effort by
     /// the caller: a bookkeeping failure must never turn an approval into a refusal.
+    ///
+    /// `why` is the sentence a hand-off carries onto the card; it is the only thing stored for a
+    /// `Defer`, whose pending-table form is deliberately nothing at all.
     pub fn log_decision(
         &self,
         id: &str,
         call: &crate::approvals::Pending,
         decision: &crate::approvals::Decision,
+        why: Option<&str>,
         by: &str,
     ) -> Result<()> {
         validate_id(id)?;
-        let Some(stored) = decision.store() else {
+        let Some(stored) = decision.store_ruling(why) else {
             return Ok(());
         };
         let now = now_ms() as i64;

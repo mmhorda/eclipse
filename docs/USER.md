@@ -729,13 +729,19 @@ Two limits worth knowing:
 
 - It cannot widen a policy. A tool whose policy is `deny` stays denied; the judge only settles
   calls that were already going to be asked about.
+- When it is not sure, it hands the call to you — and that hand-off is recorded with its reason,
+  so a card that arrived while you were away can be read back afterwards (`approval_log`, and
+  `eclipse sessions` for the transcript it produced).
 - It is never a default, and it is never silent. While it is on, the status line says
   `approvals: judged` (and the dashboard shows a `judged` word beside `yolo`), because a mode
   that decides without asking has to be visible while it is deciding.
 
 Who decided is recorded: `eclipse approve` answers are stored as `by = user`, the judge's as
-`by = judge`, and every ruling is kept in `approval_log` in `sessions.db` even after the waiting
-row is gone — so "what did the model wave through last week" is a question with an answer.
+`by = judge`, an auto-approval (`--yes`, a cron tick, an expired card) as `by = policy`, and every
+ruling is kept in `approval_log` in `sessions.db` even after the waiting row is gone — so "what did
+the model wave through last week", "what did I allow" and "which of these did a rule settle" are
+questions with answers. A call the judge hands to you leaves two rows: the hand-off with the
+judge's sentence, then your answer.
 
 ### Approvals off for a while: `/yolo`
 

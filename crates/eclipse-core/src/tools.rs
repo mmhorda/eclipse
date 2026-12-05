@@ -266,6 +266,16 @@ impl Approver for DenyAll {
         crate::approvals::Decision::Deny("this run approves nothing".to_string())
     }
 
+    /// `#831`: a rule refused, not a person. The default answer calls every approver the user,
+    /// which put "the user declined" on a refusal nobody was ever asked about — the same mistake
+    /// `#825` fixed for the judge, one layer down.
+    async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
+        crate::approvals::Answered {
+            decision: self.decide(call).await,
+            by: crate::approvals::Decider::Policy,
+        }
+    }
+
     /// Nothing to escalate to: a judge over this gate could only overturn it (`#826`).
     fn can_ask(&self) -> bool {
         false
@@ -276,6 +286,15 @@ impl Approver for DenyAll {
 impl Approver for AllowAll {
     async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
         crate::approvals::Decision::Allow
+    }
+
+    /// `#831`: `--yes` and a cron tick are rules, not people — the log says `policy` so nobody
+    /// later reads an auto-approval as their own decision.
+    async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
+        crate::approvals::Answered {
+            decision: self.decide(call).await,
+            by: crate::approvals::Decider::Policy,
+        }
     }
 
     /// A gate that answers `allow` for everything asks nobody, so a verdict spent on it is a

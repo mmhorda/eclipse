@@ -2067,8 +2067,19 @@ Decisions the shape is built around:
   `ALTER TABLE`) names the decider on a waiting row; `approval_log` is append-only and keeps every
   ruling after the waiting row is deleted — the rows are transient by design (`clear_call`), so the
   log is the only place the question has an answer, and the answer and its log row are one
-  transaction so a ruling cannot exist in one without the other. A judge's `escalate` is not a
-  decision and is not logged as one.
+  transaction so a ruling cannot exist in one without the other.
+- **Every answer is a row, whoever gave it** (`#831`). A card answered in a live run never reaches
+  `approvals::decide_pending` — that path belongs to durable approvals — so nothing wrote the
+  person's decision down, and an escalated call left no trace at all: its verdict was a `Defer`,
+  which `Decision::store()` deliberately maps to nothing. `run_checked` now wraps whatever gate the
+  front passed in a `Logging` approver, *inside* the judge, which writes every answer whose decider
+  is not the judge; the judge keeps writing its own allow, its deny, and its hand-off, the last as
+  `escalate: <why>` through `store_ruling`. An escalation is therefore two rows — the judge's
+  hand-off, then the person's decision — and `Decision::parse` reads `escalate:` back as `Defer`,
+  which is what the gate's answer was at the moment it was written. `AllowAll` and `DenyAll` answer
+  as `policy`: `--yes` and a cron tick are rules, and the sentence a refusal produces says so
+  instead of putting words in a person's mouth. A deferral is not logged twice: the waiting row is
+  the loop's, and the decision is written when `eclipse approve` answers it.
 
 ## The loaders' report (#505)
 
