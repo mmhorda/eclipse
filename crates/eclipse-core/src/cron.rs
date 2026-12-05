@@ -493,11 +493,27 @@ fn quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            // TOML basic strings refuse the rest of the control range, and one such byte in a
+            // pasted prompt (an ESC from terminal colours) made the whole file unparseable.
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04X}", c as u32))
+            }
             c => out.push(c),
         }
     }
     out.push('"');
     out
+}
+
+/// Refuse to write a file the loader would then fail on: a job list that does not parse stops
+/// every job, so the text is parsed before it replaces the one that works.
+fn ensure_parses(path: &Path, text: &str) -> Result<()> {
+    toml::from_str::<RawFile>(text)
+        .map(drop)
+        .map_err(|e| Error::Parse {
+            path: path.to_path_buf(),
+            message: format!("the new job list would not parse, so nothing was written: {e}"),
+        })
 }
 
 /// Append a job to the file, creating it with a one-line explanation if it does not exist.
@@ -530,9 +546,19 @@ pub fn append_job(root: &Path, job: &Job) -> Result<()> {
     }
     text.push('\n');
     text.push_str(&block_for(job));
+    ensure_parses(&path, &text)?;
     // `#408`: `jobs.toml` is hand-edited, so a half-written one is somebody's work lost and a job
     // list that no longer parses. Write beside and rename.
-    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io_write(&path, e))
+    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io_write(&path, e))?;
+    // A name is only ever added once, so an entry under it belongs to a job that is gone: removed
+    // while a tick held an older copy of the state, or deleted by hand-editing the file. Its
+    // anchor would make a `daily` job overdue the moment it is created.
+    if let Ok(mut state) = load_state(root) {
+        if state.jobs.remove(&job.name).is_some() {
+            let _ = save_state(root, &state);
+        }
+    }
+    Ok(())
 }
 
 /// Remove a job by name, leaving every other block exactly as it was.
@@ -584,6 +610,7 @@ pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
     let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
     let updated = with_block_replaced(&text, job)
         .ok_or_else(|| Error::Config(format!("no job named `{}`", job.name)))?;
+    ensure_parses(&path, &updated)?;
     let before = load(root)
         .ok()
         .and_then(|jobs| jobs.into_iter().find(|j| j.name == job.name));
@@ -918,22 +945,35 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
     // file description and is released by the holder dying, which a stamp file cannot do.
     #[cfg(not(unix))]
     let refused = path.exists() && age_ms(&path, now_ms) < STALE_LOCK_MS;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        // Not truncated on open: the content is only cleared once the lock is ours, so a tick that
-        // loses the race leaves the holder's stamp untouched.
-        .truncate(false)
-        .open(&path)
-        .map_err(|e| Error::io_write(&path, e))?;
-    #[cfg(not(unix))]
-    if refused {
-        return Ok(None);
+    // A holder unlinks the path as it releases, so a tick that opened the old file just before
+    // that can win the `flock` on an inode nobody else will ever open. Once locked, the file must
+    // still be the one the path names; if it is not, open again.
+    let mut held = None;
+    for _ in 0..8 {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            // Not truncated on open: the content is only cleared once the lock is ours, so a tick
+            // that loses the race leaves the holder's stamp untouched.
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| Error::io_write(&path, e))?;
+        #[cfg(not(unix))]
+        if refused {
+            return Ok(None);
+        }
+        if !try_lock_exclusive(&file) {
+            return Ok(None);
+        }
+        if is_the_file_at(&file, &path) {
+            held = Some(file);
+            break;
+        }
     }
-    if !try_lock_exclusive(&file) {
+    let Some(mut file) = held else {
         return Ok(None);
-    }
+    };
     let age = age_ms(&path, now_ms);
     let stamp = format!("{now_ms}\n");
     {
@@ -947,6 +987,22 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
         took_over_stale: age >= STALE_LOCK_MS,
         stamp,
     }))
+}
+
+/// Whether `file` is still what `path` names: the lock is only worth holding on the inode the next
+/// opener will find.
+#[cfg(unix)]
+fn is_the_file_at(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_the_file_at(_: &std::fs::File, _: &Path) -> bool {
+    true
 }
 
 /// How long ago the lock file was written, in milliseconds, clamped at zero (`#407`: a file a few
@@ -1654,6 +1710,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A prompt pasted with terminal colour codes carries ESC, form feed and DEL. TOML basic
+    /// strings reject them, so the one job made `jobs.toml` unparseable and stopped every job.
+    #[test]
+    fn a_prompt_with_control_characters_leaves_the_job_file_loadable() {
+        let root = temp_root();
+        append_job(&root, &job("first", "every 1m")).unwrap();
+        let mut dirty = job("dirty", "every 2m");
+        dirty.prompt = "\u{1b}[31mred\u{1b}[0m\u{c}\u{0}\u{7f} and \"quoted\"\n".into();
+        append_job(&root, &dirty).unwrap();
+
+        let jobs = load(&root).expect("the file still parses");
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].prompt, dirty.prompt, "the prompt survives the file");
+
+        dirty.prompt = "\u{1}\u{1f}".into();
+        replace_job(&root, &dirty).unwrap();
+        assert_eq!(load(&root).unwrap()[1].prompt, dirty.prompt);
+    }
+
+    /// A job removed while a tick held an older copy of the state gets its anchor written back.
+    /// The next job of that name must not inherit it.
+    #[test]
+    fn a_new_job_does_not_inherit_a_stale_anchor_under_its_name() {
+        let root = temp_root();
+        let mut state = State::default();
+        state.jobs.insert(
+            "brief".into(),
+            JobState {
+                last_started_ms: Some(1_000),
+                runs: 7,
+                ..Default::default()
+            },
+        );
+        save_state(&root, &state).unwrap();
+        append_job(&root, &job("brief", "daily 07:30")).unwrap();
+        assert!(
+            !load_state(&root).unwrap().jobs.contains_key("brief"),
+            "the new job was measured from a run that belonged to another"
+        );
+    }
+
     /// `#771`: retiming a job from an interval to a named moment kept the interval's anchor, so a
     /// job moved to `daily 07:30` after noon was due at once; an entry with no anchor at all (an
     /// `every` job that never ran) could never fire as a calendar job at all.
@@ -1808,6 +1905,34 @@ mod tests {
             "and it is free the moment that holder ends"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The lock is only worth holding on the inode the path still names. A tick that opened the
+    /// file before the holder unlinked it locked a file no later opener would find. The window
+    /// between `open` and `flock` cannot be hit from a test, so this pins the check that closes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_an_unlinked_file_is_not_the_file_at_the_path() {
+        let root = temp_root();
+        let path = root.join("cron.lock");
+        let open = |p: &Path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
+                .unwrap()
+        };
+        let file = open(&path);
+        assert!(is_the_file_at(&file, &path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_the_file_at(&file, &path), "a missing path");
+        let _fresh = open(&path);
+        assert!(
+            !is_the_file_at(&file, &path),
+            "a different file at the path"
+        );
     }
 
     #[test]

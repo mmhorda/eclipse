@@ -169,6 +169,9 @@ impl Task {
     }
 }
 
+/// How much of a failure's text a task keeps.
+const MAX_DETAIL_CHARS: usize = 300;
+
 /// Cut `text` to `max` characters on a word boundary, with an ellipsis: a row, not a paragraph.
 fn clip_words(text: &str, max: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -435,11 +438,17 @@ impl Registry {
             return Ok(());
         };
         task.state = state;
-        task.detail = detail.to_string();
+        // A provider error body can be a whole HTML page, and this string goes into the task file
+        // and every row built from it.
+        let detail = match detail.char_indices().nth(MAX_DETAIL_CHARS) {
+            Some((at, _)) => format!("{}…", &detail[..at]),
+            None => detail.to_string(),
+        };
+        task.detail = detail.clone();
         // An empty detail means the run simply ended: `last` keeps what it actually did
         // (`replied`), because a row that says `done` beside `done` says it twice.
         if !detail.is_empty() {
-            task.last = detail.to_string();
+            task.last = detail;
         }
         task.updated_ms = now_ms();
         self.write(&task)
@@ -881,6 +890,21 @@ mod tests {
         assert_eq!(finished.state, State::Done);
         assert_eq!(finished.last, "thinking", "what it was doing when it ended");
         assert!(finished.detail.is_empty());
+    }
+
+    #[test]
+    fn a_task_keeps_a_bounded_detail_of_a_huge_error_body() {
+        let (_dir, registry) = scratch();
+        registry.write(&Task::begun("702-7-2", "x")).unwrap();
+        let page = format!("<html>{}</html>", "é".repeat(50_000));
+        registry.finish("702-7-2", State::Failed, &page).unwrap();
+        let ended = registry.load("702-7-2").unwrap();
+        assert!(ended.detail.chars().count() <= MAX_DETAIL_CHARS + 1);
+        assert!(ended.last.chars().count() <= MAX_DETAIL_CHARS + 1);
+        assert!(
+            ended.detail.starts_with("<html>"),
+            "the start is what is kept"
+        );
     }
 
     #[test]
