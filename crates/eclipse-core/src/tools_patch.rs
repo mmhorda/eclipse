@@ -37,6 +37,11 @@ const CONTEXT: usize = 2;
 /// How many separate edits a `replace_all` reports in full before summarising the rest.
 const MAX_HUNKS: usize = 3;
 
+/// How many line numbers the ambiguity error lists before it counts the rest. `replace_all` of a
+/// one-byte needle over a multi-megabyte file has millions of hits, and formatting all of them into
+/// one error string is a second unbounded allocation (#843).
+const MAX_LISTED_LINES: usize = 20;
+
 pub struct Patch {
     /// The `write_file` path rules: workspace-confined, plus the scripts directory.
     files: WriteFile,
@@ -155,7 +160,14 @@ pub(crate) fn hits(hay: &str, needle: &str) -> Vec<Hit> {
 /// Apply `hits` in order, one cursor walk rather than N rewrites — every offset is in terms of
 /// the original text, so nothing needs re-finding.
 pub(crate) fn splice(before: &str, hits: &[Hit], replacement: &str) -> String {
-    let mut out = String::with_capacity(before.len() + replacement.len() * hits.len());
+    // A hint, not the truth: `replacement.len() * hits.len()` overflows and, before that, asks for
+    // tens of gigabytes on a `replace_all` that can never be written (#843). `Patch::call` refuses
+    // such an edit up front with [`spliced_len`]; this keeps the reservation bounded for the other
+    // caller (`skill_manage patch`), so neither can abort the process on an allocation.
+    let wanted = before
+        .len()
+        .saturating_add(replacement.len().saturating_mul(hits.len()));
+    let mut out = String::with_capacity(wanted.min(before.len().saturating_add(MAX_BYTES)));
     let mut cursor = 0;
     for hit in hits {
         debug_assert!(
@@ -170,6 +182,81 @@ pub(crate) fn splice(before: &str, hits: &[Hit], replacement: &str) -> String {
     }
     out.push_str(&before[cursor..]);
     out
+}
+
+/// The exact length `splice` would produce, or `None` when the arithmetic overflows `usize`.
+///
+/// `replace_all` with a one-byte `old_string` on a 4 MiB file is four million hits, and each one
+/// gets `new_string` put in its place: the product is what `String::with_capacity` was asked for,
+/// which is an abort in a TUI or a gateway process rather than an error the model can read (#843).
+pub(crate) fn spliced_len(before: &str, hits: &[Hit], replacement: &str) -> Option<usize> {
+    let added = replacement.len().checked_mul(hits.len())?;
+    let removed = hits
+        .iter()
+        .try_fold(0usize, |sum, hit| sum.checked_add(hit.end - hit.start))?;
+    before.len().checked_sub(removed)?.checked_add(added)
+}
+
+/// The leading whitespace of the line that byte `at` is on.
+fn line_indent(text: &str, at: usize) -> &str {
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line = &text[start..];
+    &line[..line.len() - line.trim_start().len()]
+}
+
+/// The replacement as a relaxed match must write it.
+///
+/// A relaxed hit starts at the file's own line start, so the indentation of that line is inside
+/// the span: writing `new_string` verbatim puts the caller's indentation into the file. A model that
+/// quotes a block it over-indented is the normal reason for a relaxed match, and re-indenting the
+/// file under it is a silent change of meaning in Python or YAML (#866).
+///
+/// Every line of the replacement that carries the needle's indentation is moved to the file's; a
+/// line indented differently relative to the block is left where the caller put it. Two relaxed
+/// hits at different indents cannot share one replacement, so that is refused rather than guessed.
+fn reindent(
+    before: &str,
+    hits: &[Hit],
+    needle: &str,
+    replacement: &str,
+) -> Result<String, ToolError> {
+    let wanted = line_indent(needle, 0);
+    let mut file: Option<&str> = None;
+    for hit in hits.iter().filter(|h| h.relaxed) {
+        let seen = line_indent(before, hit.start);
+        match file {
+            None => file = Some(seen),
+            Some(first) if first == seen => {}
+            Some(first) => {
+                return Err(ToolError::Failed(format!(
+                    "the relaxed match found the text at two indents ({first:?} on line {} and \
+                     {seen:?} on line {}), so one `new_string` cannot fit both. Quote one block \
+                     exactly, or patch them separately",
+                    hits[0].line, hit.line
+                )))
+            }
+        }
+    }
+    let Some(file) = file else {
+        // Nothing was relaxed: the span is the caller's own text, indentation included.
+        return Ok(replacement.to_string());
+    };
+    if file == wanted {
+        return Ok(replacement.to_string());
+    }
+    let mut out = String::with_capacity(replacement.len() + hits.len());
+    for line in replacement.split_inclusive('\n') {
+        // A blank line is a blank line; indenting it would leave trailing whitespace behind.
+        if line.trim_end().is_empty() {
+            out.push_str(line);
+        } else if let Some(rest) = line.strip_prefix(wanted) {
+            out.push_str(file);
+            out.push_str(rest);
+        } else {
+            out.push_str(line);
+        }
+    }
+    Ok(out)
 }
 
 fn with_newline(line: &str) -> String {
@@ -353,17 +440,53 @@ impl Tool for Patch {
             )));
         }
         if found.len() > 1 && !replace_all {
-            let where_: Vec<String> = found.iter().map(|h| h.line.to_string()).collect();
+            let listed: Vec<String> = found
+                .iter()
+                .take(MAX_LISTED_LINES)
+                .map(|h| h.line.to_string())
+                .collect();
+            let more = if found.len() > MAX_LISTED_LINES {
+                format!(" and {} more", found.len() - MAX_LISTED_LINES)
+            } else {
+                String::new()
+            };
             return Err(ToolError::Failed(format!(
-                "`old_string` appears {} times in {} (lines {}). Include more of the surrounding \
+                "`old_string` appears {} times in {} (lines {}{more}). Include more of the surrounding \
                  text to say which one, or pass `replace_all` to change all of them.",
                 found.len(),
                 path.display(),
-                where_.join(", ")
+                listed.join(", ")
             )));
         }
 
-        let after = splice(&before, &found, new);
+        // The size of what would be written, before anything is written: `MAX_BYTES` bounds the
+        // input, and a `replace_all` can turn a small input into an unwritable output (#843).
+        let replacement = reindent(&before, &found, old, new)?;
+        match spliced_len(&before, &found, &replacement) {
+            Some(len) if len <= MAX_BYTES => {}
+            Some(len) => {
+                return Err(ToolError::Failed(format!(
+                    "{}: this edit would write {len} bytes, over the {MAX_BYTES}-byte limit for \
+                     `patch` ({} edit(s) of {} byte(s) into {} bytes). Narrow `old_string` or \
+                     `replace_all`, or make the change with a program through `shell`",
+                    path.display(),
+                    found.len(),
+                    replacement.len(),
+                    before.len()
+                )))
+            }
+            None => {
+                return Err(ToolError::Failed(format!(
+                    "{}: this edit would be larger than this tool can measure ({} edit(s) of {} \
+                     byte(s)); narrow `old_string` or `replace_all`",
+                    path.display(),
+                    found.len(),
+                    replacement.len()
+                )))
+            }
+        }
+
+        let after = splice(&before, &found, &replacement);
         // The write is `canonicalize` + a temp file + a rename, all synchronous (#779): on a slow
         // or network filesystem it used to block a worker for the length of the write, and the
         // event loop shares that runtime. The edit lock above is still held across it.
@@ -512,8 +635,8 @@ mod tests {
         assert!(out.contains("1 edit(s)"), "{out}");
         assert_eq!(
             contents(dir.path(), "a.txt").await,
-            "y\n  x\n",
-            "the two lines it matched, and the third left alone"
+            "  y\n  x\n",
+            "the two lines it matched at the file's own indent, and the third left alone"
         );
     }
 
@@ -639,6 +762,74 @@ mod tests {
             .await
             .unwrap_err();
         assert!(same.to_string().contains("would not change"), "{same}");
+    }
+
+    #[tokio::test]
+    async fn a_replace_all_that_would_outgrow_the_patch_cap_is_refused_before_it_allocates() {
+        // `MAX_BYTES` bounded the input only: a one-byte needle over a 70 KB file with `replace_all`
+        // and a 64-byte replacement is a 4.4 MB output — and with a 4 MiB file and a kilobyte
+        // replacement it is four gigabytes asked of `String::with_capacity` (#843).
+        let dir = tempfile::tempdir().unwrap();
+        let before = "a".repeat(70_000);
+        write(dir.path(), "a.txt", &before).await;
+        let big = "b".repeat(64);
+        let err = tool(dir.path())
+            .call(
+                json!({"path": "a.txt", "old_string": "a", "new_string": big,
+                         "replace_all": true}),
+            )
+            .await
+            .expect_err("an edit that cannot be written is refused, not attempted");
+        assert!(
+            err.to_string().contains("over the") && err.to_string().contains("limit for `patch`"),
+            "{err}"
+        );
+        assert_eq!(
+            contents(dir.path(), "a.txt").await,
+            before,
+            "a refused patch leaves the file alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_patch_lists_a_bounded_number_of_lines() {
+        // The line list is a second unbounded allocation: `replace_all` of a one-byte needle over a
+        // 4 MiB file has four million hits, and every one of them was formatted into the error.
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", &"x\n".repeat(100)).await;
+        let err = tool(dir.path())
+            .call(json!({"path": "a.txt", "old_string": "x", "new_string": "y"}))
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("appears 100 times"), "{text}");
+        assert!(text.contains("and 80 more"), "the rest is counted: {text}");
+        assert!(
+            text.len() < 400,
+            "the message stays a message: {} chars",
+            text.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relaxed_match_keeps_the_files_indentation() {
+        // A relaxed hit starts at the file's line start, so the file's own indentation is inside the
+        // span: a block the model quoted over-indented used to land the caller's indent in the file
+        // — a silent change of meaning in Python or YAML (#866).
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.py", "def f():\n    return 1\n").await;
+        let out = tool(dir.path())
+            .call(json!({"path": "a.py",
+                         "old_string": "            return 1",
+                         "new_string": "            return 2"}))
+            .await
+            .unwrap();
+        assert!(out.contains("ignoring indentation"), "{out}");
+        assert_eq!(
+            contents(dir.path(), "a.py").await,
+            "def f():\n    return 2\n",
+            "the file keeps its own indent, not the quote's"
+        );
     }
 
     #[test]
