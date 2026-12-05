@@ -552,12 +552,10 @@ async fn post_transcription(
         req = req.bearer_auth(key);
     }
 
-    let mut resp = req.send().await.map_err(|e| {
-        format!(
-            "`[audio] transcribe` ({url}) did not answer within {}s: {e}",
-            route.timeout.as_secs()
-        )
-    })?;
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| unreachable_error("transcribe", &url, route.timeout, &e))?;
     let status = resp.status();
     let mut raw_body = Vec::new();
     while let Some(chunk) = resp
@@ -646,12 +644,10 @@ pub async fn speak_bytes(
         req = req.bearer_auth(key);
     }
 
-    let mut resp = req.send().await.map_err(|e| {
-        format!(
-            "`[audio] speak` ({url}) did not answer within {}s: {e}",
-            route.timeout.as_secs()
-        )
-    })?;
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| unreachable_error("speak", &url, route.timeout, &e))?;
     let status = resp.status();
     let mut audio = Vec::new();
     while let Some(chunk) = resp
@@ -763,8 +759,16 @@ fn wav_duration(bytes: &[u8]) -> Option<f64> {
                 .saturating_mul(u32::from(bps / 8));
             byte_rate = Some(if br > 0 { br } else { computed });
         } else if id == b"data" {
-            // Allow truncated streaming/test buffers where header declares data size
-            data_size = Some(size);
+            // Allow truncated streaming/test buffers where the header declares a data size — but
+            // believe the bytes that are actually here. A live recorder writes `0xFFFFFFFF` (or 0)
+            // into that field, and trusting it made a ten-second clip 24,300 seconds long and over
+            // any limit (`#769`).
+            let present = bytes.len().saturating_sub(payload_start) as u32;
+            data_size = Some(if size == 0 || size > present {
+                present
+            } else {
+                size
+            });
         }
         // Chunks are word-aligned (padded to even size).
         let step = (size as usize).saturating_add(size as usize & 1);
@@ -923,7 +927,33 @@ fn ogg_duration(bytes: &[u8]) -> Option<f64> {
     None
 }
 
+/// Why a request never got an answer (`#769`).
+///
+/// Every failure used to be reported as "did not answer within Ns", so a refused connection — the
+/// one case where a wrong URL or a dead daemon is the story — sent the reader looking for a slow
+/// server instead. `reqwest` knows the difference; this keeps it.
+fn unreachable_error(
+    what: &str,
+    url: &str,
+    timeout: std::time::Duration,
+    e: &reqwest::Error,
+) -> String {
+    if e.is_timeout() {
+        format!(
+            "`[audio] {what}` ({url}) did not answer within {}s: {e}",
+            timeout.as_secs()
+        )
+    } else {
+        format!("`[audio] {what}` ({url}) could not be reached: {e}")
+    }
+}
+
 fn mp3_duration(bytes: &[u8]) -> Option<f64> {
+    // A frame sync needs three bytes to read and the loop below looks one past `pos`, so a stub
+    // upload of `FF` or `FF E0` used to index past the end and panic in the upload check (`#769`).
+    if bytes.len() < 4 {
+        return None;
+    }
     let mut pos = 0usize;
     // Skip optional ID3v2 header.
     if bytes.len() >= 10 && &bytes[0..3] == b"ID3" {
@@ -1271,5 +1301,86 @@ mod tests {
         let warnings = check_routes(&cfg);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].detail.contains("llamacpp"));
+    }
+    /// `#769`: a stub upload of one to three bytes reached `mp3_duration`, whose scan read one byte
+    /// past the end — a panic in whichever handler checked the upload.
+    #[test]
+    fn a_stub_upload_is_not_read_past_its_end() {
+        for stub in [
+            vec![0xFFu8],
+            vec![0xFF, 0xE0],
+            vec![0xFF, 0xFB, 0x90],
+            vec![0xFF, 0xFF, 0xFF, 0xFF],
+            b"ID3".to_vec(),
+        ] {
+            assert_eq!(
+                mp3_duration(&stub),
+                None,
+                "a {} byte upload has no duration",
+                stub.len()
+            );
+        }
+    }
+
+    /// A live or streamed recorder writes `0xFFFFFFFF` (or zero) into the WAV `data` size. Believing
+    /// it made a ten-second clip 24,300 seconds long and refused as over the limit (`#769`).
+    #[test]
+    fn a_streamed_wav_header_does_not_make_a_short_clip_too_long() {
+        fn wav(declared: u32, payload: usize) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"RIFF");
+            v.extend_from_slice(&(36 + payload as u32).to_le_bytes());
+            v.extend_from_slice(b"WAVEfmt ");
+            v.extend_from_slice(&16u32.to_le_bytes());
+            v.extend_from_slice(&1u16.to_le_bytes()); // pcm
+            v.extend_from_slice(&2u16.to_le_bytes()); // stereo
+            v.extend_from_slice(&44100u32.to_le_bytes());
+            v.extend_from_slice(&176_400u32.to_le_bytes()); // byte rate
+            v.extend_from_slice(&4u16.to_le_bytes());
+            v.extend_from_slice(&16u16.to_le_bytes());
+            v.extend_from_slice(b"data");
+            v.extend_from_slice(&declared.to_le_bytes());
+            v.resize(v.len() + payload, 0);
+            v
+        }
+        // Ten seconds of 16-bit stereo 44.1 kHz.
+        let ten_seconds = 44100 * 4 * 10;
+        for declared in [0u32, u32::MAX] {
+            let got = wav_duration(&wav(declared, ten_seconds)).expect("a decodable wav");
+            assert!(
+                (got - 10.0).abs() < 0.5,
+                "a header declaring {declared} made ten seconds look like {got}"
+            );
+        }
+        // A truthful header is still believed exactly.
+        let got = wav_duration(&wav(ten_seconds as u32, ten_seconds)).expect("a decodable wav");
+        assert!((got - 10.0).abs() < 0.01);
+    }
+
+    /// `#769`: a refused connection was reported as "did not answer within Ns", which sends the
+    /// reader looking for a slow server instead of a wrong URL or a dead daemon.
+    #[tokio::test]
+    async fn a_refused_connection_is_not_reported_as_a_timeout() {
+        // Port 1 on loopback refuses at once, every time.
+        let e = reqwest::Client::new()
+            .get("http://127.0.0.1:1/v1/audio/transcriptions")
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .expect_err("nothing listens on port 1");
+        let said = unreachable_error(
+            "transcribe",
+            "http://127.0.0.1:1/v1/audio/transcriptions",
+            std::time::Duration::from_secs(5),
+            &e,
+        );
+        assert!(
+            said.contains("could not be reached"),
+            "a refused connection was reported as: {said}"
+        );
+        assert!(
+            !said.contains("did not answer within"),
+            "a refused connection must not be called slow: {said}"
+        );
     }
 }

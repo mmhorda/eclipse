@@ -217,6 +217,26 @@ pub fn slots(routes: &[RouteSlot], max_concurrent: usize) -> Slots {
 ///
 /// Every one of these calls shells out to `git`, which is why this runs on the blocking pool rather
 /// than inside the flaring task (`#757`).
+/// What the ledger records for a finished run.
+///
+/// `State::Dropped` means "never started", which covers three different things: a cancel, a budget
+/// that ran out, and a spend cap that was reached. The old code read every one of them as
+/// `cancelled` — so a run nobody cancelled was reported as one — and it checked that before
+/// `failed`, so a run whose children broke read as a clean cancel (`#769`).
+fn run_state(lines: &[FlareLine], cancelled: bool) -> &'static str {
+    if lines.iter().any(|l| l.state == State::Failed) {
+        "failed"
+    } else if lines.iter().any(|l| l.state == State::Dropped) {
+        if cancelled {
+            "cancelled"
+        } else {
+            "partial"
+        }
+    } else {
+        "done"
+    }
+}
+
 fn land_worktrees(
     store: &SessionStore,
     run: &str,
@@ -637,13 +657,7 @@ impl Tool for FlareTool {
         let merged = result.merge(merge);
         // The ledger closes even when the run failed: a row left `running` is a run nothing can
         // ever cancel.
-        let state = if result.lines.iter().any(|l| l.state == State::Dropped) {
-            "cancelled"
-        } else if result.lines.iter().any(|l| l.state == State::Failed) {
-            "failed"
-        } else {
-            "done"
-        };
+        let state = run_state(&result.lines, scope.run.cancel.is_cancelled());
         let _ = self.store.finish_flare_run(
             &run,
             state,
@@ -2279,5 +2293,35 @@ mod tests {
                 .all(|tools| !tools.iter().any(|t| t == "write_file" || t == "patch")),
             "default flare run must stay read-only even when a git workspace is attached: {offered:?}"
         );
+    }
+    /// `#769`: `State::Dropped` covers a cancel, an exhausted budget and a reached spend cap, and
+    /// the ledger used to record all three as `cancelled` — ahead of `failed`, too.
+    #[test]
+    fn the_ledger_names_a_dropped_run_for_what_dropped_it() {
+        let done = FlareLine {
+            n: 1,
+            route: "r".into(),
+            session_id: None,
+            state: State::Done,
+            text: "ok".into(),
+            why: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            iterations: 1,
+        };
+        let mut failed = done.clone();
+        failed.n = 2;
+        failed.state = State::Failed;
+        let mut dropped = done.clone();
+        dropped.n = 3;
+        dropped.state = State::Dropped;
+
+        assert_eq!(run_state(std::slice::from_ref(&done), false), "done");
+        assert_eq!(run_state(&[done.clone(), failed.clone()], false), "failed");
+        // A failure outranks a drop: a run with broken children is not a clean cancel.
+        assert_eq!(run_state(&[failed, dropped.clone()], true), "failed");
+        // A drop nobody cancelled is a partial run, and a real cancel still says so.
+        assert_eq!(run_state(&[done, dropped.clone()], false), "partial");
+        assert_eq!(run_state(&[dropped], true), "cancelled");
     }
 }
