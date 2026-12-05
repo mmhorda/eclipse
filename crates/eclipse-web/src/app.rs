@@ -1438,6 +1438,10 @@ fn arrival_refusal(
     // proves the browser was on this page, not that the person meant to send this: a pane, an
     // extension, or markup the model wrote can all post from here, and a form post carrying no
     // Origin at all is exactly what a forged cross-site submission looks like.
+    // A cookie that names a session this process does not know is not a session: the route
+    // answers 401 for it, which is the honest refusal, and a made-up cookie must not turn an
+    // anonymous request into a "missing token" one.
+    let session = session.filter(|id| logins.csrf_for(id).is_some());
     if session.is_some() {
         // A named foreign origin is refused even when the token is right: the token cannot have
         // come from a page on another site, so the pair means something else went wrong, and the

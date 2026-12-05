@@ -1507,12 +1507,39 @@ allowed_chats = []
             .expect("login sets a session cookie")
             .to_string();
 
+        // `#849`: a write from the page carries the session's own token. Read it off the page the
+        // browser lands on, the way the dashboard's script does.
+        let page = router
+            .clone()
+            .oneshot(
+                Request::get("/")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let page = String::from_utf8_lossy(
+            &axum::body::to_bytes(page.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .into_owned();
+        let csrf = page
+            .split("name=\"csrf\" content=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the page carries its CSRF token")
+            .to_string();
+
         let chat_resp = tokio::time::timeout(
             Duration::from_secs(2),
             router.oneshot(
                 Request::post("/api/chat")
                     .header("host", "127.0.0.1:8787")
                     .header("cookie", cookie)
+                    .header("x-eclipse-csrf", &csrf)
                     .header("content-type", "application/json")
                     .body(Body::from(
                         serde_json::json!({"message": "still alive?"}).to_string(),
