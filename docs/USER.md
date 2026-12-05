@@ -3057,7 +3057,7 @@ what the agent wrote is not a policy:
 |---|---|---|
 | `off` | a plain process: your files, your network, no cgroup limits, and anything it starts outlives the call | — |
 | `process` *(default)* | a private PID namespace (via `bwrap`), plus a per-call cgroup v2 with `memory.max` (`[tools] shell_memory_max_mb`, default `4096` MiB), `pids.max` (`[tools] shell_pids_max`, default `512`), and `cgroup.kill` on exit. The filesystem is unchanged, memory and process count are bounded, and nothing the command starts — even a double-forked daemon reparented to init — outlives the call | `bwrap` and a writable cgroup v2 hierarchy (`memory`, `pids`, `cgroup.kill`); without either, the command still runs and the result appends a sentence naming what was missing |
-| `fs` | the same PID namespace and per-call cgroup v2 limits, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied — a *file* among them (`~/.netrc`, a `.env`) bound over with `/dev/null`, since a file cannot be emptied — and the network optional | `bwrap` (it **refuses** to run without it); a writable cgroup v2 hierarchy for memory/pids ceilings and `cgroup.kill` (without it the command runs under `bwrap` with no resource limits and appends a sentence saying so) |
+| `fs` | the same PID namespace and per-call cgroup v2 limits, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied — a *file* among them (`~/.netrc`, a `.env`) bound over with a zero-byte file, since a file cannot be emptied and a hidden file has to read as empty rather than fail to open — and the network optional | `bwrap` (it **refuses** to run without it); a writable cgroup v2 hierarchy for memory/pids ceilings and `cgroup.kill` (without it the command runs under `bwrap` with no resource limits and appends a sentence saying so) |
 
 bubblewrap is a system package, not something Eclipse ships: `apt install bubblewrap` on
 Debian/Ubuntu, `dnf install bubblewrap` on Fedora, `pacman -S bubblewrap` on Arch. Cgroups v2 is
@@ -3097,6 +3097,14 @@ The default hide list is `~/.ssh`, `~/.gnupg`, `~/.aws` and `~/.hermes` — what
 command would look for first, and none of which a build needs. The state directory is not on it:
 it holds the scripts directory every run writes into, so hiding it could never take effect.
 `shell_isolate_hide = []` hides nothing.
+
+A hidden *file* reads as empty rather than failing to open: it is bound over with a zero-byte file,
+so a program that expects one finds nothing instead of a permission error. That matters for a file
+your own tooling reads — `~/.eclipse/.env` is read by `eclipse` before it can run any subcommand, so
+hiding it makes every `eclipse <verb>` fail with `Permission denied`, including the ones an agent
+runs to look at itself. `eclipse doctor` names that entry when it is on the list, because the file
+is already kept out of a command's environment and hiding it costs the agent the only tool that
+could describe itself.
 
 Under `process` or `fs`, a deliberate `nohup server &` is stopped when the call returns; the tool
 result says so when the command looks like it backgrounds something. Set `shell_isolate = "off"`

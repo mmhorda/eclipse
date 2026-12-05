@@ -3329,10 +3329,17 @@ mitigated and not tested.
   no cgroup), `process` (the default — a private PID namespace plus a per-call cgroup v2,
   filesystem unchanged) or `fs` (the same namespace and cgroup plus `/` read-only, a fresh `/tmp`,
   the workspace and scripts directory writable, `shell_isolate_hide` emptied — or, for a file,
-  bound over with `/dev/null` — and the network optional — bubblewrap, refused if it is missing).
+  bound over with a zero-byte file — and the network optional — bubblewrap, refused if it is
+  missing).
   Hides are resolved before they are compared with the workspace, so a symlinked home cannot make
   a hide erase it, and a hide that cannot be applied is reported rather than dropped in silence
-  (#552).
+  (#552). A hidden *file* is bound over with an empty file rather than `/dev/null`: bubblewrap
+  remounts that bind `ro,nosuid,nodev`, and a character device on a `nodev` mount answers `EACCES`
+  on `open` instead of reading as `EOF` — so the device made a hidden file fail to open, which
+  breaks the programs the hide exists to starve (`git` for `~/.git-credentials`, `eclipse` itself
+  for its `.env`) rather than leaving them with nothing (#903). `doctor` warns when a hide covers a
+  file the binary reads at startup, because that one costs the agent the tool that would describe
+  itself.
 - **Per-call cgroups v2 (`cgroup.rs`, `#242`)**: probed once at startup inside `Sandbox::new`
   (checking `/sys/fs/cgroup/cgroup.controllers`, `/proc/self/cgroup`, writable `cgroup.procs` at
   the LCA, delegated `memory` and `pids`, and a temporary leaf with writable `memory.max`,

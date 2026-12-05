@@ -1344,6 +1344,48 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                 ),
             );
         }
+
+        // `#903`: a hide that covers a file eclipse itself reads *before it can do anything* is
+        // not a leak, it is a broken tool. Config load reads the `.env` chain for every subcommand
+        // (`Dotenv::load`), and a hidden file is bound over with something empty that a program can
+        // read — so hiding this one used to make `eclipse <verb>` die with `EACCES` from inside the
+        // agent's own shell, which reads like a permission problem rather than a setting.
+        let home = env("HOME").map(PathBuf::from);
+        // `~`-expanded, then canonical, so a hide written as `~/.eclipse/.env` and a `.env` the
+        // loader reached by absolute path compare equal even through a symlinked home.
+        let resolved = |path: &PathBuf| -> PathBuf {
+            let expanded = match (path.strip_prefix("~"), &home) {
+                (Ok(rest), Some(home)) => home.join(rest),
+                _ => path.clone(),
+            };
+            std::fs::canonicalize(&expanded).unwrap_or(expanded)
+        };
+        let startup: Vec<PathBuf> = cfg.dotenv.files.iter().map(&resolved).collect();
+        let breaking: Vec<String> = cfg
+            .tools
+            .shell_isolate_hide
+            .iter()
+            .filter(|path| startup.iter().any(|file| *file == resolved(path)))
+            .map(|path| resolved(path).display().to_string())
+            .collect();
+        if !breaking.is_empty() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "shell",
+                    format!(
+                        "shell_isolate_hide hides {}, which eclipse reads at startup: every \
+                         `eclipse` command the agent runs fails with `Permission denied`",
+                        breaking.join(", ")
+                    ),
+                )
+                .fix(
+                    "drop it from shell_isolate_hide: the file is hidden from the command's \
+                     environment already, and hiding it from the agent's own binary costs it the \
+                     only tool that could describe itself",
+                ),
+            );
+        }
     }
 }
 
@@ -2003,6 +2045,38 @@ model = "m"
             warned.detail.contains("no such path"),
             "{:?}",
             warned.detail
+        );
+    }
+
+    /// `#903`: a hide over a file eclipse reads before it can do anything is not a leak, it is a
+    /// broken tool — every `eclipse <verb>` the agent runs dies with `Permission denied`, which
+    /// reads like the filesystem's fault rather than a setting's.
+    #[test]
+    fn a_hide_over_a_file_eclipse_reads_at_startup_is_reported() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        let env_file = dir.path().join(".eclipse/.env");
+        std::fs::write(&env_file, "ECLIPSE_API_KEY=\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.tools.shell_isolate = crate::config::ShellIsolate::Fs;
+        cfg.tools.shell_isolate_hide = vec![env_file.clone()];
+        // What `Dotenv::load` puts here when the file exists and is read at startup.
+        cfg.dotenv.files = vec![env_file.clone()];
+        let findings = check(&cfg, &env);
+        let warned = areas(&findings, "shell")
+            .into_iter()
+            .find(|f| f.detail.contains("reads at startup"))
+            .unwrap_or_else(|| panic!("{findings:#?}"));
+        assert_eq!(warned.level, Level::Warn);
+        assert!(warned.detail.contains(".env"), "{:?}", warned.detail);
+        assert!(
+            warned
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("drop it")),
+            "the finding says what to do: {:?}",
+            warned.fix
         );
     }
 
