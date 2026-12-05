@@ -971,6 +971,31 @@ fn check_provider_keys(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     }
 }
 
+/// A declared route that `[provider] fallback` does not name (`#730`).
+///
+/// A note, not a warning: keeping a cloud route out of the fallback on purpose is exactly what a
+/// privacy-minded config looks like. It must be visible once, and it must not fail a CI doctor —
+/// and nothing here changes the config: appending a hop to a chain is a decision about money and
+/// about where text is allowed to go, and `doctor --fix` must not make it.
+fn check_route_reach(cfg: &Config, found: &mut Vec<Finding>) {
+    for name in cfg.routes_outside_chain() {
+        found.push(
+            Finding::new(
+                Level::Note,
+                "provider",
+                format!(
+                    "route `{name}` is declared but `[provider] fallback` does not name it — it is \
+                     reachable only with `--route {name}`"
+                ),
+            )
+            .fix(format!(
+                "add `\"{name}\"` to `[provider] fallback` to make it part of the chain, or leave \
+                 it as a route you reach by name"
+            )),
+        );
+    }
+}
+
 /// A shipped profile manifest that disagrees with the built-in of the same name (#642).
 ///
 /// The built-in is what `setup` writes and what an install with no plugin directory uses; the
