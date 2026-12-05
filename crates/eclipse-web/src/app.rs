@@ -716,7 +716,17 @@ impl AppState {
         &self,
         session: &str,
     ) -> std::result::Result<Option<Arc<Agent>>, String> {
-        let origin = self.store.origin(session).ok().flatten();
+        // No id means no row to read: the dashboard's own agent, which is the ordinary case for a
+        // turn that has not been given a session yet. Anything else that goes wrong is reported,
+        // because folding it into "this session has no origin" runs a bot's conversation on the
+        // person's agent with the person's instructions and tools (`#850`).
+        if session.is_empty() {
+            return Ok(self.agent.clone());
+        }
+        let origin = self
+            .store
+            .origin(session)
+            .map_err(|e| format!("could not read the origin of session {session}: {e}"))?;
         let Some(name) = origin.as_deref().and_then(|o| o.strip_prefix("bot:")) else {
             return Ok(self.agent.clone());
         };
@@ -12806,6 +12816,30 @@ mod tests {
             "{msgs:?}"
         );
         assert_eq!(msgs[1].content.as_deref(), Some("slow reply"), "{msgs:?}");
+    }
+
+    #[test]
+    fn a_failed_origin_lookup_is_an_error_and_not_the_human_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        // `#850`: a lookup that could not answer used to be folded into "this session has no
+        // origin", which runs the turn on the person's own agent with the person's instructions
+        // and tools. A malformed id is the one reachable way to make `origin` fail without
+        // breaking the file underneath it.
+        let got = st.agent_for("has/a/slash");
+        assert!(got.is_err(), "the failure is reported, not swallowed");
+        let said = got.err().unwrap_or_default();
+        assert!(said.contains("origin"), "{said}");
+
+        // No id at all is not a failure: a turn that has not been given a session yet runs on the
+        // dashboard's agent, and an unknown-but-well-formed id reads as no origin.
+        for session in ["", "an-unknown-session"] {
+            let picked = st.agent_for(session).expect("the dashboard's agent");
+            assert!(
+                picked.is_some(),
+                "`{session:?}` fell back to the dashboard's agent"
+            );
+        }
     }
 
     #[tokio::test]
