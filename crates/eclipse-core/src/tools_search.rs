@@ -261,7 +261,7 @@ and `output_mode` picks `content`, `files_only` or `count`. `target: \"files\"` 
         // short; doing it off the runtime keeps one slow search from stalling a run's stream.
         let root = self.root.clone();
         let max_bytes = self.max_bytes;
-        tokio::task::spawn_blocking(move || run(&root, &start, &query, max_bytes))
+        tokio::task::spawn_blocking(move || run(&root, &start, &query, max_bytes, MAX_ENTRIES))
             .await
             .map_err(|e| ToolError::Failed(format!("search panicked: {e}")))?
     }
@@ -271,7 +271,13 @@ and `output_mode` picks `content`, `files_only` or `count`. `target: \"files\"` 
 /// search needs and far short of what a pathological one would build.
 const NFA_SIZE_LIMIT: usize = 1 << 20;
 
-fn run(root: &Path, start: &Path, query: &Query, max_bytes: usize) -> Result<String, ToolError> {
+fn run(
+    root: &Path,
+    start: &Path,
+    query: &Query,
+    max_bytes: usize,
+    max_entries: usize,
+) -> Result<String, ToolError> {
     let matcher = match query.target {
         Target::Content => Some(
             // `#427`: a pattern is model-supplied and its NFA is not bounded by anything else, so
@@ -289,18 +295,20 @@ fn run(root: &Path, start: &Path, query: &Query, max_bytes: usize) -> Result<Str
         ),
         Target::Files => None,
     };
-    let mut files = walk(start, root, query.order)?;
+    let (mut files, truncated) = walk(start, root, query.order, max_entries)?;
     if query.order == Order::Modified {
         files.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.shown.cmp(&b.shown)));
     }
 
     match query.target {
-        Target::Files => Ok(list_files(files, query)),
+        Target::Files => Ok(list_files(files, query, truncated, max_entries)),
         Target::Content => Ok(search_content(
             files,
             matcher.as_ref().expect("a content search has a matcher"),
             query,
             max_bytes,
+            truncated,
+            max_entries,
         )),
     }
 }
@@ -310,8 +318,13 @@ fn run(root: &Path, start: &Path, query: &Query, max_bytes: usize) -> Result<Str
 /// Symlinks are skipped rather than resolved: `confine` already refuses a path that leaves the
 /// workspace, but a walk that follows links can still leave and come back, and "the search says
 /// the file is in the workspace" is worth keeping simple.
-fn walk(start: &Path, root: &Path, order: Order) -> Result<Vec<Found>, ToolError> {
-    let mut out = Vec::new();
+fn walk(
+    start: &Path,
+    root: &Path,
+    order: Order,
+    max_entries: usize,
+) -> Result<(Vec<Found>, bool), ToolError> {
+    let mut out: Vec<Found> = Vec::new();
     let mut stack = vec![start.to_path_buf()];
     let mut looked = 0usize;
     while let Some(dir) = stack.pop() {
@@ -323,8 +336,9 @@ fn walk(start: &Path, root: &Path, order: Order) -> Result<Vec<Found>, ToolError
         };
         for entry in entries.flatten() {
             looked += 1;
-            if looked > MAX_ENTRIES {
-                return Ok(out);
+            if looked > max_entries {
+                out.sort_by(|a, b| a.shown.cmp(&b.shown));
+                return Ok((out, true));
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
@@ -358,10 +372,10 @@ fn walk(start: &Path, root: &Path, order: Order) -> Result<Vec<Found>, ToolError
         }
     }
     out.sort_by(|a, b| a.shown.cmp(&b.shown));
-    Ok(out)
+    Ok((out, false))
 }
 
-fn list_files(files: Vec<Found>, query: &Query) -> String {
+fn list_files(files: Vec<Found>, query: &Query, truncated: bool, entry_cap: usize) -> String {
     let wanted: Vec<&Found> = files
         .iter()
         .filter(|f| {
@@ -376,7 +390,7 @@ fn list_files(files: Vec<Found>, query: &Query) -> String {
         .take(query.limit)
         .collect();
     if page.is_empty() {
-        return format!(
+        let mut said = format!(
             "no file name matches `{}` under {}",
             query.pattern,
             if query.path.is_empty() {
@@ -385,6 +399,12 @@ fn list_files(files: Vec<Found>, query: &Query) -> String {
                 &query.path
             }
         );
+        if truncated {
+            said.push_str(&format!(
+                "\n[search stopped after {entry_cap} entries — narrow `path`]"
+            ));
+        }
+        return said;
     }
     let mut out: Vec<String> = page.iter().map(|f| f.shown.clone()).collect();
     let shown = out.len();
@@ -392,6 +412,11 @@ fn list_files(files: Vec<Found>, query: &Query) -> String {
         out.push(format!(
             "[{} of {total} files — raise `limit` or narrow the pattern]",
             query.offset + shown
+        ));
+    }
+    if truncated {
+        out.push(format!(
+            "[search stopped after {entry_cap} entries — narrow `path`]"
         ));
     }
     out.join("\n")
@@ -402,6 +427,8 @@ fn search_content(
     matcher: &regex_automata::meta::Regex,
     query: &Query,
     max_bytes: usize,
+    truncated: bool,
+    entry_cap: usize,
 ) -> String {
     // The registry would cut a long answer mid-line and say `[output truncated]`. Stopping here
     // instead keeps the answer a set of whole matches and says which cap it hit, which is the
@@ -451,13 +478,10 @@ fn search_content(
             continue;
         }
         if per_file {
-            if matches_seen + hits.len() <= query.offset {
-                matches_seen += hits.len();
-                continue;
-            }
+            // Page by file, not by match: `hits.len()` has nothing to do with which file
+            // page the caller is on. The match counter is for `content` mode only.
             if files_printed >= query.offset + query.limit {
-                matches_seen += hits.len();
-                continue;
+                break 'files;
             }
             files_printed += 1;
             if files_printed > query.offset {
@@ -468,8 +492,8 @@ fn search_content(
                     }
                     Mode::Content => {}
                 }
+                printed += 1;
             }
-            matches_seen += hits.len();
             if files_printed >= query.offset + query.limit {
                 break 'files;
             }
@@ -507,12 +531,17 @@ fn search_content(
     }
 
     let mut tail = Vec::new();
+    if truncated {
+        tail.push(format!(
+            "[search stopped after {entry_cap} entries — narrow `path`]"
+        ));
+    }
     if capped {
         tail.push(format!(
             "[output reached the {max_bytes}-byte cap — narrow the pattern, or page with `offset`]"
         ));
     }
-    if printed == 0 && !capped && query.mode == Mode::Content {
+    if printed == 0 && !capped {
         let mut said = format!(
             "no match for `{}` under {}",
             query.pattern,
@@ -530,6 +559,11 @@ fn search_content(
                 " ({} file(s) over {} KiB and {binary} binary skipped)",
                 skipped_big,
                 MAX_FILE_BYTES / 1024
+            ));
+        }
+        if truncated {
+            said.push_str(&format!(
+                "\n[search stopped after {entry_cap} entries — narrow `path`]"
             ));
         }
         return said;
@@ -774,6 +808,158 @@ mod tests {
         // A pattern with no glob characters is a substring, and the case is the caller's.
         assert!(!name_matches("cargo", "Cargo.toml"));
         assert!(name_matches("Cargo", "Cargo.toml"));
+    }
+
+    /// `#782`: a tree bigger than the entry cap still gets walked only so far, and the answer
+    /// says so instead of passing as a complete listing.
+    #[test]
+    fn a_walk_stopped_by_the_entry_cap_says_so() {
+        let dir = tree(&[
+            ("a.txt", "needle\n"),
+            ("b.txt", "needle\n"),
+            ("c.txt", "needle\n"),
+        ]);
+        let query = Query {
+            pattern: "needle".into(),
+            path: ".".into(),
+            target: Target::Content,
+            file_glob: None,
+            context: 0,
+            mode: Mode::Content,
+            limit: 50,
+            offset: 0,
+            order: Order::Discovery,
+        };
+        let out = run(dir.path(), dir.path(), &query, 60_000, 2).unwrap();
+        assert!(
+            out.contains("stopped after 2 entries"),
+            "content mode says so: {out}"
+        );
+
+        let files_only = Query {
+            mode: Mode::FilesOnly,
+            ..query
+        };
+        let out = run(dir.path(), dir.path(), &files_only, 60_000, 2).unwrap();
+        assert!(
+            out.contains("stopped after 2 entries"),
+            "files_only mode says so: {out}"
+        );
+
+        let names = Query {
+            target: Target::Files,
+            mode: Mode::FilesOnly,
+            ..files_only
+        };
+        let out = run(dir.path(), dir.path(), &names, 60_000, 2).unwrap();
+        assert!(
+            out.contains("stopped after 2 entries"),
+            "the files target says so: {out}"
+        );
+    }
+
+    /// `#782`: when the walk is truncated before it reaches the end, a search that found nothing
+    /// in the part it saw must not read as "no match anywhere in the tree".
+    #[test]
+    fn a_truncated_walk_that_found_nothing_still_says_it_stopped_early() {
+        let dir = tree(&[
+            ("a.txt", "needle\n"),
+            ("b.txt", "needle\n"),
+            ("c.txt", "needle\n"),
+        ]);
+        let query = Query {
+            pattern: "absent".into(),
+            path: ".".into(),
+            target: Target::Content,
+            file_glob: None,
+            context: 0,
+            mode: Mode::FilesOnly,
+            limit: 50,
+            offset: 0,
+            order: Order::Discovery,
+        };
+        let out = run(dir.path(), dir.path(), &query, 60_000, 1).unwrap();
+        assert!(out.contains("no match"), "{out}");
+        assert!(
+            out.contains("stopped after 1 entries"),
+            "the cap is named too: {out}"
+        );
+    }
+
+    /// `#783`: per-file modes page by file. Three one-hit files, paged one at a time, must each
+    /// be listed exactly once — the old code compared a match counter against a file offset and
+    /// skipped the middle file on every page.
+    #[tokio::test]
+    async fn files_only_pages_one_file_at_a_time_without_skipping() {
+        let dir = tree(&[
+            ("a.md", "needle\n"),
+            ("b.md", "needle\n"),
+            ("c.md", "needle\n"),
+        ]);
+        let mut seen = Vec::new();
+        for offset in 0..3 {
+            let out = search(
+                &dir,
+                json!({"pattern": "needle", "output_mode": "files_only", "offset": offset, "limit": 1}),
+            )
+            .await;
+            assert!(!out.is_empty(), "page {offset} is not empty: {out}");
+            seen.push(out.lines().next().unwrap_or_default().to_string());
+        }
+        assert_eq!(
+            seen,
+            ["a.md", "b.md", "c.md"],
+            "every file exactly once, in order"
+        );
+    }
+
+    /// `#783`: the "stopped at N" tail and the "no match" line were both gated on state only
+    /// content mode maintained, so per-file modes paged silently into the void.
+    #[tokio::test]
+    async fn files_only_says_when_it_stopped_and_when_there_was_nothing() {
+        let dir = tree(&[
+            ("a.md", "needle\n"),
+            ("b.md", "needle\n"),
+            ("c.md", "needle\n"),
+        ]);
+        let stopped = search(
+            &dir,
+            json!({"pattern": "needle", "output_mode": "files_only", "limit": 2}),
+        )
+        .await;
+        assert!(
+            stopped.contains("a.md") && stopped.contains("b.md"),
+            "{stopped}"
+        );
+        assert!(
+            stopped.contains("stopped at 2"),
+            "the cap is reported: {stopped}"
+        );
+
+        let counted = search(
+            &dir,
+            json!({"pattern": "needle", "output_mode": "count", "limit": 2}),
+        )
+        .await;
+        assert!(
+            counted.contains("stopped at 2"),
+            "count mode reports it too: {counted}"
+        );
+
+        let none = search(
+            &dir,
+            json!({"pattern": "absent", "output_mode": "files_only"}),
+        )
+        .await;
+        assert!(
+            none.contains("no match"),
+            "an empty files_only search says so: {none}"
+        );
+        let none = search(&dir, json!({"pattern": "absent", "output_mode": "count"})).await;
+        assert!(
+            none.contains("no match"),
+            "an empty count search says so: {none}"
+        );
     }
 }
 
