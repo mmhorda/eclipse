@@ -276,7 +276,7 @@ fn unhex(text: &str) -> std::result::Result<Vec<u8>, String> {
 /// byte for byte. The write goes through the same `0600` path as `config init`.
 pub fn write_env_vars(path: &std::path::Path, pairs: &[(&str, &str)]) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
     }
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => text,

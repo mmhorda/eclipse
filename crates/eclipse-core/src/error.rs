@@ -13,6 +13,14 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+    /// The same shape as [`Error::Io`], for the write side of the filesystem: a failed save
+    /// is not a failed read, and a message that says which verb happened is half the diagnosis.
+    #[error("failed to write {path}: {source}")]
+    IoWrite {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("failed to parse {path}: {message}")]
     Parse { path: PathBuf, message: String },
     #[error("provider error: {0}")]
@@ -55,6 +63,14 @@ impl From<rusqlite::Error> for Error {
 }
 
 impl Error {
+    /// The write-side twin of [`Error::io`]: the message names the write, so a failed save does
+    /// not read as a missing file.
+    pub fn io_write(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Error::IoWrite {
+            path: path.into(),
+            source,
+        }
+    }
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Error::Io {
             path: path.into(),
@@ -501,5 +517,24 @@ mod tests {
             from_string.to_string(),
             "provider error: unexpected response: boom"
         );
+    }
+
+    #[test]
+    fn a_write_failure_is_reported_as_a_write() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let e = Error::io_write(PathBuf::from("/anywhere/config.toml"), err);
+        let rendered = e.to_string();
+        assert!(rendered.contains("failed to write"), "{rendered}");
+        assert!(rendered.contains("config.toml"), "{rendered}");
+        assert!(!rendered.contains("failed to read"), "{rendered}");
+    }
+
+    #[test]
+    fn a_read_failure_is_still_reported_as_a_read() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let e = Error::io(PathBuf::from("/anywhere/config.toml"), err);
+        let rendered = e.to_string();
+        assert!(rendered.contains("failed to read"), "{rendered}");
+        assert!(!rendered.contains("failed to write"), "{rendered}");
     }
 }

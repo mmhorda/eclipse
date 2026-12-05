@@ -169,9 +169,12 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_layout(cfg, env, &mut found);
     check_permissions(cfg, env, &mut found);
     check_sessions(cfg, env, &mut found);
-    check_plugins(cfg, env, &mut found);
+    let loaded = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
+        .with_mcp(crate::plugins::McpSettings::from_config(cfg))
+        .with_config_mcp(cfg);
+    check_plugins(cfg, env, &loaded, &mut found);
     check_skills(cfg, env, &mut found);
-    check_tool_schemas(cfg, env, &mut found);
+    check_tool_schemas(cfg, env, &loaded, &mut found);
     check_vision(cfg, env, &mut found);
     check_provider_keys(cfg, env, &mut found);
     check_profile_drift(cfg, env, &mut found);
@@ -390,17 +393,13 @@ fn check_permissions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     let mut checked = 0;
     let mut bad = 0;
     let mut wanted: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = cfg.global_context_dir(env) {
+    // The directory `Dotenv::load` reads: `$ECLIPSE_CONFIG` moves the config file, not the
+    // `.env` the loader applies, so checking the config file's parent would check a file the
+    // process never reads (#765).
+    if let Some(dir) = crate::config::config_dir(env) {
         wanted.push(dir.join(".env"));
-        if let Some(profile) = cfg.global_context_dir(env) {
-            if cfg.profile_name() != "default" {
-                wanted.push(
-                    profile
-                        .join("profiles")
-                        .join(cfg.profile_name())
-                        .join(".env"),
-                );
-            }
+        if cfg.profile_name() != "default" {
+            wanted.push(dir.join("profiles").join(cfg.profile_name()).join(".env"));
         }
     }
     if let Ok(dir) = cfg.sessions_dir(env) {
@@ -560,9 +559,14 @@ fn check_sessions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 }
 
 /// Plugins: what loaded, what did not, and what the config names but the disk does not have.
-fn check_plugins(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+fn check_plugins(
+    cfg: &Config,
+    env: EnvFn<'_>,
+    loaded: &crate::plugins::Plugins,
+    found: &mut Vec<Finding>,
+) {
     let dirs = cfg.plugins_dirs(env);
-    let loaded = crate::plugins::load(&dirs, &cfg.plugins.enabled);
+
     for problem in &loaded.problems {
         found.push(
             Finding::new(Level::Warn, "plugins", problem.clone())
@@ -661,13 +665,15 @@ fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 /// Fourteen built-ins are a fair price; forty from an MCP server are not, and nothing used to say
 /// so — the deferral existed, defaulted to nothing, and was invisible. This is the number, split by
 /// the loader that contributed it, plus the knob that moves a source behind `tool_search`.
-fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
-    let loaded = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
-        .with_mcp(crate::plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg);
+fn check_tool_schemas(
+    cfg: &Config,
+    env: EnvFn<'_>,
+    loaded: &crate::plugins::Plugins,
+    found: &mut Vec<Finding>,
+) {
     let workspace = cfg.workspace_root(env);
     let mut problems = Vec::new();
-    let registry = crate::runtime::registry_for(cfg, &loaded, &workspace, &env, &mut problems);
+    let registry = crate::runtime::registry_for(cfg, loaded, &workspace, &env, &mut problems);
     let described = registry.descriptors();
     let offered: Vec<&crate::tools::ToolDescriptor> =
         described.iter().filter(|d| d.advertised).collect();
@@ -2136,5 +2142,133 @@ mod tests {
             (1, 1, 1)
         );
         assert_eq!(tally.summary(), "1 problem(s), 1 warning(s)");
+    }
+
+    /// #764: `doctor` builds one `Plugins` and reads it twice (the plugin check and the tool-schema
+    /// check), so a server it is asked about runs once for the whole doctor, not once per check.
+    /// `--no-mcp` stops it entirely: not even the server gets started.
+    #[test]
+    fn doctor_starts_each_mcp_server_once_and_no_mcp_stops_it_entirely() {
+        if !std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        const FAKE: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+with open(sys.argv[1], "a") as f:
+    f.write("start\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "count", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": []}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+"#;
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let plugins = dir.path().join("plugins");
+        let script = plugins.join("countme").join("server.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, FAKE).unwrap();
+        let counter = dir.path().join("starts");
+        std::fs::write(
+            plugins.join("countme").join("plugin.toml"),
+            format!(
+                "name = \"countme\"\nversion = \"0.1.0\"\n\
+                 description = \"a server that counts its starts\"\n\n\
+                 [[mcp]]\nname = \"countme\"\ncommand = \"python3\"\n\
+                 args = [\"{}\", \"{}\"]\n",
+                script.display(),
+                counter.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(plugins.clone());
+        cfg.plugins.enabled = vec!["countme".into()];
+        check(&cfg, &env);
+        let starts = std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            starts, 1,
+            "one server starts once for the whole doctor: {starts}"
+        );
+
+        // --no-mcp: the server is started by nobody, not even for the check.
+        std::fs::remove_file(&counter).unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.dir = Some(plugins);
+        cfg.plugins.enabled = vec!["countme".into()];
+        cfg.no_mcp = true;
+        check(&cfg, &env);
+        assert!(
+            !counter.exists(),
+            "with --no-mcp the server never starts: {cfg:?}"
+        );
+    }
+
+    /// #765: `ECLIPSE_CONFIG` moves the config *file*, not the directory the loader reads `.env`
+    /// from — a moved config must not make the doctor check a `.env` nobody reads (or none).
+    #[cfg(unix)]
+    #[test]
+    fn doctor_checks_the_env_the_loader_reads_not_the_one_next_to_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, _env) = temp();
+        let home = dir.path().to_path_buf();
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let dotenv = cfg_dir.join(".env");
+        std::fs::write(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN=secret\n").unwrap();
+        std::fs::set_permissions(&dotenv, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // The moved config file: a directory nobody reads `.env` from.
+        let moved = tempfile::tempdir().unwrap();
+        let moved_config = moved.path().join("config.toml");
+        std::fs::write(&moved_config, "[provider]\nmodel = \"m\"\n").unwrap();
+
+        let env = |k: &str| -> Option<String> {
+            match k {
+                "HOME" => Some(home.display().to_string()),
+                "ECLIPSE_CONFIG" => Some(moved_config.display().to_string()),
+                _ => None,
+            }
+        };
+        let findings = check(&Config::default(), &env);
+        let perms: Vec<&Finding> = areas(&findings, "permissions");
+        let bad = perms
+            .iter()
+            .find(|f| f.level == Level::Warn)
+            .unwrap_or_else(|| panic!("no permissions warning: {perms:#?}"));
+        assert!(
+            bad.detail.contains(".eclipse/.env"),
+            "the loader's own .env is what gets checked: {:?}",
+            bad.detail
+        );
+        assert!(
+            !bad.detail.contains(moved.path().to_str().unwrap()),
+            "the file next to the moved config is never checked: {:?}",
+            bad.detail
+        );
     }
 }

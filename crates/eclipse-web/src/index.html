@@ -2677,6 +2677,12 @@
       setRowsBox.appendChild(p);
       return;
     }
+    if (row.error) {
+      const err = document.createElement('p');
+      err.className = 'err';
+      err.textContent = 'this file cannot be read: ' + row.error + ' — the save is refused until it is fixed by hand';
+      setRowsBox.appendChild(err);
+    }
     const head = document.createElement('h3');
     head.textContent = row.file + (row.exists ? '' : ' (does not exist yet — saving creates it)');
     setRowsBox.appendChild(head);
@@ -2738,14 +2744,14 @@
     count();
     area.addEventListener('input', () => {
       count();
-      save.disabled = area.value === ctxBaseline;
+      save.disabled = area.value === ctxBaseline || Boolean(row.error);
     });
 
     const save = document.createElement('button');
     save.type = 'button';
     save.textContent = 'save';
     save.className = 'primary';
-    save.disabled = true;
+    save.disabled = Boolean(row.error);
     const revert = document.createElement('button');
     revert.type = 'button';
     revert.textContent = 'revert';

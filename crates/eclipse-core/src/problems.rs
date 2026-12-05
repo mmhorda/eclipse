@@ -111,8 +111,8 @@ impl Report {
 /// Ask the loaders what they think, the same way a run does.
 ///
 /// The order is the one the agent uses: plugins first (they carry skills and prompts), then the
-/// skills roots, then the context that is assembled from both. Nothing here starts a process, so it
-/// can be called from a request handler.
+/// skills roots, then the context that is assembled from both. The plugin tools are asked for too,
+/// which starts the MCP servers the manifests name (#766); a pane that cannot see a down server is not better than no pane.
 pub fn collect(cfg: &Config, env: EnvFn) -> Report {
     let workspace = cfg.workspace_root(env);
     let plugin_dirs = cfg.plugins_dirs(env);
@@ -133,6 +133,12 @@ pub fn collect(cfg: &Config, env: EnvFn) -> Report {
         report
             .problems
             .push(Problem::new(Kind::Plugin, problem.clone()));
+    }
+    // The plugin tools are asked for too: a rejected [[tool]] or a server that would not start is
+    // the one honest answer about what is not loaded. The MCP start is the price of an honest report.
+    let (_tools, tool_problems) = loaded.tools(&workspace, 1024, &[]);
+    for problem in tool_problems {
+        report.problems.push(Problem::new(Kind::Plugin, problem));
     }
     for plugin in &loaded.plugins {
         report.checked.push(format!("plugin:{}", plugin.name));
@@ -173,6 +179,14 @@ pub fn collect(cfg: &Config, env: EnvFn) -> Report {
     }
 
     let ctx = crate::context_files::for_config(cfg, env, &loaded);
+    // The context-file notes (a file that could not be read, a layer that was dropped to fit the
+    // budget) are the loader's own words for what is wrong with the prompt; the CLI warns about
+    // these and the pane must not skip them (#750).
+    for note in &ctx.notes {
+        report
+            .problems
+            .push(Problem::new(Kind::Context, note.clone()));
+    }
     for note in &ctx.skill_notes {
         report
             .problems
@@ -390,6 +404,74 @@ mod tests {
             report.is_empty(),
             "resolved token_env clears the problem: {:?}",
             report.problems
+        );
+    }
+
+    /// #766: `tools()` is what the registry hears, so a rejected tool or a server that would not
+    /// start must appear here — the pane must not say "everything is loaded" over a down server.
+    #[test]
+    fn the_report_contains_mcp_start_failures_and_rejected_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config_dir = home.join(".eclipse");
+        std::fs::create_dir_all(config_dir.join("plugins/nocmd")).unwrap();
+        std::fs::write(
+            config_dir.join("plugins/nocmd/plugin.toml"),
+            "name = \"nocmd\"\nversion = \"0.1.0\"\ndescription = \"t\"\n[[tool]]\nname = \"x\"\ndescription = \"d\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(config_dir.join("plugins/bad")).unwrap();
+        std::fs::write(
+            config_dir.join("plugins/bad/plugin.toml"),
+            "name = \"bad\"\nversion = \"0.1.0\"\ndescription = \"t\"\n[[mcp]]\nname = \"bad\"\ncommand = \"sh\"\nargs = [\"-c\", \"exit 1\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[plugins]\nenabled = [\"nocmd\", \"bad\"]\n",
+        )
+        .unwrap();
+
+        let cfg = config_with(&home);
+        let env = [("HOME".to_string(), home.display().to_string())];
+        let lookup = move |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let report = collect(&cfg, &lookup);
+        let plugin: Vec<&str> = report
+            .problems
+            .iter()
+            .filter(|p| p.kind == Kind::Plugin)
+            .map(|p| p.text.as_str())
+            .collect();
+        assert!(
+            plugin.iter().any(|t| t.contains("no `command`")),
+            "a rejected tool is reported: {plugin:?}"
+        );
+        assert!(
+            plugin.iter().any(|t| t.contains("bad")),
+            "a failed MCP start is reported: {plugin:?}"
+        );
+    }
+
+    /// #750 (part 1, the report side): a context file the loader could not read is a Context
+    /// problem in the pane.
+    #[test]
+    fn a_non_utf8_context_file_shows_up_as_a_context_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let memory = home.join(".eclipse/memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(memory.join("USER.md"), b"\xff\xfe garbage").unwrap();
+
+        let cfg = config_with(&home);
+        let env = [("HOME".to_string(), home.display().to_string())];
+        let lookup = move |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let report = collect(&cfg, &lookup);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.kind == Kind::Context && p.text.contains("not valid UTF-8")),
+            "{report:?}"
         );
     }
 }

@@ -2727,6 +2727,7 @@ fn context_json(
         "file": e.file,
         "path": short_path(&e.path, home),
         "exists": e.exists,
+        "error": e.error,
         "chars": e.chars,
         "kept": e.kept,
         "truncated": e.truncated(),
