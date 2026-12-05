@@ -95,14 +95,27 @@ struct UiApprover {
     tx: Sender<UiEvent>,
     /// Tools already allowed for this session: answered without a modal.
     allows: SessionAllows,
+    /// `#825`: how long the modal waits for a person, `None` for as long as they take.
+    timeout: Option<std::time::Duration>,
 }
 
 #[async_trait::async_trait]
 impl Approver for UiApprover {
     async fn decide(&self, call: &Pending) -> Decision {
+        self.answer(call).await.decision
+    }
+
+    /// The modal's answer, and whose it is (`#825`). A card nobody answers is a rule's refusal,
+    /// not the person's: the model repeats this sentence to them, and "you declined" when they
+    /// were away is a lie it has already told once.
+    async fn answer(&self, call: &Pending) -> eclipse_core::approvals::Answered {
+        use eclipse_core::approvals::{Answered, Decider};
         let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         if self.allows.contains(tool) {
-            return Decision::Allow;
+            return Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            };
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self
@@ -116,15 +129,32 @@ impl Approver for UiApprover {
         {
             // The interface is gone and nobody can answer it here: the run stops with the call
             // on record rather than denying something the user never saw.
-            return Decision::Defer;
+            return Answered {
+                decision: Decision::Defer,
+                by: Decider::User,
+            };
         }
-        let choice = rx.await.unwrap_or(Choice::Deny);
+        let choice = match self.timeout {
+            Some(limit) => match tokio::time::timeout(limit, rx).await {
+                Ok(Ok(choice)) => choice,
+                // The card was dropped: nobody answered it either.
+                Ok(Err(_)) => return Answered::timed_out(),
+                Err(_) => return Answered::timed_out(),
+            },
+            None => rx.await.unwrap_or(Choice::Deny),
+        };
         if choice == Choice::Session {
             self.allows.insert(tool);
         }
         match choice {
-            Choice::Deny => Decision::Deny("declined in the panel".to_string()),
-            _ => Decision::Allow,
+            Choice::Deny => Answered {
+                decision: Decision::Deny("declined in the panel".to_string()),
+                by: Decider::User,
+            },
+            _ => Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            },
         }
     }
 
@@ -1692,7 +1722,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                         let keep: String = app.input.chars().take(app.cursor).collect();
                         app.input = keep;
                     }
-                    'l' => app.clear_transcript(),
+                    // `^L` clears an idle screen — the watermark reprint exists for that. Mid-run it
+                    // dropped live tool blocks, whose later results then found no block to land in,
+                    // so it takes the same guard `/clear` does (`#777`).
+                    'l' => {
+                        if app.busy() {
+                            app.note(
+                                NoteKind::Warn,
+                                "a run is in flight — /stop it (or esc) before clearing",
+                            );
+                        } else {
+                            app.clear_transcript();
+                        }
+                    }
                     // Folding reasoning lives here because this is where the control keys are
                     // dispatched; an arm after this one would never be reached. When everything
                     // is already printed there is nothing to open in place, so the next paint
@@ -1928,6 +1970,9 @@ fn submit_as(
     });
 
     let agent = Arc::clone(&l.agent);
+    // `#825`: the ceiling on a card, read from the same agent every other surface reads it from,
+    // so the modal and the browser cannot disagree about how long a person has.
+    let approval_timeout = agent.approval_timeout();
     let tx = l.tx.clone();
     let allows = l.allows.clone();
     // The spawned task owns the switch: it is an `Arc` inside, so this is the same flag the
@@ -1946,6 +1991,7 @@ fn submit_as(
         let ask = UiApprover {
             tx: tx.clone(),
             allows,
+            timeout: approval_timeout,
         };
         // Read once, at the moment the turn starts: a `/yolo` typed while this turn is running
         // applies to the next one, which is exactly what "the next turn" means.
@@ -2797,6 +2843,70 @@ mod tests {
             printed > 0,
             "the first line after a clear has to reach the screen"
         );
+    }
+
+    /// `#777`: `^L` was the one door that cleared the transcript *under a run*. The blocks a run is
+    /// still writing into vanished, and the tool result that arrived later found no block to land in.
+    #[test]
+    fn ctrl_l_does_not_clear_a_transcript_a_run_is_writing_to() {
+        let mut a = app();
+        a.running = true;
+        a.blocks.push(Block::User("old".into()));
+        a.printed = 7;
+        assert_eq!(
+            act(
+                &mut a,
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)
+            ),
+            Action::None
+        );
+        assert!(
+            !a.blocks.is_empty(),
+            "the transcript was cleared under a run that is still writing to it"
+        );
+        assert_eq!(a.printed, 7, "the watermark went with blocks that stayed");
+        match a.blocks.last() {
+            Some(Block::Note { kind, text }) => {
+                assert_eq!(*kind, app::NoteKind::Warn);
+                assert!(text.contains("in flight"), "{text}");
+            }
+            other => panic!("a note explains why nothing happened: {other:?}"),
+        }
+    }
+
+    /// `#777`: `/new` cleared the plan but not the delegated children, so a session that had never
+    /// delegated opened with the previous session's children in the panel.
+    #[test]
+    fn a_new_session_does_not_inherit_the_children_of_the_old_one() {
+        let mut a = app();
+        let child = eclipse_core::tools_delegate::ChildRun {
+            route: "pc1".into(),
+            session_id: "s1".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            iterations: 1,
+            failed: false,
+        };
+        a.children.push(child);
+        a.start_new_session(None);
+        assert!(
+            a.children.is_empty(),
+            "the children of a session that ended"
+        );
+    }
+
+    /// `#777`: `HOME=/home/bob` abbreviated `/home/bobby/proj` to `~by/proj` — a path that does not
+    /// exist, and one that looks like it sits under a home it does not sit under.
+    #[test]
+    fn the_tilde_abbreviation_stops_at_a_directory_boundary() {
+        assert!(!app::abbreviates_to_home("/home/bobby/proj", "/home/bob"));
+        assert!(app::abbreviates_to_home("/home/bob/proj", "/home/bob"));
+        assert!(app::abbreviates_to_home("/home/bob", "/home/bob"));
+        assert!(
+            !app::abbreviates_to_home("/srv/x", "/"),
+            "a home of `/` abbreviates nothing"
+        );
+        assert!(!app::abbreviates_to_home("/srv/x", ""));
     }
 
     /// Ctrl+L is the same clear by another door, and it went through the same non-reset.

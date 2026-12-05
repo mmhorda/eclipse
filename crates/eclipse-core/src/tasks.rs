@@ -298,6 +298,9 @@ pub struct Registry {
     dir: PathBuf,
 }
 
+/// Distinguishes the scratch names one process's `write_new` calls hand to each other.
+static NEW_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Registry {
     /// `state_dir` is the state directory itself (`~/.eclipse/state`), not the `tasks/` inside it:
     /// the caller already knows where its state lives, and this module owns the subdirectory name.
@@ -340,21 +343,43 @@ impl Registry {
     pub fn write(&self, task: &Task) -> std::io::Result<()> {
         validate_id(&task.session).map_err(|e| std::io::Error::other(e.to_string()))?;
         std::fs::create_dir_all(&self.dir)?;
-        let path = self.path(&task.session);
-        let tmp = self.dir.join(format!(".{}.json.tmp", task.session));
         let body = serde_json::to_string_pretty(task).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, body + "\n")?;
-        std::fs::rename(&tmp, &path)
+        // The scratch name belongs to `crate::atomic`, which takes the pid *and* a counter. A fixed
+        // `.<session>.json.tmp` was one name for the whole process, so the parent's `starting` and
+        // the child's `running` for one session shared it: one rename published the other's half a
+        // document, or failed with ENOENT once the other had already moved it away (#773).
+        crate::atomic::write_file_atomically(&self.path(&task.session), &(body + "\n"))
     }
 
     /// Register a task the child has not announced yet, and only then. The child writes `running`
     /// the moment it starts, which can be before this process gets its entry on disk; a plain
     /// `write` would put `starting` back over a live task (`#585`).
+    ///
+    /// The check and the write are one step. `load` and then `write` left the window `#585` only
+    /// narrowed: the child's `running` could land between the two and be overwritten by
+    /// `starting`. A link to a finished body either takes the name or finds it taken, and either
+    /// way the file that appears is whole (#773).
     pub fn write_new(&self, task: &Task) -> std::io::Result<()> {
-        if self.load(&task.session).is_some() {
-            return Ok(());
+        validate_id(&task.session).map_err(|e| std::io::Error::other(e.to_string()))?;
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.path(&task.session);
+        let body = serde_json::to_string_pretty(task).map_err(std::io::Error::other)?;
+        let tmp = self.dir.join(format!(
+            ".{}.{}.{}.json.tmp",
+            task.session,
+            std::process::id(),
+            NEW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        crate::atomic::write_file_atomically(&tmp, &(body + "\n"))?;
+        let linked = std::fs::hard_link(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(()),
+            // Somebody else's entry: the old `load` answered the same way, and the caller's job is
+            // done either way.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
         }
-        self.write(task)
     }
 
     /// One entry, as stored.
@@ -978,5 +1003,38 @@ mod tests {
         let line = describe_event(&AgentEvent::Message("the secret is hunter2".into()));
         assert_eq!(line.as_deref(), Some("replied"));
         let _ = Message::user("x");
+    }
+
+    /// `#773`: `write` named its temp file `.<session>.json.tmp`, one name per entry for the whole
+    /// process — so the parent's `starting` and the child's `running` (or two tools in one turn)
+    /// wrote the same file, and one rename published the other's half a document or failed with
+    /// ENOENT because the other had already moved it.
+    #[test]
+    fn two_writers_of_one_entry_do_not_share_a_temp_name() {
+        let (_dir, registry) = scratch();
+        let registry = std::sync::Arc::new(registry);
+        let body = "x".repeat(1024 * 1024);
+        let writer = |state: State, last: &'static str| {
+            let registry = std::sync::Arc::clone(&registry);
+            let body = body.clone();
+            std::thread::spawn(move || {
+                for _ in 0..40 {
+                    let mut entry = task("123-4-5", state);
+                    entry.prompt = body.clone();
+                    entry.last = last.into();
+                    registry
+                        .write(&entry)
+                        .unwrap_or_else(|e| panic!("a write failed on a shared temp name: {e}"));
+                }
+            })
+        };
+        let one = writer(State::Running, "tool shell");
+        let two = writer(State::Starting, "starting");
+        one.join().unwrap();
+        two.join().unwrap();
+        let entry = registry
+            .load("123-4-5")
+            .expect("the entry must still be a whole JSON document");
+        assert_eq!(entry.prompt.len(), body.len(), "a rename moved a torn body");
     }
 }

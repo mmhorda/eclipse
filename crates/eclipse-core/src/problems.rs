@@ -187,7 +187,18 @@ pub fn collect(cfg: &Config, env: EnvFn) -> Report {
             .problems
             .push(Problem::new(Kind::Context, note.clone()));
     }
+    // `skill_notes` begins with the skills report's own problems and adds one line per broken
+    // skill — both already reported above as `Kind::Skill`, which is why every broken skill used to
+    // appear twice under two headings and the summary line counted it twice (#772). What is left
+    // after that filter is the index's own note: the skills dropped to stay under the budget, which
+    // nothing else says.
     for note in &ctx.skill_notes {
+        let duplicate = skills.problems.contains(note)
+            || (note.starts_with("skill `")
+                && note.contains("is broken and left out of the index"));
+        if duplicate {
+            continue;
+        }
         report
             .problems
             .push(Problem::new(Kind::Context, note.clone()));
@@ -277,6 +288,40 @@ mod tests {
             report.checked.iter().any(|c| c.starts_with("skill root:")),
             "the readout says what was searched, even when it found nothing: {:?}",
             report.checked
+        );
+    }
+
+    /// `#772`: one malformed `SKILL.md` was reported twice — as `Kind::Skill` and again as
+    /// `Kind::Context`, because `skill_notes` begins with the very problems the report already
+    /// holds and adds a second sentence per broken skill.
+    #[test]
+    fn a_broken_skill_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config_dir = home.join(".eclipse");
+        std::fs::create_dir_all(config_dir.join("skills/broken")).unwrap();
+        std::fs::write(
+            config_dir.join("skills/broken/SKILL.md"),
+            "just some text with no frontmatter\n",
+        )
+        .unwrap();
+        let cfg = config_with(&home);
+        let env = [("HOME".to_string(), home.display().to_string())];
+        let lookup = move |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let report = collect(&cfg, &lookup);
+        assert_eq!(
+            report.count(Kind::Skill),
+            1,
+            "one broken skill is one problem: {:?}",
+            report.problems
+        );
+        assert!(
+            !report
+                .problems
+                .iter()
+                .any(|p| p.kind == Kind::Context && p.text.contains("broken")),
+            "the same cause must not also arrive as a context note: {:?}",
+            report.problems
         );
     }
 

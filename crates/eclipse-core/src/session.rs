@@ -615,9 +615,11 @@ pub fn held_locks(dir: &Path) -> Vec<HeldLock> {
     held
 }
 
-#[cfg(unix)]
 /// A lock file nobody is holding: its holder is gone, so the kernel released the lock and the
 /// file is left behind. `eclipse doctor --fix` removes these.
+///
+/// Not `cfg(unix)` (`#774`): [`stale_locks`] is not, and `doctor` names this type, so the two
+/// together were a crate that would not build for a non-unix target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaleLock {
     pub path: PathBuf,
@@ -1072,7 +1074,12 @@ impl SessionStore {
                     })
                 })
                 .map_err(|e| Error::Session(format!("could not read the judgements: {e}")))?;
-            Ok(rows.flatten().collect())
+            // A row that will not decode is an error, not a row to drop (`#774`): swallowing it
+            // shrank a goal's history silently, and every other reader in this file propagates.
+            let out: Vec<crate::goals::Judgement> = rows
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::Session(format!("could not read the judgements: {e}")))?;
+            Ok(out)
         })
     }
 
@@ -1106,7 +1113,12 @@ impl SessionStore {
                     })
                 })
                 .map_err(|e| Error::Session(format!("could not list goals: {e}")))?;
-            Ok(rows.flatten().collect())
+            // Same rule as the judgements above: a goal that will not decode must not vanish from
+            // the sweeper's list, where being absent means never being continued (`#774`).
+            let out: Vec<crate::goals::Goal> = rows
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::Session(format!("could not list goals: {e}")))?;
+            Ok(out)
         })
     }
 
@@ -1830,10 +1842,22 @@ impl SessionStore {
     /// it happened.
     pub fn bot_session(&self, name: &str) -> Result<String> {
         let origin = format!("{BOT_ORIGIN}{name}");
-        for info in self.list_rows(true, true)? {
-            if info.origin == origin && !info.archived {
-                return Ok(info.id);
+        // One row, not the whole list (`#774`): this runs for every bot message and every dashboard
+        // open, under the store's mutex, and building a `SessionInfo` — cost blob and all — for
+        // every session ever created made the work grow with the archive rather than with the row.
+        let found: Option<String> = self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id FROM sessions WHERE origin = ?1 AND archived = 0
+                  ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![origin])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(row.get::<_, String>(0)?)),
+                None => Ok(None),
             }
+        })?;
+        if let Some(id) = found {
+            return Ok(id);
         }
         let id = self.new_id();
         self.begin_bot(&id, name)?;
@@ -1844,12 +1868,17 @@ impl SessionStore {
     /// archives (`#509`).
     pub fn bot_sessions(&self, name: &str) -> Result<Vec<String>> {
         let origin = format!("{BOT_ORIGIN}{name}");
-        Ok(self
-            .list_rows(true, true)?
-            .into_iter()
-            .filter(|info| info.origin == origin && !info.archived)
-            .map(|info| info.id)
-            .collect())
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id FROM sessions WHERE origin = ?1 AND archived = 0
+                  ORDER BY updated_ms DESC, rowid DESC",
+            )?;
+            let ids = stmt
+                .query_map(params![origin], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| Error::Session(format!("could not read the bot's sessions: {e}")))?;
+            Ok(ids)
+        })
     }
 
     /// Create a session row carrying `origin`, before it has a message.
@@ -2372,6 +2401,15 @@ impl SessionStore {
             tx.commit()?;
             Ok(())
         })?;
+        // The pictures go with it (`#774`): `delete` is what the dashboard, `sessions prune` and the
+        // API pruner call, and before this only the CLI's own command removed the directory — every
+        // other path left up to 2 GB of attachments behind a transcript that no longer existed.
+        // After the commit, because a delete that fails on the lock must not take the pictures with
+        // it; and not fatal, because the row is already gone and a second attempt would find no
+        // session at all.
+        if let Err(e) = crate::attachments::forget_beside(&self.dir, id) {
+            eprintln!("warning: session {id} was deleted but its pictures were not: {e}");
+        }
         // The lock file is not in the database, and a stale one would keep naming a
         // session that no longer exists.
         //
@@ -6117,6 +6155,60 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// `#774`: `delete` is what the dashboard, `sessions prune` and the API pruner call. Only the
+    /// CLI's own command used to remove the pictures, so every other path left up to 2 GB of them
+    /// behind a transcript that no longer existed.
+    #[test]
+    fn deleting_a_session_removes_its_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store.append(&id, &Message::user("hello there")).unwrap();
+        let pictures = dir.path().join("attachments").join(&id);
+        std::fs::create_dir_all(&pictures).unwrap();
+        std::fs::write(pictures.join("a.png"), b"not really a png").unwrap();
+
+        store.delete(&id).unwrap();
+        assert!(
+            !pictures.exists(),
+            "the session went and its pictures stayed at {}",
+            pictures.display()
+        );
+    }
+
+    /// `#774`: a judgement row that will not decode was dropped by `flatten()`, so a goal's history
+    /// shrank without a word and a goal with a bad row vanished from the sweeper's list — a goal
+    /// that is not in that list is never continued.
+    #[test]
+    fn a_judgement_that_will_not_decode_is_an_error_not_a_dropped_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        let goal =
+            crate::goals::Goal::new(&id, "ship the release", None, Some(5), 1_700_000_000_000);
+        store.set_goal(&goal).unwrap();
+        store
+            .with_db(|db| {
+                db.conn.execute(
+                    // A blob where the reader expects text: what a migration that drifts a
+                    // column's type leaves behind (`#774`).
+                    "INSERT INTO goal_turns (session_id, turn, verdict, why, at_ms)
+                     VALUES (?1, 1, x'00', NULL, 0)",
+                    params![id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store.goal_turns(&id).is_err(),
+            "a row that will not decode is a read error"
+        );
+        assert!(
+            store.live_goals().is_ok(),
+            "the goal row itself decodes and stays listed"
+        );
     }
 
     /// `#565`: `clear_goal` is two deletes under a comment claiming they were one. The second one

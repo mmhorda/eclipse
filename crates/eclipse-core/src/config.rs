@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 4;
+pub const CONFIG_VERSION: u32 = 5;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1297,6 +1297,26 @@ pub struct CliConfig {
     /// stays in the session. `/reasoning` still overrides it for the process, and never writes
     /// back to the file.
     pub reasoning_display: ReasoningDisplay,
+    /// `#825`: how long a card waits for a person before the answer is a refusal by rule. `0`
+    /// waits forever. One number for every surface that shows a card — the interface's modal, the
+    /// browser's, and the plain terminal prompt — because "how long until nobody answers" is a
+    /// property of the person, not of the front they happen to be sitting at.
+    pub approval_timeout_secs: u64,
+}
+
+/// The default ceiling on a card, in seconds. Matches the constant the dashboard carried before
+/// the key existed (`#825`), so a config that sets nothing behaves exactly as it did.
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
+
+impl CliConfig {
+    /// [`approval_timeout_secs`](Self::approval_timeout_secs) as a duration, `None` for forever.
+    ///
+    /// The `0` spelling is the usual one in this file: a limit of zero is "no limit", not "give up
+    /// immediately" — the latter is what a gate nobody wants would look like.
+    pub fn approval_timeout(&self) -> Option<std::time::Duration> {
+        (self.approval_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.approval_timeout_secs))
+    }
 }
 
 impl Default for CliConfig {
@@ -1309,6 +1329,7 @@ impl Default for CliConfig {
             history_size: 1000,
             clear_on_exit: ClearOnExit::Screen,
             reasoning_display: ReasoningDisplay::default(),
+            approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
         }
     }
 }
@@ -2131,6 +2152,48 @@ impl Config {
             NamedRoute::new(&r.name, &r.config).with_flare_shape(r.max_parallel, r.group.clone())
         }));
         out
+    }
+
+    /// The declared routes the run chain never reaches.
+    ///
+    /// `[provider] fallback` *is* the chain (`#730`), so a route declared beside it is reachable
+    /// only by `--route NAME` — and nothing said so: `config check` answered "every key is read"
+    /// and `doctor` had no line for it, so the way to find out was to have typed the flag already.
+    /// A route a role names (`aux`, `delegate`, `[vision] route`, `[audio]`) does reach a request,
+    /// so it is not reported here: those are the routes that are used without being in the chain.
+    pub fn routes_outside_chain(&self) -> Vec<String> {
+        let chain: Vec<String> = match &self.provider.fallback {
+            Some(list) if !list.is_empty() => list.clone(),
+            // Without a list the chain is `default` alone, and `chain()` refuses a config that
+            // declares routes and says nothing about which to use — that error names them already.
+            None if self.provider.declares_connection() || self.provider.route.is_empty() => {
+                vec![DEFAULT_ROUTE.to_string()]
+            }
+            _ => Vec::new(),
+        };
+        self.provider
+            .route
+            .iter()
+            .map(|r| r.name.clone())
+            .filter(|name| !chain.contains(name) && !self.named_as_role(name))
+            .collect()
+    }
+
+    /// Whether some role in the config sends requests to the route called `name`.
+    fn named_as_role(&self, name: &str) -> bool {
+        let vision = self.vision.route.trim();
+        let roles: [&str; 4] = [
+            self.provider.aux.as_deref().unwrap_or(""),
+            self.provider.delegate.as_deref().unwrap_or(""),
+            vision,
+            // The audio lanes are routes by the same rule as `aux` (`#648`).
+            if self.audio.transcribe.trim().is_empty() {
+                ""
+            } else {
+                self.audio.transcribe.trim()
+            },
+        ];
+        roles.contains(&name) || self.audio.speak.trim() == name
     }
 
     /// The routes that exist, for a sentence that has to name them.
@@ -4069,6 +4132,111 @@ fn writing_the_empty_value_proves_itself_by_reading_back_as_unset() {
 
 #[cfg(test)]
 mod tests {
+    /// `#730`: `[provider] fallback` is the chain, so a route declared beside it is reachable only
+    /// by `--route NAME` — and nothing said so. A route a role names does reach a request, so it is
+    /// not this finding's business.
+    #[test]
+    fn a_declared_route_the_chain_does_not_name_is_reported() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default", "pc1"]
+
+[[provider.route]]
+name = "pc1"
+base_url = "https://pc1.example/v1"
+model = "m"
+
+[[provider.route]]
+name = "ollama-cloud"
+base_url = "https://ollama.com/v1"
+model = "gpt-oss:120b"
+profile = "ollama-cloud"
+api_key_env = "OLLAMA_API_KEY"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.routes_outside_chain(),
+            vec!["ollama-cloud".to_string()],
+            "the route the chain does not name is the one to report"
+        );
+    }
+
+    /// The same declaration is silent once the chain names it, and silent when a role reaches it —
+    /// `aux` sends real requests there, so calling it unreachable would be false.
+    #[test]
+    fn a_route_the_chain_or_a_role_reaches_is_not_reported() {
+        let in_chain = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default", "ollama-cloud"]
+
+[[provider.route]]
+name = "ollama-cloud"
+base_url = "https://ollama.com/v1"
+model = "gpt-oss:120b"
+profile = "ollama-cloud"
+api_key_env = "OLLAMA_API_KEY"
+"#,
+        )
+        .unwrap();
+        assert!(in_chain.routes_outside_chain().is_empty(), "{in_chain:?}");
+
+        for role in ["aux", "delegate"] {
+            let cfg = Config::from_toml_str(&format!(
+                r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+{role} = "ollama-cloud"
+
+[[provider.route]]
+name = "ollama-cloud"
+base_url = "https://ollama.com/v1"
+model = "gpt-oss:120b"
+profile = "ollama-cloud"
+api_key_env = "OLLAMA_API_KEY"
+"#
+            ))
+            .unwrap();
+            assert!(
+                cfg.routes_outside_chain().is_empty(),
+                "`{role}` reaches it: {:?}",
+                cfg.routes_outside_chain()
+            );
+        }
+
+        let vision = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+
+[vision]
+route = "ollama-cloud"
+
+[[provider.route]]
+name = "ollama-cloud"
+base_url = "https://ollama.com/v1"
+model = "gpt-oss:120b"
+profile = "ollama-cloud"
+api_key_env = "OLLAMA_API_KEY"
+"#,
+        )
+        .unwrap();
+        assert!(
+            vision.routes_outside_chain().is_empty(),
+            "`[vision] route` reaches it"
+        );
+    }
+
     // ---------------------------------------------------------------------------------------
     // `#171`: two route keys say how many flares a route holds, and `[flares]` says what a run
     // costs. The arithmetic that combines them lives in `flares::slots`, but the reading of the
@@ -4913,6 +5081,32 @@ timeout_secs = 900
         assert_eq!(c.markdown, Some(true));
         assert_eq!(c.approval, Approval::Auto);
         assert_eq!(c.history_size, 50);
+    }
+
+    /// `#825`: the ceiling on a card is a setting, and `0` is "no ceiling" — the spelling every
+    /// other limit in this file uses — not "give up immediately". Before the key, only the
+    /// dashboard had one (120 s) and the terminal had none.
+    #[test]
+    fn the_approval_timeout_is_a_setting_where_zero_waits_forever() {
+        let d = CliConfig::default();
+        assert_eq!(d.approval_timeout_secs, DEFAULT_APPROVAL_TIMEOUT_SECS);
+        assert_eq!(
+            d.approval_timeout(),
+            Some(std::time::Duration::from_secs(120))
+        );
+
+        let c = Config::from_toml_str("[cli]\napproval_timeout_secs = 45\n")
+            .unwrap()
+            .cli;
+        assert_eq!(
+            c.approval_timeout(),
+            Some(std::time::Duration::from_secs(45))
+        );
+
+        let c = Config::from_toml_str("[cli]\napproval_timeout_secs = 0\n")
+            .unwrap()
+            .cli;
+        assert_eq!(c.approval_timeout(), None, "0 is no ceiling, not a no");
     }
 
     #[test]

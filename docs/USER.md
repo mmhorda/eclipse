@@ -672,6 +672,7 @@ this check says nothing about them.
 # color = true        # unset: colour on a terminal, none when piped
 # markdown = true     # unset: follows colour, so piped output keeps its `**`
 approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux route first
+# approval_timeout_secs = 120   # how long a card waits for you before it is a refusal; 0 waits forever
 history_size = 1000   # arrow-up entries the REPL keeps
 
 [web]
@@ -703,6 +704,21 @@ It answers with one line:
   which is the point of a denial: it teaches the model something.
 - anything else — `escalate`, a word it was not asked for, a timeout, a route that is down — is
   **your card**, exactly as if the mode were `ask`.
+
+A **consequential** call is always `escalate`, never `deny`: anything that deletes, overwrites or
+discards work, sends data off the machine, touches credentials, spends money, or changes the system
+outside the working directory comes to you, and so does a call the judge cannot read. `deny` is for
+what needs no person — a call that is dishonest, or clearly outside what you asked for. A denial is
+final, so a destructive call the judge refused would be a decision you never saw.
+
+**A card waits `[cli] approval_timeout_secs` seconds** — 120 by default, `0` waits forever — in the
+interface's modal and in the browser's card. A card nobody answers is a refusal by rule, and the
+model is told exactly that: `an approval rule declined to run …`, not that you declined. A prompt in
+a plain terminal (`eclipse run` at a TTY) has no timer: the reader is you, and Ctrl-C is the answer.
+
+Every refusal names who gave it: `the judge declined to run …` for a verdict, `the user declined …`
+for your own answer, `an approval rule declined …` for a card that lapsed. The model reads that
+sentence, so it can no longer pass a judge's refusal off as yours.
 
 **Every doubt comes to you.** That is the design, not a fallback: this is the one call in the
 system where a timeout must never read as "carry on". After three failures in one turn the judge
@@ -805,6 +821,11 @@ point of giving one.
 answer unblocks it; the inner tool leaves no row of its own (`#369`). Before that fix the nested
 call's "not answered" was collapsed into an ordinary failure: the turn carried on, nothing appeared
 in `eclipse approve`, and the model was told something was waiting when nothing was.
+
+**A resumed run that is still waiting says so.** If a replayed call comes back waiting again — its
+row answered and then gone, or half-written — the resume ends the run in the waiting state with the
+row still there. It does not fall through to the model with a call that has no answer: the provider
+refuses that history, and the error it returned named the wrong problem entirely (`#790`).
 
 **Where a pause is possible, and where it is not.** A pause needs a turn that can stop and a later
 process that can pick it up:
@@ -1430,6 +1451,13 @@ name this build does not ship is a config error rather than a silent no-op. `off
 the prompt is then the sentence and the files, which is what it was before these blocks existed.
 `eclipse config check` prints the line that answers "what is my model being told", by name.
 
+**The gate is read once, when the session starts.** `auto` is resolved against the model the config
+names, and the blocks are assembled into the system prompt at that moment — so a `/model` or a
+failover inside a running session keeps the blocks the *first* model was given, including the ones
+that cannot apply to the new one. Start a new session (`/new`) after switching families if the
+guidance matters; the context files, the skills index and everything else are unaffected, and a
+`prompt_blocks` list is the same list whichever model arrives.
+
 Each file layer is labelled with its own path:
 
 ```
@@ -1848,6 +1876,12 @@ eclipse cron install-timer # a systemd user timer that ticks once a minute
 much of the text was left on disk. `eclipse cron list --json | jq '.jobs[] | select(.enabled)'` is
 one way to ask what will fire tonight.
 
+**A job's record belongs to its name.** `cron remove` deletes the job's entry in `state/cron.json`
+with the job, so a job added again under the same name starts from its own schedule instead of
+inheriting the anchor of the one before it — and retiming a job from `every 30m` to `daily 07:30`
+re-anchors it at the edit, because a calendar job measured from an interval's last run was due the
+instant it was edited, while one that had never run could never fall due at all (`#771`).
+
 Schedules, in **local** time:
 
 | Form | Meaning |
@@ -2006,7 +2040,10 @@ straight off a camera works, and nothing about it is lost.
   in total. When that fills, the oldest files go first; an attach is only refused if pruning cannot
   make room.
 - `[attachments] dir` puts them somewhere else, and `[attachments] max_total_bytes` raises or
-  lowers the disk budget. `eclipse sessions delete <id>` removes a session's pictures with it.
+  lowers the disk budget. Deleting a session removes its pictures with it, whichever surface did the
+  deleting — `eclipse sessions delete <id>`, the dashboard, or a prune pass.
+- A shrink is given 30 seconds. A helper that has not finished by then is killed and the attach is
+  refused by name, rather than leaving the turn blocked on a process that will never return.
 
 ## A standing goal: `/goal`
 
@@ -2031,6 +2068,10 @@ After every turn the judge (on the `aux` route: `[provider] aux`) answers one of
   answer is tolerated as "continue"; the second stops the goal as `blocked`.
 - **The budget is out loud.** The last turn it allows ends the goal with a note saying the budget
   ran out — never a silent stop.
+- **A stop ends the judgement with the turn.** The judge and the `--gate` command run after the
+  turn, so they take the run's cancel: `/stop` (or Stop in the interface) during either one returns
+  the turn at once and records no verdict, rather than leaving you waiting for the shell timeout
+  and then reading a judgement about a turn nobody finished.
 
 Goals are worked on by whichever process is running the session: the full-screen interface and the
 dashboard (with the tab closed — the gateway starts the next turn), and `eclipse --plain` at the

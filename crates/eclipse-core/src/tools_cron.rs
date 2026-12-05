@@ -192,6 +192,15 @@ just this conversation."
         })
     }
 
+    /// `#826`: listing is not a change, so nobody is asked and no verdict is bought for it.
+    ///
+    /// The trait wants exactly this: "one tool can have a side-effect-free form beside the form
+    /// that runs code", the way `script`'s listing is free. `add`, `remove`, `pause` and `resume`
+    /// all rewrite `cron/jobs.toml`, so they keep the card.
+    fn needs_approval(&self, args: &Value) -> bool {
+        args["action"].as_str() != Some("list")
+    }
+
     fn describe_call(&self, args: &Value) -> String {
         let action = args["action"].as_str().unwrap_or("?");
         let name = args["name"].as_str().unwrap_or("");
@@ -387,6 +396,23 @@ mod tests {
         let workspace = root.join("work");
         std::fs::create_dir_all(&workspace).unwrap();
         (CronTool::new(root.clone(), workspace), root)
+    }
+
+    /// `#826`: listing changes nothing, so it asks nobody and buys no verdict. The four actions
+    /// that rewrite `cron/jobs.toml` keep the card — it is the only time a person sees what a job
+    /// will do, before it runs alone with every `ask` tool auto-approved.
+    #[test]
+    fn listing_does_not_need_approval_and_the_writes_do() {
+        let (t, _root) = tool();
+        assert!(!t.needs_approval(&json!({ "action": "list" })));
+        for action in ["add", "remove", "pause", "resume"] {
+            assert!(
+                t.needs_approval(&json!({ "action": action })),
+                "{action} rewrites the file"
+            );
+        }
+        // A call that names no action is not a listing: the default stays "ask".
+        assert!(t.needs_approval(&json!({})));
     }
 
     #[tokio::test]

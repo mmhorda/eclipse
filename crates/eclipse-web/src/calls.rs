@@ -74,18 +74,19 @@ pub fn outcome(result: &str, live: Option<bool>) -> Outcome {
     }
 }
 
-/// A refusal is the tool declining, not the tool breaking. The sentence a denied call produces is
-/// `the user declined to run \`shell\`: …` — the reason is the user's, so the wording lives in
-/// `tools` and the check here is anchored to that opening rather than to the word.
+/// A refusal is the tool declining, not the tool breaking (`#825`).
+///
+/// The sentence a denied call produces names who refused — ``the user declined to run `shell`: …``,
+/// ``the judge declined to run `shell`: …``, ``an approval rule declined to run `shell`: …`` — and
+/// `approvals::is_declined` is the one place that knows the openings. It used to be one hard-coded
+/// `the user declined to run ` prefix here, so a judge's refusal drew as a call that succeeded.
 ///
 /// `#392`: it used to be `contains("declined")`, so any result that happened to *use* the word — a
 /// `grep` over this file, a diff, a log line — replayed as ⊘ on a call that succeeded. Live and
 /// replayed rows have to agree on the mark, and a prefix only the denial path writes is a signal
 /// both of them can have.
-const DENIED: &str = "the user declined to run `";
-
 fn refused(result: &str) -> bool {
-    result.starts_with(DENIED)
+    eclipse_core::approvals::is_declined(result)
 }
 
 /// `exit code: 3` on the first line, if there is one.
@@ -387,7 +388,8 @@ mod tests {
     }
 
     /// A refusal is not a failure: nothing broke, someone said no. It gets the third mark, and the
-    /// same sentence produces it live and on replay.
+    /// same sentence produces it live and on replay. `#825`: every decider's sentence is one, so a
+    /// judge's refusal and a lapsed card are not drawn as calls that succeeded.
     #[test]
     fn a_declined_call_is_its_own_mark() {
         let text = "the user declined to run `shell`: that would delete the tree";
@@ -397,6 +399,16 @@ mod tests {
             Outcome::Refused,
             "a reload has to agree with the turn it is replaying"
         );
+        for other in [
+            "the judge declined to run `shell`: that deletes the tree",
+            "an approval rule declined to run `shell`: the request timed out before anyone answered",
+        ] {
+            assert_eq!(
+                outcome(other, Some(true)),
+                Outcome::Refused,
+                "every decider's refusal is the same mark: {other}"
+            );
+        }
     }
 
     /// `#392`: the word is not the refusal. A call that *succeeded* and whose output happens to

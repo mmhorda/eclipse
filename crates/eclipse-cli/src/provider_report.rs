@@ -233,13 +233,27 @@ pub fn report(cfg: &Config) -> Report {
                 }
             }
             report.sends = sends;
-            if let Some(off) = &policy.off {
-                report.sends.push(format!("off → {}", describe_off(off)));
+            // On an Ollama-native host the switch that actually lands is `ollama_off`, not `off`
+            // (`#772`): the answer was computed here and thrown away, so the report printed the
+            // wrong switch for exactly the endpoints where the two differ — `think: false` versus
+            // `reasoning_effort: "none"`.
+            match (
+                policy
+                    .ollama_off
+                    .as_ref()
+                    .filter(|_| reasoning::looks_like_ollama(&base_url)),
+                &policy.off,
+            ) {
+                (Some(off), _) => report.sends.push(format!(
+                    "off → {} (Ollama-native host: `think`, not `reasoning_effort`)",
+                    describe_off(off)
+                )),
+                (None, Some(off)) => report.sends.push(format!("off → {}", describe_off(off))),
+                (None, None) => {}
             }
             if policy.levels.is_empty() {
                 report.reasoning = format!("{} (no graded levels)", report.reasoning);
             }
-            let _ = reasoning::looks_like_ollama(&base_url);
         }
     }
     report
@@ -256,5 +270,47 @@ fn describe_off(switch: &reasoning::OffSwitch) -> String {
                 .unwrap_or_default();
             keys.join(", ")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn off_line(base_url: &str) -> String {
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+[provider]
+profile = "ollama-cloud"
+base_url = "{base_url}"
+model = "gpt-oss:120b"
+"#
+        ))
+        .unwrap();
+        report(&cfg)
+            .sends
+            .into_iter()
+            .find(|line| line.starts_with("off →"))
+            .unwrap_or_else(|| panic!("no off line for {base_url}"))
+    }
+
+    /// `#772`: the same profile sends two different off switches depending on the host — `think:
+    /// false` to a local server, `reasoning_effort: "none"` to the cloud. The answer was computed
+    /// here and dropped, so the report named the cloud switch for both.
+    #[test]
+    fn the_off_line_names_the_switch_the_host_will_actually_receive() {
+        let local = off_line("http://127.0.0.1:11434/v1");
+        assert!(
+            local.contains("think"),
+            "a local server takes the native flag: {local}"
+        );
+        assert!(local.contains("Ollama-native"), "{local}");
+
+        let cloud = off_line("https://ollama.com/v1");
+        assert!(
+            !cloud.contains("think"),
+            "the cloud ignores `think` and takes the level: {cloud}"
+        );
+        assert!(!cloud.contains("Ollama-native"), "{cloud}");
     }
 }

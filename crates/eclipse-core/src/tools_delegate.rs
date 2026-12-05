@@ -272,16 +272,31 @@ struct ChildApprover<'a> {
     route: &'a str,
 }
 
-#[async_trait]
-impl Approver for ChildApprover<'_> {
-    async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
-        let marked = crate::approvals::Pending::new(
+impl ChildApprover<'_> {
+    /// The call as the person sees it: whose subagent is asking, and (from the judge) why it was
+    /// passed on. One construction, because two would drift (`#825`).
+    fn marked(&self, call: &crate::approvals::Pending) -> crate::approvals::Pending {
+        crate::approvals::Pending::new(
             call.call_id.clone(),
             call.tool.clone(),
             format!("[subagent on {}] {}", self.route, call.summary),
             call.args.clone(),
-        );
-        self.inner.decide(&marked).await
+        )
+    }
+}
+
+#[async_trait]
+impl Approver for ChildApprover<'_> {
+    async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+        self.inner.decide(&self.marked(call)).await
+    }
+
+    async fn answer(&self, call: &crate::approvals::Pending) -> crate::approvals::Answered {
+        self.inner.answer(&self.marked(call)).await
+    }
+
+    fn can_ask(&self) -> bool {
+        self.inner.can_ask()
     }
 }
 
