@@ -6162,6 +6162,14 @@ fn two_ticks_over_one_state_dir_run_each_job_once() {
         .recv_timeout(Duration::from_secs(20))
         .expect("the second tick never opened its state file");
 
+    // `#865`: a tick re-reads the state before each write now, so the *first* tick opens this path
+    // when it resumes — and a read-open on a pipe nobody is going to write again blocks for ever.
+    // The pipe has done its job: the second tick is held inside that read and its own handle still
+    // points at the pipe. The path goes back to a regular empty state, which is exactly what the
+    // second tick is about to be handed.
+    std::fs::remove_file(&state_path).unwrap();
+    std::fs::write(&state_path, "{\"jobs\":{}}").unwrap();
+
     // The first tick finishes both jobs, records them and lets go of the lock.
     signal(first.id(), libc::SIGCONT);
     let done = first.wait_with_output().unwrap();

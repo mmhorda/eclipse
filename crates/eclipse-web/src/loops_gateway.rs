@@ -112,7 +112,27 @@ async fn goal_turn(st: Shared, session: &str, prompt: &str) {
     };
     if let Err(why) = run_turn(&st, &agent, session, prompt).await {
         eprintln!("goal turn for `{session}` failed: {why}");
-        record_goal_failure(&st, session, why).await;
+        record_goal_failure(&st, session, why.to_string()).await;
+    }
+}
+
+/// Why a turn in the gateway produced no reply.
+///
+/// Kept apart because its two readers want different things from it: a goal turn counts every one
+/// of them against the goal's budget, while a loop tick must not count a cancel — or a turn parked
+/// on an approval — as a failure, or three of them end the loop (#865).
+enum TurnEnd {
+    /// The turn did not happen and nothing is broken: cancelled, or waiting on a person.
+    Stopped(String),
+    /// The run itself could not be made to happen.
+    Failed(String),
+}
+
+impl std::fmt::Display for TurnEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TurnEnd::Stopped(why) | TurnEnd::Failed(why) => f.write_str(why),
+        }
     }
 }
 
@@ -215,8 +235,12 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
         }
     }
     let prompt = state.prompt.clone();
-    let result = run_turn(&st, &agent, &session, &prompt).await;
-    if let Err(why) = agent.loop_tick_end(&root, &mut state, now, result).await {
+    let tick = match run_turn(&st, &agent, &session, &prompt).await {
+        Ok(reply) => loops::Tick::Ran(reply),
+        Err(TurnEnd::Stopped(why)) => loops::Tick::Stopped(why),
+        Err(TurnEnd::Failed(why)) => loops::Tick::Failed(why),
+    };
+    if let Err(why) = agent.loop_tick_end(&root, &mut state, now, tick).await {
         eprintln!("loop tick for {session} ran but could not be recorded: {why}");
     }
 }
@@ -227,9 +251,10 @@ async fn run_turn(
     agent: &Arc<Agent>,
     session: &str,
     prompt: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, TurnEnd> {
     let Some(_permit) = st.try_chat_slot() else {
-        return Err("every chat slot was busy".to_string());
+        // Busy is not broken: the tick was not run, and the next interval will try again.
+        return Err(TurnEnd::Stopped("every chat slot was busy".to_string()));
     };
     // `#775`: the row `/stop` walks. Without it a tick was invisible to every cancel path, and
     // the dashboard answered "nothing is running" while this turn was running.
@@ -248,8 +273,15 @@ async fn run_turn(
         // `#775`: the reply comes back with the run. `last_reply` used to `load_records` the whole
         // session — O(messages) per tick, on a worker — to find the same text.
         Ok(result) => Ok(Some(result.reply)),
-        Err(eclipse_core::Error::Cancelled) => Err("the tick was cancelled".to_string()),
-        Err(e) => Err(format!("{e:#}")),
+        // `#865`: neither of these is a failure — the turn did not run, and running it again next
+        // interval is exactly right.
+        Err(eclipse_core::Error::Cancelled) => {
+            Err(TurnEnd::Stopped("the tick was cancelled".to_string()))
+        }
+        Err(eclipse_core::Error::AwaitingApproval(_)) => Err(TurnEnd::Stopped(
+            "the tick stopped on an unanswered approval".to_string(),
+        )),
+        Err(e) => Err(TurnEnd::Failed(format!("{e:#}"))),
     }
 }
 

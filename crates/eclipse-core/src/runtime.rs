@@ -2554,14 +2554,21 @@ Rules, and an answer that breaks them is thrown away whole:
         root: &std::path::Path,
         state: &mut crate::loops::State,
         now_ms: i64,
-        result: std::result::Result<Option<String>, String>,
+        tick: crate::loops::Tick,
     ) -> crate::Result<()> {
-        let (reply, ran) = match result {
-            Ok(reply) => {
+        // `#865`: a cancelled tick and a tick parked on an approval are skipped, not failed. Only
+        // a run that could not be made to happen counts towards `MAX_CONSECUTIVE_FAILURES`, so Esc
+        // three times on slow ticks no longer ends the loop as "a turn that cannot run".
+        let (reply, ran) = match tick {
+            crate::loops::Tick::Ran(reply) => {
                 state.record(now_ms, crate::loops::Outcome::Ran);
                 (reply, true)
             }
-            Err(why) => {
+            crate::loops::Tick::Stopped(why) => {
+                state.record(now_ms, crate::loops::Outcome::Skipped(why));
+                (None, false)
+            }
+            crate::loops::Tick::Failed(why) => {
                 state.record(now_ms, crate::loops::Outcome::Failed(why));
                 (None, false)
             }
@@ -2604,6 +2611,11 @@ Rules, and an answer that breaks them is thrown away whole:
     /// `/loop stop` or `pause` written meanwhile is the later word: saving the old copy as
     /// Running brought a stopped loop back. When the stored record is no longer this running
     /// loop, it replaces the copy in memory and nothing is written.
+    ///
+    /// What a tick owns is what it measured — the counters, its note, when the next tick is due,
+    /// and whether the loop has ended. Everything else in the record (the prompt, the interval,
+    /// the bounds, the owner) is the other side's word and is saved as the file has it, so a
+    /// record edited during a tick is not rolled back to the copy the tick started with (#865).
     fn save_tick(root: &std::path::Path, state: &mut crate::loops::State) -> crate::Result<()> {
         match crate::loops::load(root, &state.session)? {
             Some(stored)
@@ -2613,7 +2625,20 @@ Rules, and an answer that breaks them is thrown away whole:
                 *state = stored;
                 Ok(())
             }
-            _ => crate::loops::save(root, state),
+            Some(stored) => {
+                let mut merged = stored;
+                merged.fired = state.fired;
+                merged.failures = state.failures;
+                merged.skipped = state.skipped;
+                merged.note = state.note.clone();
+                merged.next_due_ms = state.next_due_ms;
+                merged.status = state.status;
+                merged.ended = state.ended;
+                crate::loops::save(root, &merged)?;
+                *state = merged;
+                Ok(())
+            }
+            None => crate::loops::save(root, state),
         }
     }
 
@@ -5887,9 +5912,14 @@ mod tests {
             let mut held = loops::load(root, "s").unwrap().unwrap();
 
             loops::manage(root, "s", line, Owner::Cli, 10).unwrap();
-            a.loop_tick_end(root, &mut held, 120_000, Ok(Some("tick".into())))
-                .await
-                .unwrap();
+            a.loop_tick_end(
+                root,
+                &mut held,
+                120_000,
+                crate::loops::Tick::Ran(Some("tick".into())),
+            )
+            .await
+            .unwrap();
 
             let stored = loops::load(root, "s").unwrap().unwrap();
             let want = if line == "stop" {

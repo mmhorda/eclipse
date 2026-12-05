@@ -281,13 +281,20 @@ pub async fn run(
             break;
         }
         let started = now_ms() as i64;
-        state
-            .jobs
-            .entry(job.name.clone())
-            .or_default()
-            .last_started_ms = Some(started);
-        state.jobs.entry(job.name.clone()).or_default().runs += 1;
-        cron::save_state(root, &state)?;
+        {
+            let entry = state.jobs.entry(job.name.clone()).or_default();
+            entry.last_started_ms = Some(started);
+            entry.runs += 1;
+        }
+        // One entry, and re-read from the file first: this tick loaded its copy under the lock but
+        // then runs for minutes, and writing that whole copy back undid a `cron remove` that
+        // landed meanwhile — the removed job's anchor came back, and the next job of that name
+        // inherited it (#865). This job's entry is written whole, because the tick owns it.
+        cron::put_job_state(
+            root,
+            &job.name,
+            &state.jobs.get(&job.name).cloned().unwrap_or_default(),
+        )?;
 
         let outcome = run_one(cfg, job).await;
         let (body, failed) = match outcome {
@@ -379,7 +386,12 @@ pub async fn run(
                 "ok".to_string()
             });
         }
-        cron::save_state(root, &state)?;
+        // Same shape as the start: this job's entry whole, on top of whatever the file says now.
+        cron::put_job_state(
+            root,
+            &job.name,
+            &state.jobs.get(&job.name).cloned().unwrap_or_default(),
+        )?;
 
         if json {
             records.push(serde_json::json!({

@@ -19,7 +19,7 @@ use crate::loops_cli;
 use app::{Action, Activity, App, Approval, Block, NoteKind};
 use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::cancel::Cancel;
-use eclipse_core::loops::{Owner, State as LoopState};
+use eclipse_core::loops::{Owner, State as LoopState, Tick as LoopTick};
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::steer::{Steer, SteerPush};
 use eclipse_core::tools::{AllowAll, Approver};
@@ -35,6 +35,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// What a cancelled run says in the transcript, and what a loop tick reads back to tell a cancel
+/// apart from a real failure.
+///
+/// `UiEvent::Done` carries text rather than an error type — the transcript prints it as it is —
+/// so the one string that needs to mean something is named here, once, for both sides (#865).
+const CANCELLED_RUN: &str = "cancelled";
 
 /// Everything the loop can wake up for.
 pub enum UiEvent {
@@ -571,14 +578,19 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     let agent = Arc::clone(&l.agent);
                     let tx = l.tx.clone();
                     let reply = app.last_reply();
-                    let result = match &outcome {
-                        Ok(_) => Ok(reply),
-                        Err(why) => Err(why.clone()),
+                    // `#865`: `Done` carries text, so a cancelled run has to be told apart from a
+                    // real error here — the string it is told apart by is the one this file writes
+                    // two hundred lines down, named once so the two cannot drift.
+                    let tick = match &outcome {
+                        Ok(_) => LoopTick::Ran(reply),
+                        Err(why) if why.as_str() == CANCELLED_RUN => {
+                            LoopTick::Stopped("the tick was cancelled".to_string())
+                        }
+                        Err(why) => LoopTick::Failed(why.clone()),
                     };
                     let now = eclipse_core::session::now_ms() as i64;
                     l.handle.spawn(async move {
-                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, result).await
-                        {
+                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, tick).await {
                             let _ = tx.send(UiEvent::LoopNote(format!(
                                 "could not record the loop tick: {why:#}"
                             )));
@@ -2163,7 +2175,7 @@ fn submit_as(
                 let _ = tx.send(UiEvent::Delegated(run.children));
                 Ok(run.session_id)
             }
-            Err(Error::Cancelled) => Err("cancelled".to_string()),
+            Err(Error::Cancelled) => Err(CANCELLED_RUN.to_string()),
             Err(e) => Err(format!("{e:#}")),
         };
         let _ = tx.send(UiEvent::Done(outcome));

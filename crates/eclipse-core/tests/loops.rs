@@ -11,7 +11,7 @@
 
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::Config;
-use eclipse_core::loops::{self, Ended, Outcome, Owner, Status};
+use eclipse_core::loops::{self, Ended, Outcome, Owner, Status, Tick};
 use eclipse_core::runtime::RunOptions;
 use eclipse_core::tools::AllowAll;
 use eclipse_core::Agent;
@@ -152,11 +152,12 @@ async fn tick(fx: &Fixture, state: &mut loops::State, now: i64) -> bool {
             &RunOptions::default(),
         )
         .await;
-    let result = run
-        .map(|_| Some(TICK_REPLY.to_string()))
-        .map_err(|e| e.to_string());
+    let tick = match run {
+        Ok(_) => Tick::Ran(Some(TICK_REPLY.to_string())),
+        Err(e) => Tick::Failed(e.to_string()),
+    };
     fx.agent
-        .loop_tick_end(&fx.root, state, now, result)
+        .loop_tick_end(&fx.root, state, now, tick)
         .await
         .unwrap();
     true
@@ -187,7 +188,7 @@ async fn a_failed_tick_never_asks_the_until_judge_and_three_in_a_row_end_the_loo
             &fx.root,
             &mut state,
             120_000,
-            Err("provider said no".to_string()),
+            Tick::Failed("provider said no".to_string()),
         )
         .await
         .unwrap();
@@ -205,13 +206,23 @@ async fn a_failed_tick_never_asks_the_until_judge_and_three_in_a_row_end_the_loo
     assert_eq!(state.failures, 1);
 
     fx.agent
-        .loop_tick_end(&fx.root, &mut state, 240_000, Err("still no".to_string()))
+        .loop_tick_end(
+            &fx.root,
+            &mut state,
+            240_000,
+            Tick::Failed("still no".to_string()),
+        )
         .await
         .unwrap();
     assert_eq!(state.status, Status::Running);
 
     fx.agent
-        .loop_tick_end(&fx.root, &mut state, 360_000, Err("nope".to_string()))
+        .loop_tick_end(
+            &fx.root,
+            &mut state,
+            360_000,
+            Tick::Failed("nope".to_string()),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -225,6 +236,64 @@ async fn a_failed_tick_never_asks_the_until_judge_and_three_in_a_row_end_the_loo
         before,
         "not one judge call across three failed ticks"
     );
+}
+
+#[tokio::test]
+async fn a_cancelled_or_parked_tick_is_skipped_and_never_ends_the_loop() {
+    // `#865`: every `Err` a run returned was a `Failed` tick, and three in a row ended the loop as
+    // "a turn that cannot run". Esc on three slow ticks did that, and so did a loop whose turn was
+    // parked on an approval — neither is a loop that cannot run.
+    let fx = fixture(true).await;
+    let mut state = start(
+        &fx.root,
+        "s1",
+        "2m check the build --until \"the build is green\"",
+        0,
+    );
+    let before = fx.seen.lock().unwrap().len();
+
+    for (now, why) in [
+        (120_000, "the tick was cancelled"),
+        (240_000, "the tick stopped on an unanswered approval"),
+        (360_000, "the tick was cancelled"),
+        (480_000, "the tick was cancelled"),
+    ] {
+        fx.agent
+            .loop_tick_end(&fx.root, &mut state, now, Tick::Stopped(why.to_string()))
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        state.status,
+        Status::Running,
+        "a person pressing Esc is not a loop that cannot run"
+    );
+    assert_eq!(state.failures, 0, "a stopped tick is not a failure");
+    assert_eq!(state.skipped, 4, "each one is counted as the skip it was");
+    assert!(state
+        .note
+        .as_deref()
+        .unwrap_or_default()
+        .contains("the tick was cancelled"));
+    assert_eq!(
+        fx.seen.lock().unwrap().len(),
+        before,
+        "a tick that did not run still spent an aux call judging it"
+    );
+
+    // A real failure after them counts from where it stands, so the two are never confused.
+    fx.agent
+        .loop_tick_end(
+            &fx.root,
+            &mut state,
+            600_000,
+            Tick::Failed("provider down".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.failures, 1);
+    assert_eq!(state.status, Status::Running);
 }
 
 #[tokio::test]
@@ -463,7 +532,12 @@ async fn an_unreadable_until_answer_keeps_the_loop_going_and_is_recorded() {
         .await
         .unwrap();
     agent
-        .loop_tick_end(&root, &mut state, 120_000, Ok(Some(TICK_REPLY.into())))
+        .loop_tick_end(
+            &root,
+            &mut state,
+            120_000,
+            Tick::Ran(Some(TICK_REPLY.into())),
+        )
         .await
         .unwrap();
 
@@ -479,6 +553,47 @@ async fn an_unreadable_until_answer_keeps_the_loop_going_and_is_recorded() {
         .contains("not yes or no"));
     assert_eq!(state.skipped, 0);
     drop(dir);
+}
+
+#[tokio::test]
+async fn a_tick_keeps_the_prompt_the_record_gained_while_it_was_running() {
+    // `#865`: the tick saved the copy the front loaded before the turn, which is minutes old. Every
+    // field came from that copy, so anything written to the record in between — a hand edit, an
+    // edit from another window — was rolled back by the tick that finished after it.
+    let fx = fixture(false).await;
+    let mut state = start(&fx.root, "s1", "2m the old prompt", 0);
+    state.next_due_ms = 120_000;
+    assert!(fx
+        .agent
+        .loop_tick_begin(&fx.root, &mut state, 120_000)
+        .unwrap());
+
+    // Somebody rewrites the prompt while this tick runs: same record, same interval.
+    let mut edited = loops::load(&fx.root, "s1").unwrap().unwrap();
+    edited.prompt = "the new prompt".to_string();
+    loops::save(&fx.root, &edited).unwrap();
+
+    fx.agent
+        .loop_tick_end(
+            &fx.root,
+            &mut state,
+            120_000,
+            Tick::Ran(Some("done".into())),
+        )
+        .await
+        .unwrap();
+
+    let after = loops::load(&fx.root, "s1").unwrap().unwrap();
+    assert_eq!(
+        after.prompt, "the new prompt",
+        "the tick put its stale copy of the prompt back"
+    );
+    assert_eq!(after.fired, 1, "and the tick's own count still landed");
+    assert_eq!(
+        state.prompt, "the new prompt",
+        "the front's copy is the file's"
+    );
+    drop(fx.dir);
 }
 
 #[tokio::test]
