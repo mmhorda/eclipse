@@ -727,8 +727,17 @@ impl OpenAiProvider {
             Reasoning::Undeclared => {
                 // `omit` is not a value an undeclared backend was asked to take — it is the
                 // absence of the field, and sending the word would be the opposite (`#278`).
+                //
+                // `#872`: the raw dial string went out verbatim, so `off`, a capitalised level or a
+                // word outside the ladder reached a backend that declared no vocabulary and came
+                // back a 400. Only a rung goes out, and `off` sends nothing: an undeclared backend
+                // has no off-switch this build knows how to name.
                 if let Some(level) = asked.as_deref() {
-                    if !crate::reasoning::is_omit(level) {
+                    let level = level.trim().to_ascii_lowercase();
+                    if !crate::reasoning::is_omit(&level)
+                        && level != "off"
+                        && crate::reasoning::is_level(&level)
+                    {
                         body["reasoning_effort"] = json!(level);
                     }
                 }
@@ -782,12 +791,12 @@ impl OpenAiProvider {
                 .unwrap_or("options.num_ctx");
             merge_json(body, crate::reasoning::field_path(field, json!(ctx)));
         }
-        if let Some(cap) = limits.max_output {
-            let field = self
-                .profile
-                .max_tokens_field
-                .clone()
-                .unwrap_or_else(|| "max_tokens".to_string());
+        // `#872`: a profile that sets `max_tokens_field = None` says the backend takes no such
+        // field. Defaulting to `max_tokens` put one there anyway, and a backend that rejects
+        // unknown fields answered 400 to every request — with no config the person could change to
+        // make it stop. The normal path only writes a cap when the field is named; so does this.
+        if let (Some(cap), Some(field)) = (limits.max_output, self.profile.max_tokens_field.clone())
+        {
             // A ceiling, not a default: 4096 asked for with a 2048 cap is 2048, and an unset ask is
             // still capped — a profile that publishes 2048 does not want a runaway reply because
             // the config left the field out.

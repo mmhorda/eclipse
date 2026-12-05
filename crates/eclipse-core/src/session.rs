@@ -1847,26 +1847,42 @@ impl SessionStore {
     /// it happened.
     pub fn bot_session(&self, name: &str) -> Result<String> {
         let origin = format!("{BOT_ORIGIN}{name}");
+        let candidate = self.new_id();
         // One row, not the whole list (`#774`): this runs for every bot message and every dashboard
         // open, under the store's mutex, and building a `SessionInfo` — cost blob and all — for
         // every session ever created made the work grow with the archive rather than with the row.
-        let found: Option<String> = self.with_db(|db| {
-            let mut stmt = db.conn.prepare(
-                "SELECT id FROM sessions WHERE origin = ?1 AND archived = 0
-                  ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
-            )?;
-            let mut rows = stmt.query(params![origin])?;
-            match rows.next()? {
-                Some(row) => Ok(Some(row.get::<_, String>(0)?)),
-                None => Ok(None),
+        //
+        // `#871`: the read and the create were two `with_db` calls, so two messages for one bot
+        // arriving together both answered "none" and each opened a live conversation under its own
+        // id — the history split, and every later call took whichever row was newer. One immediate
+        // transaction means the second caller sees what the first wrote.
+        self.with_db(|db| {
+            let tx = db
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let found: Option<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM sessions WHERE origin = ?1 AND archived = 0
+                      ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
+                )?;
+                let mut rows = stmt.query(params![origin])?;
+                match rows.next()? {
+                    Some(row) => Some(row.get::<_, String>(0)?),
+                    None => None,
+                }
+            };
+            if let Some(id) = found {
+                return Ok(id);
             }
-        })?;
-        if let Some(id) = found {
-            return Ok(id);
-        }
-        let id = self.new_id();
-        self.begin_bot(&id, name)?;
-        Ok(id)
+            tx.execute(
+                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                 ON CONFLICT(id) DO NOTHING",
+                params![candidate, now_ms() as i64, origin],
+            )?;
+            tx.commit()?;
+            Ok(candidate.clone())
+        })
     }
 
     /// Every conversation `name` has that is still open, newest first: what clearing a bot
@@ -2163,7 +2179,14 @@ impl SessionStore {
         self.with_db(|db| {
             // One transaction, because the body and the index are one decision: a crash between
             // them left a search hit whose content no longer matched the message it names.
-            let tx = db.conn.unchecked_transaction()?;
+            //
+            // `#871`: `unchecked_transaction` is `BEGIN DEFERRED`, and this one reads before it
+            // writes — so a writer that committed in between made the lock upgrade fail with
+            // `SQLITE_BUSY` at once (`busy_timeout` is not consulted for it) and the "image seen"
+            // text was lost, which meant the picture was described again on the next turn.
+            let tx = db
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let row: Option<String> = tx
                 .query_row(
                     "SELECT body FROM messages WHERE session_id = ?1 AND seq = ?2",

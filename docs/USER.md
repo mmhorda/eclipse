@@ -5308,14 +5308,16 @@ the top of this file).
   is a block (the panel fill and the blue left rule); the model's answer, its reasoning fold and
   its tool rows sit on the page background with no box, the way the terminal prints them. An
   approval card and an error keep their frame: they are a question and a verdict, not a turn.
-- **Closing the page does not stop the run.** If the browser goes away (tab closed, reloaded,
-  navigated off) the connection closes, the page stops reading the stream — and the run goes on
-  in the server, which is where the run was always going: it carries the turn to the end and the
-  store keeps the rows it wrote, so a reopened session shows the full transcript. This is the
-  issue's (`#643`) rule, and it is covered by a test. The page has no `runId` after a reload and
-  therefore offers no Stop for a run it cannot name; the gateway is the one that can stop it,
-  through `POST /api/runs/<run_id>/cancel` with the id from the first SSE event — but with no id
-  in hand, the honest version is that the run is not this tab's and leaves it alone.
+- **Closing the page stops the run.** If the browser goes away (tab closed, reloaded, navigated
+  off) the connection closes, the page stops reading the stream — and the run is cancelled: the
+  response body carries the run's own `Cancel`, the in-flight model call is dropped, and the chat
+  slot comes back. `#643` had it the other way, on the premise that the tab could come back for
+  the turn; it cannot, because a reload has no `runId`, so nothing can reattach and the page
+  offers no Stop for a run it cannot name — which made a closed tab a turn spending the rest of
+  its budget for nobody (`#851`). What the turn had already stored stays: a reopened session
+  shows the prompt and any completed tool results, never an invented answer. A run that is still
+  in flight can also be stopped by name, through `POST /api/runs/<run_id>/cancel` with the id
+  from the first SSE event.
 - **The URL is the address of the session on screen.** Opening a session, or starting a new
   one, writes the session into the address bar (`?session=<id>`) with `history.replaceState`, so
   a reload, a bookmark and a second tab all land on the same transcript instead of a blank page.

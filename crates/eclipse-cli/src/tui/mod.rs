@@ -446,6 +446,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // interface's own copy of "a tick of mine is in flight" — the file answers that question for
     // another process, and this answers it for this one, so the run's end is reported once.
     let mut ticking: Option<(std::path::PathBuf, LoopState)> = None;
+    // `#870`: one frame per frame. A streamed reply queues one event per token, and the loop
+    // painted after every one of them — a full layout, two size ioctls and a ratatui diff per
+    // token — so a fast model made the interface paint-bound and a keystroke waited behind the
+    // queue. Deltas now share a frame; anything a person did still paints at once.
+    const FRAME: Duration = Duration::from_millis(33);
+    let mut dirty = false;
+    let mut last_paint = std::time::Instant::now();
 
     // The header is printed once, above the live region, and then scrolls away like any other
     // line: a fact about the session does not need repainting, and the readout still names the
@@ -472,6 +479,8 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             break;
         }
         let mut redraw = false;
+        // A token is not a keystroke: only a burst of model deltas may wait for the frame.
+        let urgent = !matches!(&event, Ok(UiEvent::Agent(_)));
         match event {
             // The reader thread died (`#413`). The sender clone this function holds keeps the
             // channel connected forever, so `Disconnected` never arrives and the old loop spun at
@@ -1057,7 +1066,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     Action::Quit => app.quit = true,
                 }
             }
-            Err(RecvTimeoutError::Timeout) => continue,
+            // Not `continue`: a frame deferred by the cap below is drawn on this pass, and the
+            // timeout is the clock that guarantees it comes.
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if redraw {
@@ -1068,7 +1079,12 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 .as_ref()
                 .map(|flight| flight.steer.waiting())
                 .unwrap_or_default();
+            dirty = true;
+        }
+        if dirty && (urgent || last_paint.elapsed() >= FRAME) {
             paint(&mut terminal, &mut app)?;
+            dirty = false;
+            last_paint = std::time::Instant::now();
         }
     }
     // The terminal is the reader's again — but its last frame is not, and a shell prompt under a

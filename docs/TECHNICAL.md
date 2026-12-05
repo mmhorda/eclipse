@@ -1375,9 +1375,12 @@ A cancelled run returns `Error::Cancelled` and:
   the next run, exactly like a crash.
 
 Front-ends: the CLI cancels on SIGINT (a second SIGINT exits 130 at once), the dashboard
-on `POST /api/runs/:id/cancel` (or the `/stop` word). A closed response body does **not**
-cancel the run: the run belongs to the gateway, and a reload mid-run leaves it to carry the
-turn to the end — the store keeps the rows it wrote (`#643`).
+on `POST /api/runs/:id/cancel` (or the `/stop` word). A closed response body **cancels** the
+run: the SSE stream's own state carries a drop guard holding the run's `Cancel` (`#851`), so a
+tab closed, a reload or a lost connection stops the turn at its next boundary and hands the
+chat slot back, keeping only the rows the turn had already written. `#643` had it the other
+way — the run belonged to the gateway and finished anyway — but the page has no re-attach
+route, so that turn spent the rest of its budget for nobody.
 
 **`/stop` is the word for that token** (`#645`), and each front end reaches the *same* handle its
 gesture does rather than growing a second path. The full-screen interface holds the run in
