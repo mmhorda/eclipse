@@ -2319,7 +2319,20 @@ impl Agent {
             {
                 crate::hooks::OutcomeAction::Proceed => outcome.output,
                 crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
-                crate::hooks::OutcomeAction::Stop(reason) => return Err(Error::Stopped(reason)),
+                crate::hooks::OutcomeAction::Stop(reason) => {
+                    // The call has already run. Returning with its row and decision intact makes
+                    // the next resume run it again, so it is answered and spent first. The hook
+                    // never produced a safe version of the output, so the model reads the reason.
+                    let msg = Message::tool_result(
+                        &call.id,
+                        format!("the call ran, but a hook stopped the run: {reason}"),
+                    );
+                    self.store.append(id, &msg)?;
+                    self.store
+                        .set_tool_outcome(id, &call.id, outcome.is_error)?;
+                    self.store.clear_call(id, &call.id)?;
+                    return Err(Error::Stopped(reason));
+                }
             };
             // `#414`: after the hooks, never before — see `dispatch_scoped`.
             let output = crate::tools::truncate(output, self.tools.max_output_bytes());
@@ -7653,6 +7666,74 @@ mod tests {
             !contents.iter().any(|c| c.contains("go")),
             "the original user prompt must be gone once history is replaced: {contents:?}"
         );
+    }
+
+    /// A hook `Stop` on a replayed call that already ran must spend the call: the answer goes into
+    /// the transcript and the approval row goes away, or the next resume runs it a second time.
+    #[tokio::test]
+    async fn a_hook_stop_after_a_replayed_call_ran_does_not_leave_it_replayable() {
+        struct StopOnOutcome;
+        #[async_trait]
+        impl crate::hooks::LoopHook for StopOnOutcome {
+            async fn on_outcome(
+                &self,
+                _ev: crate::hooks::Outcome<'_>,
+            ) -> crate::hooks::OutcomeAction {
+                crate::hooks::OutcomeAction::Stop("no more output".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+            let a = agent(p, dir.path(), 4);
+            assert!(a
+                .run(Some("s1"), "write it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        let store = SessionStore::new(dir.path().join("sessions"));
+        crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap();
+
+        let resume = RunOptions {
+            resume: true,
+            ..Default::default()
+        };
+        let a = agent(Scripted::new(vec![]), dir.path(), 4)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(StopOnOutcome)]));
+        let err = a
+            .run_with(Some("s1"), "", &AllowAll, &|_| {}, &resume)
+            .await
+            .expect_err("the hook stopped the run");
+        assert!(matches!(err, Error::Stopped(_)), "{err:?}");
+        let written = dir.path().join("ws/probe.txt");
+        assert!(written.exists(), "the approved call ran");
+
+        assert!(
+            a.store().pending_calls("s1").unwrap().is_empty(),
+            "the spent call is still on record and would run again"
+        );
+        let history = a.store().load("s1").unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|m| m.tool_call_id.as_deref() == Some("c1"))
+                .count(),
+            1,
+            "the call has one answer in the transcript"
+        );
+
+        // A second resume must not run it again.
+        std::fs::remove_file(&written).unwrap();
+        let a = agent(
+            Scripted::new(vec![Message::assistant("done")]),
+            dir.path(),
+            4,
+        );
+        a.run_with(Some("s1"), "", &AllowAll, &|_| {}, &resume)
+            .await
+            .unwrap();
+        assert!(!written.exists(), "the call ran a second time");
     }
 
     /// Cancels the run the first time a replayed call comes back.
