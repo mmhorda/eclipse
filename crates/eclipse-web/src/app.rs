@@ -11451,6 +11451,82 @@ mod tests {
         );
     }
 
+    /// `#731`: the provider row closed the menu it was drawn in. A row's click handler emptied
+    /// `#modellist`, which detached the very `<button>` the click was still bubbling through, so
+    /// the document-level dismissal saw a target in neither the panel nor the page, shut the menu
+    /// and bumped `modelSeq` — and the fetch's answer was dropped by its own guard. Three parts,
+    /// and the page is wrong if any one of them comes back: an outside click on a node this page
+    /// has already replaced is not an outside click, no row handler empties the list it lives in,
+    /// and a failed `/api/models` says so rather than looking like a menu that never answered.
+    #[test]
+    fn a_provider_row_does_not_close_the_menu_it_was_drawn_in() {
+        let html = INDEX_HTML;
+
+        // 1. The dismissal ignores a target the page has already replaced, and it decides that
+        //    before it decides the click was outside the panel.
+        let dismissal = html
+            .split("models.contains(e.target) || modelLabel.contains(e.target)")
+            .next()
+            .expect("the document-level dismissal that shuts the menu");
+        let just_before = &dismissal[dismissal.len().saturating_sub(240)..];
+        assert!(
+            just_before.contains("if (!document.contains(e.target)) return;"),
+            "the dismissal returns on a detached target before it tests the panel: {just_before}"
+        );
+
+        // 2. Neither handler empties the list it is drawn in before its first await.
+        for name in ["loadModels", "openModels"] {
+            let body = function_body(html, name).unwrap_or_else(|| panic!("{name} is missing"));
+            let first_await = body
+                .find("await ")
+                .unwrap_or_else(|| panic!("{name} awaits something: {body}"));
+            let before = &body[..first_await];
+            assert!(
+                !before.contains("modelList.textContent = ''"),
+                "{name} empties #modellist before its first await, which detaches the row that \
+                 was clicked while its click is still bubbling (#731): {before}"
+            );
+        }
+
+        // The wipe still happens, one task later: the click has finished by then, and `modelSeq`
+        // still decides whether the redraw is the newest one.
+        let redraw = function_body(html, "redrawAfterClick")
+            .expect("the one place a row's own redraw clears its list");
+        let timer = redraw
+            .find("setTimeout(")
+            .unwrap_or_else(|| panic!("the redraw waits for the click to finish: {redraw}"));
+        let wipe = redraw
+            .find("modelList.textContent = ''")
+            .unwrap_or_else(|| panic!("the redraw replaces the list: {redraw}"));
+        assert!(
+            timer < wipe,
+            "the list is emptied inside the deferred task, not before it: {redraw}"
+        );
+
+        // 3. The two navigation rows still exist and still go where they say.
+        assert!(
+            html.contains("modelRow('‹ providers', 'dim', openModels)"),
+            "a model list still offers the way back to the providers"
+        );
+        let open = function_body(html, "openModels").expect("openModels");
+        assert!(
+            open.contains("() => loadModels(p.name, current, label)"),
+            "a provider row asks for that provider's models: {open}"
+        );
+
+        // 4. A failed answer writes `#modelnote`, so a closed-looking menu cannot be mistaken for
+        //    one that never answered.
+        let load = function_body(html, "loadModels").expect("loadModels");
+        assert!(
+            load.contains("modelNote.textContent = data.error || ('HTTP ' + r.status)"),
+            "a refused /api/models says which refusal it was: {load}"
+        );
+        assert!(
+            load.contains("modelNote.textContent = String(e)"),
+            "a fetch that throws says so too: {load}"
+        );
+    }
+
     /// `#282`: the menu is the table, served. The reply is `COMMANDS` filtered to `Front::Web`,
     /// compared against the table rather than against a list written here — a second list is the
     /// drift this route exists to prevent.

@@ -2002,6 +2002,26 @@
     modelNote.textContent = '';
   }
 
+  // A menu row may redraw the menu, but nothing it does may make its own click look like a click
+  // outside (#731). Emptying `#modellist` in a row's own handler detaches the very <button> whose
+  // click is still bubbling; `models.contains()` is then false for a target that is in neither the
+  // panel nor the page, so the dismissal below shuts the menu and bumps `modelSeq` — and the
+  // fetch's answer is thrown away by its own guard, which is why the click looked like it did
+  // nothing. So a row's redraw runs one task later, after the click has finished, and is dropped
+  // if the answer arrived first. A newer open still wins either way: the guard is `modelSeq`.
+  // `setTimeout`, not `queueMicrotask`: a microtask checkpoint runs when the listener returns and
+  // the event still has listeners to reach, which is the bubble this is trying to get out of.
+  function redrawAfterClick(mine, text) {
+    let answered = false;
+    setTimeout(() => {
+      if (answered || mine !== modelSeq) return;
+      modelList.textContent = '';
+      modelSub.textContent = '';
+      modelRow(text, 'dim');
+    }, 0);
+    return () => { answered = true; };
+  }
+
   // `onClick` absent means a row that is a statement ("listing models…", a section head), not a
   // choice: it is drawn disabled, so the pointer and the keyboard agree it cannot be picked.
   function modelRow(text, cls, onClick, into) {
@@ -2222,10 +2242,11 @@
     modelList.hidden = false;
     modelSub.hidden = true;
     modelLabel.setAttribute('aria-expanded', 'true');
-    modelList.textContent = '';
-    modelSub.textContent = '';
     modelNote.textContent = '';
-    modelRow('listing providers…', 'dim');
+    // `‹ providers` is a row inside the list it is about to replace, so the replacement waits for
+    // this click to finish (#731). One provider draws no step, so the placeholder is the only thing
+    // that is drawn before the answer.
+    const answered = redrawAfterClick(mine, 'listing providers…');
     let providers = null;
     let current = null;
     try {
@@ -2237,9 +2258,11 @@
         current = data.current || null;
       }
     } catch (e) { /* a dashboard without the route keeps the one-provider shape */ }
+    answered();
     if (mine !== modelSeq) return;
     if (providers && providers.length > 1) {
       modelList.textContent = '';
+      modelSub.textContent = '';
       modelRow('provider', 'head');
       for (const p of providers) {
         const dead = p.reachable === false;
@@ -2271,15 +2294,21 @@
     modelList.hidden = false;
     modelSub.hidden = true;
     modelLabel.setAttribute('aria-expanded', 'true');
-    modelList.textContent = '';
     modelNote.textContent = '';
-    modelRow(label ? 'listing ' + label + '…' : 'listing models…', 'dim');
+    // A provider row is inside the list this replaces, so the replacement waits for the click that
+    // asked for it (#731).
+    const answered = redrawAfterClick(mine, label ? 'listing ' + label + '…' : 'listing models…');
     let r;
     const url = '/api/models' + (route ? '?route=' + encodeURIComponent(route) : '');
     try { r = await fetch(url); }
-    catch (e) { if (mine === modelSeq) { modelList.textContent = ''; modelNote.textContent = String(e); } return; }
+    catch (e) {
+      answered();
+      if (mine === modelSeq) { modelList.textContent = ''; modelNote.textContent = String(e); }
+      return;
+    }
     if (r.status === 401) return location.reload();
     const data = await r.json().catch(() => ({}));
+    answered();
     if (mine !== modelSeq) return;
     modelList.textContent = '';
     if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
@@ -2334,6 +2363,11 @@
     // A click anywhere but the panel and its label closes it; a click on a row keeps it open
     // long enough to show why a choice failed.
     if (models.hidden) return;
+    // A click on something this page has already replaced is not a click outside the panel
+    // (#731): a row's own redraw detaches its <button> mid-bubble, and `contains` is false for a
+    // node that is in neither the panel nor the document. Deciding this first is what stops a
+    // menu from shutting itself.
+    if (!document.contains(e.target)) return;
     if (models.contains(e.target) || modelLabel.contains(e.target)) return;
     closeModels();
   });
