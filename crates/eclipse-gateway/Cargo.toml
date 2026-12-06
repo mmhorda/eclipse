@@ -13,8 +13,8 @@ name = "eclipse-gateway"
 path = "src/main.rs"
 
 [dependencies]
-eclipse-core = { version = "0.21.0", path = "../eclipse-core" }
-eclipse-web = { version = "0.21.0", path = "../eclipse-web" }
+eclipse-core = { version = "0.22.0", path = "../eclipse-core" }
+eclipse-web = { version = "0.22.0", path = "../eclipse-web" }
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
