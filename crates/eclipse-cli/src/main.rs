@@ -382,7 +382,8 @@ enum CheckpointsCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Put a snapshot back. Files edited by hand after the agent wrote them are kept
+    /// Put a snapshot back. The tree is snapshotted first, so a rollback can be undone; files
+    /// edited by hand after the agent wrote them are kept, and nothing is deleted without --all
     Rollback {
         /// The snapshot number `list` prints (1 = newest), or a hash prefix
         n: String,
@@ -395,6 +396,9 @@ enum CheckpointsCmd {
         /// Restore only this file, relative to the project
         #[arg(long)]
         file: Option<String>,
+        /// Report what a rollback would restore, overwrite and delete, and change nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show what a snapshot would change, as a unified diff
     Diff {
@@ -3903,9 +3907,21 @@ async fn real_main() -> Result<()> {
                 Some(CheckpointsCmd::List { dir, json }) => {
                     checkpoints_cli::list(&cfg, &style, dir.clone(), *json)?
                 }
-                Some(CheckpointsCmd::Rollback { n, dir, all, file }) => {
-                    checkpoints_cli::rollback(&cfg, &style, n, dir.clone(), *all, file.clone())?
-                }
+                Some(CheckpointsCmd::Rollback {
+                    n,
+                    dir,
+                    all,
+                    file,
+                    dry_run,
+                }) => checkpoints_cli::rollback(
+                    &cfg,
+                    &style,
+                    n,
+                    dir.clone(),
+                    *all,
+                    file.clone(),
+                    *dry_run,
+                )?,
                 Some(CheckpointsCmd::Diff { n, dir, file }) => {
                     checkpoints_cli::diff(&cfg, &style, n, dir.clone(), file.clone())?
                 }
