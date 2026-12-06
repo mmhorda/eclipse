@@ -81,9 +81,19 @@ fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
             "`{asked}` is a secret file (`.env` and its variants); the page does not read it"
         ));
     }
+    // Every decision below is made on the path the reader will actually open. A workspace link
+    // is a second name for a file the page refuses by name — `notes.txt` -> `.env` passed the check
+    // above — and a path that cannot be resolved is refused rather than falling back to the name it
+    // was asked for (`#943`).
+    let real =
+        std::fs::canonicalize(&path).map_err(|e| format!("`{asked}` cannot be resolved: {e}"))?;
+    if is_secret_file(&real) {
+        return Err(format!(
+            "`{asked}` is a link to a secret file (`.env` and its variants); the page does not read it"
+        ));
+    }
     // Hidden roots are compared after resolution, so a symlink inside the workspace that points at
     // `~/.ssh` is refused like the path itself would be.
-    let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     for hidden in &scope.hidden {
         let hidden = std::fs::canonicalize(hidden).unwrap_or_else(|_| hidden.clone());
         if real == hidden || real.starts_with(&hidden) {
@@ -93,7 +103,7 @@ fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
             ));
         }
     }
-    Ok(path)
+    Ok(real)
 }
 
 fn is_secret_file(path: &Path) -> bool {
@@ -157,13 +167,17 @@ fn list_dir(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
-        if is_secret_file(&path) {
+        // A listing is a probe: an entry the reader would refuse must not appear usable, so the
+        // check is made on the resolved path here too — otherwise the tree advertises a link the
+        // download route answers with a sentence (`#943`).
+        let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if is_secret_file(&path) || is_secret_file(&real) {
             continue;
         }
         if scope
             .hidden
             .iter()
-            .any(|h| path.starts_with(h) || path == *h)
+            .any(|h| path.starts_with(h) || path == *h || real.starts_with(h))
         {
             continue;
         }
@@ -208,9 +222,17 @@ pub async fn read_text(State(st): State<Shared>, Query(ask): Query<Ask>) -> Resp
 
 fn text_of(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
     let path = resolve(scope, asked)?;
-    let meta = std::fs::metadata(&path).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    // `symlink_metadata` and an `is_file` gate: a FIFO inside the workspace blocked a
+    // `spawn_blocking` worker on `open` forever, and a device node has no bytes to preview (`#943`).
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
     if meta.is_dir() {
         return Err(format!("`{asked}` is a directory; list it instead"));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "`{asked}` is not a regular file (a fifo, socket or device), so there are no bytes to preview"
+        ));
     }
     if meta.len() > TEXT_CAP as u64 {
         return Err(format!(
@@ -218,7 +240,13 @@ fn text_of(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
             meta.len()
         ));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    let bytes = read_capped(&path, TEXT_CAP as u64)
+        .map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    if bytes.len() > TEXT_CAP {
+        return Err(format!(
+            "`{asked}` grew past the {TEXT_CAP}-byte preview limit while it was being read"
+        ));
+    }
     // A NUL in the first block is the cheapest honest test there is: text files do not carry one,
     // and everything that does would be drawn as mojibake or, worse, as a page that looks like it
     // said something.
@@ -274,9 +302,15 @@ pub async fn download(State(st): State<Shared>, Query(ask): Query<Ask>) -> Respo
 
 fn file_of(scope: &Scope, asked: &str) -> Result<(String, Vec<u8>), String> {
     let path = resolve(scope, asked)?;
-    let meta = std::fs::metadata(&path).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    let meta =
+        std::fs::symlink_metadata(&path).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
     if meta.is_dir() {
         return Err(format!("`{asked}` is a directory; a download is one file"));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "`{asked}` is not a regular file (a fifo, socket or device), so there is nothing to download"
+        ));
     }
     if meta.len() > DOWNLOAD_CAP {
         return Err(format!(
@@ -284,12 +318,31 @@ fn file_of(scope: &Scope, asked: &str) -> Result<(String, Vec<u8>), String> {
             meta.len()
         ));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    let bytes =
+        read_capped(&path, DOWNLOAD_CAP).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    if bytes.len() as u64 > DOWNLOAD_CAP {
+        return Err(format!(
+            "`{asked}` grew past the {DOWNLOAD_CAP}-byte download limit while it was being read"
+        ));
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
     Ok((name, bytes))
+}
+
+/// Read at most `cap` bytes, plus the one byte that proves there were more.
+///
+/// A length from one `metadata` call and a read in another call are two different facts: a file that
+/// grows between them was read unbounded into memory (`#943`).
+fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// `application/octet-stream` unless the name says it is text.
@@ -374,5 +427,77 @@ mod tests {
         assert_eq!(content_type("no-extension"), "application/octet-stream");
         // A dotfile is not an extension: `.env` is a name, and it is refused before this is asked.
         assert_eq!(content_type(".env"), "application/octet-stream");
+    }
+
+    fn scope_for(dir: &Path) -> Scope {
+        Scope {
+            root: dir.to_path_buf(),
+            hidden: Vec::new(),
+        }
+    }
+
+    /// `#943`: the page refuses `.env` by name, so it has to refuse a link that carries the same
+    /// bytes — and refuse it in the listing too, or the tree advertises a path the reader answers
+    /// with a sentence.
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_link_to_a_secret_is_refused_by_the_reader_and_the_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "TOKEN=secret\n").unwrap();
+        std::fs::write(dir.path().join("real.txt"), "hello\n").unwrap();
+        std::os::unix::fs::symlink(".env", dir.path().join("notes.txt")).unwrap();
+        let scope = scope_for(dir.path());
+
+        let why = resolve(&scope, "notes.txt").expect_err("a link to a secret is a secret");
+        assert!(why.contains("link to a secret file"), "{why}");
+        assert!(text_of(&scope, "notes.txt").is_err());
+        assert!(file_of(&scope, "notes.txt").is_err());
+
+        let listing = list_dir(&scope, ".").expect("a listing");
+        let names: Vec<&str> = listing["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"notes.txt"), "{names:?}");
+        assert!(
+            names.contains(&"real.txt"),
+            "the ordinary file is still there: {names:?}"
+        );
+    }
+
+    /// `#943`: a FIFO in the workspace used to hold a `spawn_blocking` worker in `open` forever.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_rather_than_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let scope = scope_for(dir.path());
+        let why = text_of(&scope, "pipe").expect_err("a fifo has no bytes to read");
+        assert!(why.contains("not a regular file"), "{why}");
+        assert!(file_of(&scope, "pipe").is_err());
+    }
+
+    /// `#943`: the read is bounded by the cap, not by the length one `metadata` call reported.
+    #[test]
+    fn a_read_stops_at_the_cap_whatever_the_file_does_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.bin");
+        std::fs::write(&big, vec![b'x'; 1024 + 10]).unwrap();
+        let bytes = read_capped(&big, 1024).unwrap();
+        assert_eq!(
+            bytes.len(),
+            1025,
+            "the cap, plus the one byte that proves there was more"
+        );
     }
 }

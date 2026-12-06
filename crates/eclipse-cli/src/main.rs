@@ -513,8 +513,22 @@ enum McpCmd {
         /// Declare it switched off
         #[arg(long)]
         disabled: bool,
+        /// Mint the credential with an OAuth flow instead of reading `--token-env` (`mcp auth`)
+        #[arg(long)]
+        oauth: bool,
     },
-    /// Delete a server's entry from config.toml
+    /// Mint an OAuth credential for an entry: opens a browser, writes the file, never prints the token
+    Auth {
+        /// The `[[mcp]]` entry to mint a credential for
+        name: String,
+        /// Print the authorization URL and do not try to open a browser (a headless box)
+        #[arg(long)]
+        no_browser: bool,
+        /// Seconds to wait for the browser to come back to the loopback redirect
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// Delete a server's entry from config.toml and its credential file
     Remove { name: String },
     /// Switch a server back on
     Enable { name: String },
@@ -2465,6 +2479,15 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
         );
         if let Some(why) = &s.error {
             println!("{} {why}", style.dim("          "));
+        } else if let Some(note) = &s.token_note {
+            // `#950`: an OAuth credential that is there and unusable says so in the row, with the
+            // reason. `unset` alone would invite the one conclusion that is wrong — "no
+            // credential" — when the file exists and is the problem.
+            println!(
+                "{} {note} — run `eclipse mcp auth {}` to write one this build can send",
+                style.dim("          "),
+                s.name
+            );
         } else if s.token == eclipse_core::mcp::TokenSource::Unset {
             // `#517`: a token that does not resolve is said in the listing, not only when somebody
             // runs `test` — the row may read `off` for a disabled entry and never be tried at all.
@@ -2493,10 +2516,23 @@ fn print_mcp_test(server: &plugins::McpServerState, style: &Style) {
         format!("{:?}", server.policy).to_lowercase()
     );
     // `#517`: whether a `token_env` variable resolves is a fact about this machine, so `test` says
-    // it — the variable's name and where it resolves, never a value.
-    match &server.token_env {
-        Some(var) => println!("{} {var} → {}", style.dim("token:"), server.token.as_str()),
-        None => println!("{} — the entry asks for no token", style.dim("token:")),
+    // it — the variable's name and where it resolves, never a value. `#950`: for an OAuth entry the
+    // credential is a file, so the row says the file's word and where it is.
+    if server.auth == eclipse_core::mcp::AuthMode::OAuth {
+        println!(
+            "{} {} at {}",
+            style.dim("token:"),
+            server.token.as_str(),
+            server.token_path.as_deref().unwrap_or("(no path)")
+        );
+        if let Some(note) = &server.token_note {
+            println!("{} {note}", style.dim("      "));
+        }
+    } else {
+        match &server.token_env {
+            Some(var) => println!("{} {var} → {}", style.dim("token:"), server.token.as_str()),
+            None => println!("{} — the entry asks for no token", style.dim("token:")),
+        }
     }
     if server.disabled {
         println!(
@@ -2576,6 +2612,7 @@ fn mcp_spec_from_flags(
     timeout: Option<u64>,
     env: Vec<String>,
     disabled: bool,
+    oauth: bool,
 ) -> anyhow::Result<eclipse_core::mcp::Spec> {
     let transport = match (transport.as_deref(), &url, &command) {
         (Some("http"), _, _) => eclipse_core::mcp::Transport::Http,
@@ -2599,7 +2636,11 @@ fn mcp_spec_from_flags(
         env,
         cwd: eclipse_core::plugins::Cwd::default(),
         url,
-        auth: eclipse_core::mcp::AuthMode::Static,
+        auth: if oauth {
+            eclipse_core::mcp::AuthMode::OAuth
+        } else {
+            eclipse_core::mcp::AuthMode::Static
+        },
         token_env,
         timeout_secs: timeout,
         policy,
@@ -2608,6 +2649,101 @@ fn mcp_spec_from_flags(
         override_builtin: false,
         disabled,
     })
+}
+
+/// `mcp auth <name>`: run the authorization-code + PKCE flow and write the credential file.
+///
+/// This is the verb every OAuth surface names — `start`, the refresh report, `doctor` and
+/// `mcp add --oauth` — and until it existed they all pointed at a command that answered
+/// "unrecognized subcommand" (`#935`). It is a verb and never a load-time step: an agent that can
+/// silently obtain a grant for a mailbox is a permission nobody granted.
+fn mcp_auth(cli: &Cli, style: &Style, name: &str, no_browser: bool, timeout: u64) -> Result<()> {
+    let cfg = load_config(cli)?;
+    let Some(entry) = cfg.mcp.iter().find(|e| e.name == name) else {
+        bail!(
+            "no `[[mcp]]` entry named `{name}` — `eclipse mcp list` names the ones this config has"
+        );
+    };
+    if entry.auth != eclipse_core::mcp::AuthMode::OAuth {
+        bail!(
+            "`{name}` does not ask for OAuth: its credential comes from `token_env = {:?}`. Declare `auth = \"oauth\"` (or `mcp add --oauth`) first",
+            entry.token_env.as_deref().unwrap_or("")
+        );
+    }
+    if entry.transport != eclipse_core::mcp::Transport::Http {
+        bail!("`{name}` is a stdio server, and there is no URL to mint a token for");
+    }
+    let Some(url) = entry
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    else {
+        bail!("`{name}` declares no `url`; an OAuth flow needs the resource it mints for");
+    };
+    let state = cfg.state_dir(&process_env)?;
+    let path =
+        eclipse_core::mcp_oauth::token_path(&state, name).map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("{} {name}", style.dim("entry: "));
+    println!("{} {url}", style.dim("server:"));
+    println!("{} {}", style.dim("file:  "), path.display());
+    let on_url = |url: &str| {
+        println!("\n{}\n", style.cyan(url));
+        if no_browser {
+            println!(
+                "{} open that URL in a browser on any machine that can reach this one",
+                style.dim("note:")
+            );
+        } else {
+            open_page(std::path::Path::new(url));
+        }
+    };
+    let file = eclipse_core::mcp_oauth::authorize(eclipse_core::mcp_oauth::Authorize {
+        url,
+        name,
+        token_path: &path,
+        wait: std::time::Duration::from_secs(timeout.max(1)),
+        on_url: &on_url,
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "{} {} (the token itself is never printed)",
+        style.green("credential written to"),
+        path.display()
+    );
+    match &file.scope {
+        Some(scope) => println!("{} {scope}", style.dim("scope:  ")),
+        None => println!(
+            "{} the server granted no scope, which usually means everything the resource offers",
+            style.dim("scope:  ")
+        ),
+    }
+    if let Some(issuer) = &file.issuer {
+        println!("{} {issuer}", style.dim("issuer: "));
+    }
+    println!("{} {url}", style.dim("for:    "));
+    Ok(())
+}
+
+/// Remove the credential a retired `[[mcp]]` entry left behind, and the lock beside it.
+///
+/// `#936`: a token file keyed by a name nothing points at is a credential waiting for the next
+/// entry to reuse that name.
+fn delete_credential(cfg: &Config, name: &str, style: &Style) {
+    let Ok(state) = cfg.state_dir(&process_env) else {
+        return;
+    };
+    let Ok(path) = eclipse_core::mcp_oauth::token_path(&state, name) else {
+        return;
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => println!("{} {}", style.dim("deleted"), path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("could not delete {}: {e}", path.display()),
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_file(dir.join(format!(".{name}.json.lock")));
+    }
 }
 
 fn print_plugins(cfg: &Config, style: &Style, json: bool) {
@@ -3572,6 +3708,7 @@ async fn real_main() -> Result<()> {
                     timeout,
                     env,
                     disabled,
+                    oauth,
                 } => {
                     let spec = mcp_spec_from_flags(
                         name.clone(),
@@ -3585,7 +3722,17 @@ async fn real_main() -> Result<()> {
                         *timeout,
                         env.clone(),
                         *disabled,
+                        *oauth,
                     )?;
+                    if spec.auth == eclipse_core::mcp::AuthMode::OAuth {
+                        // Said before the file is edited: the entry is written either way, and the
+                        // verb that mints the credential is the next thing the person needs.
+                        println!(
+                            "{} `--oauth` writes `auth = \"oauth\"`; finish with `eclipse mcp auth {}` — the flow opens a browser and cannot run by itself",
+                            style.dim("note:"),
+                            spec.name
+                        );
+                    }
                     let path = config_write_target(&cli)?;
                     let text = config_text_or_empty(&path)?;
                     let edited = eclipse_core::config::mcp_add(&text, &spec)
@@ -3614,13 +3761,19 @@ async fn real_main() -> Result<()> {
                         );
                     }
                 }
+                McpCmd::Auth {
+                    name,
+                    no_browser,
+                    timeout,
+                } => mcp_auth(&cli, &style, name, *no_browser, *timeout)?,
                 McpCmd::Remove { name } => {
                     let path = config_write_target(&cli)?;
                     let text = config_text_or_empty(&path)?;
                     let edited = eclipse_core::config::mcp_remove(&text, name)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                     config::save_config_text(&path, &edited)?;
-                    if load_config(&cli)?.mcp.iter().any(|e| &e.name == name) {
+                    let after = load_config(&cli)?;
+                    if after.mcp.iter().any(|e| &e.name == name) {
                         bail!("`{name}` still loads; nothing was removed cleanly, check the file");
                     }
                     println!(
@@ -3629,6 +3782,9 @@ async fn real_main() -> Result<()> {
                         name,
                         path.display()
                     );
+                    // `#936`: a retired entry leaves no credential behind. A token file nothing
+                    // points at is a credential waiting for a name to be reused.
+                    delete_credential(&after, name, &style);
                 }
                 McpCmd::Enable { name } => set_mcp_disabled(&cli, &style, name, false)?,
                 McpCmd::Disable { name } => set_mcp_disabled(&cli, &style, name, true)?,

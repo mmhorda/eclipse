@@ -2274,6 +2274,23 @@ badge in the top right while `behind` is true, which opens a small panel naming 
 the second is what makes the dashboard run it. An answer older than a week is not a claim the page
 repeats, and `check = "off"` produces `behind: false` no matter what the cache holds.
 
+## The files pane: what the agent wrote, read-only
+
+`Ctrl+Shift+F` (or the *files* button) opens the workspace beside the chat: one directory level at a
+time, from `GET /api/fs/list`, with a preview and a download for a file. Nothing in it writes — the
+three routes behind it answer `GET` and nothing else — so a pane that shows a bad edit can be looked
+at without being the place it gets fixed.
+
+It refuses more than the workspace boundary: `.env` and its variants, and every path in
+`tools.shell_isolate_hide` (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A **symlink is
+shown as a link and never followed** — the reader resolves the path it actually opens, so a link
+inside the workspace pointing at `.env` is refused by the reader and left out of the listing rather
+than offered as a file. A refusal arrives as a sentence in the pane, never as a download: the bytes
+are fetched first, and only a real answer is handed to the browser to save.
+
+A directory whose listing fails is retried the next time it is opened, and the pane relists the root
+when a run ends, so it does not go stale on the first failure.
+
 ## The panel above the composer
 
 Both fronts — the full-screen interface and the dashboard — keep one region above the composer for
@@ -3357,7 +3374,9 @@ changes nothing.
 **What is not captured.** `target/`, `node_modules/`, `.git/`, virtualenvs, caches, media, compiled
 binaries, logs and `.env*`. Build output is regenerable, VCS metadata belongs to the repository's
 own history, and a copy of a key in a store that never expires is a liability rather than a backup.
-A single file over `max_file_size_mb` is left out; a directory over 50,000 files is skipped whole.
+A single file over `max_file_size_mb` is left out — and named in `eclipse checkpoints list`, so a
+snapshot never quietly claims a file it does not hold. A directory over 50,000 files is skipped
+whole.
 
 **What it costs.** One snapshot per project per model round, and a snapshot identical to the last
 one writes nothing — so a turn that edits nothing costs nothing. `state/checkpoints/store` is a git
@@ -3374,6 +3393,9 @@ eclipse checkpoints prune           # drop what is past the caps
 **A rollback is safe by default.** A file you edited by hand after the agent wrote it is skipped
 and named, not overwritten: only what the agent's own last write left behind is put back. `--all`
 is you saying you meant the tree as it was, hand-edits included; `--file PATH` puts back one file.
+A file the agent created after the snapshot was not in it, so putting the tree back removes that
+file rather than failing on it. What comes back is what was stored: the file's mode, and a symlink
+as a link rather than a copy of its target.
 
 ```toml
 [checkpoints]
@@ -4461,6 +4483,38 @@ Streamable HTTP is what this build speaks — one `POST` per message, `Mcp-Sessi
 server issues one, and an answer that may be a JSON body or an event stream. Legacy SSE (`GET /sse`)
 is not implemented; Home Assistant and everything else current speaks Streamable HTTP.
 
+**A server that wants an OAuth token instead** says so with `auth = "oauth"`, and a verb mints the
+credential:
+
+```toml
+[[mcp]]
+name = "mail"
+transport = "http"
+url = "https://mail.example.com/mcp"
+auth = "oauth"                                  # instead of `token_env`
+```
+
+```sh
+eclipse mcp add mail --url https://mail.example.com/mcp --oauth   # write the entry…
+eclipse mcp auth mail                                             # …then mint the credential
+eclipse mcp auth mail --no-browser --timeout 600                  # headless: print the URL instead
+```
+
+The flow is authorization-code + PKCE against the server's own metadata (RFC 9728 discovery, RFC 8414
+authorization-server metadata, RFC 7591 registration), with the redirect on `127.0.0.1`. It writes
+`<state>/mcp-tokens/<name>.json` at mode 0600 and prints the path and the granted scope — never the
+token. Three rules are checked rather than assumed: every endpoint must be `https` (plaintext is
+allowed only for a loopback server), the metadata must name the issuer it was served from, and the
+authorization request and the token exchange both carry `resource=<url>`, so the token is scoped to
+this one server. The file records that `url` too: repointing the entry at another host refuses to
+send the old credential there and names both URLs.
+
+A 401 from that server is answered with exactly one refresh and one replay of the same request, using
+the refresh token in the file; a second 401 is reported as the server's refusal and is never looped.
+`eclipse mcp remove <name>` deletes the entry *and* its credential file — a token nothing points at
+is a credential waiting for a name to be reused. `doctor` reports whether the file exists, whether it
+can be read, when it expires and whether it can renew itself.
+
 What to expect:
 
 - A stdio server is started once, on the first call, and kept for the life of the process; it is
@@ -4505,9 +4559,10 @@ hangs at startup, or when a run must not pay for a process it will not use. It i
 every command that builds a registry, `cron` included — a scheduled job never spawns a server the
 flag excluded.
 
-Deliberately out of scope: MCP resources, prompts, sampling, OAuth discovery, and the legacy SSE
-transport. This build imports *tools*; Streamable HTTP is in (`transport = "http"`, `#502`) because
-a server that speaks only HTTP is otherwise unreachable, and OAuth waits for a target that needs it.
+Deliberately out of scope: MCP resources, prompts, sampling and the legacy SSE transport. This build
+imports *tools*; Streamable HTTP is in (`transport = "http"`, `#502`) because a server that speaks
+only HTTP is otherwise unreachable, and OAuth in (`auth = "oauth"`, `#803`, `#935`) because a hosted
+server that wants a grant has no other way in.
 
 ### What a tool command receives
 
