@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 11;
+pub const CONFIG_VERSION: u32 = 12;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1247,6 +1247,10 @@ pub struct WebConfig {
     /// draws no block at all while the text stays in the session; the page's own fold-all
     /// control still opens what is drawn.
     pub reasoning_display: ReasoningDisplay,
+    /// `#813`: whether the dashboard draws a terminal pane and answers its socket. Off by
+    /// default — a mode nobody can see must not be reachable. With it off the header has no
+    /// toggle and the socket closes `4404` with a sentence naming this key.
+    pub terminal: bool,
 }
 
 impl Default for WebConfig {
@@ -1258,6 +1262,7 @@ impl Default for WebConfig {
             session_ttl_hours: DEFAULT_SESSION_TTL_HOURS,
             default_profile: None,
             reasoning_display: ReasoningDisplay::default(),
+            terminal: false,
         }
     }
 }
@@ -5922,6 +5927,27 @@ timeout_secs = 900
         assert!(err.contains("folded"), "{err}");
         assert!(err.contains("hidden"), "{err}");
         assert!(err.contains("full"), "{err}");
+    }
+
+    /// `#813`: the terminal is off unless the file asks for it, and a file that asks keeps the
+    /// answer. The starter spells the default out, so a person reading `config.toml` sees that
+    /// the key exists and that it is `false` rather than having to know it is there at all.
+    #[test]
+    fn the_terminal_is_off_unless_the_config_asks_for_it() {
+        assert!(
+            !Config::default().web.terminal,
+            "a mode nobody can see is off"
+        );
+        let c = Config::from_toml_str("[web]\nterminal = true\n").unwrap();
+        assert!(c.web.terminal, "the file asked for it");
+        let c = Config::from_toml_str("[web]\nport = 8787\n").unwrap();
+        assert!(!c.web.terminal, "absent reads as off, not as an error");
+
+        let text = starter_config().expect("the starter writes");
+        assert!(
+            text.contains("\nterminal = false\n"),
+            "the starter spells the default out: {text}"
+        );
     }
 
     #[test]

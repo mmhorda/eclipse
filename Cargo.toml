@@ -26,7 +26,9 @@ rust-version = "1.95"
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.7"
+# The dashboard terminal (`#813`) is a websocket: a keystroke is not an event, so it cannot
+# ride the SSE every other live surface uses. `ws` is off by default in axum.
+axum = { version = "0.7", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 getrandom = "0.2"
