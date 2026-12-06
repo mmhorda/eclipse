@@ -2274,6 +2274,23 @@ badge in the top right while `behind` is true, which opens a small panel naming 
 the second is what makes the dashboard run it. An answer older than a week is not a claim the page
 repeats, and `check = "off"` produces `behind: false` no matter what the cache holds.
 
+## The files pane: what the agent wrote, read-only
+
+`Ctrl+Shift+F` (or the *files* button) opens the workspace beside the chat: one directory level at a
+time, from `GET /api/fs/list`, with a preview and a download for a file. Nothing in it writes — the
+three routes behind it answer `GET` and nothing else — so a pane that shows a bad edit can be looked
+at without being the place it gets fixed.
+
+It refuses more than the workspace boundary: `.env` and its variants, and every path in
+`tools.shell_isolate_hide` (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A **symlink is
+shown as a link and never followed** — the reader resolves the path it actually opens, so a link
+inside the workspace pointing at `.env` is refused by the reader and left out of the listing rather
+than offered as a file. A refusal arrives as a sentence in the pane, never as a download: the bytes
+are fetched first, and only a real answer is handed to the browser to save.
+
+A directory whose listing fails is retried the next time it is opened, and the pane relists the root
+when a run ends, so it does not go stale on the first failure.
+
 ## The panel above the composer
 
 Both fronts — the full-screen interface and the dashboard — keep one region above the composer for
