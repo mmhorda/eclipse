@@ -133,6 +133,7 @@ blaming the run for being unattended. Any future wrapper owes `decide`, `answer`
 |--------|---------|
 | `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful shutdown on Ctrl-C **and `SIGTERM`** (`#425` — `systemctl stop` used to kill the process with in-flight runs and their cleanup still open). |
 | `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, questions (`#714`: `question_request` / `question_resolved`, answered through `POST /api/questions/<id>` with the label), concurrency semaphore. |
+| `terminal` | `#813`: the one socket in this crate. Four gates, then a pty with `$SHELL` on it in the workspace; the shape, the syscalls and the close codes are in *The terminal socket* below. |
 | `loops_gateway` | `/loop` in the dashboard (`#173`): a sweeper started with the server that reads the records every five seconds and fires what is due, one task per tick; `Unattended`, the approver a tick runs under (a call that needs a card is refused with a reason, because there is no browser listening to a tick's stream); `manage`, which is `loops::manage` with `Owner::Gateway`. See *`/loop`*. |
 | `verb` | The composer's slash commands, executed on the server (`#254`): one `notice` per line, no turn. A verb that changes something calls the same `apply_model` / `apply_reasoning` / `apply_setting` its API route calls, so a line and a click cannot disagree. |
 | `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. The settings window (`#267`) is a `<dialog>` drawn entirely from `GET /api/settings`: the control from `kind`, a select's options from `choices`, the sentence from `about`, and `reset` from `is_default`. Its second pane (`#268`) is the three context files from `GET /api/context`: a textarea over the file as stored, a meter against the budget it is judged by (`own_budget` for `MEMORY.md`, `max_chars` otherwise), and a save that names an id. Its views are classes on `<main>` (`cron`, `mcp`, `problems`, `bots`, `flares`, `tasks`) toggled by one `setView`, and the ones whose markup the server may omit — the Bots tab and the Flares tab (`#171`) — are guarded so a page without them is the dashboard it was. The `tasks` view (`#713`) is the exception: its button is always in the document and carries `hidden` while the registry is empty, because the set of background runs changes under an open page and a button fetched into existence would leave the first run invisible until a reload; the rows are redrawn from `/api/tasks` on the event stream the page already holds. The Flares pane reads the run ledger (`/api/flares`, `/api/flares/<run>`) and expands a run in place; a child with a session is opened by the *same* `loadSession` every session uses. |
@@ -459,7 +460,7 @@ Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `search.timeout_secs = 8`,
 `max_output_bytes = 32768`, `concurrency = 1`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
 `retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =
-127.0.0.1`, `web.port = 8787`, `web.session_ttl_hours = 12`; `cli.color = None`,
+127.0.0.1`, `web.port = 8787`, `web.session_ttl_hours = 12`, `web.terminal = false`; `cli.color = None`,
 `cli.markdown = None`, `cli.approval = ask`, `cli.history_size = 1000`.
 
 ## Context files: discovery, budgets and assembly
@@ -4182,6 +4183,8 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/cron/:name/run` | login + CSRF | spawns `<eclipse> cron run <name>` and answers **202** `{started, pid, enabled}`; 404 unknown, 500 naming the binary when it cannot be started |
 | `GET /api/cron/:name/logs?limit=3` | login | `{job, runs_dir, runs: [RunView]}` — `answer` (first line, cut at 160), `text` (cut at 4 000), `chars`, `truncated`, `path`; `limit` clamps to 1–20 |
 
+| `GET /api/ws/terminal` | socket | `#813`: the only websocket. Upgrade, then the four gates — see *The terminal socket* below |
+
 **The command menu is a function of the line (#253).** `App::refilter_menu` used to `take()` the
 menu and `return` on `Completion::None` — so the first non-matching character consumed it, and since
 nothing refilters a menu that is not there, only clearing the line brought it back. Now the rule is
@@ -4543,6 +4546,58 @@ stream emits `cancelled` then `done`, and the session keeps the prompt without a
 *flag* is shared with the work it started — see `## Cancellation reach` — so the model request is
 dropped, a child agent stops, and an MCP wait ends with its server.
 Both are covered by tests.
+
+### The terminal socket (`#813`)
+
+The dashboard's terminal is the **only** socket in this tree. Every other live surface is SSE, and
+the difference is the traffic: a keystroke is not an event. An SSE design would owe a `POST` per key
+— a round trip per letter — and the answer would still come back on the stream the letters should
+have gone out on. `axum`'s `ws` feature was turned on for this and nothing else.
+
+One connection, one shell. The gates run in this order, and the order is the point: nothing is
+spawned, and the slot is not even claimed, until every one of them has passed.
+
+| Gate | Close code | What the pane shows |
+|------|-----------|---------------------|
+| no valid session cookie | `4401` | sign in again |
+| `Origin` authority ≠ `Host`, or no `Origin` at all | `4403` | this page is not the dashboard |
+| `[web] terminal = false` | `4404` | the key to set |
+| a shell is already held | `4409` | another tab has it |
+
+Each refusal is a *close* rather than an HTTP status because axum only lets a handler choose a close
+code after the upgrade, and a code plus a sentence is the only thing the pane can draw — a 403 during
+the handshake leaves it blank and silent. `same_origin` is stricter than the HTTP guard on purpose: a
+websocket is a state change from the first keystroke, there is no CSRF token in a handshake, and
+every browser sends `Origin` on one, so an absent header is a request that is not from a page at all.
+
+**The pty** is four syscalls and no cleverness. `libc::openpty` with the pane's first size — 80×24,
+because that is what every program is written against, and the page's `fit` addon corrects it in the
+first frame — then `Command::pre_exec` runs `setsid`, giving the shell its own session and process
+group so one `kill(-pid)` reaches everything it starts, then `TIOCSCTTY` on fd 0, which is what makes
+the shell interactive and gives a ^C somewhere to go. `TIOCSWINSZ` on the master applies each
+`{"resize":[cols, rows]}` frame the page sends from its `ResizeObserver`; a size outside 1..=2000 by
+1..=1000 is dropped rather than passed on. The slave fd is closed in this process the moment `spawn`
+returns: while the parent still holds one open, the master never reports the child as gone and the
+pane would sit on a dead prompt.
+
+**One blocking reader thread**, pushing 8 KiB chunks into a `tokio::sync::mpsc`. Not an `AsyncFd` —
+that is tokio's `net` feature for a single fd — and the thread ends with the pty, where `EIO` on read
+is how a master says the child is gone (end of stream, not an error). Writes go the other way on the
+blocking pool, because a full pty buffer blocks, which is correct behaviour for a terminal and must
+simply not block the reactor. Nothing is buffered to "fix" it: a terminal that answers ahead of the
+program is lying about what happened.
+
+**Closing kills the shell.** Every path out of the handler drops one guard, which sends SIGTERM to the
+process group, waits up to 500 ms, then SIGKILLs and reaps. The slot is released only once the
+process is gone, so reopening a millisecond later gets a fresh shell rather than `4409`, and a closed
+tab cannot leave a shell behind.
+
+**The renderer is vendored.** `@xterm/xterm` 6.0.0 and `@xterm/addon-fit` 0.11.0 are compiled in
+with `include_str!` from `crates/eclipse-web/static/terminal/`, where `VENDORED.md` records the
+versions and the three sha256s. They are served on unversioned paths with a one-year `immutable`
+lifetime — the only responses in the process that are not `no-store` — which is why replacing one
+means replacing the file and its hash in the same commit. `script-src` and `style-src` name `'self'`
+for those files; the page's own code is still inline, and no remote host is named either way.
 
 ## Limitations
 

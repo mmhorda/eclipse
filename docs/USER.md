@@ -678,6 +678,7 @@ history_size = 1000   # arrow-up entries the REPL keeps
 [web]
 # session_ttl_hours = 12   # how long a browser stays signed in; 0 means the default
 # default_profile = "work" # which profile the dashboard serves when none is named
+# terminal = true          # draw the terminal pane: your own shell, in the workspace
 ```
 
 `approval = "auto"` is the `--yes` flag written down, so it is worth being deliberate about:
@@ -2343,6 +2344,31 @@ are fetched first, and only a real answer is handed to the browser to save.
 
 A directory whose listing fails is retried the next time it is opened, and the pane relists the root
 when a run ends, so it does not go stale on the first failure.
+
+## The terminal pane: your own shell
+
+Ctrl+Shift+\` (or the `>_` button beside the folder) opens a terminal at the bottom of the chat
+column. It is a drawer, not a window: the transcript gives up the height, the composer sits above it
+and the chat moves up, so nothing is covered — half the column, and sixty percent on a phone.
+
+It is **your** shell — `$SHELL`, or `/bin/sh` where there is none — started in the workspace root, as
+the user the dashboard runs as. That is the same directory the agent writes into, and everything the
+shell can reach is everything you can reach: **this is not the agent's sandbox**, it is you at your
+own prompt. `[web] terminal = true` is what turns it on, and it is off unless you say so; with it off
+there is no button on the row and the socket answers `4404` with the key to set.
+
+Closing the drawer kills the shell, so reopening starts a fresh one — a new prompt and no history.
+One shell at a time: a second tab is refused (`4409`) rather than typing into the first tab's pty,
+where two prompts interleaved would look like one shell gone mad. Escape belongs to the shell, so the
+button is the only way out.
+
+`!command` in the composer is still refused. A `!` line is a command you typed and meant, and
+forwarding it would turn "run this" into "ask the model about this"; the terminal is the door for
+that, the composer is not.
+
+**The file pane is the confined surface; this one is not.** `/api/fs` is read-only, refuses hidden
+paths and never follows a symlink. The terminal is a shell you asked for, so it has whatever your
+user has — which is the point of it, and why `web.terminal` defaults to `false`.
 
 ## The panel above the composer
 
