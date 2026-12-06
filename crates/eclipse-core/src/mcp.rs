@@ -298,7 +298,9 @@ impl Spec {
         let Some(key) = self.token_key() else {
             return TokenSource::NotUsed;
         };
-        // The same order, and the same "empty is absent" rule, as `token`: one lookup, described.
+        // `#516`: the environment wins over `.env`. `#1007`: `secrets` also carries what the
+        // *caller's* environment said, folded in where the config was read, so a variable the
+        // process does not hold still resolves the way the config was written.
         if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
             TokenSource::Env
         } else if secrets.get(key).is_some_and(|v| !v.trim().is_empty()) {

@@ -212,19 +212,60 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         let url = bank.bank_url.trim().trim_end_matches('/').to_string();
         let timeout = std::time::Duration::from_millis(1_500);
         match crate::memory_bank::probe(&url, "/health/ready", timeout) {
-            Ok(200) => match crate::memory_bank::probe(
+            // `#1007`: the body is what `memory list` reads, so the row reads it too. Stopping
+            // at the status line called a bank `ok` on an answer `stats_of` refuses — the same
+            // state, two verdicts, and the one a person checks was the wrong one.
+            Ok(200) => match crate::memory_bank::probe_with_body(
                 &url,
                 &format!("/v1/default/banks/{}/stats", bank.bank.trim()),
                 timeout,
             ) {
-                Ok(200) => found.push(Finding::ok(
-                    "memory",
-                    format!(
-                        "bank `{}` at {url} answers, and holds what it holds",
-                        bank.bank.trim()
-                    ),
-                )),
-                Ok(404) => found.push(
+                Ok((200, raw)) => {
+                    // The probe hands back the response it read; the body starts after the blank
+                    // line. Hindsight answers with `content-length`, never chunked — a probe that
+                    // had to de-chunk would belong in the client, not here.
+                    let body = raw
+                        .split_once("\r\n\r\n")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or("");
+                    let parsed = serde_json::from_str::<serde_json::Value>(body)
+                        .map_err(|e| format!("the answer is not JSON ({e})"))
+                        .and_then(|value| crate::memory_bank::stats_of(&value));
+                    match parsed {
+                        Ok(stats) => found.push(Finding::ok(
+                            "memory",
+                            match stats.last_write.as_deref() {
+                                Some(at) => format!(
+                                    "bank `{}` at {url} holds {} fact(s), last written {at}",
+                                    bank.bank.trim(),
+                                    stats.facts
+                                ),
+                                None => format!(
+                                    "bank `{}` at {url} holds {} fact(s)",
+                                    bank.bank.trim(),
+                                    stats.facts
+                                ),
+                            },
+                        )),
+                        Err(why) => found.push(
+                            Finding::new(
+                                Level::Warn,
+                                "memory",
+                                format!(
+                                    "bank `{}` at {url} answers, but `memory list` refuses it: \
+                                     {why}",
+                                    bank.bank.trim()
+                                ),
+                            )
+                            .fix(
+                                "check that address really is a Hindsight bank (the stats body \
+                                 must carry `total_nodes`), and that the bank id is the one that \
+                                 exists",
+                            ),
+                        ),
+                    }
+                }
+                Ok((404, _)) => found.push(
                     Finding::new(
                         Level::Warn,
                         "memory",
@@ -240,7 +281,7 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                         bank.bank.trim()
                     )),
                 ),
-                Ok(status) => found.push(Finding::new(
+                Ok((status, _)) => found.push(Finding::new(
                     Level::Warn,
                     "memory",
                     format!(
@@ -1700,6 +1741,60 @@ mod tests {
 
     fn areas<'a>(findings: &'a [Finding], area: &str) -> Vec<&'a Finding> {
         findings.iter().filter(|f| f.area == area).collect()
+    }
+
+    /// Answers every request with `200` and this body, on a port the caller then points at
+    /// (`#1007`: the row has to read a real HTTP answer, and none of it may touch a real bank).
+    fn serve_ok(body: &str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            // Two: `/health/ready`, then the bank's `stats`. One connection each, `connection:
+            // close`.
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
+                     {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        port
+    }
+
+    /// `#1007`: the row reads the body `memory list` reads. A bank answering `200` with a body
+    /// `stats_of` refuses is a `Warn` naming that refusal here — not `ok`, which is what stopping
+    /// at the status line produced. The same state, two verdicts, and the checked one was wrong.
+    #[test]
+    fn a_bank_that_answers_without_total_nodes_is_not_ok() {
+        for (body, want, needle) in [
+            ("{}", Level::Warn, "memory list"),
+            (r#"{"total_nodes": 7}"#, Level::Ok, "7 fact(s)"),
+        ] {
+            let port = serve_ok(body);
+            let (_dir, env) = temp();
+            let cfg = Config::from_toml_str(&format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+                 [memory]\nbackend = \"hindsight\"\nbank = \"b\"\n\
+                 bank_url = \"http://127.0.0.1:{port}\"\n"
+            ))
+            .unwrap();
+            let mut found = Vec::new();
+            check_memory(&cfg, &env, &mut found);
+            let row = found
+                .iter()
+                .find(|f| f.area == "memory" && !f.detail.contains("/health/ready"))
+                .unwrap_or_else(|| panic!("a row about the bank: {found:?}"));
+            assert_eq!(row.level, want, "{}: {}", body, row.detail);
+            assert!(row.detail.contains(needle), "{}", row.detail);
+        }
     }
 
     /// `#1003`: a manifest can grant its own tool `policy = "allow"`, and can replace a built-in.
