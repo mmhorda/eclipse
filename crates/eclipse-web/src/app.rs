@@ -12549,6 +12549,67 @@ mod tests {
         );
     }
 
+    /// `#1010`: the workspace toggle is the row's last control, and it is the rail toggle's shape.
+    ///
+    /// It sat between `effort` and the model, so a pane switch read as a third setting in a row of
+    /// settings, and it was the one control on that row the browser drew itself: a raw user-agent
+    /// button, a word wide, a hair taller than the pills beside it.
+    #[test]
+    fn the_workspace_toggle_is_the_rows_last_control_and_is_drawn_like_the_rails() {
+        let files = INDEX_HTML
+            .find("id=\"filesbtn\"")
+            .expect("the workspace toggle is on the page");
+        for after in ["id=\"model\"", "id=\"models\""] {
+            assert!(
+                files > INDEX_HTML.find(after).unwrap(),
+                "the pane toggle comes before {after}: a switch between the settings"
+            );
+        }
+        // A glyph has no words, so the words move: an accessible name, and the shortcut in the title.
+        assert!(
+            !INDEX_HTML.contains(">files</button>"),
+            "the button still carries a text node"
+        );
+        assert!(
+            INDEX_HTML.contains("aria-label=\"the workspace pane\""),
+            "a glyph with no accessible name is a button a screen reader cannot describe"
+        );
+        assert!(
+            INDEX_HTML.contains("the workspace the agent writes into (Ctrl+Shift+F)"),
+            "the shortcut left the title"
+        );
+        // An explicit fill would freeze the glyph's colour; `currentColor` lets the one
+        // `[aria-expanded="true"]` rule turn it accent with no second rule.
+        assert!(INDEX_HTML.contains("fill=\"none\""), "the glyph has a fill");
+        assert!(
+            INDEX_HTML.contains("stroke=\"currentColor\""),
+            "the glyph does not take the button's colour"
+        );
+        assert!(
+            INDEX_HTML.contains("#filesbtn[aria-expanded=\"true\"] { color:var(--accent); }"),
+            "the open pane is no longer the accent colour"
+        );
+        // The two toggles are one control in two places: one rule, one height, one colour.
+        assert!(
+            INDEX_HTML.contains("#railtoggle, #filesbtn {"),
+            "the pane toggles no longer share a rule, so they can drift apart"
+        );
+        // The menu belongs to the pill, not to the row's edge.
+        assert!(
+            !INDEX_HTML.contains("#models { position:absolute; right:20px"),
+            "the menu is still anchored to the row's right edge, which is the toggle's now"
+        );
+        assert!(
+            INDEX_HTML.contains("#modelwrap { position:relative;"),
+            "nothing carries the position the menu hangs from"
+        );
+        // The row itself is unchanged in every other way.
+        assert!(
+            INDEX_HTML.contains("#statsrow #stats { flex:1;"),
+            "the stats column stopped taking the free space"
+        );
+    }
+
     #[test]
     fn the_page_has_a_model_picker_wired_to_its_routes() {
         assert!(INDEX_HTML.contains("id=\"model\""), "the label is a button");
