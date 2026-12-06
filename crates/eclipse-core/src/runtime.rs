@@ -259,6 +259,15 @@ move it into place, or say plainly what is done and what is not."
 
 /// The configured system prompt followed by each plugin's prompt fragments, separated by a
 /// blank line. Fragments are additive only: a plugin cannot rewrite or drop the prompt.
+/// The route the next run starts from (`#942`).
+enum Chosen<'a> {
+    /// A route in the fallback chain, by index.
+    Chain(usize),
+    /// A declared route outside the chain, pinned by `/route` (`#920`): the run tries this one and
+    /// nothing else, so every reader has to describe it rather than the chain's first hop.
+    OffChain(&'a crate::config::NamedRoute),
+}
+
 pub struct Agent {
     provider: Arc<dyn ChatProvider>,
     /// The provider configuration this agent was built from, kept only so that a model chosen
@@ -288,6 +297,10 @@ pub struct Agent {
     /// declares. `reasoning()` answers with the selected route's, so a report and a rebuilt provider
     /// describe the endpoint the run is about to talk to rather than the process's first route.
     route_dials: Vec<crate::reasoning::Shared>,
+    /// One dial per declared route outside the chain, in `off_chain` order (`#942`). A pinned
+    /// off-chain route used to get a fresh dial per call, so `/reasoning` wrote into an object
+    /// dropped before the provider was built and the level never reached the request.
+    off_chain_dials: Vec<crate::reasoning::Shared>,
     /// A route chosen at runtime, by `/model`'s provider step: the next run starts from it and
     /// the rest of the chain follows in configured order. `None` means the first route, which is
     /// what a chain is without anyone choosing.
@@ -821,6 +834,7 @@ impl Agent {
             provider_cfg: None,
             routes: Vec::new(),
             off_chain: Vec::new(),
+            off_chain_dials: Vec::new(),
             chain_source: crate::config::ChainSource::Default,
             model_override: Arc::default(),
             route_override: Arc::default(),
@@ -1221,7 +1235,24 @@ impl Agent {
     /// listing refer to; with `Fallback` or `Pinned` a [`Router`](crate::router::Router) is
     /// built over the chain for each run. Called by [`Agent::from_config_with_env`].
     pub fn with_off_chain(mut self, off_chain: Vec<crate::config::NamedRoute>) -> Self {
+        // One dial per declared route, so `reasoning()` can answer with an object that outlives the
+        // call. The builder replaces these with dials attached to the run's session, which is what
+        // makes a session-wide level reach a pinned route (`#942`).
+        self.off_chain_dials = off_chain
+            .iter()
+            .map(|route| {
+                std::sync::Arc::new(crate::reasoning::Dial::new(
+                    route.config.reasoning_effort.clone(),
+                )) as crate::reasoning::Shared
+            })
+            .collect();
         self.off_chain = off_chain;
+        self
+    }
+
+    /// The dials [`Self::with_off_chain`] made, when the caller has a session to attach them to.
+    pub fn with_off_chain_dials(mut self, dials: Vec<crate::reasoning::Shared>) -> Self {
+        self.off_chain_dials = dials;
         self
     }
 
@@ -1283,23 +1314,37 @@ impl Agent {
                 endpoint: cfg.base_url.clone(),
             }
         };
+        let mut out: Vec<crate::router::RouteInfo> = Vec::new();
+        let chosen = self.chosen();
+        // `#942`: a pinned off-chain route leads, because every reader of this list takes `.first()`
+        // to answer "which endpoint will serve the next run". It was invisible here, so the window
+        // probe, the dashboard's model endpoint and the compaction budget all sized route 0 instead.
+        if let Chosen::OffChain(route) = &chosen {
+            out.push(info(&route.name, &route.label, &route.config, true));
+        }
         if self.routes.is_empty() {
-            return self
-                .provider_cfg
-                .iter()
-                .map(|c| info(crate::config::DEFAULT_ROUTE, c.label(), c, true))
-                .collect();
+            if out.is_empty() {
+                out.extend(
+                    self.provider_cfg
+                        .iter()
+                        .map(|c| info(crate::config::DEFAULT_ROUTE, c.label(), c, true)),
+                );
+            }
+            return out;
         }
         // Chosen route first, then the rest in configured order: the same order a run tries
         // them in, so the list cannot disagree with what the next run does.
-        let chosen = self.selected_index();
-        (0..self.routes.len())
-            .map(|k| {
-                let i = (chosen + k) % self.routes.len();
-                let r = &self.routes[i];
-                info(&r.name, &r.label, &r.config, i == chosen)
-            })
-            .collect()
+        let selected = match chosen {
+            Chosen::Chain(index) => index,
+            Chosen::OffChain(_) => 0,
+        };
+        let lead_taken = !out.is_empty();
+        out.extend((0..self.routes.len()).map(|k| {
+            let i = (selected + k) % self.routes.len();
+            let r = &self.routes[i];
+            info(&r.name, &r.label, &r.config, !lead_taken && i == selected)
+        }));
+        out
     }
 
     /// The endpoints this chain can reach, each with the lanes that answer on it (`#718`).
@@ -1453,11 +1498,17 @@ impl Agent {
     /// Everything else — the mode, the route, and whether that route is on this machine — is what
     /// the agent was built with.
     fn sight_plan(&self, model: &str, pictures: usize, turn_sees: bool) -> crate::vision::Plan {
-        let route = self
-            .routes
-            .get(self.selected_index())
-            .map(|r| r.name.as_str())
-            .unwrap_or(crate::config::DEFAULT_ROUTE);
+        // `#942`: the vision decision is about the endpoint that will answer, which may be an
+        // off-chain pin rather than a hop in the chain.
+        let chosen = self.chosen();
+        let route = match &chosen {
+            Chosen::Chain(index) => self
+                .routes
+                .get(*index)
+                .map(|r| r.name.as_str())
+                .unwrap_or(crate::config::DEFAULT_ROUTE),
+            Chosen::OffChain(route) => route.name.as_str(),
+        };
         let profile = self
             .effective_cfg()
             .and_then(|c| c.profile)
@@ -1614,24 +1665,33 @@ impl Agent {
         self.effective_cfg().map(|c| c.model.clone())
     }
 
-    /// Which route a run starts from: the one `/model` chose, or the first.
-    fn selected_index(&self) -> usize {
-        self.route_override
-            .lock()
-            .ok()
-            .and_then(|name| {
-                name.as_ref()
-                    .and_then(|n| self.routes.iter().position(|r| &r.name == n))
-            })
-            .unwrap_or(0)
+    /// Which route a run starts from: the one `/route` or `/model` pinned, or the first.
+    ///
+    /// `#942`: this is the *one* resolver. `provider_for_run` honoured an off-chain pin and nothing
+    /// else did, so the status bar, the compaction budget, the vision decision, the reasoning report
+    /// and the dashboard all described route 0 while the request went to the pinned endpoint.
+    fn chosen(&self) -> Chosen<'_> {
+        if let Some(name) = self.route_override.lock().ok().and_then(|r| r.clone()) {
+            if let Some(index) = self.routes.iter().position(|r| r.name == name) {
+                return Chosen::Chain(index);
+            }
+            if let Some(route) = self.off_chain.iter().find(|r| r.name == name) {
+                return Chosen::OffChain(route);
+            }
+        }
+        Chosen::Chain(0)
     }
 
     /// The settings of the route a run will start from. `provider_cfg` when no chain is in use,
     /// which is every agent that has one provider.
     fn effective_cfg(&self) -> Option<crate::config::ProviderConfig> {
-        match self.routes.get(self.selected_index()) {
-            Some(route) => Some(route.config.clone()),
-            None => self.provider_cfg.clone(),
+        match self.chosen() {
+            Chosen::Chain(index) => self
+                .routes
+                .get(index)
+                .map(|route| route.config.clone())
+                .or_else(|| self.provider_cfg.clone()),
+            Chosen::OffChain(route) => Some(route.config.clone()),
         }
     }
 
@@ -1749,9 +1809,9 @@ impl Agent {
                     if let Some(model) = self.model_override.lock().ok().and_then(|m| m.clone()) {
                         cfg.model = model;
                     }
-                    let dial: crate::reasoning::Shared = std::sync::Arc::new(
-                        crate::reasoning::Dial::new(route.config.reasoning_effort.clone()),
-                    );
+                    // The dial `reasoning()` answers with, so `/reasoning` reaches this request
+                    // (`#942`).
+                    let dial: crate::reasoning::Shared = self.reasoning();
                     let provider: Arc<dyn ChatProvider> = Arc::new(
                         OpenAiProvider::with_dial(
                             &cfg,
@@ -1776,7 +1836,11 @@ impl Agent {
                 }
             }
         }
-        let chosen = self.selected_index();
+        let chosen = match self.chosen() {
+            Chosen::Chain(index) => index,
+            // The off-chain pin returned above; a chain index is only needed past this point.
+            Chosen::OffChain(_) => 0,
+        };
         let first = match (
             self.model_override.lock().ok().and_then(|m| m.clone()),
             self.effective_cfg(),
@@ -2023,6 +2087,15 @@ impl Agent {
             .first()
             .cloned()
             .unwrap_or_else(|| std::sync::Arc::new(reasoning_session.dial(None)));
+        // `#942`: the dials a pinned off-chain route will read, on the same session as the chain's,
+        // so `/reasoning` set for the session reaches whichever route serves the run.
+        let off_chain_dials: Vec<crate::reasoning::Shared> = off_chain
+            .iter()
+            .map(|route| {
+                std::sync::Arc::new(reasoning_session.dial(route.config.reasoning_effort.clone()))
+                    as crate::reasoning::Shared
+            })
+            .collect();
         // The first route's settings govern what is per-agent rather than per-request: the
         // context budget and whether trimmed turns are summarised.
         let selected = chain
@@ -2173,6 +2246,7 @@ impl Agent {
         .with_autotitle(cfg.sessions.autotitle)
         .with_routes(routes, chain.source)
         .with_off_chain(off_chain)
+        .with_off_chain_dials(off_chain_dials)
         .with_model_cell(model_cell)
         .with_delegate_route(chain.delegate.as_ref().map(|r| r.name.clone()))
         .with_hooks(loop_hooks)
@@ -2208,21 +2282,21 @@ impl Agent {
     /// belongs to the route in question — the selected one, falling back to the agent's own when a
     /// chain is not in use.
     pub fn reasoning(&self) -> crate::reasoning::Shared {
-        // `#920`: a pinned off-chain route has its own `reasoning_effort`, and `selected_index` only
-        // knows the chain — answer for the off-chain route here rather than the default's dial.
-        if let Some(name) = self.route_override.lock().ok().and_then(|r| r.clone()) {
-            if !self.routes.iter().any(|r| r.name == name) {
-                if let Some(route) = self.off_chain.iter().find(|r| r.name == name) {
-                    return std::sync::Arc::new(crate::reasoning::Dial::new(
-                        route.config.reasoning_effort.clone(),
-                    ));
-                }
-            }
+        match self.chosen() {
+            Chosen::Chain(index) => self
+                .route_dials
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning)),
+            // `#942`: the dial the provider will read. Returning a fresh one meant a level set here
+            // was written into an object that was dropped before the request body was built.
+            Chosen::OffChain(route) => self
+                .off_chain
+                .iter()
+                .position(|r| r.name == route.name)
+                .and_then(|index| self.off_chain_dials.get(index).cloned())
+                .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning)),
         }
-        self.route_dials
-            .get(self.selected_index())
-            .cloned()
-            .unwrap_or_else(|| std::sync::Arc::clone(&self.reasoning))
     }
 
     /// What a level becomes on the route the next request will use, in words.
@@ -2249,11 +2323,8 @@ impl Agent {
 
     /// The provider configuration and model the next request would use, for a report.
     fn report_route(&self) -> Option<(crate::config::ProviderConfig, String)> {
-        let chosen = self.selected_index();
-        let base = match self.routes.get(chosen) {
-            Some(route) => route.config.clone(),
-            None => self.effective_cfg()?,
-        };
+        // `#942`: the same resolver `provider_for_run` uses, off-chain pin included.
+        let base = self.effective_cfg()?;
 
         let model = self
             .model_override
@@ -8501,6 +8572,91 @@ memory = {memory:?}
                     .unwrap_or(false),
             "the bot fell back to the human's own memory file: {:?}",
             memory.path
+        );
+    }
+
+    /// `#942`: a route declared outside the fallback chain, once pinned, is what *every* reader
+    /// reports — `model()`, `route_infos()`, `effective_cfg()` and `reasoning()`. Only
+    /// `provider_for_run` used to know the pin existed, so the status bar, the compaction budget and
+    /// the vision decision described route 0 while the request went to the pinned endpoint.
+    #[test]
+    fn a_pinned_off_chain_route_is_what_every_reader_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let chain_cfg = crate::config::ProviderConfig {
+            model: "chain-model".into(),
+            ..Default::default()
+        };
+        let pinned_cfg = crate::config::ProviderConfig {
+            model: "ovms-model".into(),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+
+        let agent = agent(Arc::clone(&provider), dir.path(), 10)
+            .with_routes(
+                vec![AgentRoute {
+                    name: "main".into(),
+                    label: "main".into(),
+                    config: chain_cfg,
+                    provider: provider.clone(),
+                }],
+                crate::config::ChainSource::Pinned,
+            )
+            .with_off_chain(vec![crate::config::NamedRoute {
+                name: "ovms".into(),
+                label: "ovms".into(),
+                max_parallel: None,
+                group: None,
+                config: pinned_cfg,
+            }])
+            .with_off_chain_dials(vec![std::sync::Arc::new(crate::reasoning::Dial::new(
+                Some("low".into()),
+            ))]);
+
+        agent.set_route(Some("ovms")).expect("the route exists");
+
+        assert_eq!(
+            agent.model().as_deref(),
+            Some("ovms-model"),
+            "the model readout names the pinned endpoint"
+        );
+        assert_eq!(
+            agent.route_infos().first().map(|r| r.name.as_str()),
+            Some("ovms"),
+            "the list every reader takes `.first()` from leads with the pin"
+        );
+        assert_eq!(
+            agent.route_infos_all().first().map(|r| r.name.as_str()),
+            Some("ovms")
+        );
+
+        // `#942`: the dial outlives the call, so `/reasoning` lands on the object the provider
+        // reads. A fresh `Arc` per call — the old behaviour — made this assertion impossible and the
+        // level never reached a request.
+        let dial = agent.reasoning();
+        assert!(
+            std::sync::Arc::ptr_eq(&dial, &agent.reasoning()),
+            "the same dial, not a new one per call"
+        );
+        assert_eq!(
+            dial.effort().as_deref(),
+            Some("low"),
+            "the route's own declaration"
+        );
+        dial.set_session(Some("high".into()));
+        assert_eq!(
+            agent.reasoning().effort().as_deref(),
+            Some("high"),
+            "a level set here is the level the request will carry"
+        );
+
+        // Back to the chain: the pin is gone and so is its dial.
+        agent.set_route(None).expect("back to the first route");
+        assert_eq!(agent.model().as_deref(), Some("chain-model"));
+        assert_eq!(
+            agent.route_infos().first().map(|r| r.name.as_str()),
+            Some("main")
         );
     }
 }
