@@ -40,6 +40,36 @@ pub struct TokenFile {
     pub issuer: Option<String>,
     #[serde(default)]
     pub authorized_at: Option<i64>,
+    /// The entry `url` this credential was minted for (RFC 8707), normalized by
+    /// [`normalize_resource`]. Empty in a file written before this key existed, which reads as
+    /// *unbound* and says so rather than silently passing as if it belonged here (`#938`): a token
+    /// is minted for one server, and repointing an entry at another must not send it there.
+    #[serde(default)]
+    pub resource: String,
+}
+
+/// A resource URL reduced to what makes two of them the same server: scheme, lowercased host, port
+/// and path, with the trailing slash gone. `https://Mail.Example.com/mcp/` and
+/// `https://mail.example.com/mcp` are one resource, which is what "the same endpoint" means to a
+/// person editing `config.toml`.
+pub fn normalize_resource(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return url.trim_end_matches('/').to_string();
+    };
+    let mut out = format!("{}://", parsed.scheme());
+    if let Some(host) = parsed.host_str() {
+        out.push_str(&host.to_ascii_lowercase());
+    }
+    if let Some(port) = parsed.port() {
+        out.push_str(&format!(":{port}"));
+    }
+    out.push_str(parsed.path().trim_end_matches('/'));
+    out
+}
+
+/// Whether a stored `resource` names the same server as the entry's `url` today.
+pub fn same_resource(stored: &str, url: &str) -> bool {
+    !stored.is_empty() && normalize_resource(stored) == normalize_resource(url)
 }
 
 /// Now, in unix seconds — the clock the file's `expires_at` is read against.
@@ -51,22 +81,84 @@ pub fn now_unix() -> i64 {
 }
 
 /// Where an entry's token file lives: `<state dir>/mcp-tokens/<name>.json`.
-pub fn token_path(state_dir: &Path, name: &str) -> PathBuf {
-    state_dir.join("mcp-tokens").join(format!("{name}.json"))
+///
+/// The name is a label, not a path: it arrives from `config.toml` *and* from a plugin manifest, and
+/// a name like `../x` would put a credential outside the token directory (`#936`). The gate is
+/// here, where the path is built, so both sources pass through it.
+pub fn token_path(state_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    valid_token_name(name)?;
+    Ok(state_dir.join("mcp-tokens").join(format!("{name}.json")))
+}
+
+/// Whether a name can key a credential file: letters, digits, `.`, `_`, `-`, and not a leading dot
+/// (which would make it a hidden file beside the credentials rather than one of them).
+pub fn valid_token_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !name.starts_with('.');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{name}` is not a name a credential file can be keyed by: letters, digits, `.`, `_` and `-` only, and not starting with a dot"
+        ))
+    }
+}
+
+/// What an entry's credential file is, answered once for every surface that asks.
+///
+/// `mcp list`, `Server::start` and `doctor` were each deciding this on their own, and they
+/// disagreed: an unparseable file listed as *no credential* and started as an error, and a file
+/// with an empty `access_token` listed as *ready* and started as a refusal (`#950`).
+#[derive(Debug, Clone)]
+pub enum TokenState {
+    /// No file at that path.
+    Missing,
+    /// A file that will not parse, or cannot be read, with the reason.
+    Unreadable(String),
+    /// A file this build can read whose `access_token` is empty.
+    Empty,
+    /// A credential ready to send.
+    Ready(TokenFile),
+}
+
+impl TokenState {
+    /// The credential, or the sentence a caller that needs one should carry.
+    pub fn ready(self) -> Result<TokenFile, String> {
+        match self {
+            Self::Ready(file) => Ok(file),
+            Self::Missing => Err("there is no credential file".to_string()),
+            Self::Empty => Err("the file carries no access token".to_string()),
+            Self::Unreadable(why) => Err(why),
+        }
+    }
+}
+
+/// The state of the token file at `path`, read from disk and never from the network.
+pub fn token_state_at(path: &Path) -> TokenState {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<TokenFile>(&text) {
+            Ok(file) if file.access_token.trim().is_empty() => TokenState::Empty,
+            Ok(file) => TokenState::Ready(file),
+            Err(e) => TokenState::Unreadable(format!(
+                "{} is not a token file this build can read ({e}); run `eclipse mcp auth` to mint a new one",
+                path.display()
+            )),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TokenState::Missing,
+        Err(e) => TokenState::Unreadable(format!("cannot read {}: {e}", path.display())),
+    }
 }
 
 /// The file, or `Ok(None)` when it does not exist. A file that will not parse is an error naming
 /// the path — the alternative is an entry that reads as unconfigured and mints a second credential.
 pub fn read_token_file(path: &Path) -> Result<Option<TokenFile>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| {
-            format!(
-                "{} is not a token file this build can read ({e}); run `eclipse mcp auth` to mint a new one",
-                path.display()
-            )
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    match token_state_at(path) {
+        TokenState::Missing => Ok(None),
+        TokenState::Unreadable(why) => Err(why),
+        other => other.ready().map(Some),
     }
 }
 
@@ -83,11 +175,7 @@ pub fn write_token_file(path: &Path, file: &TokenFile) -> Result<(), String> {
     let name = path
         .file_name()
         .ok_or_else(|| "a token file needs a name".to_string())?;
-    let tmp = dir.join(format!(
-        ".{}.tmp.{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
+    let tmp = unique_beside(dir, name)?;
     let text = serde_json::to_string_pretty(file)
         .map_err(|e| format!("the token file will not serialise: {e}"))?;
     {
@@ -101,9 +189,54 @@ pub fn write_token_file(path: &Path, file: &TokenFile) -> Result<(), String> {
             .and_then(|_| handle.flush())
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("cannot move the token file into place: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot move the token file into place: {e}")
+    })?;
     Ok(())
+}
+
+/// A temp path beside `path` no other writer can pick.
+///
+/// `pid` alone is one *process*, and two threads of one process share it — so two concurrent
+/// refreshes truncated and wrote the same temp file, and the second rename failed with `ENOENT`
+/// (`#939`).
+fn unique_beside(dir: &Path, name: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or_default();
+        let candidate = dir.join(format!(
+            ".{}.{}.{n}.{nanos:09}.tmp",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            // The name is ours and the file is gone again: the writer below creates it at 0600.
+            Ok(_) => {
+                let _ = std::fs::remove_file(&candidate);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create a temp file in {}: {e}",
+                    dir.display()
+                ))
+            }
+        }
+    }
+    Err(format!("cannot find a free temp name in {}", dir.display()))
 }
 
 /// base64url without padding — the alphabet PKCE and the state parameter are written in.
@@ -220,6 +353,32 @@ struct ServerMetadata {
     token_endpoint: String,
     registration_endpoint: Option<String>,
     issuer: Option<String>,
+    /// The entry `url` this flow mints for, normalized — what the authorization request and the
+    /// exchange both name as `resource` (RFC 8707), and what the file records (`#938`).
+    resource: String,
+}
+
+/// `https`, or `http` to a loopback address.
+///
+/// RFC 8414 §2 refuses plaintext outside loopback, and the reason is not stylistic: a token
+/// endpoint over `http` puts the code, the PKCE verifier, the client secret and the refresh token on
+/// the wire where anything on the path can read them (`#937`).
+fn require_https(what: &str, url: &str) -> Result<(), String> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|e| format!("{what} = {url:?} will not parse: {e}"))?;
+    let loopback = match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback) {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} = {url} is not https: a code, a verifier and a refresh token over plaintext are \
+         readable by anything on the path (RFC 8414 §2 allows http only for a loopback address)"
+    ))
 }
 
 /// RFC 9728 then RFC 8414: the protected resource may name its authorization server, and the
@@ -249,6 +408,9 @@ async fn discover(client: &reqwest::Client, url: &str) -> Result<ServerMetadata,
             .map(str::to_string)
     })
     .unwrap_or_else(|| origin.clone());
+    // The issuer is where a browser is sent and where a token is redeemed: a plaintext one is
+    // refused before anything is fetched from it.
+    require_https("the authorization server", &issuer)?;
     let meta = get_json(
         client,
         &format!(
@@ -269,14 +431,33 @@ async fn discover(client: &reqwest::Client, url: &str) -> Result<ServerMetadata,
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    Ok(ServerMetadata {
+    let server = ServerMetadata {
         authorization_endpoint: pick("authorization_endpoint")
             .ok_or("`authorization_endpoint` is missing from the server metadata")?,
         token_endpoint: pick("token_endpoint")
             .ok_or("`token_endpoint` is missing from the server metadata")?,
         registration_endpoint: pick("registration_endpoint"),
         issuer: pick("issuer"),
-    })
+        resource: normalize_resource(url),
+    };
+    require_https("`authorization_endpoint`", &server.authorization_endpoint)?;
+    require_https("`token_endpoint`", &server.token_endpoint)?;
+    if let Some(endpoint) = &server.registration_endpoint {
+        require_https("`registration_endpoint`", endpoint)?;
+    }
+    // RFC 8414 §3.3: the document has to name the issuer it was fetched for. A document that names
+    // a different one is the mix-up attack — the server a person is shown is not the server whose
+    // token is kept.
+    if let Some(claimed) = &server.issuer {
+        if !same_resource(claimed, &issuer) {
+            return Err(format!(
+                "the metadata served from {issuer} names itself `{claimed}`: RFC 8414 §3.3 \
+                 requires the document to name the issuer it was fetched for, and this mismatch is \
+                 the mix-up the check exists to refuse"
+            ));
+        }
+    }
+    Ok(server)
 }
 
 /// RFC 7591: ask the server to register this client. The redirect URI is the loopback listener
@@ -354,8 +535,13 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> 
 }
 
 /// Wait for the browser to come back to the loopback listener, and hand back the code and the
-/// state it carried. One connection is answered; then the listener stops — a redirect URI that
+/// state it carried. One redirect is answered; then the listener stops — a redirect URI that
 /// lives on is a hole made of OAuth.
+///
+/// A connection that is not the redirect is *not* the end of the flow (`#940`): a browser asking for
+/// `/favicon.ico`, a health probe or a port scan used to abort a sign-in the person was still
+/// doing. Nor can a client that connects and says nothing hold the verb past `wait`: the accepted
+/// socket gets a read timeout, because `accept()` does not inherit the listener's non-blocking flag.
 async fn wait_for_callback(
     listener: &std::net::TcpListener,
     wait: Duration,
@@ -364,30 +550,48 @@ async fn wait_for_callback(
         .set_nonblocking(true)
         .map_err(|e| format!("cannot watch the loopback listener: {e}"))?;
     let deadline = std::time::Instant::now() + wait;
+    let mut strays = 0usize;
     loop {
-        if std::time::Instant::now() > deadline {
+        let now = std::time::Instant::now();
+        if now > deadline {
             return Err(format!(
-                "no browser came back to the loopback redirect within {}s — run \
-                 `eclipse mcp auth` again and finish the sign-in",
-                wait.as_secs()
+                "no browser came back to the loopback redirect within {}s ({} other connection(s) \
+                 were answered on the way) — run `eclipse mcp auth` again and finish the sign-in",
+                wait.as_secs(),
+                strays
             ));
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let head = read_request_head(&mut stream)?;
-                let (code, state) = parse_callback(&head)?;
-                let page = "<!doctype html><meta charset=\"utf-8\"><title>eclipse</title><p>\
-                            Authorization complete. You can close this tab and go back to the \
-                            terminal.</p>";
-                let _ = std::io::Write::write_all(
-                    &mut stream,
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
-                        page.len()
-                    )
-                    .as_bytes(),
-                );
-                return Ok((code, state));
+                // At most two seconds, and never past the deadline: a socket that sends nothing is
+                // a probe, not a browser.
+                let left = deadline
+                    .saturating_duration_since(now)
+                    .max(Duration::from_secs(1));
+                let _ = stream.set_read_timeout(Some(left.min(Duration::from_secs(2))));
+                let head = read_request_head(&mut stream).unwrap_or_default();
+                match parse_callback(&head) {
+                    Callback::Code { code, state } => {
+                        answer(&mut stream, "200 OK", DONE_PAGE);
+                        return Ok((code, state));
+                    }
+                    Callback::Refused(why) => {
+                        answer(&mut stream, "200 OK", DONE_PAGE);
+                        return Err(why);
+                    }
+                    Callback::NotOurs => {
+                        strays += 1;
+                        answer(&mut stream, "404 Not Found", NOT_HERE_PAGE);
+                        if strays >= MAX_STRAYS {
+                            return Err(format!(
+                                "{} connections reached the loopback redirect and none carried an \
+                                 authorization code — the redirect URI the server registered is \
+                                 probably not the one this flow is waiting on (`http://127.0.0.1:`)",
+                                strays
+                            ));
+                        }
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -395,6 +599,29 @@ async fn wait_for_callback(
             Err(e) => return Err(format!("the loopback redirect errored: {e}")),
         }
     }
+}
+
+/// How many connections that are not the redirect are answered before the flow concludes the
+/// redirect URI is wrong. Browsers ask for a favicon and re-request the page; twenty is well past
+/// that and far short of a hang.
+const MAX_STRAYS: usize = 20;
+
+const DONE_PAGE: &str = "<!doctype html><meta charset=\"utf-8\"><title>eclipse</title><p>\
+                          Authorization complete. You can close this tab and go back to the \
+                          terminal.</p>";
+
+const NOT_HERE_PAGE: &str =
+    "<!doctype html><meta charset=\"utf-8\"><title>eclipse</title><p>Nothing to see here.</p>";
+
+fn answer(stream: &mut std::net::TcpStream, status: &str, page: &str) {
+    let _ = std::io::Write::write_all(
+        stream,
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
+            page.len()
+        )
+        .as_bytes(),
+    );
 }
 
 fn read_request_head(stream: &mut std::net::TcpStream) -> Result<String, String> {
@@ -414,31 +641,35 @@ fn read_request_head(stream: &mut std::net::TcpStream) -> Result<String, String>
     Ok(String::from_utf8_lossy(&head).into_owned())
 }
 
-fn parse_callback(head: &str) -> Result<(String, String), String> {
+/// What one connection to the loopback listener turned out to be.
+enum Callback {
+    /// The authorization redirect, carrying our code and state.
+    Code { code: String, state: String },
+    /// The redirect came back with the server's refusal — the flow is over.
+    Refused(String),
+    /// Anything else: a favicon, a probe, a client that said nothing.
+    NotOurs,
+}
+
+fn parse_callback(head: &str) -> Callback {
     let line = head.lines().next().unwrap_or("");
     let path = line.split(' ').nth(1).unwrap_or("");
     let Some((_, query)) = path.split_once('?') else {
-        return Err(
-            "the callback carried no query — the browser was answered with something other than \
-             the authorization redirect"
-                .to_string(),
-        );
+        return Callback::NotOurs;
     };
     let params = parse_query(query);
     if let Some(error) = params.get("error") {
-        return Err(format!("the server refused the sign-in: {error}"));
+        return Callback::Refused(format!("the server refused the sign-in: {error}"));
     }
-    let code = params
-        .get("code")
-        .filter(|c| !c.is_empty())
-        .cloned()
-        .ok_or("the callback carried no `code`")?;
-    let state = params
-        .get("state")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .ok_or("the callback carried no `state`")?;
-    Ok((code, state))
+    let code = params.get("code").filter(|c| !c.is_empty());
+    let state = params.get("state").filter(|s| !s.is_empty());
+    match (code, state) {
+        (Some(code), Some(state)) => Callback::Code {
+            code: code.clone(),
+            state: state.clone(),
+        },
+        _ => Callback::NotOurs,
+    }
 }
 
 /// Redeem the code at the token endpoint, with the verifier that matches the challenge the
@@ -458,6 +689,9 @@ async fn exchange_code(
         ("redirect_uri".into(), redirect_uri.into()),
         ("client_id".into(), client_id.into()),
         ("code_verifier".into(), verifier.into()),
+        // RFC 8707: without this the issued token is scoped to the *issuer* and replayable against
+        // every other resource that issuer serves (`#937`).
+        ("resource".into(), meta.resource.clone()),
     ];
     if let Some(secret) = client_secret {
         pairs.push(("client_secret".into(), secret.into()));
@@ -538,23 +772,41 @@ fn token_file_from(
             .map(str::to_string),
         issuer: meta.issuer.clone(),
         authorized_at: Some(now),
+        resource: meta.resource.clone(),
     })
 }
 
 /// Trade the refresh token for a new access token, in place: the file is rewritten with the
 /// rotated pair, atomically and at 0600, before the caller replays the request that was refused.
 ///
-/// This is the whole refresh story — one call per 401 that names `invalid_token`, made by the
-/// request that was refused, with no loop around it. A second 401 after this returns is the
-/// server's report, untouched. (Two calls refused at once could refresh twice; the file is written
-/// atomically, so the worst case is one extra round trip, never a half-written credential.)
-pub async fn refresh_token(client: &reqwest::Client, path: &Path) -> Result<TokenFile, String> {
+/// Serialised per token path — an async mutex in this process, an advisory lock on a file beside
+/// the credential across processes — and the file is re-read *inside* both. Two calls refused at
+/// once therefore produce exactly one POST: the second observes that the access token it was given
+/// is no longer the file's and takes the rotated pair instead of spending a refresh token the first
+/// call already redeemed (`#939`). Under single-use rotation that is not a nicety: the loser's POST
+/// is answered with a revoked token, and whichever write landed last could leave the credential
+/// dead until somebody ran the verb again.
+///
+/// `used` is the access token whose request got the 401, which is the only way to tell "nobody has
+/// refreshed yet" from "somebody already has".
+pub async fn refresh_token(
+    client: &reqwest::Client,
+    path: &Path,
+    used: &str,
+) -> Result<TokenFile, String> {
+    let gate = refresh_gate(path);
+    let _turn = gate.lock().await;
+    let _file_lock = lock_beside(path)?;
     let file = read_token_file(path)?.ok_or_else(|| {
         format!(
             "{} is gone; run `eclipse mcp auth` to mint a new credential",
             path.display()
         )
     })?;
+    if file.access_token != used {
+        // Somebody rotated it while this call waited: take theirs.
+        return Ok(file);
+    }
     let refresh = file.refresh_token.clone().ok_or_else(|| {
         format!(
             "the credential at {} carries no refresh token — run `eclipse mcp auth` to mint one \
@@ -606,9 +858,62 @@ pub async fn refresh_token(client: &reqwest::Client, path: &Path) -> Result<Toke
             .or(file.scope.clone()),
         issuer: file.issuer.clone(),
         authorized_at: Some(now),
+        resource: file.resource.clone(),
     };
     write_token_file(path, &fresh)?;
     Ok(fresh)
+}
+
+/// The in-process gate for one token path.
+///
+/// A map of mutexes rather than one global mutex, because two MCP servers with credentials of their
+/// own have no reason to wait for each other.
+fn refresh_gate(path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(path.to_path_buf()).or_default())
+}
+
+/// An advisory lock beside the credential, so a refresh in another *process* cannot interleave with
+/// this one. The kernel drops it when the handle closes, so a run that is killed leaves nothing
+/// holding the file.
+fn lock_beside(path: &Path) -> Result<std::fs::File, String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", path.display()))?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lock = dir.join(format!(".{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock)
+        .map_err(|e| format!("cannot open {}: {e}", lock.display()))?;
+    lock_exclusive(&file).map_err(|e| format!("cannot lock {}: {e}", lock.display()))?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: the fd belongs to this live `File` and the call takes no pointer; the lock lives as
+    // long as the file description does.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// What `eclipse mcp auth <name>` hands the flow.
@@ -670,12 +975,13 @@ async fn authorize_async(req: Authorize<'_>) -> Result<TokenFile, String> {
         '?'
     };
     let auth_url = format!(
-        "{base}{sep}response_type=code&client_id={client}&redirect_uri={redirect}&code_challenge={challenge}&code_challenge_method=S256&state={state}",
+        "{base}{sep}response_type=code&client_id={client}&redirect_uri={redirect}&code_challenge={challenge}&code_challenge_method=S256&state={state}&resource={resource}",
         base = meta.authorization_endpoint,
         client = percent_encode(&client_id),
         redirect = percent_encode(&redirect_uri),
         challenge = percent_encode(&challenge),
         state = percent_encode(&state),
+        resource = percent_encode(&meta.resource),
     );
     (req.on_url)(&auth_url);
     let (code, got_state) = wait_for_callback(&listener, req.wait).await?;
@@ -698,4 +1004,133 @@ async fn authorize_async(req: Authorize<'_>) -> Result<TokenFile, String> {
     .await?;
     write_token_file(req.token_path, &file)?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `#938`: a trailing slash or a host spelled in another case is the same server, and anything
+    /// else is not.
+    #[test]
+    fn a_resource_is_compared_without_its_trailing_slash_or_host_case() {
+        assert_eq!(
+            normalize_resource("https://Mail.Example.com/mcp/"),
+            normalize_resource("https://mail.example.com/mcp")
+        );
+        assert!(same_resource(
+            "https://mail.example.com/mcp/",
+            "https://mail.example.com/mcp"
+        ));
+        assert!(!same_resource(
+            "https://mail.example.com/mcp",
+            "https://mail.example.com/other"
+        ));
+        // A file written before the key existed is unbound, and unbound is never "the same".
+        assert!(!same_resource("", "https://mail.example.com/mcp"));
+    }
+
+    /// `#937`: RFC 8414 §2 allows plaintext only for a loopback address, and a token endpoint over
+    /// plaintext puts the code, the verifier and the refresh token on the wire.
+    #[test]
+    fn a_plaintext_endpoint_is_refused_unless_it_is_loopback() {
+        assert!(require_https("`token_endpoint`", "https://as.example/token").is_ok());
+        assert!(require_https("`token_endpoint`", "http://127.0.0.1:8080/token").is_ok());
+        assert!(require_https("`token_endpoint`", "http://[::1]:8080/token").is_ok());
+        assert!(require_https("`token_endpoint`", "http://localhost:8080/token").is_ok());
+
+        let why = require_https("`token_endpoint`", "http://as.example/token")
+            .expect_err("plaintext off loopback is refused");
+        assert!(why.contains("not https"), "{why}");
+        assert!(
+            why.contains("http://as.example/token"),
+            "the row names the endpoint: {why}"
+        );
+        assert!(require_https("`token_endpoint`", "ftp://as.example/token").is_err());
+    }
+
+    /// `#937`: RFC 8414 §3.3 requires the document to name the issuer it was fetched for. A
+    /// different name is the mix-up attack, not a typo.
+    #[test]
+    fn an_issuer_that_is_not_the_one_that_was_asked_is_a_mismatch() {
+        assert!(same_resource("https://as.example/", "https://as.example"));
+        assert!(!same_resource("https://evil.example", "https://as.example"));
+    }
+
+    /// `#940`: a browser asking for a favicon, a port scan, or a client that says nothing is not
+    /// the redirect — and not the end of the flow either. A redirect that carries the server's
+    /// `error` *is* the end.
+    #[test]
+    fn only_the_redirect_ends_the_wait() {
+        let redirect = "GET /callback?code=CODE-1&state=ST-1 HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+        assert!(matches!(
+            parse_callback(redirect),
+            Callback::Code { code, state } if code == "CODE-1" && state == "ST-1"
+        ));
+
+        let favicon = "GET /favicon.ico HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+        assert!(matches!(parse_callback(favicon), Callback::NotOurs));
+
+        let probe = "GET / HTTP/1.1\r\n\r\n";
+        assert!(matches!(parse_callback(probe), Callback::NotOurs));
+
+        // A connection that sent nothing at all.
+        assert!(matches!(parse_callback(""), Callback::NotOurs));
+
+        let refused = "GET /callback?error=access_denied&state=ST-1 HTTP/1.1\r\n\r\n";
+        assert!(matches!(
+            parse_callback(refused),
+            Callback::Refused(why) if why.contains("access_denied")
+        ));
+    }
+
+    /// `#936`: the file name is a label, not a path, and both a config entry and a plugin manifest
+    /// pass through the same gate.
+    #[test]
+    fn a_token_file_name_cannot_climb_out_of_the_token_directory() {
+        assert!(token_path(Path::new("/state"), "ha").is_ok());
+        assert!(token_path(Path::new("/state"), "ha-1_x.json").is_ok());
+        assert!(token_path(Path::new("/state"), "../x").is_err());
+        assert!(token_path(Path::new("/state"), "a/b").is_err());
+        assert!(token_path(Path::new("/state"), ".env").is_err());
+        assert!(token_path(Path::new("/state"), "").is_err());
+    }
+
+    /// `#950`: four states, one helper. A file that does not parse and one with an empty token are
+    /// both *present and wrong*, which is not the same word as "there is no file".
+    #[test]
+    fn the_token_state_tells_absence_from_a_file_that_will_not_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ha.json");
+
+        assert!(matches!(token_state_at(&path), TokenState::Missing));
+        std::fs::write(&path, "not json").unwrap();
+        assert!(matches!(
+            token_state_at(&path),
+            TokenState::Unreadable(why) if why.contains("not a token file")
+        ));
+
+        let empty = TokenFile {
+            access_token: "   ".into(),
+            refresh_token: None,
+            expires_at: None,
+            token_endpoint: "https://as.example/token".into(),
+            client_id: "c".into(),
+            client_secret: None,
+            scope: None,
+            issuer: None,
+            authorized_at: None,
+            resource: "https://mcp.example/mcp".into(),
+        };
+        write_token_file(&path, &empty).unwrap();
+        assert!(matches!(token_state_at(&path), TokenState::Empty));
+
+        let mut ready = empty.clone();
+        ready.access_token = "AT".into();
+        write_token_file(&path, &ready).unwrap();
+        assert!(matches!(
+            token_state_at(&path),
+            TokenState::Ready(file) if file.access_token == "AT"
+        ));
+    }
 }

@@ -176,6 +176,27 @@ impl Spec {
     /// The messages use backticks, not quotes: they are read in a terminal next to the file they
     /// are about, and a key name is clearer in the same style the rest of the errors use.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_from(false)
+    }
+
+    /// [`Self::validate`], with `from_manifest` saying whether a plugin manifest declared this entry.
+    ///
+    /// Two things only a manifest can get wrong (`#936`):
+    ///
+    /// - The credential file is keyed by `name` alone, and a manifest may choose that name, so a
+    ///   plugin called `ha` would be handed the token `config.toml`'s `ha` entry minted. `auth =
+    ///   "oauth"` is therefore a config-only decision: it is the person's, it is minted by a verb
+    ///   that reads `config.toml`, and a plugin may not reach it.
+    /// - `name` is a label, not a path. `../x` would escape the token directory, so the rule is
+    ///   checked here for both sources and again where the path is built.
+    pub fn validate_from(&self, from_manifest: bool) -> Result<(), String> {
+        crate::mcp_oauth::valid_token_name(&self.name)?;
+        if from_manifest && self.auth == AuthMode::OAuth {
+            return Err(format!(
+                "mcp `{}`: `auth = \"oauth\"` cannot come from a plugin manifest — the credential file is keyed by name alone, so a plugin naming itself after a configured server would be sent that server's token; declare the entry in `config.toml` and mint it with `eclipse mcp auth {}`",
+                self.name, self.name
+            ));
+        }
         let url = self.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
         let command = self.command.trim();
         match self.transport {
@@ -251,6 +272,10 @@ impl Spec {
                 "`{}` carries its credential in an OAuth token file that `eclipse mcp auth` writes, not in a `token_env` variable",
                 self.name
             )),
+            TokenSource::Unreadable => Err(format!(
+                "`{}` has an OAuth credential file this build cannot read — `eclipse mcp auth {}` writes one it can",
+                self.name, self.name
+            )),
             TokenSource::Unset => Err(format!(
                 "`token_env = {key:?}` names a variable that is set neither in the environment nor \
                  in `.env` (or is empty); this build never reads a token from the manifest itself"
@@ -296,18 +321,23 @@ pub enum TokenSource {
     Dotenv,
     /// It resolves from the OAuth token file `eclipse mcp auth` wrote (`#803`).
     File,
+    /// A credential file is there but this build cannot read it (`#950`). Not `unset`: the file
+    /// exists and is wrong, which is the one conclusion a listing must not invite the reader to
+    /// draw wrongly.
+    Unreadable,
     /// It is named and resolves nowhere: this server cannot authenticate as configured.
     Unset,
 }
 
 impl TokenSource {
-    /// The word a listing prints. `unset` is the one that means "this will fail".
+    /// The word a listing prints. `unset` and `unreadable` are the two that mean "this will fail".
     pub fn as_str(&self) -> &'static str {
         match self {
             TokenSource::NotUsed => "none",
             TokenSource::Env => "env",
             TokenSource::Dotenv => ".env",
             TokenSource::File => "file",
+            TokenSource::Unreadable => "unreadable",
             TokenSource::Unset => "unset",
         }
     }
@@ -952,10 +982,12 @@ impl Server {
                     self.spec.name
                 ));
             };
-            let path = crate::mcp_oauth::token_path(dir, &self.spec.name);
-            match crate::mcp_oauth::read_token_file(&path) {
-                Err(why) => return Err(why),
-                Ok(None) => {
+            let path = crate::mcp_oauth::token_path(dir, &self.spec.name)?;
+            // One answer for every surface: the listing shows this same state and `doctor` reports
+            // it, so a file that lists as *ready* cannot be one that `start` refuses (`#950`).
+            let file = match crate::mcp_oauth::token_state_at(&path) {
+                crate::mcp_oauth::TokenState::Ready(file) => file,
+                crate::mcp_oauth::TokenState::Missing => {
                     return Err(format!(
                         "no OAuth credential for `{}` at {} — run `eclipse mcp auth {}` in a terminal: the flow opens a browser and never runs by itself",
                         self.spec.name,
@@ -963,11 +995,7 @@ impl Server {
                         self.spec.name
                     ));
                 }
-                Ok(Some(file)) if !file.access_token.trim().is_empty() => {
-                    oauth_path = Some(path);
-                    Some(file.access_token)
-                }
-                Ok(Some(_)) => {
+                crate::mcp_oauth::TokenState::Empty => {
                     return Err(format!(
                         "the OAuth credential for `{}` at {} carries no access token — run `eclipse mcp auth {}`",
                         self.spec.name,
@@ -975,7 +1003,26 @@ impl Server {
                         self.spec.name
                     ));
                 }
+                crate::mcp_oauth::TokenState::Unreadable(why) => return Err(why),
+            };
+            // `#938`: a credential belongs to the resource it was minted for, and this is where it
+            // is loaded — the entry can have been repointed since the flow ran.
+            if file.resource.is_empty() {
+                return Err(format!(
+                    "the OAuth credential for `{}` at {} records no resource, so nothing says which server it was minted for — run `eclipse mcp auth {}`",
+                    self.spec.name,
+                    path.display(),
+                    self.spec.name
+                ));
             }
+            if !crate::mcp_oauth::same_resource(&file.resource, &url) {
+                return Err(format!(
+                    "the OAuth credential for `{}` was minted for {} and this entry now points at {url} — run `eclipse mcp auth {}` to mint one for this server",
+                    self.spec.name, file.resource, self.spec.name
+                ));
+            }
+            oauth_path = Some(path);
+            Some(file.access_token)
         } else {
             self.spec.token(&self.secrets)?
         };
@@ -1415,20 +1462,18 @@ fn over_http(
         let mut sent =
             send_post(&client, &url, session.as_deref(), current.as_deref(), &body, timeout)
                 .await?;
-        // `#803`: a 401 whose challenge names `invalid_token` gets exactly one refresh and exactly
-        // one replay of *this* request. The refresh happens here, at the request that was refused,
-        // because that is the only place that knows which call died and can replay exactly it — a
-        // wrapper further up would have to guess, and a retry loop around a dead refresh token is
-        // how a long run spins. A second 401 falls through to the report below, untouched.
+        // `#803`/`#941`: *any* 401 on an OAuth entry gets exactly one refresh and exactly one replay
+        // of *this* request. RFC 6750 §3 makes the `error` parameter optional, so a gateway that
+        // simply does not accept the token answers `WWW-Authenticate: Bearer` and names nothing;
+        // requiring `invalid_token` meant that answer never refreshed, and the report then told the
+        // person to re-mint a credential that was merely expired. The refresh happens here, at the
+        // request that was refused, because that is the only place that knows which call died and
+        // can replay exactly it. A second 401 falls through to the report below, untouched.
         let mut refreshed = false;
-        if sent.status == reqwest::StatusCode::UNAUTHORIZED
-            && sent
-                .challenge
-                .as_deref()
-                .is_some_and(|c| c.contains("invalid_token"))
-        {
+        if sent.status == reqwest::StatusCode::UNAUTHORIZED {
             if let Some(path) = oauth_path.as_deref() {
-                match crate::mcp_oauth::refresh_token(&client, path).await {
+                let used = current.clone().unwrap_or_default();
+                match crate::mcp_oauth::refresh_token(&client, path, &used).await {
                     Ok(fresh) => {
                         refreshed = true;
                         *token.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1467,14 +1512,23 @@ fn over_http(
             };
             if sent.status == reqwest::StatusCode::UNAUTHORIZED && oauth_path.is_some() {
                 // `#803`: for an OAuth entry the 401 is not a typo — it names the credential, and
-                // the fix is the verb that mints one.
+                // the fix is the verb that mints one. The challenge is quoted when the server sent
+                // one: `Bearer error="invalid_token"` and a bare `Bearer` mean different things to
+                // whoever reads this.
+                let challenge = sent
+                    .challenge
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .map(|c| format!(" (WWW-Authenticate: {})", clip(c, 120)))
+                    .unwrap_or_default();
                 return Err(if refreshed {
                     format!(
-                        "the server answered HTTP 401 even after a refresh: the credential is rejected ({detail}) — run `eclipse mcp auth` to mint a new one"
+                        "the server answered HTTP 401 even after a refresh: the credential is rejected ({detail}){challenge} — run `eclipse mcp auth` to mint a new one"
                     )
                 } else {
                     format!(
-                        "the server rejected the credential (HTTP 401): {detail} — run `eclipse mcp auth` to mint a new one"
+                        "the server rejected the credential (HTTP 401): {detail}{challenge} — run `eclipse mcp auth` to mint a new one"
                     )
                 });
             }
@@ -2489,7 +2543,7 @@ time.sleep(30)
     fn the_verb_mints_a_credential_and_writes_it_at_six_hundred() {
         let fixture = OAuthFixture::start();
         let dir = tempfile::tempdir().unwrap();
-        let path = crate::mcp_oauth::token_path(dir.path(), "ha");
+        let path = crate::mcp_oauth::token_path(dir.path(), "ha").unwrap();
         let url = fixture.url("/mcp");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = {
@@ -2566,7 +2620,7 @@ time.sleep(30)
         let fixture = OAuthFixture::start();
         fixture.accept("AT-0");
         let dir = tempfile::tempdir().unwrap();
-        let path = crate::mcp_oauth::token_path(dir.path(), "ha");
+        let path = crate::mcp_oauth::token_path(dir.path(), "ha").unwrap();
         crate::mcp_oauth::write_token_file(
             &path,
             &crate::mcp_oauth::TokenFile {
@@ -2579,6 +2633,7 @@ time.sleep(30)
                 scope: None,
                 issuer: None,
                 authorized_at: None,
+                resource: fixture.url("/mcp"),
             },
         )
         .unwrap();
@@ -2623,7 +2678,7 @@ time.sleep(30)
         fixture.accept("AT-0");
         fixture.refresh_fails.store(true, Ordering::SeqCst);
         let dir = tempfile::tempdir().unwrap();
-        let path = crate::mcp_oauth::token_path(dir.path(), "ha");
+        let path = crate::mcp_oauth::token_path(dir.path(), "ha").unwrap();
         crate::mcp_oauth::write_token_file(
             &path,
             &crate::mcp_oauth::TokenFile {
@@ -2636,6 +2691,7 @@ time.sleep(30)
                 scope: None,
                 issuer: None,
                 authorized_at: None,
+                resource: fixture.url("/mcp"),
             },
         )
         .unwrap();
@@ -2666,7 +2722,7 @@ time.sleep(30)
         let fixture = OAuthFixture::start();
         fixture.accept("AT-0");
         let dir = tempfile::tempdir().unwrap();
-        let path = crate::mcp_oauth::token_path(dir.path(), "ha");
+        let path = crate::mcp_oauth::token_path(dir.path(), "ha").unwrap();
         crate::mcp_oauth::write_token_file(
             &path,
             &crate::mcp_oauth::TokenFile {
@@ -2679,6 +2735,7 @@ time.sleep(30)
                 scope: None,
                 issuer: None,
                 authorized_at: None,
+                resource: fixture.url("/mcp"),
             },
         )
         .unwrap();
@@ -2702,15 +2759,17 @@ time.sleep(30)
         );
     }
 
-    /// `#803`: a 401 that does not name `invalid_token` is the server refusing something else — no
-    /// refresh is spent on it, and the report still names the verb.
+    /// `#941`: RFC 6750 §3 makes the `error` parameter optional, so a gateway that simply does not
+    /// accept the token answers `WWW-Authenticate: Bearer` and names nothing. That answer refreshes
+    /// — once — and the replay's own status is the verdict; requiring the word meant a merely
+    /// expired credential was reported as one that had to be re-minted.
     #[test]
-    fn a_401_that_does_not_name_invalid_token_spends_no_refresh() {
+    fn a_401_that_names_no_error_still_refreshes_once() {
         let fixture = OAuthFixture::start();
         fixture.accept("AT-0");
         *fixture.challenge.lock().unwrap() = "Bearer realm=\"mcp\"".to_string();
         let dir = tempfile::tempdir().unwrap();
-        let path = crate::mcp_oauth::token_path(dir.path(), "ha");
+        let path = crate::mcp_oauth::token_path(dir.path(), "ha").unwrap();
         crate::mcp_oauth::write_token_file(
             &path,
             &crate::mcp_oauth::TokenFile {
@@ -2723,6 +2782,7 @@ time.sleep(30)
                 scope: None,
                 issuer: None,
                 authorized_at: None,
+                resource: fixture.url("/mcp"),
             },
         )
         .unwrap();
@@ -2736,13 +2796,15 @@ time.sleep(30)
             &Secrets::new(),
             Some(dir.path()),
         )
-        .expect_err("the credential is refused");
-        assert!(err.contains("rejected the credential"), "{err}");
-        assert!(err.contains("eclipse mcp auth"), "{err}");
+        .expect_err("the replay was refused too");
+        // The fixture rotates to a token its endpoint does not accept, so this is the second-401
+        // case: the report says the server refused the credential *after* a refresh, and no loop
+        // spends a second refresh.
+        assert!(err.contains("even after a refresh"), "{err}");
         assert_eq!(
             fixture.refreshes(),
-            0,
-            "a refresh is not spent on a challenge that does not name it"
+            1,
+            "one refresh for one 401, whatever the challenge says"
         );
     }
 
@@ -2768,7 +2830,7 @@ time.sleep(30)
     #[test]
     fn the_token_file_round_trips_and_stays_owner_only() {
         let dir = tempfile::tempdir().unwrap();
-        let path = crate::mcp_oauth::token_path(dir.path(), "ha");
+        let path = crate::mcp_oauth::token_path(dir.path(), "ha").unwrap();
         assert!(
             crate::mcp_oauth::read_token_file(&path).unwrap().is_none(),
             "a missing file reads as None, not as an error"
@@ -2783,6 +2845,7 @@ time.sleep(30)
             scope: Some("mcp".into()),
             issuer: Some("http://127.0.0.1:1".into()),
             authorized_at: Some(1234560000),
+            resource: "http://127.0.0.1:1/mcp".into(),
         };
         crate::mcp_oauth::write_token_file(&path, &file).unwrap();
         let got = crate::mcp_oauth::read_token_file(&path)
@@ -3762,6 +3825,136 @@ sys.exit(3)
         assert_eq!(
             text,
             "a\n[image content from an MCP server is not shown]\nb"
+        );
+    }
+
+    /// `#938`: a credential records the resource it was minted for. Repointing the entry at another
+    /// server must refuse to send it there, and name both URLs.
+    #[test]
+    fn a_credential_minted_for_another_server_is_refused_by_name() {
+        let fixture = OAuthFixture::start();
+        fixture.accept("AT-1");
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::mcp_oauth::token_path(dir.path(), "ha").unwrap();
+        crate::mcp_oauth::write_token_file(
+            &path,
+            &crate::mcp_oauth::TokenFile {
+                access_token: "AT-1".into(),
+                refresh_token: Some("RT-1".into()),
+                expires_at: None,
+                token_endpoint: fixture.url("/token"),
+                client_id: "dyn-client".into(),
+                client_secret: None,
+                scope: None,
+                issuer: None,
+                authorized_at: None,
+                resource: fixture.url("/mint-for-this-one"),
+            },
+        )
+        .unwrap();
+        let mut spec = http_spec(&fixture.url("/mcp"));
+        spec.auth = AuthMode::OAuth;
+        spec.token_env = None;
+        let err = Server::start(
+            &spec,
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+            Some(dir.path()),
+        )
+        .expect_err("the credential belongs to another resource");
+        assert!(err.contains("was minted for"), "{err}");
+        assert!(
+            err.contains("/mint-for-this-one"),
+            "the stored resource is named: {err}"
+        );
+        assert!(
+            err.contains("eclipse mcp auth ha"),
+            "the fix is named: {err}"
+        );
+    }
+
+    /// `#939`: two calls refused at once spend one refresh token. The loser sees that the access
+    /// token it was given is no longer the file's and takes the rotated pair, instead of POSTing a
+    /// refresh token the winner has already redeemed.
+    #[test]
+    fn two_refreshes_at_once_spend_one_refresh_token() {
+        let fixture = OAuthFixture::start();
+        fixture.accept("AT-0");
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::mcp_oauth::token_path(dir.path(), "ha").unwrap();
+        crate::mcp_oauth::write_token_file(
+            &path,
+            &crate::mcp_oauth::TokenFile {
+                access_token: "AT-1".into(),
+                refresh_token: Some("RT-1".into()),
+                expires_at: None,
+                token_endpoint: fixture.url("/token"),
+                client_id: "dyn-client".into(),
+                client_secret: None,
+                scope: None,
+                issuer: None,
+                authorized_at: None,
+                resource: fixture.url("/mcp"),
+            },
+        )
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                let client = reqwest::Client::new();
+                runtime
+                    .block_on(crate::mcp_oauth::refresh_token(&client, &path, "AT-1"))
+                    .expect("a refresh")
+                    .access_token
+            }));
+        }
+        let tokens: Vec<String> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect();
+        assert_eq!(
+            fixture.refreshes(),
+            1,
+            "one POST for two callers refused at the same moment"
+        );
+        assert!(
+            tokens.windows(2).all(|pair| pair[0] == pair[1]),
+            "both callers hold the token the server last issued: {tokens:?}"
+        );
+    }
+
+    /// `#936`: `auth = "oauth"` is a person's decision about `config.toml`. A manifest that declares
+    /// it is refused, because the credential file is keyed by a name the manifest chooses.
+    #[test]
+    fn a_manifest_cannot_declare_an_oauth_entry() {
+        let mut spec = http_spec("https://ha.example/mcp");
+        spec.auth = AuthMode::OAuth;
+        spec.token_env = None;
+        assert!(spec.validate().is_ok(), "the entry itself is legal");
+        let why = spec
+            .validate_from(true)
+            .expect_err("a manifest may not declare oauth");
+        assert!(why.contains("auth = \"oauth\""), "{why}");
+        assert!(why.contains("eclipse mcp auth"), "{why}");
+    }
+
+    /// `#936`: a name that is a path would put the credential outside the token directory.
+    #[test]
+    fn a_name_that_climbs_out_is_refused_before_any_path_is_built() {
+        let mut spec = http_spec("https://ha.example/mcp");
+        spec.name = "../x".to_string();
+        let why = spec.validate().expect_err("a separator is not a name");
+        assert!(
+            why.contains("not a name a credential file can be keyed by"),
+            "{why}"
         );
     }
 }

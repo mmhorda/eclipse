@@ -1907,6 +1907,33 @@ every front end uses, and `cron` builds its own agent per job.
 tools. They are refused with a warning naming the tool and the fix (`prefix`, or `override = true`),
 which is exactly what happens to a command tool claiming `shell`.
 
+**OAuth: a credential, a verb, and four checks that are not ceremony** (`#803`, `#935`–`#950`).
+`mcp_oauth.rs` is the whole flow — RFC 9728 discovery, RFC 8414 metadata, RFC 7591 registration, PKCE,
+a loopback listener and the 0600 token file — and `eclipse mcp auth <name>` is the only entry point.
+It is a verb and never a load-time or agent-reachable step: an agent that can silently obtain a grant
+for a mailbox is a permission nobody granted. Discovery refuses three things instead of trusting the
+document: an endpoint that is not `https` (loopback excepted, RFC 8414 §2), metadata whose `issuer` is
+not the one it was fetched for (§3.3, the mix-up attack), and it carries `resource=<url>` on both the
+authorization request and the exchange (RFC 8707) so the token is scoped to *this* server rather than
+to everything the issuer serves. `TokenFile.resource` records that URL; `start_http` compares it with
+the entry's `url` today, so editing `url` is a refusal that names both, not a silent send to a new
+host. A credential file written before the key existed reads as unbound and is refused the same way.
+
+The refresh is one POST per 401, made by the request that was refused, replaying exactly that request;
+*any* 401 counts, because RFC 6750 §3 makes the `error` parameter optional and a gateway that answers
+`WWW-Authenticate: Bearer` used to be told to re-mint a credential that was merely expired. Two calls
+refused at once must not both spend the refresh token (single-use rotation makes the loser's write the
+one that kills the credential), so a refresh takes an async mutex per token path plus a `flock` beside
+the file, re-reads the file inside both, and takes the rotated pair when the access token it was given
+is no longer the file's.
+
+One helper answers "what is this credential" for every surface — `mcp list`, `Server::start`, `doctor`
+— because a listing that says `unset` about a file that exists and will not parse is a wrong answer to
+the question the person opened the listing to ask. The name a file is keyed by is a label, not a path
+(`valid_token_name`, checked both in `Spec::validate` and where the path is built), and `auth = "oauth"`
+is refused from a plugin manifest: the file is keyed by a name the manifest chooses, so a plugin named
+after a configured server would be sent that server's token.
+
 ## Cancellation reach: what a dropped future actually stops
 
 `Cancel` is cooperative — the loop checks it at boundaries — but "the run stopped" and "the work

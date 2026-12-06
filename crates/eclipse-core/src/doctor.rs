@@ -169,9 +169,11 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_layout(cfg, env, &mut found);
     check_permissions(cfg, env, &mut found);
     check_sessions(cfg, env, &mut found);
+    // `#949`: the caller's environment, not this process's — a check run against a fake `HOME`
+    // must read that home's credential store, not the live one.
     let loaded = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
         .with_mcp(crate::plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg);
+        .with_config_mcp_env(cfg, env);
     check_plugins(cfg, env, &loaded, &mut found);
     check_mcp_oauth(cfg, env, &mut found);
     check_skills(cfg, env, &mut found);
@@ -213,17 +215,39 @@ fn check_mcp_oauth(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         return;
     };
     for entry in entries {
-        let path = crate::mcp_oauth::token_path(&dir, &entry.name);
-        match crate::mcp_oauth::read_token_file(&path) {
-            Err(why) => found.push(
+        let Ok(path) = crate::mcp_oauth::token_path(&dir, &entry.name) else {
+            found.push(Finding::new(
+                Level::Warn,
+                "plugins",
+                format!(
+                    "mcp `{}`: `{}` is not a name a credential file can be keyed by",
+                    entry.name, entry.name
+                ),
+            ));
+            continue;
+        };
+        match crate::mcp_oauth::token_state_at(&path) {
+            crate::mcp_oauth::TokenState::Unreadable(why) => found.push(
                 Finding::new(
                     Level::Warn,
                     "plugins",
-                    format!("mcp `{}`: {}", entry.name, why),
+                    format!("mcp `{}`: {why}", entry.name),
                 )
                 .fix(format!("run `eclipse mcp auth {}`", entry.name)),
             ),
-            Ok(None) => found.push(
+            crate::mcp_oauth::TokenState::Empty => found.push(
+                Finding::new(
+                    Level::Warn,
+                    "plugins",
+                    format!(
+                        "mcp `{}`: the OAuth credential at {} carries no access token",
+                        entry.name,
+                        path.display()
+                    ),
+                )
+                .fix(format!("run `eclipse mcp auth {}`", entry.name)),
+            ),
+            crate::mcp_oauth::TokenState::Missing => found.push(
                 Finding::new(
                     Level::Warn,
                     "plugins",
@@ -235,39 +259,75 @@ fn check_mcp_oauth(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                 )
                 .fix(format!("run `eclipse mcp auth {}`", entry.name)),
             ),
-            Ok(Some(file)) => {
-                let expired = file
-                    .expires_at
-                    .is_some_and(|ts| ts < crate::mcp_oauth::now_unix());
-                let (level, detail) = match (&file.refresh_token, expired) {
-                    (Some(_), false) => (
-                        Level::Ok,
-                        format!(
-                            "mcp `{}`: OAuth credential at {}, valid until unix second {} and refreshable",
-                            entry.name,
-                            path.display(),
-                            file.expires_at.unwrap_or(0)
-                        ),
-                    ),
-                    (Some(_), true) => (
+            crate::mcp_oauth::TokenState::Ready(file) => {
+                let now = crate::mcp_oauth::now_unix();
+                let expired = file.expires_at.is_some_and(|ts| ts < now);
+                // `#946`: branch on whether an expiry was recorded *first*. Reporting `expired =
+                // false` for a file with no `expires_at` printed "valid until unix second 0" — a
+                // number the file does not contain, and one that reads as expired-at-the-epoch.
+                let when = |ts: i64| crate::session::format_utc(ts.max(0) as u64 * 1000);
+                let (level, detail) = match (file.expires_at, &file.refresh_token) {
+                    (Some(ts), Some(_)) if expired => (
                         Level::Note,
                         format!(
-                            "mcp `{}`: OAuth credential at {} is past its recorded expiry — the next call refreshes it",
+                            "mcp `{}`: OAuth credential at {} is past its recorded expiry ({}) — the next call refreshes it",
+                            entry.name,
+                            path.display(),
+                            when(ts)
+                        ),
+                    ),
+                    (Some(ts), Some(_)) => (
+                        Level::Ok,
+                        format!(
+                            "mcp `{}`: OAuth credential at {}, valid until {} and refreshable",
+                            entry.name,
+                            path.display(),
+                            when(ts)
+                        ),
+                    ),
+                    (Some(ts), None) if expired => (
+                        Level::Warn,
+                        format!(
+                            "mcp `{}`: OAuth credential at {} expired at {} and carries no refresh token",
+                            entry.name,
+                            path.display(),
+                            when(ts)
+                        ),
+                    ),
+                    (Some(ts), None) => (
+                        Level::Note,
+                        format!(
+                            "mcp `{}`: OAuth credential at {}, valid until {} with no refresh token",
+                            entry.name,
+                            path.display(),
+                            when(ts)
+                        ),
+                    ),
+                    (None, Some(_)) => (
+                        Level::Ok,
+                        format!(
+                            "mcp `{}`: OAuth credential at {} records no expiry and is refreshable",
                             entry.name,
                             path.display()
                         ),
                     ),
-                    (None, _) => (
+                    (None, None) => (
                         Level::Note,
                         format!(
-                            "mcp `{}`: OAuth credential at {} carries no refresh token — run `eclipse mcp auth {}` when it expires",
+                            "mcp `{}`: OAuth credential at {} records no expiry and carries no refresh token",
                             entry.name,
-                            path.display(),
-                            entry.name
+                            path.display()
                         ),
                     ),
                 };
-                found.push(Finding::new(level, "plugins", detail));
+                // The verb is the fix whenever the credential cannot renew itself: an expired one
+                // needs it now, and one that cannot refresh needs it when the server says so.
+                let finding = Finding::new(level, "plugins", detail);
+                found.push(if file.refresh_token.is_none() {
+                    finding.fix(format!("run `eclipse mcp auth {}`", entry.name))
+                } else {
+                    finding
+                });
             }
         }
     }
@@ -1536,6 +1596,7 @@ mod tests {
                 scope: None,
                 issuer: None,
                 authorized_at: Some(now),
+                resource: "http://127.0.0.1:1/mcp".into(),
             },
         )
         .unwrap();
@@ -1576,6 +1637,7 @@ mod tests {
                 scope: None,
                 issuer: None,
                 authorized_at: Some(now - 3700),
+                resource: "http://127.0.0.1:1/mcp".into(),
             },
         )
         .unwrap();
@@ -1612,6 +1674,7 @@ mod tests {
                 scope: None,
                 issuer: None,
                 authorized_at: Some(now),
+                resource: "http://127.0.0.1:1/mcp".into(),
             },
         )
         .unwrap();
@@ -1623,13 +1686,21 @@ mod tests {
         let findings = check(&cfg, &env);
         let found = areas(&findings, "plugins")
             .into_iter()
-            .find(|f| f.detail.contains("carries no refresh token"))
+            .find(|f| f.detail.contains("no refresh token"))
             .expect("a note about the credential");
         assert_eq!(found.level, Level::Note, "{}", found.detail);
         assert!(
-            found.detail.contains("eclipse mcp auth"),
-            "the row names the verb: {}",
+            found.detail.contains("valid until"),
+            "the row says when it expires: {}",
             found.detail
+        );
+        assert!(
+            found
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("eclipse mcp auth")),
+            "the row names the verb: {:?}",
+            found.fix
         );
     }
 
@@ -2857,6 +2928,102 @@ for line in sys.stdin:
             !bad.detail.contains(moved.path().to_str().unwrap()),
             "the file next to the moved config is never checked: {:?}",
             bad.detail
+        );
+    }
+
+    /// `#946`: a credential that records no expiry must not be described with a number the file does
+    /// not contain. "valid until unix second 0" read as expired at the epoch.
+    #[test]
+    fn a_credential_with_no_recorded_expiry_says_so() {
+        let (dir, env) = temp();
+        let tokens = dir.path().join(".eclipse").join("state").join("mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        crate::mcp_oauth::write_token_file(
+            &tokens.join("ha.json"),
+            &crate::mcp_oauth::TokenFile {
+                access_token: "do-not-read".into(),
+                refresh_token: Some("do-not-read-either".into()),
+                expires_at: None,
+                token_endpoint: "http://127.0.0.1:1/token".into(),
+                client_id: "dyn-client".into(),
+                client_secret: None,
+                scope: None,
+                issuer: None,
+                authorized_at: Some(crate::mcp_oauth::now_unix()),
+                resource: "http://127.0.0.1:1/mcp".into(),
+            },
+        )
+        .unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\nauth = \"oauth\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("OAuth credential at"))
+            .expect("a row for the credential");
+        assert_eq!(found.level, Level::Ok, "{}", found.detail);
+        assert!(
+            found.detail.contains("records no expiry"),
+            "{}",
+            found.detail
+        );
+        assert!(
+            !found.detail.contains("unix second"),
+            "no invented number: {}",
+            found.detail
+        );
+    }
+
+    /// `#946`: an already-expired credential with no refresh token needs the verb *now*, so the row
+    /// says it has expired rather than that it will.
+    #[test]
+    fn an_expired_credential_without_a_refresh_token_says_it_has_expired() {
+        let (dir, env) = temp();
+        let tokens = dir.path().join(".eclipse").join("state").join("mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let now = crate::mcp_oauth::now_unix();
+        crate::mcp_oauth::write_token_file(
+            &tokens.join("ha.json"),
+            &crate::mcp_oauth::TokenFile {
+                access_token: "do-not-read".into(),
+                refresh_token: None,
+                expires_at: Some(now - 100),
+                token_endpoint: "http://127.0.0.1:1/token".into(),
+                client_id: "dyn-client".into(),
+                client_secret: None,
+                scope: None,
+                issuer: None,
+                authorized_at: Some(now - 3700),
+                resource: "http://127.0.0.1:1/mcp".into(),
+            },
+        )
+        .unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\nauth = \"oauth\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("OAuth credential at"))
+            .expect("a row for the credential");
+        assert_eq!(found.level, Level::Warn, "{}", found.detail);
+        assert!(
+            found.detail.contains("expired at"),
+            "the row says it has expired: {}",
+            found.detail
+        );
+        assert!(
+            found
+                .fix
+                .as_deref()
+                .is_some_and(|fix| fix.contains("eclipse mcp auth")),
+            "the row names the verb: {:?}",
+            found.fix
         );
     }
 }
