@@ -569,12 +569,12 @@ pub fn about(path: &str) -> &'static str {
     const ABOUT: &[(&str, &str)] = &[
         // [agent]
         ("agent.context_file_max_chars", "Truncate one context file past this many characters, keeping its head and tail; 0 = no per-file cap"),
-        ("agent.context_files_budget_chars", "Ceiling across every context file; whole files are dropped past it, broadest first"),
-        ("agent.max_consecutive_malformed_tool_calls", "Stop the run after this many consecutive tool calls that could not be used"),
-        ("agent.max_iterations", "How many model-and-tool round trips one turn may take"),
-        ("agent.output_schema", "A JSON Schema every reply must satisfy, as a path or inline JSON"),
+        ("agent.context_files_budget_chars", "Total character ceiling across all context files; whole files drop past it, broadest first (0 = no cap)"),
+        ("agent.max_consecutive_malformed_tool_calls", "Stop the run after this many consecutive unusable tool calls (unknown tool or invalid JSON); 0 = off"),
+        ("agent.max_iterations", "Max model-and-tool round trips per turn; `0`, `-1`, absent or `unlimited` (default) = no cap"),
+        ("agent.output_schema", "JSON Schema path or inline JSON every `eclipse run` reply must satisfy; ignored interactively, empty = none"),
         ("agent.system_prompt", "The standing instructions every run starts with, added to the built-in prompt rather than replacing it"),
-        ("agent.trace_content", "Include prompts, arguments and results in trace spans"),
+        ("agent.trace_content", "Record full prompts, tool arguments and results in trace spans (off by default; may log sensitive data)"),
         (
             "agent.prompt_blocks",
             "Standing prompt blocks after system_prompt: `auto` (per model family), a list of names, or `off`",
@@ -594,15 +594,15 @@ pub fn about(path: &str) -> &'static str {
         ("cli.markdown", "Markdown in replies; unset means on when colour is on"),
         ("cli.reasoning_display", "How reasoning is drawn in the terminal: `folded` (default), `full` or `hidden`; `/reasoning` still overrides it for the process"),
         // [context]
-        ("context.compact_at", "Share of the model's window at which a request is compacted, e.g. 0.85; 0 turns the threshold off"),
-        ("context.handoff_chars", "Hard cap, in characters, on the compiled handoff that stands in for the dropped middle"),
-        ("context.judge", "Ask one model one bounded question about why the dropped turns went the way they did"),
-        ("context.judge_timeout_secs", "How long that one call may take before the deterministic handoff ships without it"),
+        ("context.compact_at", "0–1 share of the window (`context.window_tokens`, else server-advertised) that triggers compaction; 0 = off; `provider.context_budget_tokens` overrides"),
+        ("context.handoff_chars", "Hard cap, in characters, on the compiled handoff replacing dropped turns (minimum 200; refused below)"),
+        ("context.judge", "Spend one bounded model call (via `provider.judge`/`aux`) to summarize why dropped turns went as they did; false = deterministic only"),
+        ("context.judge_timeout_secs", "Timeout in seconds for judge calls (compaction, `/goal`, `/loop --until`); 0 is read as 1"),
         ("context.protect_last_n", "Turns kept verbatim at the tail; 0 is read as 1"),
-        ("context.window_tokens", "The window to assume when the endpoint advertises none; 0 assumes nothing"),
+        ("context.window_tokens", "Model window in tokens for `compact_at` (skips endpoint probe when set); 0 = use advertised window or none; `provider.context_budget_tokens` overrides"),
         // [gateway]
-        ("gateway.api_session_ttl_hours", "How long a session made by `POST /v1/chat/completions` is kept"),
-        ("gateway.check_interval_hours", "How often the gateway runs the update check and logs what it found"),
+        ("gateway.api_session_ttl_hours", "Hours to keep sessions created by `POST /v1/chat/completions` before sweeping; 0 = keep forever"),
+        ("gateway.check_interval_hours", "Hours between gateway update checks (log-only, never auto-upgrades); 0 = off"),
         ("gateway.telegram_poll_timeout_secs", "Long-poll timeout in seconds for the Telegram bot adapter's `getUpdates` calls (clamped to 1–50; hard HTTP ceiling is 10 s higher)"),
         // [hooks]
         // An unlisted hook does not run at all (`hooks.rs`: it is drawn as "(off)"), which is the
@@ -611,49 +611,49 @@ pub fn about(path: &str) -> &'static str {
         ("hooks.order", "The hooks that run, and in what order, by name; one that is not listed does not run, and `[]` runs none"),
         // [plugins]
         ("plugins.dir", "Root of the shared plugin directory (default `<config_dir>/plugins`)"),
-        ("plugins.enabled", "The plugins to load, by directory name; one that is not listed loads only as a wire profile"),
+        ("plugins.enabled", "Allowlist of plugins to load by directory name; unlisted plugins only supply wire profiles, `[]` loads none"),
         (
             "plugins.trust",
             "The plugin tools whose manifest may grant itself `allow` or `override`, as \
              `plugin:tool` or `plugin`; the rest ask",
         ),
-        ("plugins.mcp_timeout_secs", "Ceiling on one MCP call, for `[[mcp]]` entries that state none of their own"),
+        ("plugins.mcp_timeout_secs", "Default timeout in seconds per MCP call when `[[mcp]]` sets none (clamped to 1–600; unset = plugin default)"),
         // [provider]
         ("provider.api_key", "A key written into the file; prefer `api_key_env` or `ECLIPSE_API_KEY`, which keep it out of it"),
-        ("provider.api_key_env", "Name of an environment variable holding the key"),
-        ("provider.aux", "The route that does the agent's own housekeeping — the summary of trimmed turns — and never the user's work"),
-        ("provider.approver", "The route that answers a smart-approval verdict; unset falls back to `aux`, then to the run's route"),
-        ("provider.title", "The route that rewrites a session's title once; unset falls back to `aux`, then to the run's route"),
-        ("provider.judge", "The route that answers the judgement questions (compaction, /goal, /loop --until); unset falls back to `aux`"),
+        ("provider.api_key_env", "Env var name holding the API key (beats literal `api_key`; `ECLIPSE_API_KEY` beats it); empty = unset"),
+        ("provider.aux", "Housekeeping route (summaries, fallback for `approver`/`title`/`judge`); unset falls back to the run's route; unknown name refused at load"),
+        ("provider.approver", "Route for smart-approval verdicts; unset falls back to `aux`, then the run's route; unknown name refused at load"),
+        ("provider.title", "Route that rewrites session titles once; unset falls back to `aux`, then the run's route; unknown name refused at load"),
+        ("provider.judge", "Route for judgements (compaction, `/goal`, `/loop --until`); unset falls back to `aux`, then the run's route; unknown name refused at load"),
         // [memory] (`#802`)
         ("memory.backend", "Where the agent's durable knowledge goes: `file` is MEMORY.md, `hindsight` is a bank on this LAN searched with `memory recall`"),
-        ("memory.bank", "The bank id to write to and recall from, e.g. hermes-default — it is a URL path segment"),
-        ("memory.bank_url", "The bank's base URL: scheme, host and port of the Hindsight server, with no trailing slash; required when backend = \"hindsight\""),
-        ("memory.bank_budget_tokens", "How many tokens one `memory recall` may answer with; what does not fit is cut, with a note"),
+        ("memory.bank", "Hindsight bank id (URL path segment: letters, digits, `-`, `_`); required when `backend = \"hindsight\"`, empty = none"),
+        ("memory.bank_url", "Hindsight server base URL (scheme, host, port only — no base path or query); required when `backend = \"hindsight\"`"),
+        ("memory.bank_budget_tokens", "Max tokens one `memory recall` returns (minimum 64); excess is cut with a note"),
         ("memory.bank_allow_cloud", "Allow a bank URL that is not on this machine or this LAN — retaining a transcript off the box is the largest egress it makes"),
-        ("memory.bank_retain", "What a finished run does with its own prompt and answer: `off` sends nothing, `settled` retains them once"),
-        ("memory.bank_timeout_secs", "How long one bank call may take before it is treated as a down bank"),
+        ("memory.bank_retain", "Retain finished runs to the bank: `off` sends nothing, `settled` retains once (refused at load unless `backend = \"hindsight\"`)"),
+        ("memory.bank_timeout_secs", "Timeout in seconds per bank call (minimum 1; 0 refused; `reflect` always gets at least 120 s)"),
         ("provider.base_url", "Base URL of an OpenAI-compatible API, up to the `/v1`"),
-        ("provider.context_budget_tokens", "Soft cap on the conversation sent to the model, in estimated tokens (characters / 4, a rough heuristic)"),
-        ("provider.delegate", "The route a `delegate` call's child agent runs on unless the call names one"),
-        ("provider.fallback", "The routes tried in order when a request fails for a transient reason"),
+        ("provider.context_budget_tokens", "Hard compaction rail in estimated tokens (chars / 4); beats `context.compact_at` and `window_tokens`; 0 = off (use `compact_at` instead)"),
+        ("provider.delegate", "Route for `delegate` child agents unless the call names one; unset falls back to the run's route; unknown name refused at load"),
+        ("provider.fallback", "Ordered route chain on transient failures; unset = `default` alone; empty or unknown route refused at load; unlisted routes need `--route`"),
         ("provider.max_retries", "Extra attempts after a request fails with 408, 429 or 5xx, or could not be sent (0 = never)"),
-        ("provider.max_tokens", "Cap on the reply, in tokens"),
+        ("provider.max_tokens", "Max tokens per reply; unset = do not send a cap (server default)"),
         ("provider.model", "The model every request asks for"),
         ("provider.name", "What this route is called on screen; the id stays `default`, so `--route default` keeps working and this is a second spelling that also resolves"),
-        ("provider.parallel_tool_calls", "Ask for several tool calls in one reply"),
-        ("provider.profile", "Wire profile: `openai` (default), `llamacpp`, or one a plugin declares"),
+        ("provider.parallel_tool_calls", "Ask for several tool calls in one reply; unset = do not send"),
+        ("provider.profile", "Wire profile: `openai` (unset default), `custom` (for local servers; `llamacpp` is an old alias), `ollama-cloud`, or a plugin-declared one"),
         ("provider.reasoning_effort", "How much the model thinks, on backends that have the knob (`low`, `medium`, `high` …), or `omit` to put no reasoning field on the wire at all"),
-        ("provider.retry_after_send", "Also retry a request that failed after it went out — a dropped connection, or nothing for `timeout_secs`"),
-        ("provider.retry_base_delay_ms", "How long the first retry waits; each further attempt doubles it"),
-        ("provider.seed", "Ask for a reproducible sample, where the backend supports it"),
-        ("provider.stop", "Up to four sequences the reply stops at"),
+        ("provider.retry_after_send", "Retry failures after send (dropped stream or timeout); false by default because billed calls may charge twice"),
+        ("provider.retry_base_delay_ms", "Initial retry backoff in milliseconds; each further attempt doubles it"),
+        ("provider.seed", "Integer seed for reproducible sampling where supported; unset = do not send"),
+        ("provider.stop", "Up to four stop sequences where generation halts; unset = do not send"),
         ("provider.stream", "Ask for a token-by-token (SSE) reply"),
         ("provider.temperature", "Sampling temperature, unset leaves whatever the server defaults to"),
-        ("provider.timeout_secs", "Ceiling on one request, from connect to last byte"),
-        ("provider.tool_choice", "`auto`, `none`, `required`, or one tool's name"),
-        ("provider.top_p", "Nucleus sampling: draw from the smallest set of tokens holding this much probability"),
-        ("provider.vision", "Declare whether this route's model can see images (overrides the wire profile)"),
+        ("provider.timeout_secs", "Timeout in seconds for one provider request, from connect to last byte"),
+        ("provider.tool_choice", "Tool selection mode: `auto`, `none`, `required`, or one tool name; unset = profile default"),
+        ("provider.top_p", "Nucleus sampling (0–1 probability share); unset = do not send (server default)"),
+        ("provider.vision", "Whether this route's model sees images; unset = inherit wire profile"),
         // [attachments]
         (
             "attachments.dir",
@@ -670,15 +670,15 @@ pub fn about(path: &str) -> &'static str {
         ),
         (
             "checkpoints.max_snapshots",
-            "Snapshots kept per project; the oldest are dropped past this"
+            "Snapshots kept per project; oldest are dropped past this (0 is read as 1)"
         ),
         (
             "checkpoints.max_total_size_mb",
-            "Ceiling for the whole snapshot store in MB; the oldest snapshots go first (0 = no ceiling)"
+            "Ceiling for the whole snapshot store, in MiB; oldest snapshots drop first (0 = no ceiling)"
         ),
         (
             "checkpoints.max_file_size_mb",
-            "A single file larger than this is left out of a snapshot"
+            "Skip single files larger than this in MiB when taking a snapshot; 0 = no per-file cap"
         ),
         (
             "checkpoints.retention_days",
@@ -686,7 +686,7 @@ pub fn about(path: &str) -> &'static str {
         ),
         (
             "checkpoints.min_interval_hours",
-            "How often the store-wide sweep may run; the per-project cap runs after every snapshot"
+            "Minimum hours between store-wide sweeps (0 = sweep every snapshot); per-project cap runs every time"
         ),
         // [search]
         ("search.url", "Base URL of the SearXNG `web_search` asks; empty means there is no search tool"),
@@ -694,80 +694,80 @@ pub fn about(path: &str) -> &'static str {
         ("search.categories", "SearXNG categories to search, e.g. `[\"general\"]`; empty uses the instance's default"),
         ("search.safesearch", "Safesearch: 0 off, 1 moderate, 2 strict"),
         ("search.time_range", "Restrict results to `day`, `week`, `month` or `year`; empty = any time"),
-        ("search.timeout_secs", "Ceiling on one search; the error names `[search] url` when it fires"),
+        ("search.timeout_secs", "Timeout in seconds for one `web_search` request; error names `[search] url` when it fires"),
         // [sessions]
-        ("sessions.auto_prune", "Apply the retention limits when the CLI starts, before the first prompt"),
+        ("sessions.auto_prune", "Apply retention limits on CLI startup (skips if >10 sessions would go; web never prunes)"),
         ("sessions.autotitle", "Name sessions: a name derived from the opening message, plus at most one small-model call"),
         ("sessions.dir", "Where sessions are stored; defaults to `<state_dir>/sessions`"),
-        ("sessions.lock_wait_secs", "How long a run waits for another process to release the same session; 0 fails on the first refusal"),
+        ("sessions.lock_wait_secs", "Seconds to wait for another process to release the same session lock; 0 = fail immediately"),
         ("sessions.retention_keep_count", "Default for `sessions prune --keep-count`: keep only the newest N; 0 = disabled"),
-        ("sessions.retention_keep_days", "Default for `sessions prune --keep-days`: delete sessions idle longer than this; 0 = disabled"),
+        ("sessions.retention_keep_days", "Default for `sessions prune --keep-days`: delete sessions idle past this many days; 0 = off"),
         // [skills]
-        ("skills.index_budget_chars", "Ceiling for the skill index in the system prompt, in characters"),
+        ("skills.index_budget_chars", "Character ceiling for the skill index in the system prompt; excess skills drop (0 = no cap)"),
         // [vision]
         ("vision.mode", "A picture goes to the turn's model (`native`), to a route that describes it (`text`), or wherever the model's declared vision allows (`auto`)"),
-        ("vision.route", "The route that describes a picture, for `text` and for `auto`'s fallback; empty means there is none"),
-        ("vision.allow_cloud", "Let a picture be described by a route that is not on this machine"),
+        ("vision.route", "Route that describes images (`text` mode and `auto` fallback); empty = none; unknown name refused at load"),
+        ("vision.allow_cloud", "Allow sending images to a non-local description route (false by default; refuses off-box routes)"),
         // [audio]
-        ("audio.transcribe", "The route used for speech-to-text (`/audio/transcriptions`); empty means no audio input"),
-        ("audio.speak", "The route used for text-to-speech (`/audio/speech`); empty means no audio output"),
+        ("audio.transcribe", "Route for speech-to-text (`/audio/transcriptions`); empty = off; unknown route refused at load"),
+        ("audio.speak", "Route for text-to-speech (`/audio/speech`); empty = off; unknown route refused at load"),
         ("audio.allow_cloud", "Let audio leave this machine to a route that is not local; off by default"),
-        ("audio.max_seconds", "Maximum duration of one audio file accepted for transcription, in seconds"),
+        ("audio.max_seconds", "Max duration in seconds of one audio file accepted for transcription (minimum 1; 0 refused)"),
         // [flares]
         ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
-        ("flares.max_concurrent", "The most flares one run may have in flight, whatever the routes allow"),
-        ("flares.max_iterations", "Per flare, when the job does not say: what `delegate` gives a child"),
-        ("flares.total_iterations", "The run's own budget: what stops one wandering flare eating the others' turns"),
+        ("flares.max_concurrent", "Max flares in flight per run regardless of route capacity (0 is read as 1)"),
+        ("flares.max_iterations", "Default turn cap per flare when the job sets none (0 is read as 1)"),
+        ("flares.total_iterations", "Total turn budget across all flares in a run (0 is read as 1; not raised to `max_iterations`)"),
         ("flares.total_tokens", "Optional spend cap for the whole run, in tokens; unset = the budgets are the ceiling"),
-        ("flares.routes", "The routes a fan-out may use, in order; unset = every declared route. Empty is refused"),
+        ("flares.routes", "Ordered routes a flare fan-out may use; unset = every declared route; empty, duplicate or unknown name refused at load"),
         // [tools]
-        ("tools.concurrency", "How many of one turn's tool calls run at the same time; 1 runs them in order"),
-        ("tools.deferred", "Tools that stay callable but are not described in the request, so they cost no tokens until needed"),
-        ("tools.delegate", "The `delegate` tool's policy: hand a job to a child agent"),
-        ("tools.disabled", "Tools removed entirely, whatever their policy says"),
-        ("tools.execute_code", "The `execute_code` tool: a short program run from a temporary file, with a bridge to the tools"),
-        ("tools.fetch", "The `fetch` tool: one URL in, its text out"),
+        ("tools.concurrency", "Max tool calls from one turn run concurrently (0 is read as 1; 1 = serial)"),
+        ("tools.deferred", "Name/source globs (`*`, `plugin:mcp:*`) hidden from schemas until found via `tool_search`; `[]` = none"),
+        ("tools.delegate", "Policy (`allow`/`ask`/`deny`) to spawn a child agent; `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.disabled", "Tool names removed completely (beats policy and plugin overrides; `[]` = none)"),
+        ("tools.execute_code", "Policy (`allow`/`ask`/`deny`) to run temp code bridged to tools; `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.fetch", "Policy (`allow`/`ask`/`deny`) to fetch a URL over HTTP; `ask` prompts in CLI/web and refuses unattended"),
         ("tools.fetch_html", "`text` renders HTML responses as plain text; `raw` returns the source"),
-        ("tools.fetch_timeout_secs", "Ceiling on one `fetch`"),
+        ("tools.fetch_timeout_secs", "Timeout in seconds for one `fetch` HTTP request"),
         ("tools.max_output_bytes", "Tool output is cut to this many bytes before the model sees it"),
-        ("tools.memory", "The `memory` tool's policy: write a durable fact to MEMORY.md"),
-        ("tools.patch", "The `patch` tool's policy: a targeted edit of a file that already exists"),
-        ("tools.read_file", "The `read_file` tool"),
-        ("tools.rewrite_guard_bytes", "Above this size, `write_file` needs `force` to clobber an existing file"),
-        ("tools.script", "The `script` tool's policy: run a file from the scripts directory"),
-        ("tools.search", "The `web_search` tool's policy: ask a SearXNG instance"),
-        ("tools.search_files", "The `search_files` tool's policy: a read-only walk of the workspace"),
-        ("tools.shell", "The `shell` tool: run a command on this machine"),
-        ("tools.shell_allowlist", "If set, `shell` may only run these program names, without a shell"),
-        ("tools.shell_ask", "Which `shell` commands ask first: `dangerous` asks only for the un-undoable ones"),
-        ("tools.shell_isolate", "What a `shell` command can reach: `off`, `process` (private PID namespace) or `fs` (bubblewrap)"),
+        ("tools.memory", "Policy (`allow`/`ask`/`deny`) for saving durable facts; `ask` prompts in CLI/web on tainted writes only, refuses unattended"),
+        ("tools.patch", "Policy (`allow`/`ask`/`deny`) for targeted edits to existing files; `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.read_file", "Policy (`allow`/`ask`/`deny`) to read workspace files; `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.rewrite_guard_bytes", "Size in bytes above which `write_file` needs `force` to overwrite an existing file; 0 = off"),
+        ("tools.script", "Policy (`allow`/`ask`/`deny`) to run scripts from the scripts dir (`list` skips `ask`); `ask` prompts in CLI/web, refuses unattended"),
+        ("tools.search", "Policy (`allow`/`ask`/`deny`) to query SearXNG (`web_search`); `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.search_files", "Policy (`allow`/`ask`/`deny`) to walk and search workspace files; `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.shell", "Policy (`allow`/`ask`/`deny`) to run host commands; `ask` prompts in CLI/web per `shell_ask` and refuses unattended"),
+        ("tools.shell_allowlist", "Program names `shell` may exec directly (no shell/pipes; unlisted refused); `[]` = disabled"),
+        ("tools.shell_ask", "Which `shell` commands prompt under `ask`: `dangerous` (destructive only) or `always` (every command)"),
+        ("tools.shell_isolate", "Sandbox for `shell`: `off`, `process` (private PIDs) or `fs` (read-only root); non-`off` requires `bwrap` and refuses without it"),
         ("tools.shell_isolate_hide", "Paths replaced by an empty directory in `fs` mode, so nothing in them can be read"),
         ("tools.shell_isolate_network", "Whether `fs` isolation keeps the network"),
         ("tools.shell_isolate_writable", "Extra paths bound read-write in `fs` mode, beyond the workspace and the scripts directory"),
         ("tools.shell_memory_max_mb", "Memory ceiling (`memory.max`) per `shell` call under cgroups v2, in MiB (16–1048576)"),
         ("tools.shell_pids_max", "Process and thread ceiling (`pids.max`) per `shell` call under cgroups v2 (4–1048576)"),
-        ("tools.shell_timeout_secs", "Ceiling on one `shell` command"),
-        ("tools.tool_call", "Call a tool a search found, without it being described up front"),
-        ("tools.tool_describe", "Ask for a deferred tool's full schema"),
-        ("tools.tool_search", "The `tool_search` tool's policy: look for a deferred tool"),
-        ("tools.workspace_root", "The file tools are confined to this directory"),
-        ("tools.write_file", "The `write_file` tool"),
+        ("tools.shell_timeout_secs", "Timeout in seconds for one `shell`, `script`, or `execute_code` call"),
+        ("tools.tool_call", "Policy (`allow`/`ask`/`deny`) to invoke a deferred tool (target's policy still applies); `ask` prompts in CLI/web, refuses unattended"),
+        ("tools.tool_describe", "Policy (`allow`/`ask`/`deny`) to fetch a deferred tool's full schema; `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.tool_search", "Policy (`allow`/`ask`/`deny`) to search deferred tools by keyword; `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.workspace_root", "Directory file tools are confined to; unset = current working directory"),
+        ("tools.write_file", "Policy (`allow`/`ask`/`deny`) to create or overwrite workspace files; `ask` prompts in CLI/web and refuses unattended"),
         // [update]
         ("update.check", "How often the update check asks: `daily`, `weekly` or `off`"),
-        ("update.releases", "Where the newest release is asked for, instead of the public GitHub repository"),
-        ("update.remote", "Where the latest commit is asked for, instead of the public GitHub repository"),
+        ("update.releases", "Mirror URL for release checks/downloads; empty = public GitHub repository"),
+        ("update.remote", "Mirror URL for latest-commit checks; empty = public GitHub repository"),
         ("update.track", "Which branch a source install follows: `release` is main, `develop` is the branch work lands on"),
         // [user]
         ("user.file", "The user model file, relative to the config directory unless absolute"),
-        ("user.memory_budget_chars", "Ceiling for `MEMORY.md` in characters"),
+        ("user.memory_budget_chars", "Character ceiling for `MEMORY.md`; the `memory` tool refuses writes past it"),
         ("user.memory_file", "The agent's memory file, resolved the same way"),
         // [web]
-        ("web.auth_token", "The dashboard's login secret, generated by `config init`"),
-        ("web.default_profile", "The profile the dashboard serves when neither `--profile` nor `ECLIPSE_PROFILE` names one"),
+        ("web.auth_token", "Dashboard login secret (prefer `ECLIPSE_WEB_AUTH_TOKEN` in `.env`); refuses to start if unset"),
+        ("web.default_profile", "Profile served when `--profile` and `ECLIPSE_PROFILE` are unset; empty = `default`"),
         ("web.host", "The address the dashboard binds; loopback only"),
         ("web.port", "The port the dashboard listens on"),
         ("web.reasoning_display", "How reasoning is drawn in the page: `folded` (default), `full` or `hidden`"),
-        ("web.session_ttl_hours", "How long a browser stays signed in"),
+        ("web.session_ttl_hours", "Hours a browser session stays signed in; 0 = default (12 hours)"),
         ("web.terminal", "Whether the dashboard draws a terminal pane: the reader's own shell in the workspace, off unless asked for"),
     ];
     ABOUT
@@ -775,6 +775,96 @@ pub fn about(path: &str) -> &'static str {
         .find(|(key, _)| *key == path)
         .map(|(_, about)| *about)
         .unwrap_or("")
+}
+
+/// One sentence per config section, for the settings page and generated manual to show above each
+/// group.
+///
+/// Kept beside [`about`] so section prose cannot drift from the keys inside it, and returns `None`
+/// for sections that have nothing useful to say.
+pub fn section_about(section: &str) -> Option<&'static str> {
+    match section {
+        "provider" => Some(
+            "Where requests go: the default endpoint, wire profile, retries, sampling and named \
+             role routes. Configure this first, before tuning agent or routing roles.",
+        ),
+        "agent" => Some(
+            "How one turn runs once a provider is configured: turn budget, standing prompt \
+             instructions, prompt blocks and context-file limits.",
+        ),
+        "tools" => Some(
+            "Which built-in tools exist, their approval policies (`allow`/`ask`/`deny`), \
+             workspace confinement, timeouts and shell sandboxing.",
+        ),
+        "checkpoints" => Some(
+            "Automatic shadow-git snapshots taken before the agent edits files, with per-project \
+             and store-wide retention caps.",
+        ),
+        "search" => Some(
+            "Optional SearXNG instance backing `web_search`; leave `url` empty to omit the \
+             search tool entirely.",
+        ),
+        "flares" => Some(
+            "Parallel fan-out budgets and route limits for `flares` runs; set up your provider \
+             routes before narrowing `routes` here.",
+        ),
+        "sessions" => Some(
+            "Where conversation transcripts live, automatic session titling, lock waits and \
+             retention pruning for the CLI.",
+        ),
+        "attachments" => {
+            Some("Storage location and disk-space ceiling for images attached to conversations.")
+        }
+        "context" => Some(
+            "Automatic compaction of long conversations: threshold, window size, protected tail \
+             turns and optional judgement summary.",
+        ),
+        "plugins" => Some(
+            "Plugin discovery directory, load allowlist, manifest trust grants and default MCP \
+             call timeout.",
+        ),
+        "cli" => Some(
+            "Terminal display and interactive approval behaviour for the REPL and CLI; changes \
+             take effect on the next run.",
+        ),
+        "web" => Some(
+            "Built-in browser dashboard bind address, authentication, session lifetime and UI \
+             defaults; changes take effect after restarting `eclipse-web`.",
+        ),
+        "gateway" => Some(
+            "Long-lived background gateway intervals and Telegram polling; changes take effect \
+             after restarting `eclipse-gateway`.",
+        ),
+        "update" => Some(
+            "Background update-check cadence, source branch track and optional private mirror \
+             URLs.",
+        ),
+        "hooks" => Some(
+            "In-process loop hooks and their exact execution order; any hook omitted from \
+             `order` does not run.",
+        ),
+        "user" => Some(
+            "Paths and size ceiling for the operator profile (`USER.md`) and local durable \
+             memory (`MEMORY.md`).",
+        ),
+        "memory" => Some(
+            "Durable memory backend: local `MEMORY.md` by default, or a Hindsight bank — \
+             configure `bank_url` and `bank` before switching `backend`.",
+        ),
+        "skills" => Some(
+            "Prompt budget for the discovered skills index; skills themselves are loaded from \
+             the shared, profile, workspace and plugin directories.",
+        ),
+        "vision" => Some(
+            "How attached images are handled: natively by vision-capable models or described by \
+             a separate route; declare that route before selecting it here.",
+        ),
+        "audio" => Some(
+            "Speech-to-text and text-to-speech route assignments, cloud egress gate and clip \
+             duration cap; declare the routes before naming them here.",
+        ),
+        _ => None,
+    }
 }
 
 /// The values a key accepts, when the set is closed — the words a control can offer.
@@ -835,6 +925,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
                         | "patch"
                         | "read_file"
                         | "script"
+                        | "search"
                         | "search_files"
                         | "shell"
                         | "tool_call"
@@ -889,6 +980,7 @@ fn names_a_route_path(path: &str) -> bool {
                 | "vision.route"
                 | "audio.transcribe"
                 | "audio.speak"
+                | "flares.routes"
         )
 }
 
@@ -1580,5 +1672,56 @@ mod tests {
         let with_bank = set_in_text(&with_url, "memory.bank", &parse_value("hermes-default"))
             .expect("a bank id");
         assert!(set_in_text(&with_bank, "memory.backend", &parse_value("hindsight")).is_ok());
+    }
+
+    #[test]
+    fn every_section_with_keys_has_a_sentence() {
+        let deliberately_none: &[&str] = &[];
+        let mut sections: Vec<String> = Config::default()
+            .settings()
+            .into_iter()
+            .map(|s| s.section)
+            .collect();
+        sections.sort();
+        sections.dedup();
+        assert!(!sections.is_empty());
+        for section in &sections {
+            if deliberately_none.contains(&section.as_str()) {
+                assert!(
+                    section_about(section).is_none(),
+                    "{section} is listed as omitted but returned Some"
+                );
+                continue;
+            }
+            let text = section_about(section)
+                .unwrap_or_else(|| panic!("section `{section}` has no section_about"));
+            assert!(!text.trim().is_empty(), "{section}: empty sentence");
+            assert!(text.len() < 240, "{section}: too long ({})", text.len());
+            assert!(
+                !text.contains("http://") && !text.contains("https://"),
+                "{section}: no literal URL in generated docs"
+            );
+        }
+        assert!(section_about("no_such_section").is_none());
+    }
+
+    #[test]
+    fn the_roles_say_what_an_unset_role_falls_back_to() {
+        for key in ["provider.approver", "provider.title", "provider.judge"] {
+            let line = about(key);
+            assert!(
+                line.contains("aux") && line.contains("falls back"),
+                "{key} must name its fallback chain through `aux`: {line}"
+            );
+            assert!(
+                line.contains("run's route"),
+                "{key} must name the final fallback to the run's route: {line}"
+            );
+        }
+        let aux = about("provider.aux");
+        assert!(
+            aux.contains("fallback") && aux.contains("falls back") && aux.contains("run's route"),
+            "provider.aux must name its own fallback and the roles that fall back to it: {aux}"
+        );
     }
 }

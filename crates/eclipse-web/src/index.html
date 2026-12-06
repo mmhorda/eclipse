@@ -163,8 +163,15 @@
   #settingswindow h2 { margin:0; font-size:13px; font-weight:600; letter-spacing:.06em;
     text-transform:uppercase; color:var(--dim); }
   #settingswindow header .grow { flex:1; }
-  #setfind { width:240px; background:var(--panel); color:var(--fg); border:1px solid var(--line);
+  #setpath { color:var(--faint); font:11px ui-monospace, monospace; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; max-width:260px; }
+  #setfind { width:220px; background:var(--panel); color:var(--fg); border:1px solid var(--line);
     border-radius:6px; padding:6px 9px; font:inherit; font-size:13px; }
+  #setchangedwrap { display:inline-flex; align-items:center; gap:5px; color:var(--dim);
+    font-size:12px; white-space:nowrap; cursor:pointer; user-select:none; }
+  #setchanged { accent-color:var(--accent); cursor:pointer; }
+  #setappliesbar { padding:6px 18px; border-bottom:1px solid var(--line); color:var(--dim);
+    font-size:11.5px; flex:0 0 auto; }
   #setclose { background:transparent; border:1px solid var(--line); color:var(--dim); border-radius:6px;
     width:28px; height:28px; cursor:pointer; font-size:14px; line-height:1; }
   #setbody { display:flex; gap:0; flex:1; min-height:0; }
@@ -214,6 +221,98 @@
   .srow .switch[aria-checked="true"] { color:var(--fg); }
   .srow .switch[aria-checked="true"] .track { background:var(--accent); border-color:var(--accent); }
   .srow .switch[aria-checked="true"] .track::after { transform:translateX(16px); background:var(--bg); }
+  .srow .tristate { display:inline-flex; border:1px solid var(--line); border-radius:6px; overflow:hidden; }
+  .srow .tristate button { border:0; border-right:1px solid var(--line); border-radius:0; padding:4px 9px;
+    font-size:12px; color:var(--dim); background:var(--panel); }
+  .srow .tristate button:last-child { border-right:0; }
+  .srow .tristate button[aria-checked="true"] { background:var(--accent); color:var(--bg); font-weight:600; }
+  .routeshead { display:flex; align-items:center; justify-content:space-between; gap:10px;
+    flex-wrap:wrap; margin-bottom:4px; }
+  .routeshead h3 { margin:0; }
+  .routecard { border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin-bottom:10px;
+    background:var(--panel); }
+  .routecard .top { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; }
+  .routecard .rname { font:13.5px/1.4 ui-monospace, monospace; font-weight:600; color:var(--fg); }
+  .routecard .rlabel { color:var(--dim); font-size:12.5px; }
+  .routecard .rmeta { color:var(--dim); font-size:12px; }
+  .routecard .rmeta .ok { color:var(--ok); }
+  .routecard .rmeta .warn { color:var(--warn); }
+  .routecard .racts { margin-left:auto; display:flex; gap:5px; flex-wrap:wrap; }
+  .routeshead button, .routecard button, #routeform button, .rolescard button {
+    background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:6px; padding:3px 9px; cursor:pointer; font:inherit; font-size:12px; }
+  .routeshead button:hover:not(:disabled), .routecard button:hover:not(:disabled),
+  #routeform button:hover:not(:disabled), .rolescard button:hover:not(:disabled) {
+    color:var(--fg); border-color:var(--accent); }
+  .routeshead button:disabled, .routecard button:disabled, #routeform button:disabled,
+  .rolescard button:disabled { color:var(--faint); cursor:default; }
+  .routeshead button.primary, #routeform button.primary, .rolescard button.primary {
+    color:var(--accent); border-color:var(--accent); padding:5px 10px; font-size:12.5px; }
+  .routeshead button.primary:disabled, #routeform button.primary:disabled,
+  .rolescard button.primary:disabled { color:var(--faint); border-color:var(--line); }
+  .routecard button.bad:hover:not(:disabled), .routecard .rconfirm button.bad {
+    color:var(--bad); border-color:var(--bad); }
+  .routecard .rendpoint { font:12.5px/1.5 ui-monospace, monospace; color:var(--dim);
+    margin-top:4px; overflow-wrap:anywhere; }
+  .routecard .rchain { font-size:12px; color:var(--dim); margin-top:4px; }
+  .routecard .rchain .offchain { color:var(--warn); }
+  .routecard .rprobe { font-size:12px; margin-top:6px; color:var(--dim); }
+  .routecard .rprobe.ok { color:var(--ok); }
+  .routecard .rprobe.bad { color:var(--bad); }
+  .routecard .rprobe:empty { display:none; }
+  .routecard .rconfirm { margin-top:8px; padding-top:8px; border-top:1px solid var(--line);
+    display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12px; color:var(--warn); }
+  .routecard .rconfirm code { font:11.5px/1.4 ui-monospace, monospace; color:var(--fg); }
+  #routeform { border:1px solid var(--line); border-radius:8px; padding:14px; margin:12px 0 16px;
+    background:var(--panel); }
+  #routeform .editing { color:var(--accent); font-size:12.5px; font-weight:600; margin:0 0 10px; }
+  #routeform label { display:block; color:var(--dim); font-size:12px; margin-bottom:9px; }
+  #routeform input[type=text], #routeform input[type=url], #routeform input[type=password],
+  #routeform input[type=number], #routeform select { display:block; width:100%; box-sizing:border-box;
+    margin-top:3px; background:var(--bg); color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:5px 8px; font:13px/1.4 ui-monospace, monospace; }
+  #routeform input[readonly] { color:var(--dim); opacity:.8; }
+  #routeform input:focus, #routeform select:focus { outline:1px solid var(--accent); }
+  #routeform .inlinecheck { display:inline-flex; align-items:center; gap:6px; margin-bottom:10px;
+    color:var(--dim); font-size:12px; cursor:pointer; }
+  #routeform details { border:1px solid var(--line); border-radius:6px; padding:8px 10px;
+    margin:8px 0 10px; background:var(--bg); }
+  #routeform details summary { cursor:pointer; color:var(--dim); font-size:12px; }
+  #routeform details[open] summary { margin-bottom:8px; color:var(--fg); }
+  #routeform .advgrid { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr));
+    gap:8px 12px; }
+  #routeform .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  #routeform .testout { margin-top:8px; font-size:12px; color:var(--dim); }
+  #routeform .testout.ok { color:var(--ok); }
+  #routeform .testout.bad { color:var(--bad); }
+  #routeform .testout:empty { display:none; }
+  #routeform .testmodels { display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }
+  #routeform .testmodels button { font:12px/1.3 ui-monospace, monospace; padding:3px 7px; }
+  #routeform .err, .rolescard .err { color:var(--bad); font-size:12px; margin-top:8px; }
+  #routeform .err:empty, .rolescard .err:empty { display:none; }
+  .rolescard { border:1px solid var(--line); border-radius:8px; padding:14px; margin-top:18px; }
+  .rolescard h3 { margin:0 0 4px; }
+  .rolerow { padding:10px 0; border-bottom:1px solid var(--line); }
+  .rolerow:last-of-type { border-bottom:0; }
+  .rolerow .rllabel { font-size:13px; font-weight:600; color:var(--fg); }
+  .rolerow .rlabout { color:var(--dim); font-size:12px; line-height:1.45; margin:3px 0 7px;
+    max-width:66ch; }
+  .rolerow select { background:var(--panel); color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:5px 8px; font:12.5px/1.4 ui-monospace, monospace; min-width:220px; }
+  .chainlist { display:flex; flex-direction:column; gap:5px; margin-bottom:7px; }
+  .chainitem { display:flex; align-items:center; gap:6px; padding:4px 8px; border:1px solid var(--line);
+    border-radius:6px; background:var(--panel); font:12.5px/1.4 ui-monospace, monospace; }
+  .chainitem .idx { color:var(--faint); min-width:18px; }
+  .chainitem .cname { color:var(--fg); flex:1; }
+  .chainitem .ctag { color:var(--faint); font-size:11px; }
+  .chainadd { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .rolesfoot { display:flex; gap:8px; align-items:center; margin-top:12px; }
+  #firstrun { text-align:center; padding:4px 0 12px; }
+  #configurebtn { background:transparent; color:var(--accent); border:1px solid var(--accent);
+    border-radius:6px; padding:6px 14px; cursor:pointer; font:inherit; font-size:13px; }
+  #configurebtn:hover { background:var(--hover); }
+  main.cron #firstrun, main.mcp #firstrun, main.problems #firstrun, main.bots #firstrun,
+  main.flares #firstrun, main.tasks #firstrun { display:none; }
   .srow .where { color:var(--faint); font-size:11px; }
   .srow .where .restart { color:var(--warn); border:1px solid currentColor; border-radius:999px;
     padding:1px 7px; font-size:10.5px; letter-spacing:.02em; white-space:nowrap; }
@@ -826,10 +925,14 @@
       <h2>settings</h2>
       <small id="setpath"></small>
       <span class="grow"></span>
-      <input id="setfind" type="search" placeholder="filter keys and their descriptions…"
+      <input id="setfind" type="search" placeholder="filter keys, descriptions and values…"
              autocomplete="off" aria-label="filter the settings">
+      <label id="setchangedwrap" title="show only keys whose value differs from the default">
+        <input id="setchanged" type="checkbox"> changed only
+      </label>
       <button type="button" id="setclose" aria-label="close settings">&times;</button>
     </header>
+    <div id="setappliesbar">a write applies to the next message; the marked keys need the process restarted</div>
     <div id="setbody">
       <nav id="setsections" aria-label="sections"></nav>
       <div id="setrows"></div>
@@ -1022,6 +1125,9 @@
             title="your shell in the workspace (Ctrl+Shift+`)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l-3.5 3.5"/><path d="M8.5 11.5h5.5"/></svg></button>
   </div>
   <div id="status">{{STATUS}}</div>
+  <div id="firstrun" hidden>
+    <button id="configurebtn" type="button">configure a provider</button>
+  </div>
   <!-- `#723`: the panel, above the composer — plan, background, queued and delegates, in that fixed
        order. Rendered here by the server from `eclipse_core::panel`, the same functions the
        terminal's region draws from, so the two cannot disagree about a count; the page repaints it
@@ -1089,6 +1195,14 @@
   const CSRF = (document.querySelector('meta[name=csrf]') || {}).content || '';
   const post = (url, body) => fetch(url, {
     method: 'POST',
+    headers: body === undefined
+      ? { 'X-Eclipse-CSRF': CSRF }
+      : { 'X-Eclipse-CSRF': CSRF, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  // A write with a verb: the same CSRF header as `post`, and a body only when there is one.
+  const write = (method, url, body) => fetch(url, {
+    method,
     headers: body === undefined
       ? { 'X-Eclipse-CSRF': CSRF }
       : { 'X-Eclipse-CSRF': CSRF, 'content-type': 'application/json' },
@@ -1309,11 +1423,18 @@
   // disagree about the words.
   let displayMode = 'folded';
 
+  const firstRunBox = document.getElementById('firstrun');
+  const configureBtn = document.getElementById('configurebtn');
+  function showFirstRun(show) {
+    if (firstRunBox) firstRunBox.hidden = !show;
+  }
+
   async function loadDisplay() {
     try {
       const r = await fetch('/api/settings');
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));
+      if (r.ok && data.configured === false) showFirstRun(true);
       const row = (data.settings || []).find(s => s.key === 'web.reasoning_display');
       if (row && typeof row.value === 'string') {
         const word = row.value.replace(/^"|"$/g, '');
@@ -2819,35 +2940,29 @@
   const setRowsBox = document.getElementById('setrows');
   const setSections = document.getElementById('setsections');
   const setFind = document.getElementById('setfind');
+  const setChanged = document.getElementById('setchanged');
   const setNote = document.getElementById('setnote');
   const setPath = document.getElementById('setpath');
   const setClose = document.getElementById('setclose');
   let setRows = [];        // every row, as the server sent it
+  let setSectionOrder = []; // server-ordered section names
+  let setConfigured = true;
   let setSection = '';     // '' = all
+  let setViewMode = 'settings'; // 'routes' | 'settings' | 'context'
+  let setUserPicked = false;
   let setSeq = 0;          // a slow answer for a closed window must not paint
+
+  let routeData = null;    // latest payload from GET /api/routes
+  let routeErr = '';
+  let routeFormOpen = false;
+  let routeEditing = null; // null = adding, else the route object being edited
+  let routeFormInit = null;
+  let routeLastPreset = null;
+  let pendingFocusPreset = false;
+  let roleDraft = new Map();
 
   const SET_KIND_LABEL = { bool: 'true or false', integer: 'a whole number', float: 'a number',
     list: 'a list', datetime: 'a date' };
-  // One line under each section heading saying what the section is *for* (#297). This is the only
-  // prose in the window that does not come from the server, on purpose: it describes how the page
-  // is organised rather than what a key means — so a section the catalogue grows later gets none,
-  // and the "no key is named here" rule is untouched.
-  const SET_SECTION_ABOUT = {
-    agent: 'the run itself: how many requests it may make, what it may do without asking, and what it is allowed to be',
-    provider: 'the model: where it is reached, which one, and how much reasoning it is asked for',
-    context: 'what goes into the prompt before your message does — the files, the budget, compaction',
-    sessions: 'the store: retention, pruning, and where the transcripts live',
-    tools: 'what the agent may use, and which calls need a person to say yes',
-    web: 'the dashboard: where it listens, who may sign in, and what the page can do',
-    cli: 'the terminal: the prompt, its colours, and what it remembers between lines',
-    user: 'who is running this: the names and files the agent reads about its operator',
-    update: 'how this build learns about a newer one, and the daily check it makes',
-    plugins: 'what is loaded beyond the build\'s own code',
-    gateway: 'the long-lived process the messaging platforms talk to',
-    skills: 'where skills are read from',
-    hooks: 'shell commands run around a turn',
-    audio: 'speech-to-text and text-to-speech routes, privacy gate, and duration cap'
-  };
 
   function closeSettings() {
     setSeq++;
@@ -2865,6 +2980,36 @@
     const box = document.createElement('div');
     box.className = 'err';
     return box;
+  }
+
+  function settingMatches(r, q, changedOnly) {
+    if (changedOnly && r.is_default) return false;
+    if (!q) return true;
+    if (r.key.toLowerCase().includes(q)) return true;
+    if (String(r.about || '').toLowerCase().includes(q)) return true;
+    if (!r.secret && r.value !== null && r.value !== undefined &&
+        String(r.value).toLowerCase().includes(q)) return true;
+    return false;
+  }
+
+  function orderedSections(rows) {
+    const present = new Set(rows.map(r => r.section));
+    const out = [];
+    for (const s of setSectionOrder) {
+      if (present.has(s) && !out.includes(s)) out.push(s);
+    }
+    for (const r of rows) {
+      if (!out.includes(r.section)) out.push(r.section);
+    }
+    return out;
+  }
+
+  function sortRowsBySectionOrder(rows, order) {
+    const rank = new Map();
+    order.forEach((s, i) => rank.set(s, i));
+    const indexed = rows.map((r, i) => ({ r, i, sec: rank.has(r.section) ? rank.get(r.section) : 1e6 }));
+    indexed.sort((a, b) => a.sec - b.sec || a.i - b.i);
+    return indexed.map(x => x.r);
   }
 
   // One row: what the key is, what it does, the control its kind asks for, and what a change would
@@ -2901,12 +3046,32 @@
         // what was typed — a value the parser read differently shows that way.
         const i = setRows.findIndex(x => x.key === data.key);
         if (i >= 0) setRows[i] = data;
-        redrawSetting(data.key);
+        if (setChanged.checked && data.is_default) paintSettings();
+        else redrawSetting(data.key);
+        paintSections();
         setNote.textContent = data.key + ' = ' + setShown(data) + ' · written; ' + data.applies;
       } catch (e) { err.textContent = String(e); }
     };
 
-    if (row.kind === 'bool') {
+    if (row.kind === 'bool' && row.optional) {
+      // Three-state optional boolean: inherit (null), on ('true'), or off ('false').
+      const cur = row.value === null || row.value === undefined
+        ? null
+        : (row.value === 'true' ? 'true' : 'false');
+      const seg = document.createElement('div');
+      seg.className = 'tristate';
+      seg.setAttribute('role', 'radiogroup');
+      for (const [label, val] of [['inherit', null], ['on', 'true'], ['off', 'false']]) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-checked', String(cur === val));
+        b.textContent = label;
+        b.addEventListener('click', () => send(val));
+        seg.appendChild(b);
+      }
+      ctl.appendChild(seg);
+    } else if (row.kind === 'bool') {
       // A switch, not a text box: `true`/`false` go out as TOML booleans because that is what the
       // file holds — a string here would be refused as the wrong type, and that is the point.
       // `#297`: drawn as a track with a knob, so a boolean is the one row here whose state you can
@@ -2967,16 +3132,28 @@
       ctl.appendChild(b);
     } else {
       const input = document.createElement('input');
-      input.type = row.kind === 'integer' || row.kind === 'float' ? 'number' : 'text';
-      if (row.kind === 'float') input.step = 'any';
+      const hasWords = Array.isArray(row.words) && row.words.length > 0;
+      input.type = (row.kind === 'integer' || row.kind === 'float') && !hasWords ? 'number' : 'text';
+      if (row.kind === 'float' && !hasWords) input.step = 'any';
       if (row.secret) {
         // Write-only: never a filled box, and leaving it alone is the default action.
         input.type = 'password';
         input.placeholder = row.set ? 'leave alone to keep the one set' : 'no value set';
         input.autocomplete = 'new-password';
-      } else if (row.value !== null && row.value !== undefined) {
-        // The TOML rendering, unquoted for a string: what a person would type back.
-        input.value = row.kind === 'str' ? String(row.value).replace(/^"(.*)"$/s, '$1') : row.value;
+      } else {
+        if (hasWords && row.default !== null && row.default !== undefined) {
+          input.placeholder = String(row.default).replace(/^"(.*)"$/s, '$1');
+        }
+        if (row.value !== null && row.value !== undefined) {
+          // The TOML rendering, unquoted for a string or word-default key: what a person would type.
+          input.value = (row.kind === 'str' || hasWords)
+            ? String(row.value).replace(/^"(.*)"$/s, '$1')
+            : row.value;
+        } else {
+          // An absent value is a placeholder, never text the box could accidentally save back.
+          input.value = '';
+          if (!input.placeholder) input.placeholder = '(not set)';
+        }
       }
       const b = document.createElement('button');
       b.type = 'button';
@@ -3003,18 +3180,19 @@
     reset.addEventListener('click', () => send(null));
     ctl.appendChild(reset);
 
-    // What it is now, what it would fall back to, and when a change lands.
+    // What it is now, what it would fall back to, and a restart pill when the server says so.
     const where = document.createElement('div');
     where.className = 'where';
     where.textContent = 'now: ' + setShown(row) +
       (row.default === null || row.default === undefined ? '' : '  ·  default: ' + row.default) +
       (row.is_default ? '  ·  at the default' : '');
-    const when = document.createElement('span');
-    when.className = row.applies === 'restart the dashboard' ? 'restart' : '';
-    when.textContent = '  ·  ' + (row.applies === 'restart the dashboard'
-      ? 'needs a dashboard restart, not the next message'
-      : 'the next run uses it');
-    where.appendChild(when);
+    if (row.applies && row.applies !== 'next run') {
+      where.appendChild(document.createTextNode('  ·  '));
+      const when = document.createElement('span');
+      when.className = 'restart';
+      when.textContent = row.applies;
+      where.appendChild(when);
+    }
     // On the control's line, pushed to its right (#297) — not a fourth line under it, which is
     // what made five rows read as one block.
     ctl.appendChild(where);
@@ -3030,15 +3208,1068 @@
     old.parentNode.replaceChild(setRow(row), old);
   }
 
-  // The list: sections down the left, rows on the right, filtered by the section and by a search
-  // that matches the key *and* the sentence beside it — the thing you are looking for is usually
-  // the words, not the name.
+  // ---- providers & routes view ----------------------------------------------------------------
+  //
+  // Drawn entirely from `GET /api/routes`: cards, presets, wire profiles, advanced placeholders,
+  // and the ordered roles array all come from the server, so this file names no route, no profile,
+  // and no role of its own.
+  function syncRoleDraft() {
+    roleDraft = new Map();
+    const items = (routeData && routeData.roles && Array.isArray(routeData.roles.items))
+      ? routeData.roles.items
+      : [];
+    for (const role of items) {
+      if (role.kind === 'many') {
+        roleDraft.set(role.key, Array.isArray(role.value) ? role.value.slice() : null);
+      } else {
+        roleDraft.set(role.key, role.value === null || role.value === undefined ? null : String(role.value));
+      }
+    }
+  }
+
+  function syncLiveChromeFromRoutes() {
+    if (!routeData) return;
+    const wasUnconfigured = !setConfigured;
+    setConfigured = routeData.configured === true;
+    showFirstRun(!setConfigured);
+    if (wasUnconfigured && setConfigured) status.textContent = '';
+    if (setConfigured && Array.isArray(routeData.routes) && routeData.routes.length > 0) {
+      const first = routeData.routes.find(r => r.chain_position === 1) || routeData.routes[0];
+      if (first && first.model) {
+        modelLabel.textContent = modelText(first.model, first.is_default ? null : first.name);
+      }
+    }
+  }
+
+  async function refreshRoutesQuiet() {
+    try {
+      const r = await fetch('/api/routes');
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) return;
+      routeData = data;
+      routeErr = '';
+      syncRoleDraft();
+      syncLiveChromeFromRoutes();
+      if (data.path) {
+        setPath.textContent = (data.profile || '') + (data.profile && data.path ? ' · ' : '') + data.path;
+      }
+      paintSections();
+      if (setViewMode === 'routes') paintRoutes();
+    } catch (e) { /* keep last known state */ }
+  }
+
+  async function refreshSettingsQuiet() {
+    try {
+      const r = await fetch('/api/settings');
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) return;
+      setSectionOrder = Array.isArray(data.section_order) ? data.section_order : [];
+      setRows = sortRowsBySectionOrder(data.settings || [], setSectionOrder);
+      if (typeof data.configured === 'boolean') setConfigured = data.configured;
+      paintSections();
+    } catch (e) { /* keep last known state */ }
+  }
+
+  function openRouteForm(route) {
+    routeEditing = route || null;
+    routeFormOpen = true;
+    routeLastPreset = null;
+    pendingFocusPreset = !route;
+    paintRoutes();
+  }
+
+  function closeRouteForm() {
+    routeFormOpen = false;
+    routeEditing = null;
+    routeFormInit = null;
+    routeLastPreset = null;
+    pendingFocusPreset = false;
+    paintRoutes();
+  }
+
+  function buildRouteForm() {
+    const form = document.createElement('form');
+    form.id = 'routeform';
+    const editing = routeEditing;
+    const defs = (routeData && routeData.defaults) || {};
+    const presets = (routeData && Array.isArray(routeData.presets)) ? routeData.presets : [];
+    const profiles = (routeData && Array.isArray(routeData.wire_profiles)) ? routeData.wire_profiles : [];
+
+    const head = document.createElement('div');
+    head.className = 'editing';
+    head.textContent = editing ? ('editing ' + editing.name) : 'add a provider';
+    form.appendChild(head);
+
+    const field = (labelText, control) => {
+      const wrap = document.createElement('label');
+      wrap.textContent = labelText;
+      wrap.appendChild(control);
+      return wrap;
+    };
+
+    let presetSel = null;
+    if (!editing) {
+      presetSel = document.createElement('select');
+      presetSel.id = 'rf-preset';
+      const blank = document.createElement('option');
+      blank.value = '';
+      blank.textContent = 'choose a preset…';
+      presetSel.appendChild(blank);
+      for (const p of presets) {
+        const o = document.createElement('option');
+        o.value = p.id;
+        o.textContent = p.label;
+        presetSel.appendChild(o);
+      }
+      form.appendChild(field('preset', presetSel));
+    }
+
+    const fName = document.createElement('input');
+    fName.type = 'text';
+    fName.autocomplete = 'off';
+    fName.spellcheck = false;
+    fName.placeholder = 'short identifier (letters, digits, - or _)';
+    if (editing) {
+      fName.value = editing.name;
+      fName.readOnly = true;
+    }
+    form.appendChild(field('name', fName));
+
+    let fLabel = null;
+    if (editing && editing.is_default) {
+      fLabel = document.createElement('input');
+      fLabel.type = 'text';
+      fLabel.autocomplete = 'off';
+      fLabel.spellcheck = false;
+      fLabel.placeholder = '(optional display label)';
+      fLabel.value = editing.label || '';
+      form.appendChild(field('label', fLabel));
+    }
+
+    const fUrl = document.createElement('input');
+    fUrl.type = 'text';
+    fUrl.autocomplete = 'off';
+    fUrl.spellcheck = false;
+    fUrl.placeholder = 'https://…/v1';
+    if (editing) fUrl.value = editing.base_url || '';
+    form.appendChild(field('base_url', fUrl));
+
+    const fProfile = document.createElement('select');
+    const pBlank = document.createElement('option');
+    pBlank.value = '';
+    pBlank.textContent = '(server default)';
+    fProfile.appendChild(pBlank);
+    const seenProfiles = new Set();
+    for (const prof of profiles) {
+      seenProfiles.add(prof);
+      const o = document.createElement('option');
+      o.value = prof;
+      o.textContent = prof;
+      fProfile.appendChild(o);
+    }
+    if (editing && editing.profile && !seenProfiles.has(editing.profile)) {
+      const o = document.createElement('option');
+      o.value = editing.profile;
+      o.textContent = editing.profile;
+      fProfile.appendChild(o);
+    }
+    if (editing && editing.profile) fProfile.value = editing.profile;
+    form.appendChild(field('wire profile', fProfile));
+
+    const fKeyEnv = document.createElement('input');
+    fKeyEnv.type = 'text';
+    fKeyEnv.autocomplete = 'off';
+    fKeyEnv.spellcheck = false;
+    fKeyEnv.placeholder = 'name of an environment variable — never the key itself';
+    if (editing && editing.api_key_env) fKeyEnv.value = editing.api_key_env;
+    form.appendChild(field('api key env var', fKeyEnv));
+
+    const keyDetails = document.createElement('details');
+    const keySum = document.createElement('summary');
+    keySum.textContent = 'or a literal key (write-only)';
+    keyDetails.appendChild(keySum);
+    const fKeyLit = document.createElement('input');
+    fKeyLit.type = 'password';
+    fKeyLit.autocomplete = 'new-password';
+    fKeyLit.placeholder = (editing && editing.api_key_literal)
+      ? 'leave empty to keep the stored literal key'
+      : 'stored in config with 0600 permissions';
+    keyDetails.appendChild(field('literal api key', fKeyLit));
+    let fKeyClear = null;
+    if (editing && editing.api_key_literal) {
+      const clrWrap = document.createElement('label');
+      clrWrap.className = 'inlinecheck';
+      fKeyClear = document.createElement('input');
+      fKeyClear.type = 'checkbox';
+      clrWrap.appendChild(fKeyClear);
+      clrWrap.appendChild(document.createTextNode('clear stored literal key'));
+      keyDetails.appendChild(clrWrap);
+    }
+    form.appendChild(keyDetails);
+
+    const fModel = document.createElement('input');
+    fModel.type = 'text';
+    fModel.autocomplete = 'off';
+    fModel.spellcheck = false;
+    fModel.placeholder = 'model id (or use test connection to pick one)';
+    if (editing) fModel.value = editing.model || '';
+    form.appendChild(field('model', fModel));
+
+    let fAddChain = null;
+    if (!editing) {
+      const chainWrap = document.createElement('label');
+      chainWrap.className = 'inlinecheck';
+      fAddChain = document.createElement('input');
+      fAddChain.type = 'checkbox';
+      fAddChain.checked = true;
+      chainWrap.appendChild(fAddChain);
+      chainWrap.appendChild(document.createTextNode('add to fallback chain'));
+      form.appendChild(chainWrap);
+    }
+
+    // Advanced fold: defaults shown as placeholders, empty fields never written.
+    const advDetails = document.createElement('details');
+    const advSum = document.createElement('summary');
+    advSum.textContent = 'advanced';
+    advDetails.appendChild(advSum);
+    const advGrid = document.createElement('div');
+    advGrid.className = 'advgrid';
+
+    const fTimeout = document.createElement('input');
+    fTimeout.type = 'number';
+    fTimeout.min = '1';
+    fTimeout.placeholder = defs.timeout_secs !== undefined ? String(defs.timeout_secs) : '';
+    if (editing && editing.timeout_secs !== defs.timeout_secs) fTimeout.value = String(editing.timeout_secs);
+    advGrid.appendChild(field('timeout (secs)', fTimeout));
+
+    const fStream = document.createElement('select');
+    for (const [val, txt] of [
+      ['', defs.stream === false ? '(default: off)' : '(default: on)'],
+      ['true', 'on'],
+      ['false', 'off'],
+    ]) {
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = txt;
+      fStream.appendChild(o);
+    }
+    if (editing && editing.stream !== defs.stream) fStream.value = String(editing.stream);
+    advGrid.appendChild(field('stream', fStream));
+
+    const fEffort = document.createElement('input');
+    fEffort.type = 'text';
+    fEffort.autocomplete = 'off';
+    fEffort.spellcheck = false;
+    fEffort.placeholder = defs.reasoning_effort ? String(defs.reasoning_effort) : '';
+    if (editing && editing.reasoning_effort) fEffort.value = editing.reasoning_effort;
+    advGrid.appendChild(field('reasoning effort', fEffort));
+
+    const fVision = document.createElement('select');
+    for (const [val, txt] of [['', 'inherit'], ['true', 'on'], ['false', 'off']]) {
+      const o = document.createElement('option');
+      o.value = val;
+      o.textContent = txt;
+      fVision.appendChild(o);
+    }
+    if (editing && editing.vision !== null && editing.vision !== undefined) {
+      fVision.value = String(editing.vision);
+    }
+    advGrid.appendChild(field('vision', fVision));
+
+    const fMaxTokens = document.createElement('input');
+    fMaxTokens.type = 'number';
+    fMaxTokens.min = '1';
+    fMaxTokens.placeholder = 'server default';
+    if (editing && editing.max_tokens !== null && editing.max_tokens !== undefined) {
+      fMaxTokens.value = String(editing.max_tokens);
+    }
+    advGrid.appendChild(field('max tokens', fMaxTokens));
+
+    const fTemp = document.createElement('input');
+    fTemp.type = 'number';
+    fTemp.step = 'any';
+    fTemp.placeholder = 'server default';
+    if (editing && editing.temperature !== null && editing.temperature !== undefined) {
+      fTemp.value = String(editing.temperature);
+    }
+    advGrid.appendChild(field('temperature', fTemp));
+
+    const fBudget = document.createElement('input');
+    fBudget.type = 'number';
+    fBudget.min = '0';
+    fBudget.placeholder = defs.context_budget_tokens !== undefined
+      ? String(defs.context_budget_tokens) + ' (auto)'
+      : '0';
+    if (editing && editing.context_budget_tokens !== defs.context_budget_tokens) {
+      fBudget.value = String(editing.context_budget_tokens);
+    }
+    advGrid.appendChild(field('context budget', fBudget));
+
+    let fParallel = null;
+    let fGroup = null;
+    if (!editing || !editing.is_default) {
+      fParallel = document.createElement('input');
+      fParallel.type = 'number';
+      fParallel.min = '1';
+      fParallel.placeholder = 'no cap';
+      if (editing && editing.max_parallel !== null && editing.max_parallel !== undefined) {
+        fParallel.value = String(editing.max_parallel);
+      }
+      advGrid.appendChild(field('max parallel', fParallel));
+
+      fGroup = document.createElement('input');
+      fGroup.type = 'text';
+      fGroup.autocomplete = 'off';
+      fGroup.spellcheck = false;
+      fGroup.placeholder = 'none';
+      if (editing && editing.group) fGroup.value = editing.group;
+      advGrid.appendChild(field('group', fGroup));
+    }
+
+    advDetails.appendChild(advGrid);
+    form.appendChild(advDetails);
+
+    // Snapshot initial field values so edits only send fields the person actually changed.
+    routeFormInit = {
+      label: fLabel ? fLabel.value : '',
+      base_url: fUrl.value,
+      model: fModel.value,
+      profile: fProfile.value,
+      api_key_env: fKeyEnv.value,
+      timeout_secs: fTimeout.value,
+      stream: fStream.value,
+      reasoning_effort: fEffort.value,
+      vision: fVision.value,
+      max_tokens: fMaxTokens.value,
+      temperature: fTemp.value,
+      context_budget_tokens: fBudget.value,
+      max_parallel: fParallel ? fParallel.value : '',
+      group: fGroup ? fGroup.value : '',
+    };
+
+    if (presetSel) {
+      presetSel.addEventListener('change', () => {
+        const picked = presets.find(p => p.id === presetSel.value) || null;
+        const prev = routeLastPreset;
+        const applyField = (el, nextVal, prevVal) => {
+          const cur = el.value.trim();
+          const hadPrev = prev && prevVal !== null && prevVal !== undefined && cur === prevVal;
+          if (nextVal !== null && nextVal !== undefined) {
+            if (cur === '' || hadPrev) el.value = nextVal;
+          } else if (hadPrev) {
+            el.value = '';
+          }
+        };
+        applyField(fUrl, picked ? picked.base_url : null, prev ? prev.base_url : null);
+        applyField(fProfile, picked ? picked.profile : null, prev ? prev.profile : null);
+        applyField(fKeyEnv, picked ? picked.api_key_env : null, prev ? prev.api_key_env : null);
+        routeLastPreset = picked;
+      });
+    }
+
+    const rowBtns = document.createElement('div');
+    rowBtns.className = 'row';
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.textContent = 'test connection';
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'submit';
+    saveBtn.className = 'primary';
+    saveBtn.textContent = editing ? 'save changes' : 'save provider';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.textContent = 'cancel';
+    cancelBtn.addEventListener('click', closeRouteForm);
+    rowBtns.appendChild(testBtn);
+    rowBtns.appendChild(saveBtn);
+    rowBtns.appendChild(cancelBtn);
+    form.appendChild(rowBtns);
+
+    const testOut = document.createElement('div');
+    testOut.className = 'testout';
+    form.appendChild(testOut);
+    const testModels = document.createElement('div');
+    testModels.className = 'testmodels';
+    form.appendChild(testModels);
+    const errBox = document.createElement('div');
+    errBox.className = 'err';
+    form.appendChild(errBox);
+
+    testBtn.addEventListener('click', async () => {
+      errBox.textContent = '';
+      testOut.className = 'testout';
+      testOut.textContent = 'testing…';
+      testModels.textContent = '';
+      testBtn.disabled = true;
+      const body = {
+        base_url: fUrl.value.trim(),
+        api_key_env: fKeyEnv.value.trim(),
+      };
+      if (editing) body.route = editing.name;
+      if (fKeyLit.value !== '') body.api_key = fKeyLit.value;
+      else if (fKeyClear && fKeyClear.checked) body.api_key = '';
+      try {
+        const r = await post('/api/routes/test', body);
+        if (r.status === 401) return location.reload();
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          testOut.className = 'testout bad';
+          testOut.textContent = data.error || ('HTTP ' + r.status);
+          return;
+        }
+        if (data.ok) {
+          const list = Array.isArray(data.models) ? data.models : [];
+          testOut.className = 'testout ok';
+          testOut.textContent = 'connected · ' + data.latency_ms + ' ms · key: ' +
+            data.api_key_status + ' · ' + list.length + ' model(s)' +
+            (list.length ? ' — pick one to fill model:' : '');
+          for (const m of list) {
+            const mb = document.createElement('button');
+            mb.type = 'button';
+            mb.textContent = m;
+            mb.addEventListener('click', () => { fModel.value = m; });
+            testModels.appendChild(mb);
+          }
+        } else {
+          testOut.className = 'testout bad';
+          testOut.textContent = (data.error || 'could not reach endpoint') +
+            (data.api_key_status ? ' · key: ' + data.api_key_status : '');
+        }
+      } catch (e) {
+        testOut.className = 'testout bad';
+        testOut.textContent = String(e);
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+
+    const parseNum = (raw, isInt, labelName) => {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || (isInt && !Number.isInteger(n))) {
+        throw new Error(labelName + ' must be ' + (isInt ? 'a whole number' : 'a number'));
+      }
+      return n;
+    };
+
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      errBox.textContent = '';
+      let body = {};
+      try {
+        if (!editing) {
+          body = {
+            name: fName.value.trim(),
+            base_url: fUrl.value.trim(),
+            model: fModel.value.trim(),
+            add_to_fallback: fAddChain ? fAddChain.checked : false,
+          };
+          if (fProfile.value !== '') body.profile = fProfile.value;
+          if (fKeyEnv.value.trim() !== '') body.api_key_env = fKeyEnv.value.trim();
+          if (fKeyLit.value !== '') body.api_key = fKeyLit.value;
+          if (fTimeout.value.trim() !== '') body.timeout_secs = parseNum(fTimeout.value.trim(), true, 'timeout');
+          if (fStream.value !== '') body.stream = fStream.value === 'true';
+          if (fEffort.value.trim() !== '') body.reasoning_effort = fEffort.value.trim();
+          if (fVision.value !== '') body.vision = fVision.value === 'true';
+          if (fMaxTokens.value.trim() !== '') body.max_tokens = parseNum(fMaxTokens.value.trim(), true, 'max tokens');
+          if (fTemp.value.trim() !== '') body.temperature = parseNum(fTemp.value.trim(), false, 'temperature');
+          if (fBudget.value.trim() !== '') body.context_budget_tokens = parseNum(fBudget.value.trim(), true, 'context budget');
+          if (fParallel && fParallel.value.trim() !== '') body.max_parallel = parseNum(fParallel.value.trim(), true, 'max parallel');
+          if (fGroup && fGroup.value.trim() !== '') body.group = fGroup.value.trim();
+        } else {
+          const init = routeFormInit;
+          if (fLabel && fLabel.value !== init.label) body.label = fLabel.value.trim() || null;
+          if (fUrl.value !== init.base_url) body.base_url = fUrl.value.trim();
+          if (fModel.value !== init.model) body.model = fModel.value.trim();
+          if (fProfile.value !== init.profile) body.profile = fProfile.value || null;
+          if (fKeyEnv.value !== init.api_key_env) body.api_key_env = fKeyEnv.value.trim() || null;
+          if (fKeyLit.value !== '') body.api_key = fKeyLit.value;
+          else if (fKeyClear && fKeyClear.checked) body.api_key = '';
+          if (fTimeout.value !== init.timeout_secs) {
+            body.timeout_secs = fTimeout.value.trim() === ''
+              ? defs.timeout_secs
+              : parseNum(fTimeout.value.trim(), true, 'timeout');
+          }
+          if (fStream.value !== init.stream) {
+            body.stream = fStream.value === '' ? defs.stream : (fStream.value === 'true');
+          }
+          if (fEffort.value !== init.reasoning_effort) {
+            body.reasoning_effort = fEffort.value.trim() || null;
+          }
+          if (fVision.value !== init.vision) {
+            body.vision = fVision.value === '' ? null : (fVision.value === 'true');
+          }
+          if (fMaxTokens.value !== init.max_tokens) {
+            body.max_tokens = fMaxTokens.value.trim() === ''
+              ? null
+              : parseNum(fMaxTokens.value.trim(), true, 'max tokens');
+          }
+          if (fTemp.value !== init.temperature) {
+            body.temperature = fTemp.value.trim() === ''
+              ? null
+              : parseNum(fTemp.value.trim(), false, 'temperature');
+          }
+          if (fBudget.value !== init.context_budget_tokens) {
+            body.context_budget_tokens = fBudget.value.trim() === ''
+              ? defs.context_budget_tokens
+              : parseNum(fBudget.value.trim(), true, 'context budget');
+          }
+          if (fParallel && fParallel.value !== init.max_parallel) {
+            body.max_parallel = fParallel.value.trim() === ''
+              ? null
+              : parseNum(fParallel.value.trim(), true, 'max parallel');
+          }
+          if (fGroup && fGroup.value !== init.group) {
+            body.group = fGroup.value.trim() || null;
+          }
+        }
+      } catch (badInput) {
+        errBox.textContent = badInput.message || String(badInput);
+        return;
+      }
+
+      saveBtn.disabled = true;
+      try {
+        const r = editing
+          ? await write('PUT', '/api/routes/' + encodeURIComponent(editing.name), body)
+          : await post('/api/routes', body);
+        if (r.status === 401) return location.reload();
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          errBox.textContent = data.error || ('HTTP ' + r.status);
+          saveBtn.disabled = false;
+          return;
+        }
+        // Redraw from the server's answer, not from what was typed.
+        if (routeData && data.route) {
+          const idx = routeData.routes.findIndex(x => x.name === data.route.name);
+          if (idx >= 0) routeData.routes[idx] = data.route;
+          else routeData.routes.push(data.route);
+        }
+        if (routeData && data.roles) {
+          routeData.roles = data.roles;
+          syncRoleDraft();
+        }
+        if (routeData && typeof data.configured === 'boolean') {
+          routeData.configured = data.configured;
+          syncLiveChromeFromRoutes();
+        }
+        routeFormOpen = false;
+        routeEditing = null;
+        routeFormInit = null;
+        routeLastPreset = null;
+        paintSections();
+        paintRoutes();
+        setNote.textContent = 'saved ' + (data.route ? data.route.name : '') +
+          ' · ' + (data.applies || '') +
+          (data.reload_error ? ' · reload warning: ' + data.reload_error : '');
+        refreshRoutesQuiet();
+        refreshSettingsQuiet();
+      } catch (err) {
+        errBox.textContent = String(err);
+        saveBtn.disabled = false;
+      }
+    });
+
+    if (pendingFocusPreset && presetSel) {
+      pendingFocusPreset = false;
+      setTimeout(() => { if (document.contains(presetSel)) presetSel.focus(); }, 0);
+    }
+    return form;
+  }
+
+  function buildRouteCard(route, roleLabelByKey) {
+    const card = document.createElement('div');
+    card.className = 'routecard';
+
+    const top = document.createElement('div');
+    top.className = 'top';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'rname';
+    nameEl.textContent = route.name;
+    top.appendChild(nameEl);
+    if (route.label) {
+      const lbl = document.createElement('span');
+      lbl.className = 'rlabel';
+      lbl.textContent = '(' + route.label + ')';
+      top.appendChild(lbl);
+    }
+
+    const meta = document.createElement('span');
+    meta.className = 'rmeta';
+    if (route.profile) {
+      meta.appendChild(document.createTextNode(route.profile + ' · '));
+    }
+    meta.appendChild(document.createTextNode('key: '));
+    const keySpan = document.createElement('span');
+    const resolved = route.api_key_status === 'env' || route.api_key_status === '.env';
+    if (resolved) keySpan.className = 'ok';
+    else if (route.api_key_status === 'unset') keySpan.className = 'warn';
+    keySpan.textContent = route.api_key_status + (resolved ? ' ✓' : '');
+    meta.appendChild(keySpan);
+    top.appendChild(meta);
+
+    const acts = document.createElement('div');
+    acts.className = 'racts';
+    const probe = document.createElement('div');
+    probe.className = 'rprobe';
+
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.textContent = 'test';
+    testBtn.addEventListener('click', async () => {
+      testBtn.disabled = true;
+      probe.className = 'rprobe';
+      probe.textContent = 'testing…';
+      try {
+        const r = await post('/api/routes/test', { route: route.name });
+        if (r.status === 401) return location.reload();
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          probe.className = 'rprobe bad';
+          probe.textContent = data.error || ('HTTP ' + r.status);
+          return;
+        }
+        if (data.ok) {
+          const count = Array.isArray(data.models) ? data.models.length : 0;
+          probe.className = 'rprobe ok';
+          probe.textContent = 'ok · ' + data.latency_ms + ' ms · ' + count + ' model(s) · key: ' + data.api_key_status;
+        } else {
+          probe.className = 'rprobe bad';
+          probe.textContent = (data.error || 'probe failed') + ' · key: ' + (data.api_key_status || 'unset');
+        }
+      } catch (e) {
+        probe.className = 'rprobe bad';
+        probe.textContent = String(e);
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+    acts.appendChild(testBtn);
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.textContent = 'edit';
+    editBtn.addEventListener('click', () => openRouteForm(route));
+    acts.appendChild(editBtn);
+
+    const confirmBox = document.createElement('div');
+    confirmBox.className = 'rconfirm';
+    confirmBox.hidden = true;
+
+    const runDelete = async detach => {
+      confirmBox.textContent = detach ? 'detaching & deleting…' : 'deleting…';
+      try {
+        const url = '/api/routes/' + encodeURIComponent(route.name) + (detach ? '?detach=true' : '');
+        const r = await write('DELETE', url);
+        if (r.status === 401) return location.reload();
+        const data = await r.json().catch(() => ({}));
+        if (r.status === 409 && Array.isArray(data.referenced_by) && data.referenced_by.length > 0) {
+          confirmBox.textContent = '';
+          confirmBox.appendChild(document.createTextNode(route.name + ' is referenced by '));
+          data.referenced_by.forEach((refKey, i) => {
+            if (i > 0) confirmBox.appendChild(document.createTextNode(', '));
+            const c = document.createElement('code');
+            c.textContent = refKey;
+            confirmBox.appendChild(c);
+          });
+          const detachBtn = document.createElement('button');
+          detachBtn.type = 'button';
+          detachBtn.className = 'bad';
+          detachBtn.textContent = 'detach & delete';
+          detachBtn.addEventListener('click', () => runDelete(true));
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.textContent = 'cancel';
+          cancelBtn.addEventListener('click', () => { confirmBox.hidden = true; });
+          confirmBox.appendChild(detachBtn);
+          confirmBox.appendChild(cancelBtn);
+          return;
+        }
+        if (!r.ok) {
+          confirmBox.textContent = '';
+          const msg = document.createElement('span');
+          msg.textContent = data.error || ('HTTP ' + r.status);
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.textContent = 'dismiss';
+          cancelBtn.addEventListener('click', () => { confirmBox.hidden = true; });
+          confirmBox.appendChild(msg);
+          confirmBox.appendChild(cancelBtn);
+          return;
+        }
+        if (routeData) {
+          routeData.routes = routeData.routes.filter(x => x.name !== route.name);
+          if (data.roles) {
+            routeData.roles = data.roles;
+            syncRoleDraft();
+          }
+          if (typeof data.configured === 'boolean') {
+            routeData.configured = data.configured;
+            syncLiveChromeFromRoutes();
+          }
+        }
+        if (routeEditing && routeEditing.name === route.name) {
+          routeFormOpen = false;
+          routeEditing = null;
+        }
+        paintSections();
+        paintRoutes();
+        const detached = Array.isArray(data.detached) && data.detached.length
+          ? ' (detached from ' + data.detached.join(', ') + ')'
+          : '';
+        setNote.textContent = 'removed ' + route.name + detached + ' · ' + (data.applies || '') +
+          (data.reload_error ? ' · reload warning: ' + data.reload_error : '');
+        refreshRoutesQuiet();
+        refreshSettingsQuiet();
+      } catch (e) {
+        confirmBox.textContent = String(e);
+      }
+    };
+
+    if (route.deletable) {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'bad';
+      delBtn.textContent = 'delete';
+      delBtn.addEventListener('click', () => {
+        confirmBox.hidden = false;
+        confirmBox.textContent = '';
+        confirmBox.appendChild(document.createTextNode('delete ' + route.name + '?'));
+        const yes = document.createElement('button');
+        yes.type = 'button';
+        yes.className = 'bad';
+        yes.textContent = 'confirm delete';
+        yes.addEventListener('click', () => runDelete(false));
+        const no = document.createElement('button');
+        no.type = 'button';
+        no.textContent = 'cancel';
+        no.addEventListener('click', () => { confirmBox.hidden = true; });
+        confirmBox.appendChild(yes);
+        confirmBox.appendChild(no);
+      });
+      acts.appendChild(delBtn);
+    }
+    top.appendChild(acts);
+    card.appendChild(top);
+
+    const ep = document.createElement('div');
+    ep.className = 'rendpoint';
+    ep.textContent = (route.base_url || '(no base_url)') + ' · ' + (route.model || '(no model)');
+    card.appendChild(ep);
+
+    const chain = document.createElement('div');
+    chain.className = 'rchain';
+    if (route.in_chain) {
+      chain.appendChild(document.createTextNode(
+        'in chain' + (route.chain_position ? ' #' + route.chain_position : '')));
+    } else {
+      const off = document.createElement('span');
+      off.className = 'offchain';
+      off.textContent = 'not in fallback chain';
+      chain.appendChild(off);
+    }
+    const roleLabels = [];
+    for (const rk of (route.roles || [])) {
+      if (roleLabelByKey.has(rk)) roleLabels.push(roleLabelByKey.get(rk));
+    }
+    if (roleLabels.length > 0) {
+      chain.appendChild(document.createTextNode(' · roles: ' + roleLabels.join(', ')));
+    }
+    card.appendChild(chain);
+    card.appendChild(probe);
+    card.appendChild(confirmBox);
+    return card;
+  }
+
+  function buildRolesCard() {
+    const card = document.createElement('div');
+    card.className = 'rolescard';
+    const h = document.createElement('h3');
+    h.textContent = 'roles & chain';
+    card.appendChild(h);
+    const intro = document.createElement('p');
+    intro.className = 'sectionabout';
+    intro.textContent = 'assign routes to the chain and specialised roles; unset entries show what they resolve to.';
+    card.appendChild(intro);
+
+    const roleItems = (routeData && routeData.roles && Array.isArray(routeData.roles.items))
+      ? routeData.roles.items
+      : [];
+    const routes = (routeData && Array.isArray(routeData.routes)) ? routeData.routes : [];
+
+    for (const role of roleItems) {
+      const rowEl = document.createElement('div');
+      rowEl.className = 'rolerow';
+      const lbl = document.createElement('div');
+      lbl.className = 'rllabel';
+      lbl.textContent = role.label;
+      rowEl.appendChild(lbl);
+      if (role.about) {
+        const ab = document.createElement('p');
+        ab.className = 'rlabout';
+        ab.textContent = role.about;
+        rowEl.appendChild(ab);
+      }
+
+      if (role.kind === 'many') {
+        const listHost = document.createElement('div');
+        const renderMany = () => {
+          listHost.textContent = '';
+          const draft = roleDraft.get(role.key);
+          const isExplicit = Array.isArray(draft);
+          const shown = isExplicit
+            ? draft
+            : (Array.isArray(role.effective) ? role.effective : []);
+
+          const ul = document.createElement('div');
+          ul.className = 'chainlist';
+          if (shown.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'rlabout';
+            empty.textContent = '(none)';
+            ul.appendChild(empty);
+          } else {
+            shown.forEach((name, idx) => {
+              const item = document.createElement('div');
+              item.className = 'chainitem';
+              const num = document.createElement('span');
+              num.className = 'idx';
+              num.textContent = '#' + (idx + 1);
+              const nm = document.createElement('span');
+              nm.className = 'cname';
+              nm.textContent = name;
+              item.appendChild(num);
+              item.appendChild(nm);
+              if (!isExplicit) {
+                const tag = document.createElement('span');
+                tag.className = 'ctag';
+                tag.textContent = 'effective';
+                item.appendChild(tag);
+              }
+              const mutate = fn => {
+                const base = Array.isArray(roleDraft.get(role.key))
+                  ? roleDraft.get(role.key).slice()
+                  : shown.slice();
+                fn(base);
+                roleDraft.set(role.key, base.length > 0 ? base : null);
+                renderMany();
+              };
+              const up = document.createElement('button');
+              up.type = 'button';
+              up.textContent = '↑';
+              up.title = 'move up';
+              up.disabled = idx === 0;
+              up.addEventListener('click', () => mutate(a => {
+                const t = a[idx - 1]; a[idx - 1] = a[idx]; a[idx] = t;
+              }));
+              const dn = document.createElement('button');
+              dn.type = 'button';
+              dn.textContent = '↓';
+              dn.title = 'move down';
+              dn.disabled = idx === shown.length - 1;
+              dn.addEventListener('click', () => mutate(a => {
+                const t = a[idx + 1]; a[idx + 1] = a[idx]; a[idx] = t;
+              }));
+              const rm = document.createElement('button');
+              rm.type = 'button';
+              rm.textContent = '×';
+              rm.title = 'remove';
+              rm.addEventListener('click', () => mutate(a => { a.splice(idx, 1); }));
+              item.appendChild(up);
+              item.appendChild(dn);
+              item.appendChild(rm);
+              ul.appendChild(item);
+            });
+          }
+          listHost.appendChild(ul);
+
+          const addBar = document.createElement('div');
+          addBar.className = 'chainadd';
+          const remaining = routes.filter(r => !shown.includes(r.name));
+          const addSel = document.createElement('select');
+          const opt0 = document.createElement('option');
+          opt0.value = '';
+          opt0.textContent = remaining.length ? 'add a route…' : 'all routes included';
+          addSel.appendChild(opt0);
+          for (const r of remaining) {
+            const o = document.createElement('option');
+            o.value = r.name;
+            o.textContent = r.name + (r.label ? ' (' + r.label + ')' : '');
+            addSel.appendChild(o);
+          }
+          addSel.disabled = remaining.length === 0;
+          addSel.addEventListener('change', () => {
+            if (!addSel.value) return;
+            const base = Array.isArray(roleDraft.get(role.key))
+              ? roleDraft.get(role.key).slice()
+              : shown.slice();
+            if (!base.includes(addSel.value)) base.push(addSel.value);
+            roleDraft.set(role.key, base);
+            renderMany();
+          });
+          addBar.appendChild(addSel);
+          if (isExplicit) {
+            const rst = document.createElement('button');
+            rst.type = 'button';
+            rst.textContent = 'reset to default';
+            rst.addEventListener('click', () => {
+              roleDraft.set(role.key, null);
+              renderMany();
+            });
+            addBar.appendChild(rst);
+          }
+          listHost.appendChild(addBar);
+        };
+        renderMany();
+        rowEl.appendChild(listHost);
+      } else {
+        const sel = document.createElement('select');
+        const unsetOpt = document.createElement('option');
+        unsetOpt.value = '';
+        unsetOpt.textContent = role.effective
+          ? 'unset (effective: ' + role.effective + ')'
+          : 'unset (none)';
+        sel.appendChild(unsetOpt);
+        const cur = roleDraft.get(role.key);
+        for (const r of routes) {
+          const o = document.createElement('option');
+          o.value = r.name;
+          o.textContent = r.name + (r.label ? ' (' + r.label + ')' : '');
+          if (cur === r.name) o.selected = true;
+          sel.appendChild(o);
+        }
+        sel.addEventListener('change', () => {
+          roleDraft.set(role.key, sel.value || null);
+        });
+        rowEl.appendChild(sel);
+      }
+      card.appendChild(rowEl);
+    }
+
+    const foot = document.createElement('div');
+    foot.className = 'rolesfoot';
+    const saveRolesBtn = document.createElement('button');
+    saveRolesBtn.type = 'button';
+    saveRolesBtn.className = 'primary';
+    saveRolesBtn.textContent = 'save roles';
+    const errBox = document.createElement('div');
+    errBox.className = 'err';
+    saveRolesBtn.addEventListener('click', async () => {
+      errBox.textContent = '';
+      saveRolesBtn.disabled = true;
+      const body = {};
+      for (const role of roleItems) {
+        body[role.key] = roleDraft.has(role.key) ? roleDraft.get(role.key) : null;
+      }
+      try {
+        const r = await write('PUT', '/api/routes/roles', body);
+        if (r.status === 401) return location.reload();
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          errBox.textContent = data.error || ('HTTP ' + r.status);
+          saveRolesBtn.disabled = false;
+          return;
+        }
+        if (routeData && data.roles) {
+          routeData.roles = data.roles;
+          syncRoleDraft();
+        }
+        if (routeData && typeof data.configured === 'boolean') {
+          routeData.configured = data.configured;
+          syncLiveChromeFromRoutes();
+        }
+        paintRoutes();
+        setNote.textContent = 'roles saved · ' + (data.applies || '') +
+          (data.reload_error ? ' · reload warning: ' + data.reload_error : '');
+        refreshRoutesQuiet();
+        refreshSettingsQuiet();
+      } catch (e) {
+        errBox.textContent = String(e);
+        saveRolesBtn.disabled = false;
+      }
+    });
+    foot.appendChild(saveRolesBtn);
+    card.appendChild(foot);
+    card.appendChild(errBox);
+    return card;
+  }
+
+  function paintRoutes() {
+    setRowsBox.textContent = '';
+    const head = document.createElement('div');
+    head.className = 'routeshead';
+    const h = document.createElement('h3');
+    h.textContent = 'providers & routes';
+    head.appendChild(h);
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'primary';
+    addBtn.textContent = '+ add provider';
+    addBtn.disabled = !routeData;
+    addBtn.addEventListener('click', () => openRouteForm(null));
+    head.appendChild(addBtn);
+    setRowsBox.appendChild(head);
+
+    const intro = document.createElement('p');
+    intro.className = 'sectionabout';
+    intro.textContent = 'endpoints, wire profiles, key sources, fallback chain and specialised roles.';
+    setRowsBox.appendChild(intro);
+
+    if (routeErr) {
+      const err = document.createElement('p');
+      err.className = 'err';
+      err.textContent = routeErr;
+      setRowsBox.appendChild(err);
+      return;
+    }
+    if (!routeData) {
+      const p = document.createElement('p');
+      p.className = 'about';
+      p.textContent = 'loading providers…';
+      setRowsBox.appendChild(p);
+      return;
+    }
+
+    if (routeFormOpen) {
+      setRowsBox.appendChild(buildRouteForm());
+    }
+
+    const roleItems = (routeData.roles && Array.isArray(routeData.roles.items))
+      ? routeData.roles.items
+      : [];
+    const roleLabelByKey = new Map();
+    for (const item of roleItems) roleLabelByKey.set(item.key, item.label);
+
+    const routes = Array.isArray(routeData.routes) ? routeData.routes : [];
+    if (routes.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'about';
+      p.textContent = 'no providers declared yet — use "+ add provider" to configure one.';
+      setRowsBox.appendChild(p);
+    } else {
+      for (const route of routes) {
+        setRowsBox.appendChild(buildRouteCard(route, roleLabelByKey));
+      }
+    }
+
+    if (roleItems.length > 0) {
+      setRowsBox.appendChild(buildRolesCard());
+    }
+    setNote.textContent = routes.length + ' route(s) · a write rebuilds the live agent for the next message';
+  }
+
+  // The list: sections down the left, rows on the right, filtered by the section, changed-only,
+  // and by a search that matches key, sentence and non-secret value.
   function paintSettings() {
+    if (setViewMode === 'routes') return paintRoutes();
     if (ctxSel) return paintFile();
     const q = setFind.value.trim().toLowerCase();
+    const changedOnly = setChanged.checked;
     const shown = setRows.filter(r =>
       (setSection === '' || r.section === setSection) &&
-      (q === '' || r.key.toLowerCase().includes(q) || String(r.about || '').toLowerCase().includes(q)));
+      settingMatches(r, q, changedOnly));
 
     setRowsBox.textContent = '';
     let lastSection = null;
@@ -3048,9 +4279,8 @@
         const h = document.createElement('h3');
         h.textContent = row.section;
         setRowsBox.appendChild(h);
-        // What the section is for, under its name (#297) — the page's own words about its own
-        // organisation, and nothing when the catalogue grows a section this page has not met.
-        const what = SET_SECTION_ABOUT[row.section];
+        // Section prose arrives from the server (`about_group`).
+        const what = row.about_group;
         if (what) {
           const p = document.createElement('p');
           p.className = 'sectionabout';
@@ -3068,22 +4298,36 @@
     }
     setNote.textContent = shown.length + ' of ' + setRows.length + ' key(s)' +
       (setSection ? ' in [' + setSection + ']' : '') +
+      (changedOnly ? ' · changed only' : '') +
       ' · a write is read back from the file before it answers';
   }
 
   function paintSections() {
+    const q = setFind.value.trim().toLowerCase();
+    const changedOnly = setChanged.checked;
     const counts = new Map();
-    for (const r of setRows) counts.set(r.section, (counts.get(r.section) || 0) + 1);
+    let totalMatched = 0;
+    for (const r of setRows) {
+      if (!counts.has(r.section)) counts.set(r.section, 0);
+      if (settingMatches(r, q, changedOnly)) {
+        counts.set(r.section, counts.get(r.section) + 1);
+        totalMatched++;
+      }
+    }
     setSections.textContent = '';
     const group = label => {
       const h = document.createElement('h4');
       h.textContent = label;
       setSections.appendChild(h);
     };
-    const add = (label, value, count, isFile) => {
+    const add = (label, value, count, mode) => {
       const b = document.createElement('button');
       b.type = 'button';
-      const current = isFile ? ctxSel === value : ctxSel === '' && setSection === value;
+      const current = mode === 'routes'
+        ? setViewMode === 'routes'
+        : mode === 'context'
+          ? setViewMode === 'context' && ctxSel === value
+          : setViewMode === 'settings' && setSection === value;
       b.setAttribute('aria-current', String(current));
       const name = document.createElement('span');
       name.textContent = label;
@@ -3093,22 +4337,34 @@
       b.appendChild(name);
       b.appendChild(n);
       b.addEventListener('click', () => {
-        if (isFile) { ctxSel = value; } else { ctxSel = ''; setSection = value; }
+        setUserPicked = true;
+        setViewMode = mode;
+        if (mode === 'context') {
+          ctxSel = value;
+        } else {
+          ctxSel = '';
+          if (mode === 'settings') setSection = value;
+        }
         paintSections();
         paintSettings();
       });
       setSections.appendChild(b);
     };
 
+    group('providers');
+    add('providers & routes', '', routeData && Array.isArray(routeData.routes) ? routeData.routes.length : '…', 'routes');
+
     group('settings');
-    add('all', '', setRows.length, false);
-    for (const [section, count] of [...counts.entries()].sort()) add(section, section, count, false);
+    for (const section of orderedSections(setRows)) {
+      add(section, section, counts.get(section) || 0, 'settings');
+    }
+    add('all', '', totalMatched, 'settings');
 
     if (ctxFiles.length > 0) {
       group('context files');
       for (const f of ctxFiles) {
         const id = String(f.chars) + (f.truncated ? ' clipped' : '');
-        add(f.file, f.name, id, true);
+        add(f.file, f.name, id, 'context');
       }
     }
   }
@@ -3131,7 +4387,7 @@
       if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
       ctxFiles = data.files || [];
       paintSections();
-      if (ctxSel) paintFile();
+      if (setViewMode === 'context' && ctxSel) paintFile();
     } catch (e) { setNote.textContent = String(e); }
   }
 
@@ -3258,41 +4514,129 @@
     setNote.textContent = 'a save applies to the next run; a turn already in flight keeps the prompt it was built with';
   }
 
-  async function loadSettings() {
+  async function loadSettings(opts) {
     const mine = ++setSeq;
+    const wantRoutes = Boolean(opts && opts.view === 'routes');
+    const wantAdd = Boolean(opts && opts.openAdd);
     setRowsBox.textContent = '';
     setSections.textContent = '';
     setNote.textContent = 'reading the config…';
-    let r;
-    try { r = await fetch('/api/settings'); }
-    catch (e) { if (mine === setSeq) setNote.textContent = String(e); return; }
-    if (r.status === 401) return location.reload();
-    const data = await r.json().catch(() => ({}));
+    routeErr = '';
+    routeFormOpen = wantAdd;
+    routeEditing = null;
+    routeLastPreset = null;
+    pendingFocusPreset = wantAdd;
+
+    const [setRes, routeRes] = await Promise.all([
+      fetch('/api/settings').then(async r => ({ r, data: await r.json().catch(() => ({})) })).catch(e => ({ err: e })),
+      fetch('/api/routes').then(async r => ({ r, data: await r.json().catch(() => ({})) })).catch(e => ({ err: e })),
+    ]);
     if (mine !== setSeq) return;
-    if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
-    setRows = data.settings || [];
-    setSection = '';
-    setPath.textContent = (data.profile || 'default') + (data.path ? ' · ' + data.path : '');
+    if ((setRes.r && setRes.r.status === 401) || (routeRes.r && routeRes.r.status === 401)) {
+      return location.reload();
+    }
+
+    if (setRes.r && setRes.r.ok) {
+      const sdata = setRes.data || {};
+      setSectionOrder = Array.isArray(sdata.section_order) ? sdata.section_order : [];
+      setRows = sortRowsBySectionOrder(sdata.settings || [], setSectionOrder);
+      if (typeof sdata.configured === 'boolean') setConfigured = sdata.configured;
+      setPath.textContent = (sdata.profile || '') + (sdata.profile && sdata.path ? ' · ' : '') + (sdata.path || '');
+    } else {
+      setRows = [];
+      setSectionOrder = [];
+      const why = setRes.err ? String(setRes.err) : ((setRes.data && setRes.data.error) || ('HTTP ' + setRes.r.status));
+      setNote.textContent = why;
+    }
+
+    if (routeRes.r && routeRes.r.ok) {
+      routeData = routeRes.data || null;
+      routeErr = '';
+      syncRoleDraft();
+      syncLiveChromeFromRoutes();
+      if (!setPath.textContent && routeData && routeData.path) {
+        setPath.textContent = (routeData.profile || '') +
+          (routeData.profile && routeData.path ? ' · ' : '') + routeData.path;
+      }
+    } else {
+      routeData = null;
+      routeErr = routeRes.err ? String(routeRes.err) : ((routeRes.data && routeRes.data.error) || ('HTTP ' + routeRes.r.status));
+    }
+
+    if (wantRoutes) {
+      setViewMode = 'routes';
+      ctxSel = '';
+    } else if (!setUserPicked) {
+      const routeCount = routeData && Array.isArray(routeData.routes) ? routeData.routes.length : 0;
+      const unconfigured = (routeData && routeData.configured === false) || !setConfigured;
+      if (routeData && (routeCount > 1 || unconfigured)) {
+        setViewMode = 'routes';
+        ctxSel = '';
+      } else {
+        setViewMode = 'settings';
+        ctxSel = '';
+        setSection = setSectionOrder[0] || '';
+      }
+    }
+
     paintSections();
     paintSettings();
   }
 
-  setLabel.addEventListener('click', () => {
-    if (setWin.open) return closeSettings();
+  function openSettings(opts) {
     setLabel.setAttribute('aria-expanded', 'true');
     setFind.value = '';
+    setChanged.checked = false;
     ctxSel = '';
+    setUserPicked = Boolean(opts && opts.view);
     if (!setWin.open) setWin.showModal();
-    loadSettings();
+    loadSettings(opts);
     loadContext();
+  }
+
+  setLabel.addEventListener('click', () => {
+    if (setWin.open) return closeSettings();
+    openSettings();
   });
+  if (configureBtn) {
+    configureBtn.addEventListener('click', () => openSettings({ view: 'routes', openAdd: true }));
+  }
   setClose.addEventListener('click', closeSettings);
   // Esc closes the dialog by itself; this keeps the button's state honest when it does.
   setWin.addEventListener('close', () => {
     setSeq++;
     setLabel.setAttribute('aria-expanded', 'false');
   });
-  setFind.addEventListener('input', paintSettings);
+  setFind.addEventListener('input', () => {
+    const q = setFind.value.trim();
+    if (q.length > 0) {
+      setUserPicked = true;
+      setViewMode = 'settings';
+      ctxSel = '';
+      setSection = '';
+    }
+    paintSections();
+    paintSettings();
+  });
+  setChanged.addEventListener('change', () => {
+    if (setChanged.checked && setViewMode !== 'settings') {
+      setUserPicked = true;
+      setViewMode = 'settings';
+      ctxSel = '';
+      setSection = '';
+    }
+    paintSections();
+    paintSettings();
+  });
+  setWin.addEventListener('keydown', e => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ||
+        (e.target && e.target.isContentEditable)) return;
+    e.preventDefault();
+    setFind.focus();
+    setFind.select();
+  });
 
 
   function showApproval(d) {
@@ -4438,15 +5782,6 @@
   // until reload, because the old test asked for a finish that came *after* a start it never saw.
   let cronBusy = new Map();
   let cronEditingName = null; // null = the form is creating
-
-  // A write with a verb: the same CSRF header as `post`, and a body only when there is one.
-  const write = (method, url, body) => fetch(url, {
-    method,
-    headers: body === undefined
-      ? { 'X-Eclipse-CSRF': CSRF }
-      : { 'X-Eclipse-CSRF': CSRF, 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
 
   function cronSay(text, bad) {
     cronMsg.textContent = text || '';

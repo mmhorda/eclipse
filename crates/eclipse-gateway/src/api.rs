@@ -308,17 +308,17 @@ pub async fn chat_completions(
         )
             .into_response();
     }
-    let Some(agent) = st.agent.clone() else {
+    let Some(agent) = st.agent() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": {"message": st.config_error.clone().unwrap_or_else(|| "provider not configured".to_string()), "type": "server_error"}})),
+            Json(json!({"error": {"message": st.config_error().unwrap_or_else(|| "provider not configured".to_string()), "type": "server_error"}})),
         )
             .into_response();
     };
     // Which model answers, and whether that is the one that was asked for. `st.model` is fixed at
     // startup, so a dashboard switch left every `/v1` reply naming the model that used to answer —
     // and a caller asking for a name the gateway does not serve got a different one, silently.
-    let answering = st.current_model().unwrap_or_else(|| st.model.clone());
+    let answering = st.current_model().unwrap_or_else(|| st.model());
     if let Err(why) = model_ok(body.model.as_deref(), &answering) {
         return (
             axum::http::StatusCode::BAD_REQUEST,

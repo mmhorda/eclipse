@@ -6,6 +6,48 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.2] — 2026-12-06
+
+### Dashboard
+
+- **A provider is something you can see and change, not a name you type blind.** The settings
+  window opens on a `providers & routes` view: one card per route (name, label, wire profile, key
+  status, base URL, model, where it sits in the fallback chain, which roles it fills), an inline add
+  and edit form with presets, a **test connection** button that asks the endpoint for its models and
+  lists them before anything is saved, a delete that names the keys still pointing at the route and
+  offers to detach them, and a roles card where the fallback order and every role is a picker
+  instead of a typed route name. Nothing on the page knows a route or a role of its own — the cards,
+  the presets, the labels and the sentences all arrive from the server.
+- **A settings write reaches the running dashboard.** `provider.model` and the 131 other keys that
+  apply to the next run now take effect on the next message instead of the next restart: a
+  successful write rebuilds the agent, and `[web]`/`[gateway]` are the only keys that still say
+  they need the process restarted.
+- **Rows that said what they meant only by accident.** An unset key is a placeholder rather than the
+  sentence `(not set)` written back into `config.toml` if you pressed set; an optional boolean is
+  inherit / on / off, so "inherit" and "off" stop looking the same; a key that accepts a word
+  (`agent.max_iterations = "unlimited"`) gets a text control; the restart pill reads the server's
+  own words instead of a stale phrase that never matched; and the window says which file it writes.
+- **Every key's one-line explanation says the unit, the sentinel and the trap.** 86 of the 142
+  `about` lines were rewritten for that (`0 = off`, `unset = inherit`, `1 = serial`, `0 is read as
+  1`), the 55 that were already honest were left alone, and each section carries a sentence saying
+  what it is for and, where it matters, what order to configure it in.
+- **Provider and route management API (`/api/routes`).** Added `GET /api/routes`,
+  `POST /api/routes`, `PUT /api/routes/:name`, `DELETE /api/routes/:name` (with `409`
+  `referenced_by` protection and `?detach=true`), `PUT /api/routes/roles` (atomic role updates
+  with effective resolution), and `POST /api/routes/test` (5 s `/models` probe answering HTTP 200
+  with structured errors and never echoing secrets). All writes prove the edited text before
+  writing `0600`, preserve comments and unedited keys, and redact `base_url` userinfo in responses.
+- **Honest settings rows and `/set` replies.** `GET /api/settings` now returns `value: null`
+  instead of `"(not set)"` for unset optional keys, adds `optional`, `words` (for
+  `agent.max_iterations`), `about_group` (from `section_about`), `path` (`~`-shortened), and
+  `section_order`. The composer's `/set` command now reports the server's `applies` text and never
+  echoes a secret's value.
+- **Live runtime reload after config writes.** The dashboard's live agent, bots, model name, and
+  config error now sit behind one `RwLock<Runtime>`. Writing any `NextRun` setting or any
+  `/api/routes*` change rebuilds the runtime atomically so the next message uses the new config
+  without restarting the server (keeping the previous runtime if a rebuild fails, while `[web]`
+  and `[gateway]` keys still require a restart).
+
 ## [0.24.1] — 2026-12-06
 
 ### Dashboard

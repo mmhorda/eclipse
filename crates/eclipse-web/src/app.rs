@@ -24,7 +24,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
@@ -429,7 +429,7 @@ impl Approver for WebApprover {
             summary: summary.to_string(),
             timeout_secs: self
                 .state
-                .approval_timeout
+                .approval_timeout()
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         };
@@ -442,7 +442,7 @@ impl Approver for WebApprover {
                     Ok(false) => Verdict::Denied,
                     Err(_) => Verdict::Cancelled,
                 },
-                _ = bounded(self.state.approval_timeout) => Verdict::TimedOut,
+                _ = bounded(self.state.approval_timeout()) => Verdict::TimedOut,
                 // The browser went away; nobody is left to answer.
                 _ = self.events.closed() => Verdict::Cancelled,
             }
@@ -497,7 +497,7 @@ impl Approver for WebApprover {
             multi: asked.multi,
             timeout_secs: self
                 .state
-                .approval_timeout
+                .approval_timeout()
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         };
@@ -506,7 +506,7 @@ impl Approver for WebApprover {
         } else {
             tokio::select! {
                 r = answer => Some(r.unwrap_or(Answer::Deferred)),
-                _ = bounded(self.state.approval_timeout) => None,
+                _ = bounded(self.state.approval_timeout()) => None,
                 // The browser went away; nobody is left to answer, and the run stops waiting.
                 _ = self.events.closed() => Some(Answer::Deferred),
             }
@@ -697,12 +697,29 @@ impl TerminalSlot {
     }
 }
 
-pub struct AppState {
-    /// `None` when the provider is not configured; the dashboard still starts.
+/// The live runtime served by this dashboard, held behind one [`RwLock`] so a config write
+/// (`POST /api/settings` for a `NextRun` key, or any `/api/routes*` write) can rebuild the agent,
+/// the bots, the displayed model name and the config error atomically.
+///
+/// A write to a `NextRun` key rebuilds this runtime, so the words "the next run uses it" mean the
+/// next message, not the next process. Accessors clone the `Arc` (or `String`) out and drop the
+/// read guard immediately — never across an `.await` — so an in-flight turn keeps the
+/// `Arc<Agent>` it started on while the next message picks up the rebuilt one.
+pub struct Runtime {
     pub agent: Option<Arc<Agent>>,
-    pub store: eclipse_core::session::SessionStore,
+    pub bots: Arc<crate::bots::Bots>,
     pub model: String,
-    pub config_error: Option<String>,
+    pub error: Option<String>,
+    /// `#825`: how long an approval or question card waits for a person, from the live agent.
+    approval_timeout: Option<Duration>,
+}
+
+pub struct AppState {
+    /// Live runtime swapped atomically on a `NextRun` settings write or `/api/routes*` write.
+    /// Every dashboard handler reads through [`Self::agent`], [`Self::bots`], [`Self::model`] and
+    /// [`Self::config_error`] rather than the startup-snapshot fields below.
+    runtime: RwLock<Runtime>,
+    pub store: eclipse_core::session::SessionStore,
     chat_slots: Arc<Semaphore>,
     approvals: Approvals,
     /// `#714`: the questions a run is stopped on.
@@ -711,9 +728,6 @@ pub struct AppState {
     /// connection) can stop one. Removed when the run ends. Each entry carries the session it is
     /// running for, because `/stop` is typed into a transcript and names no run id (`#645`).
     cancels: Mutex<HashMap<String, LiveRun>>,
-    /// `#825`: how long a card waits for a person, from the agent the whole process runs on.
-    /// `None` waits forever — the behaviour every surface had before the key existed.
-    approval_timeout: Option<Duration>,
     /// `#285`: `/yolo` for this dashboard process. One server, many tabs — so the switch is the
     /// server's, read per run when the approver decides, and every tab sees the same state after a
     /// reload. That is the opposite of the terminal's rule, and the reason is in the sentence the
@@ -775,10 +789,6 @@ pub struct AppState {
     /// `None` in unit tests and in a checkout with no marker: the page then shows nothing rather
     /// than inventing a version. A read, never a check — the gateway's schedule owns the network.
     pub update: Option<eclipse_core::update::Watch>,
-    /// `#509`: the bots this config declared, each with the agent its conversation runs on. Empty
-    /// for every config without `[bots]`, which is what keeps the page identical for someone who
-    /// has none.
-    pub bots: crate::bots::Bots,
     /// `#813`: the terminal the header's `>_` button opens, and the lock that says only one tab
     /// may hold it.
     pub terminal: TerminalSlot,
@@ -796,16 +806,20 @@ impl AppState {
         // `#825`: read before the agent moves into the struct, so the card's ceiling is the one the
         // process runs on rather than a constant the dashboard keeps for itself.
         let approval_timeout = agent.as_ref().and_then(|a| a.approval_timeout());
+        let runtime = RwLock::new(Runtime {
+            agent: agent.clone(),
+            bots: Arc::new(crate::bots::Bots::empty()),
+            model: model.clone(),
+            error: config_error.clone(),
+            approval_timeout,
+        });
         Self {
-            agent,
+            runtime,
             store,
-            model,
-            config_error,
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
             approvals: Approvals::default(),
             questions: Questions::default(),
             cancels: Mutex::default(),
-            approval_timeout,
             // The dashboard decides its policy per call through `WebApprover`, so it starts at
             // "ask": nothing in the config can have turned approvals off behind this switch.
             yolo: eclipse_core::yolo::Yolo::new(false),
@@ -828,7 +842,6 @@ impl AppState {
             model_probe: Arc::new(std::sync::Mutex::default()),
             ticking: Mutex::default(),
             update: None,
-            bots: crate::bots::Bots::empty(),
             terminal: TerminalSlot::disabled(),
         }
     }
@@ -838,12 +851,80 @@ impl AppState {
     /// A bot whose agent could not be built keeps the reason rather than failing startup: a broken
     /// bot must not be able to lock the person out of their own dashboard.
     pub fn with_bots(
-        mut self,
+        self,
         cfg: &eclipse_core::config::Config,
         env: eclipse_core::config::EnvFn,
     ) -> Self {
-        self.bots = crate::bots::Bots::build(cfg, env);
+        self.set_bots(crate::bots::Bots::build(cfg, env));
         self
+    }
+
+    /// Replace the bots the dashboard runs on — the second half of [`Self::with_bots`], and what a
+    /// live reload calls once the config has been rebuilt.
+    pub fn set_bots(&self, bots: crate::bots::Bots) {
+        let mut rt = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+        rt.bots = Arc::new(bots);
+    }
+
+    /// Register one bot the config does not declare.
+    ///
+    /// A test that wants a bot on a hand-built state has no config text to load, so it needs a door
+    /// that reaches the live registry: a field it could write itself would be a second copy that
+    /// the send path never reads.
+    pub fn register_bot(
+        &self,
+        name: impl Into<String>,
+        config: eclipse_core::config::BotConfig,
+        agent: crate::bots::BotAgent,
+    ) {
+        let mut bots = (*self.bots()).clone();
+        bots.insert(name, config, agent);
+        self.set_bots(bots);
+    }
+
+    /// The live agent behind the runtime lock. Clones the `Arc` out and drops the read guard
+    /// immediately so no lock is ever held across an `.await`.
+    pub fn agent(&self) -> Option<Arc<Agent>> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .agent
+            .clone()
+    }
+
+    /// The live bots behind the runtime lock. Clones the `Arc` out and drops the read guard
+    /// immediately so no lock is ever held across an `.await`.
+    pub fn bots(&self) -> Arc<crate::bots::Bots> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .bots
+            .clone()
+    }
+
+    /// The configured model name behind the runtime lock.
+    pub fn model(&self) -> String {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .model
+            .clone()
+    }
+
+    /// The live config error behind the runtime lock, if any.
+    pub fn config_error(&self) -> Option<String> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .error
+            .clone()
+    }
+
+    fn approval_timeout(&self) -> Option<Duration> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .approval_timeout
     }
 
     /// `#813`: the terminal this process would serve, from `[web] terminal` and the workspace
@@ -876,16 +957,17 @@ impl AppState {
         // because folding it into "this session has no origin" runs a bot's conversation on the
         // person's agent with the person's instructions and tools (`#850`).
         if session.is_empty() {
-            return Ok(self.agent.clone());
+            return Ok(self.agent());
         }
         let origin = self
             .store
             .origin(session)
             .map_err(|e| format!("could not read the origin of session {session}: {e}"))?;
         let Some(name) = origin.as_deref().and_then(|o| o.strip_prefix("bot:")) else {
-            return Ok(self.agent.clone());
+            return Ok(self.agent());
         };
-        match self.bots.agent(name) {
+        let bots = self.bots();
+        match bots.agent(name) {
             Some(Ok(agent)) => Ok(Some(Arc::clone(agent))),
             Some(Err(why)) => Err(format!("bot `{name}` cannot run: {why}")),
             None => Err(format!(
@@ -1012,16 +1094,18 @@ impl AppState {
     /// Public because the gateway's `/v1` door asks the same question — a reply that names a
     /// different model than the one that answered is the one thing a client cannot check.
     pub fn current_model(&self) -> Option<String> {
-        self.agent
+        let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
+        rt.agent
             .as_ref()
             .and_then(|a| a.model())
-            .or_else(|| (!self.model.is_empty()).then(|| self.model.clone()))
+            .or_else(|| (!rt.model.is_empty()).then(|| rt.model.clone()))
     }
 
-    /// The model the configuration names — the startup value, untouched by a runtime choice.
+    /// The model the configuration names — the latest loaded value, untouched by a runtime choice.
     /// The page offers it as the way back only when it differs from the current one.
     pub(crate) fn configured_model(&self) -> Option<String> {
-        (!self.model.is_empty()).then(|| self.model.clone())
+        let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
+        (!rt.model.is_empty()).then(|| rt.model.clone())
     }
 
     /// Pre-authenticated browser session for tests.
@@ -1038,8 +1122,10 @@ impl AppState {
     }
 
     #[cfg(test)]
-    fn with_approval_timeout(mut self, timeout: Duration) -> Self {
-        self.approval_timeout = Some(timeout);
+    fn with_approval_timeout(self, timeout: Duration) -> Self {
+        let mut rt = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+        rt.approval_timeout = Some(timeout);
+        drop(rt);
         self
     }
 }
@@ -1145,6 +1231,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/mcp/:name", put(update_mcp).delete(remove_mcp))
         .route("/api/mcp/:name/enabled", post(set_mcp_enabled))
         .route("/api/mcp/:name/test", post(test_mcp))
+        // Routes: `[provider]`, `[[provider.route]]` and the role keys that name them. Every write
+        // goes through the pure text editors under `config_writes`, proves the edited text before
+        // saving with mode 0600, and rebuilds the live runtime.
+        .route("/api/routes", get(list_routes).post(add_route))
+        .route("/api/routes/roles", put(update_route_roles))
+        .route("/api/routes/test", post(test_route))
+        .route("/api/routes/:name", put(update_route).delete(remove_route))
         // A message body is text a person pasted, not a file: the cap is generous enough for a long
         // error log and small enough that one request cannot be a memory event. `refuse_oversized`
         // runs first and answers over the declared length, so the refusal is a sentence rather than
@@ -1821,6 +1914,54 @@ async fn config_now(st: &Shared) -> Result<eclipse_core::config::Config, String>
     }
 }
 
+/// Rebuild the live agent, bots, displayed model name, approval timeout and config error from
+/// `cfg`, swapping them into `st.runtime` atomically.
+///
+/// Called on the blocking pool after `apply_setting` succeeds for a `NextRun` key and after every
+/// successful `/api/routes*` write — so a write to a `NextRun` key rebuilds the runtime and the
+/// words "the next run uses it" mean the next message, not the next process. Does not probe the
+/// advertised model window (that stays a startup cost).
+///
+/// If rebuilding the agent fails, the previous runtime stays in place untouched so a bad or
+/// half-configured file never takes the live dashboard down; the error string is returned so the
+/// write response can report it.
+async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Result<(), String> {
+    let built = blocking(move || -> Result<Runtime, String> {
+        let env: eclipse_core::config::EnvFn = &eclipse_core::config::process_env;
+        let agent = Agent::from_config_reporting(
+            &cfg,
+            env,
+            eclipse_core::hooks::Reporting::stderr_once_per_process(),
+        )
+        .map_err(|e| e.to_string())?;
+        for problem in &agent.plugins().problems {
+            eprintln!("plugin: {problem}");
+        }
+        let mut model = cfg.provider.model.clone();
+        if let Some(first) = agent.route_infos().into_iter().next() {
+            model = first.model;
+        }
+        let approval_timeout = agent.approval_timeout();
+        let bots = Arc::new(crate::bots::Bots::build(&cfg, env));
+        Ok(Runtime {
+            agent: Some(Arc::new(agent)),
+            bots,
+            model,
+            error: None,
+            approval_timeout,
+        })
+    })
+    .await;
+    match built {
+        Some(Ok(next)) => {
+            *st.runtime.write().unwrap_or_else(|e| e.into_inner()) = next;
+            Ok(())
+        }
+        Some(Err(why)) => Err(why),
+        None => Err("the runtime reload did not finish".to_string()),
+    }
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1921,16 +2062,19 @@ async fn index(
             )
         })
         .collect::<String>();
+    let config_error = st.config_error();
     let status = store_error
         .as_deref()
-        .or(st.config_error.as_deref())
+        .or(config_error.as_deref())
         .unwrap_or("");
+    let agent = st.agent();
+    let bots = st.bots();
     // `#340`: read per page, not cached at startup — the word on the row must be the mode in
     // force now, and a config edit is exactly the kind of thing a reload is for.
     // `#868`: the badge describes the agent that is answering. Reading it from a config reload was
     // file I/O on a runtime worker for every page load, and a config that stopped parsing read as
     // "smart approval is off" while the running agent was still judging.
-    let judged = st.agent.as_ref().is_some_and(|a| a.approval_judge());
+    let judged = agent.as_ref().is_some_and(|a| a.approval_judge());
     let model = st.current_model();
     let model = model.as_deref().unwrap_or("(not configured)");
     // The effort in force is a fact about the process rather than about a turn, so it is rendered
@@ -1942,7 +2086,7 @@ async fn index(
     // and 328K the moment you navigated. The row now arrives from the store (a session's recorded
     // turn) or from a live `stats` event, and shows `ctx --` when neither exists — because nothing
     // has been measured yet.
-    let (effort, effort_detail, effort_session) = match st.agent.as_deref() {
+    let (effort, effort_detail, effort_session) = match agent.as_deref() {
         Some(agent) => {
             let report = agent.reasoning_report();
             let sentence = report.sentence();
@@ -2056,19 +2200,19 @@ async fn index(
             // a bot that has never spoken is still a bot the sidebar should offer.
             (
                 "BOTS_BUTTON",
-                if st.bots.is_empty() {
+                if bots.is_empty() {
                     String::new()
                 } else {
                     format!(
                         "  <button id=\"bots\" type=\"button\" aria-expanded=\"false\" \
 title=\"the bots this config declared — open one and talk to it in its own conversation\">bots ({})</button>",
-                        st.bots.declared().count()
+                        bots.declared().count()
                     )
                 },
             ),
             (
                 "BOTS_PANE",
-                if st.bots.is_empty() { "" } else { BOTS_PANE }.to_string(),
+                if bots.is_empty() { "" } else { BOTS_PANE }.to_string(),
             ),
             // `#171`: the same rule, from the store rather than from the config — a run exists or
             // it does not, and a person who has never fanned one out gets no button and no pane.
@@ -2237,7 +2381,7 @@ async fn health(
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-        "configured": st.agent.is_some(),
+        "configured": st.agent().is_some(),
         "model_reachable": model_probe,
         "cron": cron,
     }))
@@ -2387,15 +2531,15 @@ async fn list_bots(State(st): State<Shared>) -> Response {
             .into_response()
         }
     };
-    let rows: Vec<serde_json::Value> = st
-        .bots
+    let bots = st.bots();
+    let rows: Vec<serde_json::Value> = bots
         .declared()
         .map(|(name, bot)| {
             let live = conversations.iter().find(|c| c.name == name);
             // A declared bot whose agent did not build is still a row: the declaration is real,
             // and the reason it cannot answer is the one thing the tab has to say. Silence here
             // would read as a bot that works and never speaks.
-            let problem = match st.bots.agent(name) {
+            let problem = match bots.agent(name) {
                 Some(Err(why)) => serde_json::Value::String(why.clone()),
                 _ => serde_json::Value::Null,
             };
@@ -2419,20 +2563,22 @@ async fn list_bots(State(st): State<Shared>) -> Response {
 /// The id returned is the session the page then loads and sends into; the send path needs no
 /// second field, because the row's own `origin` is what makes the turn run on that bot's agent.
 async fn open_bot(State(st): State<Shared>, Path(name): Path<String>) -> Response {
-    if !st.bots.declares(&name) {
+    let bots = st.bots();
+    if !bots.declares(&name) {
         return error(
             StatusCode::NOT_FOUND,
             format!("no bot `{name}` is declared"),
         )
         .into_response();
     }
-    if let Some(Err(why)) = st.bots.agent(&name) {
+    if let Some(Err(why)) = bots.agent(&name) {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("bot `{name}` cannot run: {why}"),
         )
         .into_response();
     }
+    drop(bots);
     let store = st.store.clone();
     let wanted = name.clone();
     let opened = blocking(move || store.bot_session(&wanted)).await;
@@ -2459,7 +2605,7 @@ async fn rename_bot(
     Path(name): Path<String>,
     Json(body): Json<RenameBody>,
 ) -> Response {
-    if !st.bots.declares(&name) {
+    if !st.bots().declares(&name) {
         return error(
             StatusCode::NOT_FOUND,
             format!("no bot `{name}` is declared"),
@@ -2495,7 +2641,7 @@ async fn rename_bot(
 /// transcript stays in the archive and in a search that asks for bots, and the tab's count still
 /// says how many conversations there have been. The bot keeps its identity — only the words go.
 async fn clear_bot(State(st): State<Shared>, Path(name): Path<String>) -> Response {
-    if !st.bots.declares(&name) {
+    if !st.bots().declares(&name) {
         return error(
             StatusCode::NOT_FOUND,
             format!("no bot `{name}` is declared"),
@@ -2534,8 +2680,8 @@ async fn clear_bot(State(st): State<Shared>, Path(name): Path<String>) -> Respon
 /// the prompt the process was built with would be showing history the moment someone edits the
 /// file, and this pane exists to answer "who is this bot" as it is.
 async fn bot_prompt(State(st): State<Shared>, Path(name): Path<String>) -> Response {
-    let Some((bot, ..)) = st
-        .bots
+    let bots = st.bots();
+    let Some((bot, ..)) = bots
         .declared()
         .find(|(declared, _)| *declared == name)
         .map(|(n, b)| (b.clone(), n))
@@ -2586,7 +2732,7 @@ async fn bot_prompt(State(st): State<Shared>, Path(name): Path<String>) -> Respo
         "skills": bot.skills,
         "memory": memory,
         "adapter": bot.adapter,
-        "problem": match st.bots.agent(&name) { Some(Err(why)) => json!(why), _ => serde_json::Value::Null },
+        "problem": match bots.agent(&name) { Some(Err(why)) => json!(why), _ => serde_json::Value::Null },
         "why": why,
     }))
     .into_response()
@@ -2865,7 +3011,7 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
 /// that address, not whether the key is right, and a dead endpoint is a fact the picker should
 /// show before a turn finds it.
 async fn list_providers(State(st): State<Shared>) -> Response {
-    let Some(agent) = st.agent.clone() else {
+    let Some(agent) = st.agent() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
     let listed = agent.providers_all();
@@ -2984,7 +3130,7 @@ async fn list_commands() -> Json<serde_json::Value> {
 /// gives 502 with the reason, because "no models" and "wrong address" are different problems and
 /// the picker has to say which happened.
 async fn list_models(State(st): State<Shared>, Query(q): Query<ModelsQuery>) -> Response {
-    let Some(agent) = st.agent.clone() else {
+    let Some(agent) = st.agent() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
     let route = q.route.filter(|r| !r.trim().is_empty());
@@ -3023,33 +3169,102 @@ where
     Option::<String>::deserialize(d).map(Some)
 }
 
+/// Section order matching `eclipse-core`'s `SECTION_ORDER` (what `starter_config()` writes: the
+/// sections a new install edits first, first). Any section present in `Config::settings()` not
+/// listed here is appended in catalogue order so a future section is never dropped.
+const SETTINGS_SECTION_ORDER: &[&str] = &[
+    "provider",
+    "agent",
+    "tools",
+    "checkpoints",
+    "search",
+    "flares",
+    "sessions",
+    "attachments",
+    "context",
+    "plugins",
+    "cli",
+    "web",
+    "gateway",
+    "update",
+    "hooks",
+    "user",
+    "memory",
+    "skills",
+    "vision",
+    "audio",
+];
+
+/// Non-numeric words a numeric setting accepts (`settings.rs`'s `word_default`/`UNLIMITED`).
+/// Kept beside [`setting_json`] because `UNLIMITED` is private in `eclipse-core`.
+fn setting_words(s: &eclipse_core::config::Setting) -> &'static [&'static str] {
+    if s.section == "agent" && s.key == "max_iterations" {
+        &[
+            "unlimited",
+            "none",
+            "null",
+            "inf",
+            "infinite",
+            "infinity",
+            "∞",
+        ]
+    } else {
+        &[]
+    }
+}
+
 /// `GET /api/settings` — every key this build reads, its value, and whether it is the default.
 ///
 /// Read from the file on each request, not from a copy taken at startup: the point of the page is
 /// to change the file, and a page that shows yesterday's answer to that is worse than none.
 async fn list_settings(State(st): State<Shared>) -> Response {
     match config_now(&st).await {
-        Ok(cfg) => Json(json!({
-            "profile": cfg.profile_name(),
-            "settings": cfg.settings().iter().map(setting_json).collect::<Vec<_>>(),
-        }))
-        .into_response(),
+        Ok(cfg) => {
+            let home = cfg.home(&eclipse_core::config::process_env);
+            let path = st.write_path().map(|p| short_path(&p, home.as_deref()));
+            let settings = cfg.settings();
+            let mut section_order: Vec<String> = SETTINGS_SECTION_ORDER
+                .iter()
+                .filter(|sec| settings.iter().any(|s| s.section == **sec))
+                .map(|s| (*s).to_string())
+                .collect();
+            for s in &settings {
+                if !section_order.iter().any(|sec| sec == &s.section) {
+                    section_order.push(s.section.clone());
+                }
+            }
+            Json(json!({
+                "profile": cfg.profile_name(),
+                "path": path,
+                "configured": st.agent().is_some(),
+                "section_order": section_order,
+                "settings": settings.iter().map(setting_json).collect::<Vec<_>>(),
+            }))
+            .into_response()
+        }
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
-/// A setting as the page may see it: a secret's value is never in the answer, only whether it is
-/// set. Everything else is the TOML rendering a person would type.
 /// One row of the settings window (`#267`): what the key is, what it holds, what it would fall back
 /// to, and enough of its type for the page to draw the right control — from the catalogue, never
 /// from a list written in the page.
+///
+/// `value` is `null` both for secrets and when the file leaves an optional key unset (never the
+/// literal string `"(not set)"`, which a form input would otherwise save back into the file).
 fn setting_json(s: &eclipse_core::config::Setting) -> serde_json::Value {
+    let optional = s.default.is_none() || (s.section == "provider" && s.key == "reasoning_effort");
     json!({
         "key": s.path(),
         "section": s.section,
-        "value": if s.secret { serde_json::Value::Null } else { json!(s.rendered()) },
-        "default": s.default.as_ref().map(std::string::ToString::to_string),
+        "value": if s.secret || s.value.is_none() {
+            serde_json::Value::Null
+        } else {
+            json!(s.rendered())
+        },
+        "default": s.rendered_default(),
         "is_default": s.is_default(),
+        "optional": optional,
         "secret": s.secret,
         "set": s.value.is_some(),
         "applies": s.applies.as_str(),
@@ -3058,8 +3273,12 @@ fn setting_json(s: &eclipse_core::config::Setting) -> serde_json::Value {
         "kind": s.kind.as_str(),
         // What it does, from `eclipse_core::config::about`.
         "about": s.about,
+        // One sentence describing the section this key belongs to, from `section_about`.
+        "about_group": eclipse_core::config::section_about(&s.section),
         // The values a closed set accepts; empty when the key takes what it takes.
         "choices": s.choices,
+        // Non-numeric spellings a numeric key accepts (e.g. `unlimited` for `max_iterations`).
+        "words": setting_words(s),
     })
 }
 
@@ -3094,9 +3313,13 @@ async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>)
 
 /// Write one key — the body of `POST /api/settings`, and what `/set <key> <value>` in the composer
 /// runs (`#254`). Reads, rewrites and re-parses the file, so the answer is what the file now says
-/// rather than what was asked for; the next run loads the file.
+/// rather than what was asked for.
 ///
-/// All four trips to disk are on the blocking pool, or every other request waits behind this one.
+/// A write to a `NextRun` key rebuilds the live runtime ([`reload_runtime`]), so the words "the
+/// next run uses it" mean the next message, not the next process; `web.*` and `gateway.*` keys
+/// (`RestartProcess`) leave the running process alone and report that in `applies`.
+///
+/// All disk I/O runs on the blocking pool, or every other request waits behind this one.
 pub(crate) async fn apply_setting(
     st: &AppState,
     key: &str,
@@ -3202,7 +3425,17 @@ pub(crate) async fn apply_setting(
     };
     match written {
         Ok(cfg) => match cfg.setting(&key) {
-            Some(setting) => Ok(setting_json(&setting)),
+            Some(setting) => {
+                let mut row = setting_json(&setting);
+                if setting.applies == eclipse_core::config::Applies::NextRun {
+                    if let Err(err) = reload_runtime(st, cfg).await {
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.insert("reload_error".to_string(), json!(err));
+                        }
+                    }
+                }
+                Ok(row)
+            }
             None => Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("`{key}` is not in the file it was just written to"),
@@ -3368,7 +3601,7 @@ pub(crate) async fn apply_model(
     picked: Option<String>,
     route: Option<String>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let Some(agent) = st.agent.clone() else {
+    let Some(agent) = st.agent() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
     };
     let picked = match picked {
@@ -3419,10 +3652,9 @@ pub(crate) async fn apply_model(
     }
 }
 
-/// Why there is no agent, in the words the startup error used.
+/// Why there is no agent, in the words the last startup or reload error used.
 pub(crate) fn unconfigured(st: &AppState) -> String {
-    st.config_error
-        .clone()
+    st.config_error()
         .unwrap_or_else(|| "agent is not configured".into())
 }
 
@@ -3515,7 +3747,7 @@ fn reasoning_json(agent: &Agent) -> serde_json::Value {
 
 /// `GET /api/reasoning` — the dial and this route's vocabulary, without changing anything.
 async fn read_reasoning(State(st): State<Shared>) -> Response {
-    let Some(agent) = st.agent.clone() else {
+    let Some(agent) = st.agent() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
     Json(reasoning_json(&agent)).into_response()
@@ -3566,7 +3798,7 @@ pub(crate) async fn apply_reasoning(
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     use eclipse_core::provider::Reasoning;
     use eclipse_core::reasoning::Wire;
-    let Some(agent) = st.agent.clone() else {
+    let Some(agent) = st.agent() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
     };
     match level {
@@ -4694,7 +4926,7 @@ async fn list_problems(State(st): State<Shared>) -> Response {
         Err(e) => {
             return Json(json!({
                 "summary": format!("the config could not be loaded: {e}"),
-                "config_error": st.config_error.clone().unwrap_or_else(|| e.clone()),
+                "config_error": st.config_error().unwrap_or_else(|| e.clone()),
                 "problems": [],
                 "checked": [],
             }))
@@ -4727,7 +4959,7 @@ async fn list_problems(State(st): State<Shared>) -> Response {
         // A config this process could not load at all is the loudest problem there is, and it is
         // not the loaders': it stopped them from running. Reported first, in its own field, so the
         // pane can put it at the top rather than in a list of lesser complaints.
-        "config_error": st.config_error.clone(),
+        "config_error": st.config_error(),
         "problems": problems,
         "checked": report.checked,
     }))
@@ -5039,6 +5271,1630 @@ async fn remove_mcp(State(st): State<Shared>, Path(name): Path<String>) -> Respo
     match wrote {
         Ok(_) => Json(json!({ "name": name, "removed": true })).into_response(),
         Err((status, why)) => error(status, why).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Routes: `[provider]`, `[[provider.route]]` and role keys, seen and edited from the dashboard
+// ---------------------------------------------------------------------------------------------
+
+/// Double-option deserializer for patchable optional fields: omitted → `None` (leave untouched),
+/// `null` → `Some(None)` (clear), value → `Some(Some(v))` (set).
+fn some_option_of<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// Which `config.toml` the route entries live in, or the refusal that says this process has none.
+fn route_config_path(st: &AppState) -> Result<std::path::PathBuf, Refusal> {
+    st.write_path().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this dashboard was started without a config file, so it has no routes to show or edit"
+            .to_string(),
+    ))
+}
+
+/// Quote a string as a TOML basic string literal without depending on the `toml` crate.
+fn toml_quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Render a list of strings as a TOML array literal (`["a", "b"]`).
+fn toml_string_list(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|s| toml_quote_str(s)).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// Format a finite float as a TOML float literal (`0.7`, `1.0`).
+fn toml_float(v: f64) -> Result<String, Refusal> {
+    if !v.is_finite() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "`temperature` must be a finite number".to_string(),
+        ));
+    }
+    let s = v.to_string();
+    Ok(if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    })
+}
+
+/// Whether a URL query parameter name looks like a credential.
+fn is_secret_query_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || matches!(lower.as_str(), "key" | "auth" | "pwd" | "sig" | "signature")
+}
+
+/// Redact userinfo (`https://user:pass@host/v1` → `https://<redacted>@host/v1`) and secret-looking
+/// query parameters before returning a `base_url` to the page.
+fn redact_url_userinfo(text: &str) -> String {
+    let (body, fragment) = match text.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (text, None),
+    };
+    let (before_query, query) = match body.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (body, None),
+    };
+    let mut changed = false;
+    let head = match before_query.find("://") {
+        Some(scheme_end) => {
+            let start = scheme_end + 3;
+            let rest = &before_query[start..];
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            match rest[..authority_end].rfind('@') {
+                Some(at) => {
+                    changed = true;
+                    format!("{}<redacted>{}", &before_query[..start], &rest[at..])
+                }
+                None => before_query.to_string(),
+            }
+        }
+        None => before_query.to_string(),
+    };
+    let query = query.map(|q| {
+        let pairs: Vec<String> = q
+            .split('&')
+            .map(|pair| {
+                let name = pair.split_once('=').map(|(n, _)| n).unwrap_or(pair);
+                if !name.is_empty() && is_secret_query_param(name) {
+                    changed = true;
+                    format!("{name}=<redacted>")
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect();
+        pairs.join("&")
+    });
+    if !changed {
+        return text.to_string();
+    }
+    let mut out = head;
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(&q);
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Mirrors `ProviderConfig::declares_connection` (private in `eclipse-core`).
+fn provider_declares_connection(p: &eclipse_core::config::ProviderConfig) -> bool {
+    !p.base_url.trim().is_empty()
+        || !p.model.trim().is_empty()
+        || p.api_key.is_some()
+        || p.api_key_env.is_some()
+}
+
+/// Facts extracted from one raw config file (before env-var resolution or `${VAR}` expansion) so
+/// the listing knows which layer declared each route and whether a literal `api_key` sits on disk.
+#[derive(Default)]
+struct RawRouteFacts {
+    has_default: bool,
+    default_literal_key: bool,
+    routes: HashMap<String, bool>,
+}
+
+fn raw_route_facts(text: &str) -> RawRouteFacts {
+    let Ok(cfg) = eclipse_core::config::Config::from_toml_str(text) else {
+        return RawRouteFacts::default();
+    };
+    let is_literal = |k: Option<&str>| k.is_some_and(|v| !v.is_empty() && !v.contains("${"));
+    let mut routes = HashMap::new();
+    for r in &cfg.provider.route {
+        routes.insert(r.name.clone(), is_literal(r.config.api_key.as_deref()));
+    }
+    RawRouteFacts {
+        has_default: provider_declares_connection(&cfg.provider),
+        default_literal_key: is_literal(cfg.provider.api_key.as_deref()),
+        routes,
+    }
+}
+
+fn read_route_layers(st: &AppState) -> (RawRouteFacts, Option<RawRouteFacts>) {
+    let write_path = st.write_path();
+    let base_path = st.config_path.as_ref();
+    let is_overlay = match (base_path, write_path.as_ref()) {
+        (Some(base), Some(target)) => base != target,
+        _ => false,
+    };
+    let read_facts = |path: Option<&std::path::Path>| -> RawRouteFacts {
+        path.and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| raw_route_facts(&t))
+            .unwrap_or_default()
+    };
+    if is_overlay {
+        (
+            read_facts(base_path.map(std::path::PathBuf::as_path)),
+            Some(read_facts(write_path.as_deref())),
+        )
+    } else {
+        (
+            read_facts(
+                write_path
+                    .as_deref()
+                    .or_else(|| base_path.map(std::path::PathBuf::as_path)),
+            ),
+            None,
+        )
+    }
+}
+
+fn route_defined_in(
+    name: &str,
+    base: &RawRouteFacts,
+    overlay: Option<&RawRouteFacts>,
+) -> &'static str {
+    let in_layer = |facts: &RawRouteFacts| -> bool {
+        if name == eclipse_core::config::DEFAULT_ROUTE {
+            facts.has_default
+        } else {
+            facts.routes.contains_key(name)
+        }
+    };
+    match (in_layer(base), overlay.is_some_and(in_layer)) {
+        (true, true) => "both",
+        (false, true) => "overlay",
+        (true, false) | (false, false) => "base",
+    }
+}
+
+fn route_has_literal_key(
+    cfg: &eclipse_core::config::Config,
+    name: &str,
+    base: &RawRouteFacts,
+    overlay: Option<&RawRouteFacts>,
+) -> bool {
+    if name == eclipse_core::config::DEFAULT_ROUTE {
+        if overlay.is_some_and(|o| o.default_literal_key) {
+            true
+        } else {
+            base.default_literal_key && cfg.provider.api_key.is_some()
+        }
+    } else if let Some(lit) = overlay.and_then(|o| o.routes.get(name).copied()) {
+        lit
+    } else {
+        base.routes.get(name).copied().unwrap_or(false)
+    }
+}
+
+/// Same privacy model as MCP's `token` column: report where the key resolves from (`env`, `.env`,
+/// `literal` or `unset`), never the key itself.
+fn route_key_status(
+    is_default: bool,
+    api_key_env: Option<&str>,
+    api_key_literal: bool,
+    cfg: &eclipse_core::config::Config,
+) -> &'static str {
+    let lookup_source = |var: &str| -> Option<&'static str> {
+        if eclipse_core::config::process_env(var).is_some_and(|v| !v.is_empty()) {
+            Some("env")
+        } else if cfg.dotenv.values.get(var).is_some_and(|v| !v.is_empty()) {
+            Some(".env")
+        } else {
+            None
+        }
+    };
+    if is_default {
+        if let Some(src) = lookup_source("ECLIPSE_API_KEY") {
+            return src;
+        }
+    }
+    if let Some(var) = api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(src) = lookup_source(var) {
+            return src;
+        }
+    }
+    if api_key_literal {
+        "literal"
+    } else {
+        "unset"
+    }
+}
+
+fn route_matches_slot(slot: &str, route: &eclipse_core::config::NamedRoute) -> bool {
+    let s = slot.trim();
+    !s.is_empty()
+        && (s == route.name
+            || (route.name == eclipse_core::config::DEFAULT_ROUTE && s == route.label))
+}
+
+fn route_roles_for(
+    cfg: &eclipse_core::config::Config,
+    route: &eclipse_core::config::NamedRoute,
+) -> Vec<String> {
+    let mut roles = Vec::new();
+    if let Some(list) = cfg.provider.fallback.as_deref() {
+        for (i, hop) in list.iter().enumerate() {
+            if route_matches_slot(hop, route) {
+                roles.push(format!("fallback#{}", i + 1));
+            }
+        }
+    }
+    for (role_name, slot) in [
+        ("aux", cfg.provider.aux.as_deref()),
+        ("approver", cfg.provider.approver.as_deref()),
+        ("title", cfg.provider.title.as_deref()),
+        ("judge", cfg.provider.judge.as_deref()),
+        ("delegate", cfg.provider.delegate.as_deref()),
+    ] {
+        if slot.is_some_and(|s| route_matches_slot(s, route)) {
+            roles.push(role_name.to_string());
+        }
+    }
+    if route_matches_slot(&cfg.vision.route, route) {
+        roles.push("vision.route".to_string());
+    }
+    if route_matches_slot(&cfg.audio.transcribe, route) {
+        roles.push("audio.transcribe".to_string());
+    }
+    if route_matches_slot(&cfg.audio.speak, route) {
+        roles.push("audio.speak".to_string());
+    }
+    if cfg
+        .flares
+        .routes
+        .as_deref()
+        .is_some_and(|list| list.iter().any(|s| route_matches_slot(s, route)))
+    {
+        roles.push("flares.routes".to_string());
+    }
+    roles
+}
+
+fn route_chain_position(
+    cfg: &eclipse_core::config::Config,
+    route: &eclipse_core::config::NamedRoute,
+) -> Option<usize> {
+    if let Some(list) = cfg.provider.fallback.as_deref().filter(|l| !l.is_empty()) {
+        list.iter()
+            .position(|hop| route_matches_slot(hop, route))
+            .map(|i| i + 1)
+    } else if route.name == eclipse_core::config::DEFAULT_ROUTE
+        && (provider_declares_connection(&cfg.provider) || cfg.provider.route.is_empty())
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn route_row(
+    cfg: &eclipse_core::config::Config,
+    route: &eclipse_core::config::NamedRoute,
+    base: &RawRouteFacts,
+    overlay: Option<&RawRouteFacts>,
+) -> serde_json::Value {
+    let is_default = route.name == eclipse_core::config::DEFAULT_ROUTE;
+    let defined_in = route_defined_in(&route.name, base, overlay);
+    let deletable = !is_default && !(overlay.is_some() && defined_in == "base");
+    let api_key_literal = route_has_literal_key(cfg, &route.name, base, overlay);
+    let api_key_status = route_key_status(
+        is_default,
+        route.config.api_key_env.as_deref(),
+        api_key_literal,
+        cfg,
+    );
+    let label = if is_default {
+        cfg.provider.name.clone()
+    } else {
+        None
+    };
+    let chain_position = route_chain_position(cfg, route);
+    json!({
+        "name": route.name,
+        "label": label,
+        "is_default": is_default,
+        "deletable": deletable,
+        "base_url": redact_url_userinfo(&route.config.base_url),
+        "model": route.config.model,
+        "profile": route.config.profile,
+        "api_key_env": route.config.api_key_env,
+        "api_key_status": api_key_status,
+        "api_key_literal": api_key_literal,
+        "timeout_secs": route.config.timeout_secs,
+        "stream": route.config.stream,
+        "reasoning_effort": route.config.reasoning_effort,
+        "vision": route.config.vision,
+        "max_tokens": route.config.max_tokens,
+        "temperature": route.config.temperature,
+        "context_budget_tokens": route.config.context_budget_tokens,
+        "max_parallel": route.max_parallel,
+        "group": route.group,
+        "in_chain": chain_position.is_some(),
+        "chain_position": chain_position,
+        "roles": route_roles_for(cfg, route),
+        "defined_in": defined_in,
+    })
+}
+
+fn non_empty_trimmed(s: &str) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Configured role assignments plus their effective resolved routes (matching `Config::chain`).
+fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
+    let eff_fallback: Vec<String> = match cfg.provider.fallback.as_deref() {
+        Some(list) if !list.is_empty() => list.to_vec(),
+        _ if provider_declares_connection(&cfg.provider) || cfg.provider.route.is_empty() => {
+            vec![eclipse_core::config::DEFAULT_ROUTE.to_string()]
+        }
+        _ => Vec::new(),
+    };
+    let primary = eff_fallback.first().cloned();
+    let eff_aux = cfg.provider.aux.clone().or_else(|| primary.clone());
+    let eff_approver = cfg
+        .provider
+        .approver
+        .clone()
+        .or_else(|| cfg.provider.aux.clone())
+        .or_else(|| primary.clone());
+    let eff_title = cfg
+        .provider
+        .title
+        .clone()
+        .or_else(|| cfg.provider.aux.clone())
+        .or_else(|| primary.clone());
+    let eff_judge = cfg
+        .provider
+        .judge
+        .clone()
+        .or_else(|| cfg.provider.aux.clone())
+        .or_else(|| primary.clone());
+    let eff_delegate = cfg.provider.delegate.clone().or(primary);
+    let vision_route = non_empty_trimmed(&cfg.vision.route);
+    let audio_transcribe = non_empty_trimmed(&cfg.audio.transcribe);
+    let audio_speak = non_empty_trimmed(&cfg.audio.speak);
+    let eff_flares: Vec<String> = cfg
+        .flares
+        .routes
+        .clone()
+        .unwrap_or_else(|| cfg.declared_routes().into_iter().map(|r| r.name).collect());
+    let items = json!([
+        {
+            "key": "fallback",
+            "label": "fallback chain",
+            "about": eclipse_core::config::about("provider.fallback"),
+            "value": cfg.provider.fallback,
+            "effective": eff_fallback,
+            "kind": "many",
+        },
+        {
+            "key": "aux",
+            "label": "housekeeping",
+            "about": eclipse_core::config::about("provider.aux"),
+            "value": cfg.provider.aux,
+            "effective": eff_aux,
+            "kind": "one",
+        },
+        {
+            "key": "approver",
+            "label": "approval verdicts",
+            "about": eclipse_core::config::about("provider.approver"),
+            "value": cfg.provider.approver,
+            "effective": eff_approver,
+            "kind": "one",
+        },
+        {
+            "key": "title",
+            "label": "session titles",
+            "about": eclipse_core::config::about("provider.title"),
+            "value": cfg.provider.title,
+            "effective": eff_title,
+            "kind": "one",
+        },
+        {
+            "key": "judge",
+            "label": "judgements",
+            "about": eclipse_core::config::about("provider.judge"),
+            "value": cfg.provider.judge,
+            "effective": eff_judge,
+            "kind": "one",
+        },
+        {
+            "key": "delegate",
+            "label": "delegated children",
+            "about": eclipse_core::config::about("provider.delegate"),
+            "value": cfg.provider.delegate,
+            "effective": eff_delegate,
+            "kind": "one",
+        },
+        {
+            "key": "vision.route",
+            "label": "vision",
+            "about": eclipse_core::config::about("vision.route"),
+            "value": vision_route,
+            "effective": vision_route,
+            "kind": "one",
+        },
+        {
+            "key": "audio.transcribe",
+            "label": "speech-to-text",
+            "about": eclipse_core::config::about("audio.transcribe"),
+            "value": audio_transcribe,
+            "effective": audio_transcribe,
+            "kind": "one",
+        },
+        {
+            "key": "audio.speak",
+            "label": "text-to-speech",
+            "about": eclipse_core::config::about("audio.speak"),
+            "value": audio_speak,
+            "effective": audio_speak,
+            "kind": "one",
+        },
+        {
+            "key": "flares.routes",
+            "label": "flare routes",
+            "about": eclipse_core::config::about("flares.routes"),
+            "value": cfg.flares.routes,
+            "effective": eff_flares,
+            "kind": "many",
+        },
+    ]);
+    json!({
+        "fallback": cfg.provider.fallback,
+        "aux": cfg.provider.aux,
+        "approver": cfg.provider.approver,
+        "title": cfg.provider.title,
+        "judge": cfg.provider.judge,
+        "delegate": cfg.provider.delegate,
+        "vision.route": vision_route,
+        "audio.transcribe": audio_transcribe,
+        "audio.speak": audio_speak,
+        "flares.routes": cfg.flares.routes,
+        "effective": {
+            "fallback": eff_fallback,
+            "aux": eff_aux,
+            "approver": eff_approver,
+            "title": eff_title,
+            "judge": eff_judge,
+            "delegate": eff_delegate,
+            "vision.route": vision_route,
+            "audio.transcribe": audio_transcribe,
+            "audio.speak": audio_speak,
+            "flares.routes": eff_flares,
+        },
+        "items": items,
+    })
+}
+
+/// Server-owned presets for adding a route, so the page names no wire profile or endpoint of its
+/// own. Each preset prefills only what it actually knows and never invents a base URL.
+fn route_presets() -> serde_json::Value {
+    json!([
+        {
+            "id": "local",
+            "label": "a local server",
+            "profile": "custom",
+            "base_url": serde_json::Value::Null,
+            "api_key_env": serde_json::Value::Null,
+        },
+        {
+            "id": "ollama",
+            "label": "Ollama on this machine",
+            "profile": "openai",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "api_key_env": serde_json::Value::Null,
+        },
+        {
+            "id": "ollama-cloud",
+            "label": "Ollama Cloud",
+            "profile": "ollama-cloud",
+            "base_url": "https://ollama.com/v1",
+            "api_key_env": "OLLAMA_API_KEY",
+        },
+        {
+            "id": "openai",
+            "label": "an OpenAI-compatible API",
+            "profile": "openai",
+            "base_url": serde_json::Value::Null,
+            "api_key_env": serde_json::Value::Null,
+        },
+        {
+            "id": "custom",
+            "label": "custom",
+            "profile": serde_json::Value::Null,
+            "base_url": serde_json::Value::Null,
+            "api_key_env": serde_json::Value::Null,
+        },
+    ])
+}
+
+/// Server-owned defaults for a route's optional advanced fields, shown as placeholders rather than
+/// written unless the person types a value.
+fn route_defaults() -> serde_json::Value {
+    let d = eclipse_core::config::ProviderConfig::default();
+    json!({
+        "timeout_secs": d.timeout_secs,
+        "stream": d.stream,
+        "reasoning_effort": eclipse_core::reasoning::SHIPPED_DEFAULT,
+        "context_budget_tokens": d.context_budget_tokens,
+    })
+}
+
+/// Built-in wire profiles plus any plugin-declared profiles the live agent loaded.
+fn wire_profiles_list(st: &AppState) -> Vec<String> {
+    let mut out = vec![
+        "openai".to_string(),
+        "custom".to_string(),
+        "ollama-cloud".to_string(),
+    ];
+    if let Some(agent) = st.agent() {
+        for p in agent.plugins().provider_profiles() {
+            if !out.iter().any(|known| known == &p.name) {
+                out.push(p.name);
+            }
+        }
+    }
+    out
+}
+
+enum RouteError {
+    Plain(StatusCode, String),
+    Referenced {
+        name: String,
+        referenced_by: Vec<&'static str>,
+    },
+}
+
+impl RouteError {
+    fn into_response(self) -> Response {
+        match self {
+            RouteError::Plain(status, msg) => error(status, msg).into_response(),
+            RouteError::Referenced {
+                name,
+                referenced_by,
+            } => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!(
+                        "route `{name}` is still referenced by {}; pass `?detach=true` to \
+                         detach and remove it",
+                        referenced_by.join(", ")
+                    ),
+                    "referenced_by": referenced_by,
+                })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+fn route_writer_error(why: String) -> RouteError {
+    let status = if why.starts_with("no `[[provider.route]]` entry") {
+        StatusCode::NOT_FOUND
+    } else if why.contains("is already declared at line") {
+        StatusCode::CONFLICT
+    } else if why.starts_with("that route is not usable")
+        || why.starts_with("an edit does not rename")
+        || why.starts_with("that would not load")
+        || why.starts_with("the route `")
+    {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    RouteError::Plain(status, why)
+}
+
+struct RouteEditDone<T> {
+    cfg: eclipse_core::config::Config,
+    extra: T,
+    base_facts: RawRouteFacts,
+    overlay_facts: Option<RawRouteFacts>,
+}
+
+/// Read `st.write_path()`, apply `edit`, prove the edited text by re-parsing (`Config::load_with_text`
+/// plus `validate_routes` and `check`), write with `save_config_text` (0600), and return the
+/// proved config — all inside `st.config_writes` on the blocking pool.
+async fn route_edit<T, Edit, Check>(
+    st: &AppState,
+    edit: Edit,
+    check: Check,
+) -> Result<RouteEditDone<T>, RouteError>
+where
+    T: Send + 'static,
+    Edit: FnOnce(
+            &str,
+            Option<&str>,
+            Option<&eclipse_core::config::Config>,
+        ) -> Result<(String, T), RouteError>
+        + Send
+        + 'static,
+    Check: FnOnce(&eclipse_core::config::Config) -> Result<(), RouteError> + Send + 'static,
+{
+    let path = route_config_path(st).map_err(|(s, m)| RouteError::Plain(s, m))?;
+    let base = st.config_path.clone();
+    let profile = st.profile.clone();
+    let writes = st.config_writes.clone();
+    let written = blocking(move || -> Result<RouteEditDone<T>, RouteError> {
+        let _one_writer = writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(RouteError::Plain(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{}: {e}", path.display()),
+                ))
+            }
+        };
+        let is_overlay = base.as_ref().is_some_and(|base_path| *base_path != path);
+        let base_text = is_overlay.then(|| {
+            base.as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default()
+        });
+        let load_from = |edited: &str| {
+            if is_overlay {
+                eclipse_core::config::Config::load_with_text(
+                    base.as_deref(),
+                    profile.as_deref(),
+                    base_text.as_deref().unwrap_or_default(),
+                    Some(edited),
+                    &eclipse_core::config::process_env,
+                )
+            } else {
+                eclipse_core::config::Config::load_with_text(
+                    base.as_deref(),
+                    profile.as_deref(),
+                    edited,
+                    None,
+                    &eclipse_core::config::process_env,
+                )
+            }
+        };
+        let current_cfg = load_from(&text).ok();
+        let (edited, extra) = edit(&text, base_text.as_deref(), current_cfg.as_ref())?;
+        let cfg = load_from(&edited)
+            .map_err(|e| RouteError::Plain(StatusCode::BAD_REQUEST, e.to_string()))?;
+        cfg.validate_routes()
+            .map_err(|e| RouteError::Plain(StatusCode::BAD_REQUEST, e.to_string()))?;
+        check(&cfg)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                RouteError::Plain(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{}: {e}", dir.display()),
+                )
+            })?;
+        }
+        eclipse_core::config::save_config_text(&path, &edited)
+            .map_err(|e| RouteError::Plain(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (base_facts, overlay_facts) = if is_overlay {
+            (
+                raw_route_facts(base_text.as_deref().unwrap_or_default()),
+                Some(raw_route_facts(&edited)),
+            )
+        } else {
+            (raw_route_facts(&edited), None)
+        };
+        Ok(RouteEditDone {
+            cfg,
+            extra,
+            base_facts,
+            overlay_facts,
+        })
+    })
+    .await;
+    match written {
+        Some(res) => res,
+        None => Err(RouteError::Plain(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the write did not finish".to_string(),
+        )),
+    }
+}
+
+/// `GET /api/routes` — every declared route, its role assignments, effective role resolution and
+/// available wire profiles. Never returns a literal API key, and redacts userinfo in `base_url`.
+async fn list_routes(State(st): State<Shared>) -> Response {
+    let write_path = match route_config_path(&st) {
+        Ok(path) => path,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let cfg = match config_now(&st).await {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let home = cfg.home(&eclipse_core::config::process_env);
+    let path = short_path(&write_path, home.as_deref());
+    let st_layers = st.clone();
+    let Some((base_facts, overlay_facts)) = blocking(move || read_route_layers(&st_layers)).await
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    let routes: Vec<serde_json::Value> = cfg
+        .declared_routes()
+        .iter()
+        .map(|r| route_row(&cfg, r, &base_facts, overlay_facts.as_ref()))
+        .collect();
+    Json(json!({
+        "profile": cfg.profile_name(),
+        "path": path,
+        "configured": st.agent().is_some(),
+        "routes": routes,
+        "roles": roles_json(&cfg),
+        "wire_profiles": wire_profiles_list(&st),
+        "presets": route_presets(),
+        "defaults": route_defaults(),
+    }))
+    .into_response()
+}
+
+/// What `POST /api/routes` and `PUT /api/routes/:name` accept.
+///
+/// Secret semantics on `api_key`: absent or `null` leaves the stored literal alone; `""` clears
+/// it; a non-empty string replaces it. Optional scalar fields use double-option deserialisation so
+/// `null` clears them and omitting the field leaves them untouched.
+#[derive(Deserialize)]
+struct RouteWrite {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    label: Option<Option<String>>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    profile: Option<Option<String>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    api_key_env: Option<Option<String>>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    reasoning_effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    vision: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    max_tokens: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    temperature: Option<Option<f64>>,
+    #[serde(default)]
+    context_budget_tokens: Option<usize>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    max_parallel: Option<Option<usize>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    group: Option<Option<String>>,
+    #[serde(default)]
+    add_to_fallback: bool,
+}
+
+fn clean_opt_string(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn apply_route_fields(route: &mut eclipse_core::config::RouteConfig, body: &RouteWrite) {
+    if let Some(url) = &body.base_url {
+        route.config.base_url = url.trim().to_string();
+    }
+    if let Some(model) = &body.model {
+        route.config.model = model.trim().to_string();
+    }
+    if let Some(profile) = &body.profile {
+        route.config.profile = clean_opt_string(profile.clone());
+    }
+    if let Some(env_var) = &body.api_key_env {
+        route.config.api_key_env = clean_opt_string(env_var.clone());
+    }
+    if let Some(key) = &body.api_key {
+        route.config.api_key = (!key.is_empty()).then(|| key.clone());
+    }
+    if let Some(timeout) = body.timeout_secs {
+        route.config.timeout_secs = timeout;
+    }
+    if let Some(stream) = body.stream {
+        route.config.stream = stream;
+    }
+    if let Some(effort) = &body.reasoning_effort {
+        route.config.reasoning_effort = clean_opt_string(effort.clone());
+    }
+    if let Some(vision) = body.vision {
+        route.config.vision = vision;
+    }
+    if let Some(max_tokens) = body.max_tokens {
+        route.config.max_tokens = max_tokens;
+    }
+    if let Some(temp) = body.temperature {
+        route.config.temperature = temp;
+    }
+    if let Some(budget) = body.context_budget_tokens {
+        route.config.context_budget_tokens = budget;
+    }
+    if let Some(max_parallel) = body.max_parallel {
+        route.max_parallel = max_parallel;
+    }
+    if let Some(group) = &body.group {
+        route.group = clean_opt_string(group.clone());
+    }
+}
+
+/// `POST /api/routes` — create one `[[provider.route]]` block, optionally appending it to
+/// `[provider] fallback` in the same proved edit.
+async fn add_route(State(st): State<Shared>, Json(body): Json<RouteWrite>) -> Response {
+    let name = body.name.clone().unwrap_or_default().trim().to_string();
+    if name.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "`name` is required: pick 1–32 letters, digits, `-` or `_`",
+        )
+        .into_response();
+    }
+    if let Some(Some(temp)) = body.temperature {
+        if let Err((status, why)) = toml_float(temp) {
+            return error(status, why).into_response();
+        }
+    }
+    let mut route = eclipse_core::config::RouteConfig {
+        name: name.clone(),
+        max_parallel: None,
+        group: None,
+        config: eclipse_core::config::ProviderConfig::default(),
+    };
+    apply_route_fields(&mut route, &body);
+    if let Err(why) = eclipse_core::config::validate_route(&route) {
+        return error(StatusCode::BAD_REQUEST, why).into_response();
+    }
+    let add_to_fallback = body.add_to_fallback;
+    let route_name = name.clone();
+    let written = route_edit(
+        &st,
+        move |text, _base_text, current_cfg| {
+            if let Some(cfg) = current_cfg {
+                if cfg.declared_routes().iter().any(|r| r.name == route_name) {
+                    return Err(RouteError::Plain(
+                        StatusCode::CONFLICT,
+                        format!("route `{route_name}` is already declared"),
+                    ));
+                }
+            }
+            let mut edited =
+                eclipse_core::config::route_add(text, &route).map_err(route_writer_error)?;
+            if add_to_fallback {
+                let next_chain: Vec<String> = match current_cfg
+                    .and_then(|c| c.provider.fallback.as_ref())
+                    .filter(|list| !list.is_empty())
+                {
+                    Some(existing) => {
+                        let mut list = existing.clone();
+                        if !list.iter().any(|r| r.trim() == route_name) {
+                            list.push(route_name.clone());
+                        }
+                        list
+                    }
+                    None => {
+                        let has_default =
+                            current_cfg.is_some_and(|c| provider_declares_connection(&c.provider));
+                        if has_default {
+                            vec![
+                                eclipse_core::config::DEFAULT_ROUTE.to_string(),
+                                route_name.clone(),
+                            ]
+                        } else {
+                            vec![route_name.clone()]
+                        }
+                    }
+                };
+                edited = eclipse_core::config::toml_set_value(
+                    &edited,
+                    "provider",
+                    "fallback",
+                    &toml_string_list(&next_chain),
+                );
+            }
+            Ok((edited, ()))
+        },
+        |_| Ok(()),
+    )
+    .await;
+    let done = match written {
+        Ok(done) => done,
+        Err(err) => return err.into_response(),
+    };
+    let reload_error = reload_runtime(&st, done.cfg.clone()).await.err();
+    let Some(saved) = done
+        .cfg
+        .declared_routes()
+        .into_iter()
+        .find(|r| r.name == name)
+    else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("route `{name}` was written but did not read back"),
+        )
+        .into_response();
+    };
+    let row = route_row(
+        &done.cfg,
+        &saved,
+        &done.base_facts,
+        done.overlay_facts.as_ref(),
+    );
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "route": row,
+            "roles": roles_json(&done.cfg),
+            "configured": st.agent().is_some(),
+            "applies": eclipse_core::config::Applies::NextRun.as_str(),
+            "reload_error": reload_error,
+        })),
+    )
+        .into_response()
+}
+
+/// Apply `RouteWrite` directly to `[provider]` lines, leaving comments and keys the form does not
+/// carry (`extra_body`, `stop`, `tool_choice`, `top_p`, `seed`, `parallel_tool_calls`, retry keys)
+/// untouched.
+fn edit_default_provider_text(
+    text: &str,
+    body: &RouteWrite,
+    is_overlay: bool,
+) -> Result<String, RouteError> {
+    let mut edited = text.to_string();
+    let set_opt_str = |edited: String, key: &str, value: &Option<Option<String>>| -> String {
+        match value {
+            None => edited,
+            Some(opt) => match clean_opt_string(opt.clone()) {
+                Some(v) => eclipse_core::config::toml_set_string(&edited, "provider", key, &v),
+                None if is_overlay => {
+                    eclipse_core::config::toml_set_string(&edited, "provider", key, "")
+                }
+                None => eclipse_core::config::toml_comment_out(&edited, "provider", key),
+            },
+        }
+    };
+    edited = set_opt_str(edited, "name", &body.label);
+    if let Some(url) = &body.base_url {
+        edited = eclipse_core::config::toml_set_string(&edited, "provider", "base_url", url.trim());
+    }
+    if let Some(model) = &body.model {
+        edited = eclipse_core::config::toml_set_string(&edited, "provider", "model", model.trim());
+    }
+    edited = set_opt_str(edited, "profile", &body.profile);
+    edited = set_opt_str(edited, "api_key_env", &body.api_key_env);
+    if let Some(key) = &body.api_key {
+        if key.is_empty() {
+            edited = if is_overlay {
+                eclipse_core::config::toml_set_string(&edited, "provider", "api_key", "")
+            } else {
+                eclipse_core::config::toml_comment_out(&edited, "provider", "api_key")
+            };
+        } else {
+            edited = eclipse_core::config::toml_set_string(&edited, "provider", "api_key", key);
+        }
+    }
+    if let Some(timeout) = body.timeout_secs {
+        edited = eclipse_core::config::toml_set_value(
+            &edited,
+            "provider",
+            "timeout_secs",
+            &timeout.to_string(),
+        );
+    }
+    if let Some(stream) = body.stream {
+        edited = eclipse_core::config::toml_set_value(
+            &edited,
+            "provider",
+            "stream",
+            &stream.to_string(),
+        );
+    }
+    edited = set_opt_str(edited, "reasoning_effort", &body.reasoning_effort);
+    if let Some(vision) = body.vision {
+        edited = match vision {
+            Some(b) => {
+                eclipse_core::config::toml_set_value(&edited, "provider", "vision", &b.to_string())
+            }
+            None => eclipse_core::config::toml_comment_out(&edited, "provider", "vision"),
+        };
+    }
+    if let Some(max_tokens) = body.max_tokens {
+        edited = match max_tokens {
+            Some(n) => eclipse_core::config::toml_set_value(
+                &edited,
+                "provider",
+                "max_tokens",
+                &n.to_string(),
+            ),
+            None => eclipse_core::config::toml_comment_out(&edited, "provider", "max_tokens"),
+        };
+    }
+    if let Some(temp) = body.temperature {
+        edited = match temp {
+            Some(f) => {
+                let rendered = toml_float(f).map_err(|(s, m)| RouteError::Plain(s, m))?;
+                eclipse_core::config::toml_set_value(&edited, "provider", "temperature", &rendered)
+            }
+            None => eclipse_core::config::toml_comment_out(&edited, "provider", "temperature"),
+        };
+    }
+    if let Some(budget) = body.context_budget_tokens {
+        edited = eclipse_core::config::toml_set_value(
+            &edited,
+            "provider",
+            "context_budget_tokens",
+            &budget.to_string(),
+        );
+    }
+    Ok(edited)
+}
+
+/// `PUT /api/routes/:name` — edit a route in place (`default` edits `[provider]`, including its
+/// `name` label). Refuses a rename, applies secret semantics for `api_key`, and preserves every
+/// key the form does not carry.
+async fn update_route(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Json(body): Json<RouteWrite>,
+) -> Response {
+    if let Some(named) = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        if named != name {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "this is route `{name}`, and an edit does not rename it — remove it and add \
+                     `{named}` instead"
+                ),
+            )
+            .into_response();
+        }
+    }
+    if let Some(Some(temp)) = body.temperature {
+        if let Err((status, why)) = toml_float(temp) {
+            return error(status, why).into_response();
+        }
+    }
+    let is_default = name == eclipse_core::config::DEFAULT_ROUTE;
+    if is_default
+        && (body.max_parallel.flatten().is_some()
+            || body
+                .group
+                .as_ref()
+                .and_then(|g| g.as_deref())
+                .is_some_and(|g| !g.trim().is_empty()))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "`max_parallel` and `group` belong on a named `[[provider.route]]`, not under \
+             `[provider]`",
+        )
+        .into_response();
+    }
+    let target_name = name.clone();
+    let written = route_edit(
+        &st,
+        move |text, base_text, _current_cfg| {
+            if is_default {
+                let edited = edit_default_provider_text(text, &body, base_text.is_some())?;
+                return Ok((edited, ()));
+            }
+            // Under a profile overlay, a route declared only in base can be overridden by copying
+            // its base definition into the overlay and applying the form's fields.
+            let in_target = eclipse_core::config::route_names_in_text(text)
+                .map(|names| names.iter().any(|n| n == &target_name))
+                .unwrap_or(false);
+            if !in_target {
+                if let Some(base_src) = base_text {
+                    if let Ok(base_cfg) = eclipse_core::config::Config::from_toml_str(base_src) {
+                        if let Some(mut base_route) = base_cfg
+                            .provider
+                            .route
+                            .into_iter()
+                            .find(|r| r.name == target_name)
+                        {
+                            apply_route_fields(&mut base_route, &body);
+                            let edited = eclipse_core::config::route_add(text, &base_route)
+                                .map_err(route_writer_error)?;
+                            return Ok((edited, ()));
+                        }
+                    }
+                }
+            }
+            let edited = eclipse_core::config::route_update(text, &target_name, |route| {
+                apply_route_fields(route, &body);
+            })
+            .map_err(route_writer_error)?;
+            Ok((edited, ()))
+        },
+        move |cfg| {
+            if is_default && provider_declares_connection(&cfg.provider) {
+                let mut check_cfg = cfg.provider.clone();
+                check_cfg.fallback = None;
+                check_cfg.aux = None;
+                check_cfg.approver = None;
+                check_cfg.title = None;
+                check_cfg.judge = None;
+                check_cfg.delegate = None;
+                check_cfg.route.clear();
+                let probe = eclipse_core::config::RouteConfig {
+                    name: eclipse_core::config::DEFAULT_ROUTE.to_string(),
+                    max_parallel: None,
+                    group: None,
+                    config: check_cfg,
+                };
+                eclipse_core::config::validate_route(&probe)
+                    .map_err(|why| RouteError::Plain(StatusCode::BAD_REQUEST, why))?;
+            }
+            Ok(())
+        },
+    )
+    .await;
+    let done = match written {
+        Ok(done) => done,
+        Err(err) => return err.into_response(),
+    };
+    let reload_error = reload_runtime(&st, done.cfg.clone()).await.err();
+    let Some(saved) = done
+        .cfg
+        .declared_routes()
+        .into_iter()
+        .find(|r| r.name == name)
+    else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("route `{name}` was written but did not read back"),
+        )
+        .into_response();
+    };
+    let row = route_row(
+        &done.cfg,
+        &saved,
+        &done.base_facts,
+        done.overlay_facts.as_ref(),
+    );
+    Json(json!({
+        "route": row,
+        "roles": roles_json(&done.cfg),
+        "configured": st.agent().is_some(),
+        "applies": eclipse_core::config::Applies::NextRun.as_str(),
+        "reload_error": reload_error,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RouteDeleteQuery {
+    #[serde(default)]
+    detach: bool,
+}
+
+/// `DELETE /api/routes/:name` — remove one `[[provider.route]]` block. Refuses `default` (400),
+/// refuses a route named by any role key (409 carrying `referenced_by`) unless `?detach=true`,
+/// and under a profile overlay refuses (409) a route that lives only in the base file.
+async fn remove_route(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Query(q): Query<RouteDeleteQuery>,
+) -> Response {
+    if name.trim() == eclipse_core::config::DEFAULT_ROUTE {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "route `default` is `[provider]` itself and cannot be deleted — edit it instead",
+        )
+        .into_response();
+    }
+    let target_name = name.clone();
+    let detach = q.detach;
+    let written = route_edit(
+        &st,
+        move |text, base_text, current_cfg| {
+            let in_target = eclipse_core::config::route_names_in_text(text)
+                .map(|names| names.iter().any(|n| n == &target_name))
+                .unwrap_or(false);
+            if !in_target {
+                if let Some(base_src) = base_text {
+                    let in_base = eclipse_core::config::route_names_in_text(base_src)
+                        .map(|names| names.iter().any(|n| n == &target_name))
+                        .unwrap_or(false);
+                    if in_base {
+                        return Err(RouteError::Plain(
+                            StatusCode::CONFLICT,
+                            format!(
+                                "route `{target_name}` is declared only in the base config, and \
+                                 a profile overlay cannot hide a base route — switch to the \
+                                 default profile to remove it"
+                            ),
+                        ));
+                    }
+                }
+                return Err(route_writer_error(
+                    eclipse_core::config::route_remove(text, &target_name)
+                        .err()
+                        .unwrap_or_else(|| {
+                            format!("no `[[provider.route]]` entry for `{target_name}`")
+                        }),
+                ));
+            }
+            // If this is an overlay and the route also exists in base, deleting from the overlay
+            // leaves the base route intact so role keys remain valid. Otherwise check references.
+            let also_in_base = base_text.is_some_and(|base_src| {
+                eclipse_core::config::route_names_in_text(base_src)
+                    .map(|names| names.iter().any(|n| n == &target_name))
+                    .unwrap_or(false)
+            });
+            if !also_in_base {
+                let refs = current_cfg
+                    .map(|c| c.route_references(&target_name))
+                    .unwrap_or_else(|| {
+                        eclipse_core::config::route_references_in_text(text, &target_name)
+                            .unwrap_or_default()
+                    });
+                if !refs.is_empty() && !detach {
+                    return Err(RouteError::Referenced {
+                        name: target_name,
+                        referenced_by: refs,
+                    });
+                }
+            }
+            if detach && !also_in_base {
+                let (edited, detached) =
+                    eclipse_core::config::route_detach_and_remove(text, &target_name)
+                        .map_err(route_writer_error)?;
+                Ok((edited, detached))
+            } else {
+                let edited = eclipse_core::config::route_remove(text, &target_name)
+                    .map_err(route_writer_error)?;
+                Ok((edited, Vec::<&'static str>::new()))
+            }
+        },
+        |_| Ok(()),
+    )
+    .await;
+    let done = match written {
+        Ok(done) => done,
+        Err(err) => return err.into_response(),
+    };
+    let reload_error = reload_runtime(&st, done.cfg.clone()).await.err();
+    Json(json!({
+        "name": name,
+        "removed": true,
+        "detached": done.extra,
+        "roles": roles_json(&done.cfg),
+        "configured": st.agent().is_some(),
+        "applies": eclipse_core::config::Applies::NextRun.as_str(),
+        "reload_error": reload_error,
+    }))
+    .into_response()
+}
+
+/// Atomic role update body for `PUT /api/routes/roles`. Omitting a field leaves it untouched;
+/// `null` (or `""` for string roles) clears it.
+#[derive(Debug, Default, Deserialize)]
+struct RolesWrite {
+    #[serde(default, deserialize_with = "some_option_of")]
+    fallback: Option<Option<Vec<String>>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    aux: Option<Option<String>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    approver: Option<Option<String>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    title: Option<Option<String>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    judge: Option<Option<String>>,
+    #[serde(default, deserialize_with = "some_option_of")]
+    delegate: Option<Option<String>>,
+    #[serde(rename = "vision.route", default, deserialize_with = "some_option_of")]
+    vision_route: Option<Option<String>>,
+    #[serde(
+        rename = "audio.transcribe",
+        default,
+        deserialize_with = "some_option_of"
+    )]
+    audio_transcribe: Option<Option<String>>,
+    #[serde(rename = "audio.speak", default, deserialize_with = "some_option_of")]
+    audio_speak: Option<Option<String>>,
+    #[serde(rename = "flares.routes", default, deserialize_with = "some_option_of")]
+    flares_routes: Option<Option<Vec<String>>>,
+}
+
+/// `PUT /api/routes/roles` — one atomic edit across all route role keys (`fallback`, `aux`,
+/// `approver`, `title`, `judge`, `delegate`, `vision.route`, `audio.transcribe`, `audio.speak`,
+/// `flares.routes`), proved once and answered with configured + effective role values.
+async fn update_route_roles(State(st): State<Shared>, Json(body): Json<RolesWrite>) -> Response {
+    let written = route_edit(
+        &st,
+        move |text, base_text, _current_cfg| {
+            let mut edited = text.to_string();
+            let is_overlay = base_text.is_some();
+            let apply_list =
+                |edited: String, section: &str, key: &str, value: &Option<Option<Vec<String>>>| {
+                    match value {
+                        None => edited,
+                        Some(None) => eclipse_core::config::toml_comment_out(&edited, section, key),
+                        Some(Some(items)) => {
+                            let trimmed: Vec<String> =
+                                items.iter().map(|s| s.trim().to_string()).collect();
+                            eclipse_core::config::toml_set_value(
+                                &edited,
+                                section,
+                                key,
+                                &toml_string_list(&trimmed),
+                            )
+                        }
+                    }
+                };
+            let apply_str = |edited: String,
+                             section: &str,
+                             key: &str,
+                             value: &Option<Option<String>>| {
+                match value {
+                    None => edited,
+                    Some(opt) => match clean_opt_string(opt.clone()) {
+                        Some(v) => eclipse_core::config::toml_set_string(&edited, section, key, &v),
+                        None if is_overlay => {
+                            eclipse_core::config::toml_set_string(&edited, section, key, "")
+                        }
+                        None => eclipse_core::config::toml_comment_out(&edited, section, key),
+                    },
+                }
+            };
+            edited = apply_list(edited, "provider", "fallback", &body.fallback);
+            edited = apply_str(edited, "provider", "aux", &body.aux);
+            edited = apply_str(edited, "provider", "approver", &body.approver);
+            edited = apply_str(edited, "provider", "title", &body.title);
+            edited = apply_str(edited, "provider", "judge", &body.judge);
+            edited = apply_str(edited, "provider", "delegate", &body.delegate);
+            edited = apply_str(edited, "vision", "route", &body.vision_route);
+            edited = apply_str(edited, "audio", "transcribe", &body.audio_transcribe);
+            edited = apply_str(edited, "audio", "speak", &body.audio_speak);
+            edited = apply_list(edited, "flares", "routes", &body.flares_routes);
+            Ok((edited, ()))
+        },
+        |_| Ok(()),
+    )
+    .await;
+    let done = match written {
+        Ok(done) => done,
+        Err(err) => return err.into_response(),
+    };
+    let reload_error = reload_runtime(&st, done.cfg.clone()).await.err();
+    Json(json!({
+        "roles": roles_json(&done.cfg),
+        "configured": st.agent().is_some(),
+        "applies": eclipse_core::config::Applies::NextRun.as_str(),
+        "reload_error": reload_error,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RouteTestRequest {
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    route: Option<String>,
+}
+
+/// `POST /api/routes/test` — probe a draft or saved route with `provider::list_models` (5 s
+/// timeout). Answers HTTP 200 even when the probe fails, never echoes the key, and never logs it.
+async fn test_route(State(st): State<Shared>, Json(body): Json<RouteTestRequest>) -> Response {
+    let cfg = config_now(&st).await.ok();
+    let saved = match body
+        .route
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(wanted) => {
+            let Some(cfg_ref) = cfg.as_ref() else {
+                return error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "this dashboard was started without a config file",
+                )
+                .into_response();
+            };
+            let Some(found) = cfg_ref.route_named(wanted) else {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "no route is called `{wanted}` (routes that exist: {})",
+                        cfg_ref.route_names()
+                    ),
+                )
+                .into_response();
+            };
+            Some(found)
+        }
+        None => None,
+    };
+
+    let base_url = body
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            saved
+                .as_ref()
+                .map(|r| r.config.base_url.trim().to_string())
+                .filter(|u| !u.is_empty())
+        })
+        .unwrap_or_default();
+    if base_url.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "`base_url` is required").into_response();
+    }
+
+    let api_key_env = match &body.api_key_env {
+        Some(raw) => clean_opt_string(Some(raw.clone())),
+        None => saved.as_ref().and_then(|r| r.config.api_key_env.clone()),
+    };
+
+    // Validate `base_url` and `api_key_env` using `eclipse-core`'s own route rules (never echoing
+    // `api_key_env` in case someone pasted a key into it).
+    let draft = eclipse_core::config::RouteConfig {
+        name: "test".to_string(),
+        max_parallel: None,
+        group: None,
+        config: eclipse_core::config::ProviderConfig {
+            base_url: base_url.clone(),
+            model: "probe".to_string(),
+            api_key_env: api_key_env.clone(),
+            ..Default::default()
+        },
+    };
+    if let Err(why) = eclipse_core::config::validate_route(&draft) {
+        return error(StatusCode::BAD_REQUEST, why).into_response();
+    }
+
+    let lookup = |var: &str| -> Option<(String, &'static str)> {
+        if let Some(v) = eclipse_core::config::process_env(var).filter(|v| !v.is_empty()) {
+            return Some((v, "env"));
+        }
+        if let Some(v) = cfg
+            .as_ref()
+            .and_then(|c| c.dotenv.values.get(var))
+            .filter(|v| !v.is_empty())
+        {
+            return Some((v.clone(), ".env"));
+        }
+        None
+    };
+
+    let is_default = saved
+        .as_ref()
+        .is_some_and(|r| r.name == eclipse_core::config::DEFAULT_ROUTE);
+    let (resolved_key, api_key_status): (Option<String>, &'static str) =
+        if let Some(var) = api_key_env.as_deref() {
+            if let Some((v, src)) = lookup(var) {
+                (Some(v), src)
+            } else if let Some(k) = body.api_key.as_deref().filter(|k| !k.is_empty()) {
+                (Some(k.to_string()), "literal")
+            } else if body.api_key.is_none() {
+                match saved.as_ref().and_then(|r| r.config.api_key.clone()) {
+                    Some(k) if !k.is_empty() => (Some(k), "literal"),
+                    _ => (None, "unset"),
+                }
+            } else {
+                (None, "unset")
+            }
+        } else if let Some(k) = body.api_key.as_deref() {
+            if k.is_empty() {
+                (None, "unset")
+            } else {
+                (Some(k.to_string()), "literal")
+            }
+        } else if is_default {
+            if let Some((v, src)) = lookup("ECLIPSE_API_KEY") {
+                (Some(v), src)
+            } else if let Some(k) = saved.as_ref().and_then(|r| r.config.api_key.clone()) {
+                (Some(k), "literal")
+            } else {
+                (None, "unset")
+            }
+        } else if let Some(k) = saved.as_ref().and_then(|r| r.config.api_key.clone()) {
+            (Some(k), "literal")
+        } else {
+            (None, "unset")
+        };
+
+    let started = Instant::now();
+    let probed = eclipse_core::provider::list_models(
+        &base_url,
+        resolved_key.as_deref(),
+        Duration::from_secs(5),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    match probed {
+        Ok(models) => Json(json!({
+            "ok": true,
+            "latency_ms": latency_ms,
+            "api_key_status": api_key_status,
+            "models": models,
+            "error": serde_json::Value::Null,
+        }))
+        .into_response(),
+        Err(e) => {
+            let mut msg = e.to_string();
+            let redacted_url = redact_url_userinfo(&base_url);
+            if redacted_url != base_url {
+                msg = msg.replace(&base_url, &redacted_url);
+            }
+            if let Some(secret) = resolved_key.as_deref().filter(|s| !s.is_empty()) {
+                msg = msg.replace(secret, "<redacted>");
+            }
+            Json(json!({
+                "ok": false,
+                "latency_ms": latency_ms,
+                "api_key_status": api_key_status,
+                "models": Vec::<String>::new(),
+                "error": msg,
+            }))
+            .into_response()
+        }
     }
 }
 
@@ -5664,7 +7520,7 @@ async fn chat(
     let (message, pictures) = compose_attachments_with_audio(&st, &req.message, &req.attachments)
         .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
-    let Some(_) = st.agent.clone() else {
+    let Some(_) = st.agent() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
     };
     if req.max_iterations == Some(0) {
@@ -6453,7 +8309,7 @@ mod tests {
     async fn a_stored_session_carries_a_statement_beside_each_call() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         let arguments = r#"{"path":"crates/x/src/session.rs","content":"abc"}"#;
         store.append(&id, &Message::user("write it")).unwrap();
@@ -6515,7 +8371,7 @@ mod tests {
     async fn a_failed_write_offers_no_file() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store.append(&id, &Message::user("write it")).unwrap();
         store
@@ -6647,7 +8503,7 @@ mod tests {
     async fn a_stored_edit_carries_its_rows_and_count() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         let diff = "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three\n";
         store.append(&id, &Message::user("fix it")).unwrap();
@@ -6707,7 +8563,7 @@ mod tests {
     async fn a_replayed_session_marks_each_call_the_way_it_ended() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         let call = |id: &str| eclipse_core::message::ToolCall {
             id: id.into(),
@@ -6775,7 +8631,7 @@ mod tests {
     async fn a_replayed_failure_with_no_exit_code_is_marked_failed() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         let call = |call_id: &str| eclipse_core::message::ToolCall {
             id: call_id.into(),
@@ -6826,7 +8682,7 @@ mod tests {
     async fn a_call_with_no_result_is_still_running() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store
             .append(
@@ -7831,10 +9687,10 @@ mod tests {
         // nothing needs no proof, and the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            14,
+            17,
             "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
-             session writes, the bot writes, the flare cancel, the question answer and the \
-             task kill"
+             session writes, the bot writes, the flare cancel, the question answer, the task \
+             kill, and the three route writes (add, edit, test)"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -8527,6 +10383,12 @@ mod tests {
             ("GET", "/api/sessions/s1"),
             ("GET", "/api/models"),
             ("GET", "/api/providers"),
+            ("GET", "/api/routes"),
+            ("POST", "/api/routes"),
+            ("PUT", "/api/routes/r1"),
+            ("DELETE", "/api/routes/r1"),
+            ("PUT", "/api/routes/roles"),
+            ("POST", "/api/routes/test"),
             ("GET", "/api/update"),
             ("POST", "/api/model"),
             ("POST", "/api/chat"),
@@ -9721,7 +11583,7 @@ mod tests {
         // `#390`: a `/command` line belongs to the run that carried it. Every event that could use
         // it has been handled by the time `finally` runs, so it is cleared there whatever happened.
         let end = html
-            .split("} finally {")
+            .split("if (reader) { try { await reader.cancel(); }")
             .nth(1)
             .and_then(|rest| rest.split("busy = false;").next())
             .expect("the finally block");
@@ -13596,14 +15458,174 @@ mod tests {
             INDEX_HTML.contains(".srow .switch[aria-checked=\"true\"] .track"),
             "and the switch has a drawn on-state"
         );
-        // Sections say what they are for. The map is the page's own words about its own layout, so
-        // a section the catalogue adds later simply gets none — it is not a key, and the loop above
-        // still forbids those.
-        assert!(INDEX_HTML.contains("SET_SECTION_ABOUT"));
-        for section in ["agent", "provider", "web", "tools"] {
+        // Section prose and section order arrive from the server (`about_group`, `section_order`);
+        // the old hardcoded `SET_SECTION_ABOUT` table is gone.
+        assert!(
+            !INDEX_HTML.contains("SET_SECTION_ABOUT"),
+            "section prose comes from the server, not a second map in the page"
+        );
+        assert!(
+            INDEX_HTML.contains("row.about_group"),
+            "each section renders the server's `about_group` sentence"
+        );
+        assert!(
+            INDEX_HTML.contains("section_order"),
+            "the rail orders sections from the server's `section_order`"
+        );
+    }
+
+    #[test]
+    fn the_providers_view_draws_its_cards_from_the_route_surface() {
+        assert!(
+            INDEX_HTML.contains("fetch('/api/routes')"),
+            "the providers view asks `/api/routes`"
+        );
+        assert!(
+            INDEX_HTML.contains("for (const route of routes)"),
+            "the view iterates the server's route list"
+        );
+        assert!(
+            INDEX_HTML.contains("buildRouteCard(route, roleLabelByKey)"),
+            "one card is built per route from the answer"
+        );
+        assert!(
+            INDEX_HTML.contains("route.api_key_status"),
+            "key status comes from the server, never the key"
+        );
+        assert!(
+            INDEX_HTML.contains("route.in_chain"),
+            "each card reports whether the route is in the fallback chain"
+        );
+        assert!(
+            INDEX_HTML.contains("route.deletable")
+                && INDEX_HTML.contains("referenced_by")
+                && INDEX_HTML.contains("?detach=true"),
+            "delete confirmation lives in the page and handles 409 referenced_by with detach"
+        );
+        for literal in [
+            "'openai'",
+            "\"openai\"",
+            "'custom'",
+            "\"custom\"",
+            "ollama-cloud",
+            "llamacpp",
+            "'fallback'",
+            "\"fallback\"",
+            "'aux'",
+            "\"aux\"",
+            "approver",
+            "'delegate'",
+            "\"delegate\"",
+            "vision.route",
+            "audio.transcribe",
+            "audio.speak",
+            "flares.routes",
+            "'cloud'",
+            "'mmnuc'",
+        ] {
             assert!(
-                INDEX_HTML.contains(&format!("    {section}: '")),
-                "the {section} section has a sentence"
+                !INDEX_HTML.contains(literal),
+                "the page spells {literal} — routes, profiles and roles come from `/api/routes`"
+            );
+        }
+    }
+
+    #[test]
+    fn the_provider_form_tests_before_it_saves() {
+        assert!(
+            INDEX_HTML.contains("post('/api/routes/test', body)"),
+            "the test button probes `/api/routes/test` with the form's current values"
+        );
+        assert!(
+            INDEX_HTML.contains("testBtn.disabled = true"),
+            "the test button disables itself while the probe runs"
+        );
+        assert!(
+            INDEX_HTML.contains("post('/api/routes', body)"),
+            "adding a provider posts to `/api/routes`"
+        );
+        assert!(
+            INDEX_HTML
+                .contains("write('PUT', '/api/routes/' + encodeURIComponent(editing.name), body)"),
+            "editing a provider puts to `/api/routes/:name`"
+        );
+        assert!(
+            INDEX_HTML.contains("fName.readOnly = true"),
+            "name is read-only on edit because the server refuses renames"
+        );
+        assert!(
+            INDEX_HTML.contains("configure a provider")
+                && INDEX_HTML.contains("openSettings({ view: 'routes', openAdd: true })"),
+            "first run offers a button that opens the add-provider form"
+        );
+    }
+
+    #[test]
+    fn a_role_names_the_route_it_fills_without_the_page_knowing_which_role_it_is() {
+        assert!(
+            INDEX_HTML.contains("routeData.roles.items"),
+            "roles come from the server's ordered array"
+        );
+        assert!(
+            INDEX_HTML.contains("for (const role of roleItems)"),
+            "the roles card iterates the server's array"
+        );
+        assert!(
+            INDEX_HTML.contains("role.kind === 'many'"),
+            "multi-route vs single-route controls are chosen from `role.kind`"
+        );
+        assert!(
+            INDEX_HTML.contains("body[role.key]"),
+            "saving builds the payload from each item's server key"
+        );
+        assert!(
+            INDEX_HTML.contains("write('PUT', '/api/routes/roles', body)"),
+            "saving roles posts once to `PUT /api/routes/roles`"
+        );
+    }
+
+    #[test]
+    fn an_unset_setting_is_a_placeholder_not_a_value() {
+        assert!(
+            INDEX_HTML.contains("input.placeholder = '(not set)'"),
+            "an absent value goes into `placeholder`"
+        );
+        assert!(
+            INDEX_HTML.contains("input.value = '';"),
+            "an absent value leaves the input's `value` empty"
+        );
+        assert!(
+            !INDEX_HTML.contains("input.value = '(not set)'"),
+            "`(not set)` is never written into `value`"
+        );
+        assert!(
+            INDEX_HTML.contains("row.kind === 'bool' && row.optional"),
+            "optional booleans render as three-state controls"
+        );
+        assert!(
+            INDEX_HTML.contains("Array.isArray(row.words) && row.words.length > 0"),
+            "rows with non-numeric `words` render as text boxes instead of number inputs"
+        );
+    }
+
+    #[test]
+    fn the_restart_pill_reads_the_servers_word() {
+        assert!(
+            INDEX_HTML.contains("row.applies && row.applies !== 'next run'"),
+            "the pill compares `row.applies` rather than a hardcoded English restart phrase"
+        );
+        assert!(
+            INDEX_HTML.contains("when.textContent = row.applies"),
+            "the pill renders the server's own words"
+        );
+        for stale in [
+            "restart the dashboard",
+            "needs a dashboard restart",
+            "restart the background process",
+        ] {
+            assert!(
+                !INDEX_HTML.contains(stale),
+                "the page spells {stale:?} — the restart pill reads `row.applies` from the server"
             );
         }
     }
@@ -13771,7 +15793,7 @@ mod tests {
     async fn an_attached_file_is_the_turn_the_model_read_and_the_text_the_store_keeps() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let app = router(st);
 
         let r = app
@@ -14479,7 +16501,7 @@ mod tests {
     async fn a_rename_in_the_dashboard_is_the_rename_the_terminal_reads() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store.append(&id, &Message::user("the question")).unwrap();
         let app = router(st);
@@ -14515,7 +16537,7 @@ mod tests {
     async fn a_pin_in_the_dashboard_puts_a_session_first_and_keeps_a_prune_off_it() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let older = store.new_id();
         store
             .append(&older, &Message::user("the older one"))
@@ -14564,7 +16586,7 @@ mod tests {
     async fn an_archive_in_the_dashboard_is_the_archive_the_terminal_reads() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store
             .append(&id, &Message::user("the zfs pool was rebuilt"))
@@ -14662,7 +16684,7 @@ mod tests {
     async fn the_composers_archive_verb_files_the_open_session_away() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store
             .append(&id, &Message::user("the nginx migration"))
@@ -14731,7 +16753,7 @@ mod tests {
     async fn deleting_from_the_dashboard_takes_the_transcript_title_and_memory() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store.append(&id, &Message::user("doomed")).unwrap();
         store.rename(&id, "a name").unwrap();
@@ -14760,7 +16782,7 @@ mod tests {
         // `append_seq` put it back as a headless `native` session holding the rest of the turn.
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store.append(&id, &Message::user("still running")).unwrap();
         let held = store.try_lock(&id).unwrap().expect("fresh session is free");
@@ -14795,7 +16817,7 @@ mod tests {
     async fn the_boot_order_is_url_id_then_newest_then_blank() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let older = store.new_id();
         store
             .append(&older, &Message::user("the older one"))
@@ -14843,7 +16865,7 @@ mod tests {
         // store lands on the same blank pane a fresh visit does.
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let ghost = store.new_id();
         store.append(&ghost, &Message::user("doomed")).unwrap();
         store.delete(&ghost).unwrap();
@@ -14860,7 +16882,7 @@ mod tests {
     async fn the_boot_replays_a_url_naming_an_archived_session() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store
             .append(&id, &Message::user("the zfs pool was rebuilt"))
@@ -14900,7 +16922,7 @@ mod tests {
     async fn every_session_write_is_refused_without_the_csrf_token() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store.append(&id, &Message::user("untouched")).unwrap();
         let app = router(st);
@@ -15963,9 +17985,9 @@ adapter = "telegram"
             "sys".into(),
             3,
         ));
-        let mut st =
-            authed(Some(agent), store, "test-<model>", None).with_config_path(Some(config), None);
-        st.bots = crate::bots::Bots::build(&cfg, &env);
+        let st = authed(Some(agent), store, "test-<model>", None)
+            .with_config_path(Some(config), None)
+            .with_bots(&cfg, &env);
         (Arc::new(st), instructions)
     }
 
@@ -16057,7 +18079,8 @@ adapter = "telegram"
 
         // And the bot itself has an agent with its own prompt, which is what makes the turn run
         // under its instructions rather than the dashboard's.
-        let agent = st.bots.agent("nox").unwrap().as_ref().unwrap();
+        let bots = st.bots();
+        let agent = bots.agent("nox").unwrap().as_ref().unwrap();
         assert!(agent.system_prompt().contains("you are nox"));
     }
 
@@ -16089,7 +18112,8 @@ adapter = "telegram"
             .unwrap()
             .to_string();
 
-        let bot = st.bots.agent("nox").unwrap().as_ref().unwrap();
+        let bots = st.bots();
+        let bot = bots.agent("nox").unwrap().as_ref().unwrap();
         let agent = st.agent_for(&id).unwrap().expect("a session's agent");
         assert!(
             std::sync::Arc::ptr_eq(&agent, bot),
@@ -16103,7 +18127,7 @@ adapter = "telegram"
 
         // A session the human owns, and an id with no row at all, both answer with the
         // dashboard's agent — the fallback must not swallow the ordinary case.
-        let own = st.agent.clone().expect("the dashboard's own agent");
+        let own = st.agent().expect("the dashboard's own agent");
         for session in ["an-unknown-session", ""] {
             let picked = st
                 .agent_for(session)
@@ -16403,7 +18427,7 @@ adapter = "telegram"
     async fn a_session_title_holding_a_placeholder_reaches_the_page_as_text() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store.append(&id, &Message::user("a question")).unwrap();
         store.rename(&id, "{{FLARES_PANE}}").unwrap();
@@ -16475,7 +18499,7 @@ adapter = "telegram"
     async fn an_archived_session_still_has_a_title_in_the_find_box() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        let store = st.agent.as_ref().unwrap().store().clone();
+        let store = st.agent().unwrap().store().clone();
         let id = store.new_id();
         store
             .append(&id, &Message::user("the walrus migration"))
@@ -16962,5 +18986,727 @@ adapter = "telegram"
                 .any(|s| s["kind"] == json!("queued")),
             "an emptied section is absent, not an empty header: {body}"
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // `/api/routes`, honest settings rows, and live runtime reload
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_route_surface_lists_every_route_and_never_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = "\
+[provider]
+name = \"main-box\"
+base_url = \"https://alice:top-secret-pw@gw.internal/v1\"
+model = \"big\"
+api_key = \"sk-default-must-never-leak\"
+fallback = [\"default\", \"local\"]
+aux = \"fast\"
+
+[[provider.route]]
+name = \"local\"
+base_url = \"http://127.0.0.1:8080/v1\"
+model = \"qwen3\"
+api_key = \"sk-route-must-never-leak\"
+profile = \"custom\"
+
+[[provider.route]]
+name = \"fast\"
+base_url = \"http://127.0.0.1:8081/v1\"
+model = \"gemma-small\"
+";
+        let app = router(mcp_state(dir.path(), fixture));
+        let r = app
+            .oneshot(cron_req("GET", "/api/routes", None, None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = body_text(r).await;
+        assert!(
+            !body.contains("sk-default-must-never-leak"),
+            "default literal api_key leaked: {body}"
+        );
+        assert!(
+            !body.contains("sk-route-must-never-leak"),
+            "route literal api_key leaked: {body}"
+        );
+        assert!(
+            !body.contains("top-secret-pw"),
+            "base_url userinfo leaked: {body}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let routes = parsed["routes"].as_array().expect("routes array");
+        let names: Vec<&str> = routes.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(names, vec!["default", "local", "fast"]);
+
+        let row = |name: &str| {
+            routes
+                .iter()
+                .find(|r| r["name"] == json!(name))
+                .unwrap_or_else(|| panic!("missing route `{name}`: {body}"))
+        };
+        assert_eq!(row("default")["label"], json!("main-box"));
+        assert_eq!(
+            row("default")["base_url"],
+            json!("https://<redacted>@gw.internal/v1")
+        );
+        assert_eq!(row("default")["api_key_literal"], json!(true));
+        // `ECLIPSE_API_KEY` is looked at for the default route before the literal, and this test
+        // machine may legitimately have it in `~/.eclipse/.env` — so the honest assertion is that
+        // a key is reported at all, with the route below pinning the literal case on a name no
+        // environment defines.
+        assert_ne!(
+            row("default")["api_key_status"],
+            json!("unset"),
+            "a literal key is set, so the status cannot say there is none: {body}"
+        );
+        assert_eq!(row("default")["is_default"], json!(true));
+        assert_eq!(row("default")["deletable"], json!(false));
+        assert_eq!(row("default")["in_chain"], json!(true));
+        assert_eq!(row("default")["chain_position"], json!(1));
+        assert!(row("default")["roles"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("fallback#1")));
+
+        assert_eq!(row("local")["label"], serde_json::Value::Null);
+        assert_eq!(row("local")["is_default"], json!(false));
+        assert_eq!(row("local")["deletable"], json!(true));
+        assert_eq!(row("local")["api_key_literal"], json!(true));
+        assert_eq!(row("local")["api_key_status"], json!("literal"));
+        assert_eq!(row("local")["in_chain"], json!(true));
+        assert_eq!(row("local")["chain_position"], json!(2));
+        assert!(row("local")["roles"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("fallback#2")));
+
+        assert_eq!(row("fast")["in_chain"], json!(false));
+        assert_eq!(row("fast")["chain_position"], serde_json::Value::Null);
+        assert!(row("fast")["roles"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("aux")));
+
+        let role_items = parsed["roles"]["items"]
+            .as_array()
+            .expect("roles.items array");
+        assert_eq!(role_items.len(), 10, "{body}");
+        assert_eq!(role_items[0]["key"], json!("fallback"));
+        assert_eq!(role_items[0]["kind"], json!("many"));
+        assert_eq!(role_items[1]["key"], json!("aux"));
+        assert_eq!(role_items[1]["kind"], json!("one"));
+        assert_eq!(role_items[1]["value"], json!("fast"));
+        assert_eq!(role_items[1]["effective"], json!("fast"));
+        assert!(
+            role_items
+                .iter()
+                .all(|item| item["label"].is_string() && item["about"].is_string()),
+            "every role item carries server label and about: {body}"
+        );
+
+        let presets = parsed["presets"].as_array().expect("presets array");
+        assert_eq!(presets.len(), 5, "{body}");
+        let local_preset = presets
+            .iter()
+            .find(|p| p["id"] == json!("local"))
+            .expect("local preset");
+        assert_eq!(local_preset["base_url"], serde_json::Value::Null);
+        assert!(parsed["defaults"]["timeout_secs"].is_number(), "{body}");
+
+        let profiles = parsed["wire_profiles"]
+            .as_array()
+            .expect("wire_profiles array");
+        assert!(profiles.contains(&json!("openai")));
+        assert!(profiles.contains(&json!("custom")));
+        assert!(profiles.contains(&json!("ollama-cloud")));
+    }
+
+    #[tokio::test]
+    async fn a_route_can_be_added_edited_and_removed_from_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = toml_quote_str(&dir.path().join("sessions").display().to_string());
+        let before = format!(
+            "# keep this base fixture comment\n\
+             [provider]\n\
+             base_url = \"http://127.0.0.1:1/v1\"\n\
+             model = \"seed\"\n\
+             [sessions]\n\
+             dir = {sessions}\n"
+        );
+        let app = router(mcp_state(dir.path(), &before));
+        let config_path = dir.path().join("config.toml");
+
+        // Create.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/routes",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "name": "local",
+                    "base_url": "http://127.0.0.1:8080/v1",
+                    "model": "qwen3",
+                    "api_key": "sk-keep-this-literal",
+                    "add_to_fallback": false,
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let created = body_text(r).await;
+        assert!(
+            !created.contains("sk-keep-this-literal"),
+            "POST response must never echo api_key: {created}"
+        );
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            on_disk.contains("# keep this base fixture comment"),
+            "{on_disk}"
+        );
+        assert!(on_disk.contains("name = \"local\""), "{on_disk}");
+
+        // Duplicate name is 409.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/routes",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "name": "local",
+                    "base_url": "http://127.0.0.1:8080/v1",
+                    "model": "qwen3",
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+
+        // Edit one key: null/omitted `api_key` preserves the stored literal and comments survive.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "PUT",
+                "/api/routes/local",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "model": "qwen3-next",
+                    "api_key": null,
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let edited_body: serde_json::Value =
+            serde_json::from_str(&body_text(r).await).expect("json");
+        assert_eq!(edited_body["route"]["model"], json!("qwen3-next"));
+        assert_eq!(edited_body["route"]["api_key_literal"], json!(true));
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            on_disk.contains("# keep this base fixture comment"),
+            "{on_disk}"
+        );
+        assert!(on_disk.contains("model = \"qwen3-next\""), "{on_disk}");
+        assert!(
+            on_disk.contains("sk-keep-this-literal"),
+            "null api_key must leave the stored literal alone: {on_disk}"
+        );
+
+        // Deleting `default` is refused with 400.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "DELETE",
+                "/api/routes/default",
+                Some(TEST_CSRF),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        // Delete the added route.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "DELETE",
+                "/api/routes/local",
+                Some(TEST_CSRF),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            on_disk.contains("# keep this base fixture comment"),
+            "{on_disk}"
+        );
+        assert!(!on_disk.contains("[[provider.route]]"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_route_a_role_names_is_refused_until_it_is_detached() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = toml_quote_str(&dir.path().join("sessions").display().to_string());
+        let fixture = format!(
+            "[provider]\n\
+             base_url = \"http://127.0.0.1:1/v1\"\n\
+             model = \"main\"\n\
+             fallback = [\"default\", \"helper\"]\n\
+             aux = \"helper\"\n\
+             \n\
+             [[provider.route]]\n\
+             name = \"helper\"\n\
+             base_url = \"http://127.0.0.1:2/v1\"\n\
+             model = \"small\"\n\
+             \n\
+             [sessions]\n\
+             dir = {sessions}\n"
+        );
+        let app = router(mcp_state(dir.path(), &fixture));
+        let config_path = dir.path().join("config.toml");
+
+        // Without `?detach=true`: 409 carrying `referenced_by`.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "DELETE",
+                "/api/routes/helper",
+                Some(TEST_CSRF),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let conflict: serde_json::Value = serde_json::from_str(&body_text(r).await).expect("json");
+        let refs = conflict["referenced_by"]
+            .as_array()
+            .expect("referenced_by array");
+        assert!(refs.contains(&json!("provider.fallback")), "{conflict}");
+        assert!(refs.contains(&json!("provider.aux")), "{conflict}");
+
+        // With `?detach=true`: detaches and removes in one edit, and the file still loads.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "DELETE",
+                "/api/routes/helper?detach=true",
+                Some(TEST_CSRF),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let removed: serde_json::Value = serde_json::from_str(&body_text(r).await).expect("json");
+        assert_eq!(removed["removed"], json!(true));
+        let detached = removed["detached"].as_array().expect("detached array");
+        assert!(detached.contains(&json!("provider.fallback")), "{removed}");
+        assert!(detached.contains(&json!("provider.aux")), "{removed}");
+
+        let no_env = |_: &str| -> Option<String> { None };
+        let loaded =
+            eclipse_core::config::Config::load_with_profile(Some(&config_path), None, &no_env)
+                .expect("config must load after detach+remove");
+        assert!(loaded.provider.route.is_empty());
+        assert_eq!(loaded.provider.aux, None);
+        assert_eq!(loaded.provider.fallback, Some(vec!["default".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn the_route_test_endpoint_reports_a_dead_endpoint_without_failing_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = listener.local_addr().unwrap();
+        drop(listener);
+
+        let app = router(state(dir.path(), true));
+        let started = Instant::now();
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/routes/test",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "base_url": format!("http://{closed}/v1"),
+                    "api_key": "sk-dead-probe-secret",
+                })),
+            ))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dead local port should fail well under the 5 s probe timeout, took {elapsed:?}"
+        );
+        let raw = body_text(r).await;
+        assert!(
+            !raw.contains("sk-dead-probe-secret"),
+            "probe response must never echo the key: {raw}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(parsed["ok"], json!(false), "{raw}");
+        assert_eq!(parsed["api_key_status"], json!("literal"), "{raw}");
+        assert_eq!(parsed["models"], json!([]), "{raw}");
+        assert!(
+            parsed["error"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "expected a non-empty error string: {raw}"
+        );
+    }
+
+    /// A `NextRun` write (`POST /api/settings` and `POST /api/routes`) rebuilds the live agent
+    /// behind `AppState::runtime`, so `current_model()`, `GET /api/providers`, and the `Arc<Agent>`
+    /// served to the next turn all change without a process restart; a `RestartProcess` key
+    /// (`web.port`) leaves the live `Arc<Agent>` untouched.
+    #[tokio::test]
+    async fn a_settings_write_rebuilds_the_agent_so_the_next_turn_uses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = toml_quote_str(&dir.path().join("sessions").display().to_string());
+        let workspace = toml_quote_str(&dir.path().display().to_string());
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[provider]\n\
+                 base_url = \"http://127.0.0.1:1/v1\"\n\
+                 model = \"before-model\"\n\
+                 [sessions]\n\
+                 dir = {sessions}\n\
+                 [tools]\n\
+                 workspace_root = {workspace}\n"
+            ),
+        )
+        .unwrap();
+
+        let cfg = eclipse_core::config::Config::load_with_profile(
+            Some(&config_path),
+            None,
+            &eclipse_core::config::process_env,
+        )
+        .unwrap();
+        let initial_agent = Arc::new(
+            Agent::from_config_reporting(
+                &cfg,
+                &eclipse_core::config::process_env,
+                eclipse_core::hooks::Reporting::default(),
+            )
+            .unwrap(),
+        );
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let st = Arc::new(
+            authed(Some(initial_agent.clone()), store, "before-model", None)
+                .with_config_path(Some(config_path), None),
+        );
+        let app = router(st.clone());
+
+        assert_eq!(st.current_model().as_deref(), Some("before-model"));
+
+        // Write a `NextRun` key (`provider.model`) via `/api/settings`.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/settings",
+                Some(TEST_CSRF),
+                Some(json!({"key": "provider.model", "value": "after-model"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_text(r).await).expect("json");
+        assert!(
+            body.get("reload_error").is_none_or(|v| v.is_null()),
+            "reload should succeed: {body}"
+        );
+
+        let rebuilt = st.agent().expect("rebuilt agent");
+        assert!(
+            !Arc::ptr_eq(&initial_agent, &rebuilt),
+            "the live Arc<Agent> must be replaced after a NextRun write"
+        );
+        assert_eq!(st.current_model().as_deref(), Some("after-model"));
+        assert_eq!(st.configured_model().as_deref(), Some("after-model"));
+
+        // Add a fallback route via `/api/routes` and read it back from `GET /api/providers`.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/routes",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "name": "backup",
+                    "base_url": "http://127.0.0.1:2/v1",
+                    "model": "backup-model",
+                    "add_to_fallback": true,
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+
+        let providers: serde_json::Value = serde_json::from_str(
+            &body_text(
+                app.clone()
+                    .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+                    .await
+                    .unwrap(),
+            )
+            .await,
+        )
+        .expect("json");
+        let names: Vec<&str> = providers["providers"]
+            .as_array()
+            .expect("providers array")
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"backup"),
+            "GET /api/providers should reflect the rebuilt agent without a restart: {providers}"
+        );
+
+        // A `RestartProcess` key (`web.port`) must not rebuild the live agent.
+        let before_web_write = st.agent().expect("agent");
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/settings",
+                Some(TEST_CSRF),
+                Some(json!({"key": "web.port", "value": "8899"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let after_web_write = st.agent().expect("agent");
+        assert!(
+            Arc::ptr_eq(&before_web_write, &after_web_write),
+            "web.* writes require a restart and must not rebuild the live agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_write_without_the_csrf_header_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "\
+[provider]
+base_url = \"http://127.0.0.1:1/v1\"
+model = \"main\"
+
+[[provider.route]]
+name = \"local\"
+base_url = \"http://127.0.0.1:2/v1\"
+model = \"small\"
+";
+        let app = router(mcp_state(dir.path(), before));
+        let config_path = dir.path().join("config.toml");
+
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/routes",
+                Some(json!({"name": "added", "base_url": "http://127.0.0.1:3/v1", "model": "m"})),
+            ),
+            (
+                "PUT",
+                "/api/routes/local",
+                Some(json!({"model": "changed"})),
+            ),
+            ("DELETE", "/api/routes/local", None),
+            ("PUT", "/api/routes/roles", Some(json!({"aux": "local"}))),
+            (
+                "POST",
+                "/api/routes/test",
+                Some(json!({"base_url": "http://127.0.0.1:1/v1"})),
+            ),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(cron_req(method, path, None, body))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            let said = body_text(r).await;
+            assert!(said.contains(CSRF_HEADER), "{method} {path}: {said}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            before,
+            "refused writes must not touch config.toml"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_rows_are_honest_about_unset_values_optional_words_and_section_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"seed\"\n",
+        )
+        .unwrap();
+        let app = router(state_with(dir.path(), true, Some(path)));
+        let body: serde_json::Value = serde_json::from_str(
+            &body_text(
+                app.clone()
+                    .oneshot(get_req("/api/settings", "127.0.0.1:8787"))
+                    .await
+                    .unwrap(),
+            )
+            .await,
+        )
+        .expect("json");
+
+        assert!(body["path"].is_string(), "path present: {body}");
+        assert_eq!(body["configured"], json!(true), "configured flag: {body}");
+        let order = body["section_order"]
+            .as_array()
+            .expect("section_order array");
+        assert_eq!(order.first(), Some(&json!("provider")), "{body}");
+
+        let rows = body["settings"].as_array().expect("settings array");
+        let row = |key: &str| {
+            rows.iter()
+                .find(|r| r["key"] == json!(key))
+                .unwrap_or_else(|| panic!("missing `{key}`"))
+        };
+
+        // Unset optional keys report `value: null`, never `"(not set)"`.
+        assert_eq!(
+            row("provider.temperature")["value"],
+            serde_json::Value::Null
+        );
+        assert_eq!(row("provider.temperature")["optional"], json!(true));
+        assert_eq!(row("provider.vision")["value"], serde_json::Value::Null);
+        assert_eq!(row("provider.vision")["optional"], json!(true));
+        assert_eq!(row("agent.trace_content")["optional"], json!(false));
+
+        // Non-numeric words are exposed for `agent.max_iterations`, empty elsewhere.
+        let words = row("agent.max_iterations")["words"]
+            .as_array()
+            .expect("words array");
+        assert!(words.contains(&json!("unlimited")), "{words:?}");
+        assert_eq!(row("provider.timeout_secs")["words"], json!([]));
+
+        // Section prose comes from `section_about`.
+        assert!(
+            row("provider.model")["about_group"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "{}",
+            row("provider.model")
+        );
+
+        // `/set` reports `applies` and never echoes a secret's value.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({
+                    "message": "/set provider.api_key sk-verb-secret-do-not-echo"
+                })))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let reply = events[0].1["text"].as_str().unwrap();
+        assert!(
+            !reply.contains("sk-verb-secret-do-not-echo"),
+            "/set must never echo a secret: {reply}"
+        );
+        assert!(reply.contains("(set)"), "{reply}");
+        assert!(reply.contains("next run"), "{reply}");
+
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/set web.port 8999"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let reply = events[0].1["text"].as_str().unwrap();
+        assert!(
+            reply.contains("restart"),
+            "/set must report the server's applies string for web.*: {reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_roles_are_updated_atomically_and_overlay_refuses_deleting_base_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home/.eclipse");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.join("config.toml");
+        let sessions = toml_quote_str(&dir.path().join("sessions").display().to_string());
+        std::fs::write(
+            &base,
+            format!(
+                "[provider]\n\
+                 base_url = \"http://127.0.0.1:1/v1\"\n\
+                 model = \"main\"\n\
+                 \n\
+                 [[provider.route]]\n\
+                 name = \"shared\"\n\
+                 base_url = \"http://127.0.0.1:2/v1\"\n\
+                 model = \"small\"\n\
+                 \n\
+                 [sessions]\n\
+                 dir = {sessions}\n"
+            ),
+        )
+        .unwrap();
+
+        // Atomic roles update on base.
+        let base_app = router(state_with(dir.path(), true, Some(base.clone())));
+        let r = base_app
+            .oneshot(cron_req(
+                "PUT",
+                "/api/routes/roles",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "fallback": ["default", "shared"],
+                    "aux": "shared",
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let parsed: serde_json::Value = serde_json::from_str(&body_text(r).await).expect("json");
+        assert_eq!(parsed["roles"]["aux"], json!("shared"));
+        assert_eq!(parsed["roles"]["approver"], serde_json::Value::Null);
+        assert_eq!(
+            parsed["roles"]["effective"]["approver"],
+            json!("shared"),
+            "unset approver resolves to aux: {parsed}"
+        );
+        assert_eq!(
+            parsed["roles"]["effective"]["delegate"],
+            json!("default"),
+            "unset delegate resolves to primary chain hop: {parsed}"
+        );
+
+        // Under a profile overlay, deleting a route that exists only in base is refused (409).
+        let st = match Arc::try_unwrap(state(dir.path(), true)) {
+            Ok(st) => st,
+            Err(_) => panic!("state not shared yet"),
+        }
+        .with_config_path(Some(base), Some("work".into()))
+        .with_config_targets(false, Some(root));
+        let overlay_app = router(Arc::new(st));
+        let r = overlay_app
+            .oneshot(cron_req(
+                "DELETE",
+                "/api/routes/shared",
+                Some(TEST_CSRF),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
     }
 }
