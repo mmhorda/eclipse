@@ -438,7 +438,12 @@ fn reply_lines(
     let width = width.max(1);
     let mut out = Vec::new();
     for line in md::parse_range(text, from, to) {
-        let (base, spans) = match &line.kind {
+        // `gutter` is the frame's left edge for a code line. It is drawn on *every* row of a
+        // wrapped line, so it sits outside the wrap — like the indent — rather than as the first
+        // word of the code. `#918`: baked into the wrapped content, it stayed on the first row and
+        // the overflow wrapped onto a second with no bar, so the leftover (a lone `)` from
+        // `print(probe(ep))` at a narrow width) read as a stray fragment instead of code.
+        let (base, spans, gutter) = match &line.kind {
             // The frame is the terminal's own: a left edge and a label, never a rule to the
             // margin, because the width a line was drawn at is the width it keeps.
             md::LineKind::Fence { info, .. } => (
@@ -451,6 +456,7 @@ fn reply_lines(
                     },
                     kind: md::Kind::Bar,
                 }],
+                None,
             ),
             md::LineKind::FenceEnd => (
                 Style::default().fg(DIM),
@@ -458,18 +464,13 @@ fn reply_lines(
                     text: "└".to_string(),
                     kind: md::Kind::Bar,
                 }],
+                None,
             ),
             md::LineKind::Code => {
                 if line.spans.is_empty() {
-                    (Style::default(), Vec::new())
+                    (Style::default(), Vec::new(), None)
                 } else {
-                    let mut spans = Vec::with_capacity(line.spans.len() + 1);
-                    spans.push(md::Span {
-                        text: "│ ".to_string(),
-                        kind: md::Kind::Bar,
-                    });
-                    spans.extend(line.spans.iter().cloned());
-                    (Style::default(), spans)
+                    (Style::default(), line.spans.clone(), Some("│ "))
                 }
             }
             md::LineKind::Heading(level) => {
@@ -480,13 +481,23 @@ fn reply_lines(
                     2 => Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                     _ => Style::default().add_modifier(Modifier::BOLD),
                 };
-                (base, line.spans.clone())
+                (base, line.spans.clone(), None)
             }
-            md::LineKind::Body => (Style::default(), line.spans.clone()),
+            md::LineKind::Body => (Style::default(), line.spans.clone(), None),
         };
-        for row in styled_rows(&spans, width) {
-            let mut parts = Vec::with_capacity(row.len() + 1);
+        // A code line gives up two cells to the bar, so it wraps that much narrower; every other
+        // line uses the full width.
+        let budget = if gutter.is_some() {
+            width.saturating_sub(2).max(1)
+        } else {
+            width
+        };
+        for row in styled_rows(&spans, budget) {
+            let mut parts = Vec::with_capacity(row.len() + 2);
             parts.push(Span::styled(indent.to_string(), Style::default()));
+            if let Some(bar) = gutter {
+                parts.push(Span::styled(bar.to_string(), Style::default().fg(DIM)));
+            }
             for (text, style) in row {
                 parts.push(Span::styled(text, base.patch(style)));
             }
@@ -2054,11 +2065,30 @@ fn wrap_spans(text: &str, width: usize) -> (Vec<String>, Vec<usize>) {
                 used = 0;
                 line_at = word_at;
             }
-            if w <= width {
+            // The word fits after whatever is already on the line — the indent, or nothing after
+            // a wrap. Measuring `w` alone dropped the indent, so an indented line measured short
+            // and overflowed its cells (`#918`).
+            if used + w <= width {
                 line.push_str(word);
-                used = w;
+                used += w;
                 word_at += word.chars().count() + 1;
                 continue;
+            }
+            // The line holds only the paragraph's indentation and the word does not fit after it:
+            // the indent keeps its own row and the word starts fresh, rather than being measured
+            // alone and overflowing the indent (`#918`). At this point `used > 0` can only be the
+            // indent — a line pushed by the wrap above has `used = 0`.
+            if used > 0 {
+                out.push(std::mem::take(&mut line));
+                starts.push(line_at);
+                used = 0;
+                line_at = word_at;
+                if w <= width {
+                    line.push_str(word);
+                    used = w;
+                    word_at += word.chars().count() + 1;
+                    continue;
+                }
             }
             // A word longer than the line — a base64 blob, a minified JSON line — is cut where the
             // cells run out, walking it once (`#777`). Measuring and re-copying the remainder on
@@ -2146,6 +2176,30 @@ mod tests {
                 .map(|row| row.into_iter().map(|(t, _)| t).collect::<String>())
                 .collect();
             assert_eq!(rows, wrap(text, width), "{text:?} at width {width}");
+        }
+    }
+
+    /// `#918`: a fence from the "show me a code snippet" prompt — wide (two-cell) emoji and the
+    /// `print(probe(ep))` / `... as r:` lines. Every row must fit its width in CELLS; if the wrap
+    /// measured characters, a row of wide glyphs would overflow and the terminal would wrap the
+    /// overflow itself, leaving a fragment (the lone `)` the issue saw) on its own line.
+    #[test]
+    fn a_fence_with_wide_characters_wraps_on_cells() {
+        let text = "```python\nimport urllib.request\n\ndef probe(ep):\n    print(probe(ep))\n\nfor ep in ['a', 'b']:\n    with urllib.request.urlopen(ep, timeout=2) as r:\n        print(ep, '\u{2705}')\n    print(ep, '\u{274c}')\n```";
+        for width in (12usize..=100).step_by(2) {
+            let lines = reply_fragment(text, width);
+            for line in &lines {
+                let cells: usize = line
+                    .spans
+                    .iter()
+                    .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                    .sum();
+                let row: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                assert!(
+                    cells <= width,
+                    "width {width}: row is {cells} cells (overflows, terminal re-wraps it): {row:?}"
+                );
+            }
         }
     }
 
