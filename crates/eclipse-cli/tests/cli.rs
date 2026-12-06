@@ -3229,7 +3229,7 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     write_config(
         home.path(),
         "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
-         [plugins]\nenabled = [\"greeter\"]\n\
+         [plugins]\nenabled = [\"greeter\"]\ntrust = [\"greeter:greet\"]\n\
          [tools]\ndisabled = [\"shell\"]\n",
     );
 

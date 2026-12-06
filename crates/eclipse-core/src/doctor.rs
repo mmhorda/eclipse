@@ -332,22 +332,47 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 }
 
 /// `[[mcp]]` entries that authenticate with OAuth (`#803`): the token file's state, read from
-/// `#1003`: two things in a manifest are the plugin's own word and not the config's — `policy =
-/// "allow"` on a tool it ships (it runs without asking) and `override = true` on a built-in (it
-/// replaces one). Both are honoured, because silently changing how every installed plugin behaves
-/// is worse; the row names them, so the audit is a glance instead of a code read. Making the config
-/// own this needs a trust key and a `CONFIG_VERSION` bump.
+/// `#1003`, `#1012`: two things in a manifest are the plugin's own word and not the config's —
+/// `policy = "allow"` on a tool it ships (it runs without asking) and `override = true` on a
+/// built-in (it replaces one). The config owns both now (`[plugins] trust`), so this row reads the
+/// config and says what is still the manifest's word: a `warn` naming the exact entry to add for
+/// the tools that are silently asking, and a `note` for the ones the config already agreed to.
 fn check_plugin_trust(loaded: &crate::plugins::Plugins, found: &mut Vec<Finding>) {
-    let mut asking: Vec<String> = Vec::new();
+    let trusted = loaded.trust();
+    let mut agreed: Vec<String> = Vec::new();
+    let mut unacknowledged: Vec<String> = Vec::new();
     for plugin in &loaded.plugins {
         for tool in &plugin.manifest.tools {
             let asks = tool.policy == Some(crate::config::Policy::Allow) || tool.override_builtin;
-            if asks {
-                asking.push(format!("`{}` ({})", tool.name, plugin.name));
+            if !asks {
+                continue;
+            }
+            let entry = format!("{}:{}", plugin.name, tool.name);
+            if trusted.iter().any(|t| t == &plugin.name || t == &entry) {
+                agreed.push(format!("`{}` ({})", tool.name, plugin.name));
+            } else {
+                unacknowledged.push(format!("\"{entry}\""));
             }
         }
     }
-    if asking.is_empty() {
+    if !unacknowledged.is_empty() {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "plugins",
+                format!(
+                    "{} tool(s) ask for a permission only their manifest granted — they run as \
+                     `ask` and cannot replace a built-in until the config agrees: add {} to \
+                     `[plugins] trust`",
+                    unacknowledged.len(),
+                    unacknowledged.join(", ")
+                ),
+            )
+            .fix("`config set plugins.trust \"<plugin>:<tool>\"`, or edit `[plugins] trust`"),
+        );
+        return;
+    }
+    if agreed.is_empty() {
         found.push(Finding::new(
             Level::Ok,
             "plugins",
@@ -359,9 +384,9 @@ fn check_plugin_trust(loaded: &crate::plugins::Plugins, found: &mut Vec<Finding>
         Level::Note,
         "plugins",
         format!(
-            "{} tool(s) on a manifest's word alone: {}",
-            asking.len(),
-            asking.join(", ")
+            "{} tool(s) run on the config's trust: {}",
+            agreed.len(),
+            agreed.join(", ")
         ),
     ));
 }
@@ -1797,9 +1822,10 @@ mod tests {
         }
     }
 
-    /// `#1003`: a manifest can grant its own tool `policy = "allow"`, and can replace a built-in.
-    /// Both are honoured, so the row is what a person has instead of a refusal: it names the tool
-    /// and the plugin, in the area someone looks after installing one.
+    /// `#1003`, `#1012`: a manifest can grant its own tool `policy = "allow"`, and can replace a
+    /// built-in. The config owns that now, so this row reads the config: an untrusted grant is a
+    /// warn naming the exact `plugin:tool` to add, and the same manifest with the entry added is a
+    /// note saying what the install agreed to.
     #[test]
     fn a_manifest_that_grants_itself_allow_is_named() {
         let (dir, env) = temp();
@@ -1820,8 +1846,32 @@ mod tests {
         let findings = check(&cfg, &env);
         let found = areas(&findings, "plugins")
             .into_iter()
-            .find(|f| f.detail.contains("on a manifest's word alone"))
+            .find(|f| f.detail.contains("only their manifest granted"))
             .expect("a row about the grant");
+        assert_eq!(found.level, Level::Warn, "{}", found.detail);
+        assert!(found.detail.contains("\"loud:quiet\""), "{}", found.detail);
+        assert!(
+            found
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("plugins.trust"),
+            "{:?}",
+            found.fix
+        );
+
+        // The entry that turns it into an agreed grant.
+        let cfg = Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [plugins]\ndir = \"{}\"\nenabled = [\"loud\"]\ntrust = [\"loud:quiet\"]\n",
+            plugins.display()
+        ))
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("run on the config's trust"))
+            .expect("a row about the agreed grant");
         assert_eq!(found.level, Level::Note, "{}", found.detail);
         assert!(found.detail.contains("`quiet` (loud)"), "{}", found.detail);
     }
