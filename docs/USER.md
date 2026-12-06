@@ -1455,6 +1455,46 @@ reaches into your home directory through it would be in the system prompt with n
 approve. The global `AGENT.md` in your profile is yours, so it may point anywhere. A context
 file larger than 1 MB is read only up to that point.
 
+### An external memory bank
+
+`MEMORY.md` is small on purpose: a few thousand characters, injected verbatim into every turn, and
+hand-editable. The archive behind it can be large — a server that indexes what you have worked on
+and finds things by meaning rather than by keyword. Eclipse can use one:
+
+```toml
+[memory]
+backend = "hindsight"                          # `file` (the default) is MEMORY.md alone
+bank_url = "http://192.168.1.120:9177"
+bank = "hermes-default"
+bank_budget_tokens = 1200                     # what one recall may answer with
+bank_allow_cloud = false                      # a bank off this machine and this LAN is refused
+bank_retain = "off"                           # `settled` also sends each finished run's turn
+bank_timeout_secs = 20
+```
+
+**Two layers, not one store.** `MEMORY.md` stays what it is: the identity layer, on disk, in every
+prompt, still printed by `eclipse context show`. The bank is the archive layer, reached only when the
+model decides to look, with a query it writes. That is why nothing from the bank appears in a fresh
+session on its own — the same reasoning that keeps `recall-sessions` off by default (see
+[Memory across sessions](#memory-across-sessions-recall-sessions)).
+
+**The verbs.** With a bank, the `memory` tool offers `recall` (ranked facts, with the score that
+ranked them and the date each was mentioned), `reflect` (the bank's own synthesised answer over
+everything it holds), `add` (retain a fact), and `list` (how much the bank holds). `patch` and
+`remove` do not exist on a bank — a fact is an extracted row, not a line in a file — so the tool says
+so and suggests retaining a correcting fact instead, or editing `MEMORY.md` by hand.
+
+**Privacy is code.** `bank_allow_cloud = false` refuses a `bank_url` that is not on this machine or
+this LAN at load, with the same sentence `[vision]` gives a picture route: retaining a transcript
+off this box is the largest egress the program makes. `bank_retain = "settled"` is the one setting
+that sends something without a tool call — the run's own prompt and answer, once, after it finishes
+— and it is off unless you ask. Every retain is passed through the `redact-secrets` patterns first,
+so a key in a transcript does not leave the machine.
+
+**When the bank is down** nothing fails: `memory recall` answers with the URL and the HTTP status,
+`eclipse doctor` shows one row, and the problems pane carries one line about the last retain that
+did not land. A memory server is not a dependency of a run.
+
 **What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
 blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
 `MEMORY.md`, then the skills index (see [Skills](#skills)).

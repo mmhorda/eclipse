@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 9;
+pub const CONFIG_VERSION: u32 = 10;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1688,6 +1688,10 @@ pub struct Config {
     pub hooks: HooksConfig,
     pub context: ContextPolicyConfig,
     pub user: UserConfig,
+    /// `[memory]`: which store the durable knowledge goes to (`#802`). Absent means `file`, which
+    /// is `MEMORY.md` and nothing else — byte for byte what every earlier build did.
+    #[serde(default)]
+    pub memory: MemoryConfig,
     pub skills: SkillsConfig,
     pub vision: VisionConfig,
     pub audio: AudioConfig,
@@ -1931,6 +1935,166 @@ impl Default for UserConfig {
     }
 }
 
+/// `[memory]`: which store the agent's durable knowledge goes to (`#802`).
+///
+/// Two layers, named, and the default is the one that has always been there. `file` is `MEMORY.md`:
+/// small, verbatim, injected into every turn, hand-editable, never leaving the disk. `hindsight` is
+/// a bank on this machine or this LAN, searched on demand by the `memory` tool's `recall` and
+/// `reflect` verbs, and never injected on its own — an ambient recall would anchor a fresh topic on
+/// last week's, which is the reasoning `hooks::DEFAULT_ORDER` records for keeping `recall-sessions`
+/// off.
+///
+/// `MEMORY.md` does not go away on `hindsight`: it stays the identity layer, still loaded from disk
+/// and still printed by `context show`, while the tool's writes and lookups go to the bank.
+///
+/// The bank's keys are flat here, prefixed `bank_`, rather than a `[memory.hindsight]` table: the
+/// settings catalogue is `section.key` and a test holds it to one dot, so a sub-table would be a
+/// structure nothing could `config set`. A group of settings is spelled as one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MemoryConfig {
+    pub backend: MemoryBackend,
+    /// The bank id to write to and recall from: `hermes-default`. A URL path segment, so letters,
+    /// digits, `-` and `_`.
+    pub bank: String,
+    /// The bank's base URL: `http://192.168.1.120:9177`. No default — a bank is somewhere.
+    pub bank_url: String,
+    /// What one `recall` may spend on its answer, in tokens. The bank cuts to it; the tool prints
+    /// what was dropped when it does.
+    pub bank_budget_tokens: usize,
+    /// Whether a `bank_url` that is not this machine or this LAN may be used at all.
+    ///
+    /// `false` by default, and the check is code rather than a paragraph: retaining a transcript
+    /// off this box is the largest egress in the program, so it gets the same gate `[vision]` gives
+    /// a picture. A name that cannot be resolved to a private address is the internet until proven
+    /// otherwise.
+    pub bank_allow_cloud: bool,
+    /// What a finished run does with its own transcript: nothing, or hand it over once.
+    pub bank_retain: RetainWhen,
+    /// How long one bank call may take. A bank that is down must cost this much and no more.
+    pub bank_timeout_secs: u64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            backend: MemoryBackend::File,
+            bank: String::new(),
+            bank_url: String::new(),
+            bank_budget_tokens: crate::memory_bank::DEFAULT_BUDGET_TOKENS,
+            bank_allow_cloud: false,
+            bank_retain: RetainWhen::Off,
+            bank_timeout_secs: crate::memory_bank::DEFAULT_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Which store `[memory] backend` names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryBackend {
+    /// `MEMORY.md` and nothing else: the behaviour every install before `#802` had.
+    #[default]
+    File,
+    /// A Hindsight bank reached over HTTP, with `MEMORY.md` still the identity layer.
+    Hindsight,
+}
+
+impl MemoryBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryBackend::File => "file",
+            MemoryBackend::Hindsight => "hindsight",
+        }
+    }
+}
+
+/// `[memory] bank_retain`: whether a finished run hands its own transcript to the bank.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RetainWhen {
+    /// Nothing is sent. The default, and what every install gets without asking.
+    #[default]
+    Off,
+    /// The run's own prompt and answer, once, after the run settles.
+    Settled,
+}
+
+impl MemoryConfig {
+    /// What a bank needs before a run may reach it (`#802`).
+    ///
+    /// Checked at load, not at the first recall: a backend with no `bank_url` is a config mistake,
+    /// and the moment to say so is before a session starts believing it has an archive.
+    pub fn validate(&self) -> Result<()> {
+        if self.backend == MemoryBackend::File {
+            return Ok(());
+        }
+        if self.bank_url.trim().is_empty() {
+            return Err(Error::Config(
+                "memory.backend = \"hindsight\" needs memory.bank_url: the address of the bank, \
+                 e.g. \"http://192.168.1.120:9177\""
+                    .into(),
+            ));
+        }
+        if self.bank.trim().is_empty() {
+            return Err(Error::Config(
+                "memory.backend = \"hindsight\" needs memory.bank: the id to write to and recall \
+                 from, e.g. \"hermes-default\""
+                    .into(),
+            ));
+        }
+        let bad_id = self
+            .bank
+            .trim()
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        if bad_id {
+            return Err(Error::Config(format!(
+                "memory.bank: {:?} is not a bank id; letters, digits, `-` and `_` only — it is a \
+                 URL path segment",
+                self.bank.trim()
+            )));
+        }
+        let parsed = reqwest::Url::parse(self.bank_url.trim()).map_err(|e| {
+            Error::Config(format!(
+                "memory.bank_url: {:?} is not a URL ({e})",
+                self.bank_url.trim()
+            ))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(Error::Config(format!(
+                "memory.bank_url: {} is not an http or https URL",
+                self.bank_url.trim()
+            )));
+        }
+        if !self.bank_allow_cloud && !crate::vision::is_local_url(&self.bank_url) {
+            return Err(Error::Config(format!(
+                "memory.bank_url: {} is not on this machine or this LAN, and retaining a \
+                 transcript is the largest egress this program makes — the same gate a picture \
+                 gets. Point it at a local bank, or set memory.bank_allow_cloud = true to send \
+                 the transcript to the internet anyway",
+                self.bank_url.trim()
+            )));
+        }
+        if self.bank_budget_tokens < 64 {
+            return Err(Error::Config(format!(
+                "memory.bank_budget_tokens: {} is too small for a recall to answer with; 64 is the \
+                 floor and {} is the default",
+                self.bank_budget_tokens,
+                crate::memory_bank::DEFAULT_BUDGET_TOKENS
+            )));
+        }
+        if self.bank_timeout_secs == 0 {
+            return Err(Error::Config(
+                "memory.bank_timeout_secs: 0 would fail every call before it was sent; use at \
+                 least 1 (default 20)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// `[skills]`: how much of the prompt the skills index may take.
 ///
 /// One field, because one thing reads it. Where skills are searched is fixed by the layout
@@ -2157,6 +2321,7 @@ impl Config {
         // At load, so a typo in the route table is the first thing said and not the thing a
         // run trips over once it has already started talking to a server.
         cfg.validate_routes()?;
+        cfg.memory.validate()?;
         cfg.context.validate()?;
         cfg.audio.validate()?;
         cfg.tools.validate()?;
@@ -3243,6 +3408,7 @@ const SECTION_ORDER: &[&str] = &[
     "update",
     "hooks",
     "user",
+    "memory",
     "skills",
     "vision",
     "audio",
@@ -4547,6 +4713,89 @@ model = "qwen-3.6-35b-a3b"
             cfg.pickable_routes_outside_chain(),
             vec!["ovms".to_string()],
             "but a person may still pin a turn there"
+        );
+    }
+
+    /// `#802`: a backend with nowhere to go is a load error, and it names the key rather than
+    /// failing at the first recall inside a session that already believed it had an archive.
+    #[test]
+    fn a_bank_backend_with_no_url_or_no_bank_is_refused_at_load() {
+        let no_url = Config::from_toml_str("[memory]\nbackend = \"hindsight\"\n").unwrap();
+        let err = no_url.memory.validate().unwrap_err().to_string();
+        assert!(err.contains("memory.bank_url"), "{err}");
+
+        let no_bank = Config::from_toml_str(
+            "[memory]\nbackend = \"hindsight\"\nbank_url = \"http://127.0.0.1:9177\"\n",
+        )
+        .unwrap();
+        let err = no_bank.memory.validate().unwrap_err().to_string();
+        assert!(err.contains("memory.bank"), "{err}");
+
+        // The file backend needs neither, which is the point of the default.
+        let file = Config::from_toml_str("[memory]\nbackend = \"file\"\n").unwrap();
+        file.memory.validate().unwrap();
+    }
+
+    /// `#802`: a transcript leaving this box for the internet is the same class of decision a
+    /// picture leaving it is, so it gets the same gate — and the same escape hatch, spelled out.
+    #[test]
+    fn only_a_local_bank_is_reached_without_allow_cloud() {
+        let build = |url: &str, allow: bool| {
+            Config::from_toml_str(&format!(
+                "[memory]\nbackend = \"hindsight\"\nbank_url = \"{url}\"\n\
+                 bank = \"hermes-default\"\nbank_allow_cloud = {allow}\n"
+            ))
+            .unwrap()
+        };
+        for url in [
+            "http://127.0.0.1:9177",
+            "http://192.168.1.120:9177",
+            "http://localhost:9177",
+        ] {
+            build(url, false)
+                .memory
+                .validate()
+                .unwrap_or_else(|e| panic!("{url} is local: {e}"));
+        }
+        let err = build("https://api.example.com", false)
+            .memory
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("memory.bank_url"), "{err}");
+        assert!(err.contains("allow_cloud = true"), "{err}");
+        build("https://api.example.com", true)
+            .memory
+            .validate()
+            .unwrap();
+    }
+
+    /// `#802`: the keys are settings, so `config set` finds them — flat scalars in `[memory]`, with
+    /// `bank_` on the ones that belong to the bank, and the catalogue is derived from the struct.
+    #[test]
+    fn the_bank_keys_are_settings_a_person_can_set() {
+        use crate::config::settings::set_in_text;
+        let word = |text: &str| toml::Value::String(text.to_string());
+        let mut text =
+            set_in_text("", "memory.bank", &word("hermes-default")).expect("a settable key");
+        assert_eq!(
+            Config::from_toml_str(&text).unwrap().memory.bank,
+            "hermes-default"
+        );
+        text = set_in_text(&text, "memory.backend", &word("hindsight")).expect("a settable key");
+        let cfg = Config::from_toml_str(&text).unwrap();
+        assert_eq!(cfg.memory.backend, MemoryBackend::Hindsight);
+        text = set_in_text(&text, "memory.bank_retain", &word("settled"))
+            .expect("the retain policy is a word a person types: off | settled");
+        assert_eq!(
+            Config::from_toml_str(&text).unwrap().memory.bank_retain,
+            RetainWhen::Settled
+        );
+        text = set_in_text(&text, "memory.bank_url", &word("http://127.0.0.1:9177"))
+            .expect("a settable key");
+        assert_eq!(
+            Config::from_toml_str(&text).unwrap().memory.bank_url,
+            "http://127.0.0.1:9177"
         );
     }
 

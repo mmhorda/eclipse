@@ -31,6 +31,9 @@ pub enum Kind {
     Context,
     /// The configuration itself — a route that is not a route, a value that is the wrong type.
     Config,
+    /// The external memory bank (`#802`): a retain that did not land. A run never fails because of
+    /// it, so this is the one place the failure is visible.
+    Memory,
 }
 
 impl Kind {
@@ -41,6 +44,7 @@ impl Kind {
             Kind::Skill => "skill",
             Kind::Context => "context",
             Kind::Config => "config",
+            Kind::Memory => "memory",
         }
     }
 }
@@ -252,6 +256,23 @@ pub fn collect(cfg: &Config, env: EnvFn) -> Report {
                     ))
                 }
                 Some(_) => {}
+            }
+        }
+    }
+
+    // `#802`: a retain that did not land is a line here and nowhere else — the run it belonged to
+    // answered normally. The file was written by the run that tried, so this reports the last
+    // attempt rather than inventing one, and a profile with no bank never opens it.
+    if cfg.memory.backend == crate::config::MemoryBackend::Hindsight
+        && cfg.memory.bank_retain == crate::config::RetainWhen::Settled
+    {
+        if let Ok(state) = cfg.state_dir(env) {
+            if let Some(retain) = crate::memory_bank::RetainReport::read(&state) {
+                if !retain.ok {
+                    report
+                        .problems
+                        .push(Problem::new(Kind::Memory, retain.line()));
+                }
             }
         }
     }

@@ -2753,6 +2753,44 @@ without reading code. A `[hooks.recall-sessions]` table with the hook *not* in `
 error rather than a silent no-op, which is why the starter documents its knobs in the comment and
 configures nothing.
 
+## An external memory bank (`#802`)
+
+`[memory] backend = "file" | "hindsight"`, and `file` is byte for byte what every earlier build did:
+`MEMORY.md`, one budget, no network. `hindsight` adds a second layer — a bank on this machine or this
+LAN — and changes nothing about the first: `MEMORY.md` is still discovered, still budgeted, still
+injected, still printed by `context show`. The split is the whole design. The identity layer is small,
+verbatim and always present; the archive is large, searched on demand and absent until a tool call
+asks for it. An ambient recall would anchor a fresh topic on last week's, which is why
+`recall-sessions` ships off and why nothing here injects.
+
+**Four decisions worth being able to find later.**
+
+- **The bank's keys are flat, `bank_*`, inside `[memory]`.** The first cut had `[memory.hindsight]`,
+  which is the shape a reader expects — and the settings catalogue cannot express it:
+  `the_catalogue_is_derived_from_the_config_itself` holds every path to exactly one dot, because
+  `place_line` edits one key inside one section and the dashboard's settings form is built from the
+  same list. Teaching the catalogue to descend is a change to every surface; prefixing six keys is a
+  change to one. `config set memory.bank_url …` works, so the exception never has to exist.
+- **Redaction lives inside `Bank::retain`, not at its call sites.** A retain is the largest egress
+  the program makes, and a step every caller must remember is a step one caller will forget.
+  `[hooks.redact-secrets] allow` deliberately does not reach this path: an exemption is a promise
+  about a file staying local, and this call is the one place that promise cannot hold.
+- **A failed retain is recorded, never returned.** `retain_settled` writes `state/memory-retain.json`
+  — one attempt, overwritten, `ok` and the sentence that came back — and `problems::collect` and
+  `doctor` read it. A run that answered must not fail because the memory server was down, and a
+  spawn-and-forget would lose the failure entirely on a one-shot CLI, which is why the call is
+  awaited at settle with the bank's own timeout and the `retain = "settled"` opt-in.
+- **The document id is a fingerprint of the content** (`memory_bank::fingerprint`, FNV-1a). A resumed
+  run that re-sends the same exchange names the same document, so the bank consolidates instead of
+  filing it twice; an id that changed per attempt would defeat its own dedup.
+
+**The probe is not the client.** `doctor` is a synchronous report over a config that may be broken,
+so `memory_bank::probe` is one HTTP/1.1 status line over a `TcpStream` with the caller's timeout: it
+asks `/health/ready`, then the bank id itself, because a 404 on the second is the one answer that
+names the bank rather than the host. An `https` bank is answered by the connect alone — a
+hand-written TLS handshake for a status code is not worth the code, and the run is the authority on
+whether a TLS bank serves.
+
 ## A timeout is a silence budget, not a deadline
 
 `provider.timeout_secs` is applied as reqwest's `connect_timeout` plus a per-read idle timeout, and

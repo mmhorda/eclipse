@@ -609,6 +609,14 @@ pub fn about(path: &str) -> &'static str {
         ("provider.approver", "The route that answers a smart-approval verdict; unset falls back to `aux`, then to the run's route"),
         ("provider.title", "The route that rewrites a session's title once; unset falls back to `aux`, then to the run's route"),
         ("provider.judge", "The route that answers the judgement questions (compaction, /goal, /loop --until); unset falls back to `aux`"),
+        // [memory] (`#802`)
+        ("memory.backend", "Where the agent's durable knowledge goes: `file` is MEMORY.md, `hindsight` is a bank on this LAN searched with `memory recall`"),
+        ("memory.bank", "The bank id to write to and recall from, e.g. hermes-default — it is a URL path segment"),
+        ("memory.bank_url", "The bank's base URL: scheme, host and port of the Hindsight server, with no trailing slash; required when backend = \"hindsight\""),
+        ("memory.bank_budget_tokens", "How many tokens one `memory recall` may answer with; what does not fit is cut, with a note"),
+        ("memory.bank_allow_cloud", "Allow a bank URL that is not on this machine or this LAN — retaining a transcript off the box is the largest egress it makes"),
+        ("memory.bank_retain", "What a finished run does with its own prompt and answer: `off` sends nothing, `settled` retains them once"),
+        ("memory.bank_timeout_secs", "How long one bank call may take before it is treated as a down bank"),
         ("provider.base_url", "Base URL of an OpenAI-compatible API, up to the `/v1`"),
         ("provider.context_budget_tokens", "Soft cap on the conversation sent to the model, in estimated tokens (characters / 4, a rough heuristic)"),
         ("provider.delegate", "The route a `delegate` call's child agent runs on unless the call names one"),
@@ -824,6 +832,8 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         // Three values, so it gets a list like every other enumeration: without this the settings
         // form and `config set vision.mode <TAB>` offered nothing for a key that only accepts
         // these three words (`#424`).
+        "memory.backend" => &["file", "hindsight"],
+        "memory.bank_retain" => &["off", "settled"],
         "vision.mode" => &["native", "text", "auto"],
         // `smart` shipped in #340 and was missing here, so the dashboard's select could not offer
         // the mode the build supports (#546).
