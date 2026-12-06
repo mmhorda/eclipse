@@ -20,6 +20,7 @@ use std::sync::Arc;
 /// One bot's agent, or the reason it does not have one.
 pub type BotAgent = std::result::Result<Arc<Agent>, String>;
 
+#[derive(Clone)]
 pub struct Bots {
     /// In declaration order — `BTreeMap` in the config, kept that way here so the tab lists the
     /// same order twice.

@@ -809,7 +809,8 @@ async fn run_bot_turn(
     prompt: String,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<String, String> {
-    let agent = match state.bots.agent(&bot_name) {
+    let bots = state.bots();
+    let agent = match bots.agent(&bot_name) {
         Some(Ok(agent)) => Arc::clone(agent),
         Some(Err(why)) => return Err(format!("bot `{bot_name}` cannot run: {why}")),
         None => return Err(format!("bot `{bot_name}` is not declared")),
@@ -1072,7 +1073,7 @@ mod tests {
             "sys".into(),
             3,
         ));
-        let mut st = AppState::new(
+        let st = AppState::new(
             Some(main_agent),
             store.clone(),
             "test-model".into(),
@@ -1094,7 +1095,7 @@ mod tests {
             let mut bot_cfg = BotConfig::default();
             bot_cfg.adapter = Some("telegram".into());
             bot_cfg.token_env = Some("TG_TOKEN".into());
-            st.bots.insert(name, bot_cfg, Ok(bot_agent));
+            st.register_bot(name, bot_cfg, Ok(bot_agent));
         }
         Arc::new(st)
     }

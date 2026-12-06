@@ -107,7 +107,7 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
         // No provider is not "no model": the read-out says why, in the refusal colour, the way
         // `/reasoning` does — a dashboard started without a config is exactly when someone is
         // looking for what is missing.
-        "/model" if st.agent.is_none() => Answer::refused(crate::app::unconfigured(st)),
+        "/model" if st.agent().is_none() => Answer::refused(crate::app::unconfigured(st)),
         "/model" => match arg.is_empty() {
             true => Answer::said(model_readout(st)),
             false => match apply_model(st, Some(arg.to_string()), None).await {
@@ -182,11 +182,23 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
                 return Answer::refused("usage: /set <key> <value> — the keys are in /settings");
             };
             match apply_setting(st, key, Some(value)).await {
-                Ok(setting) => Answer::said(format!(
-                    "{} = {} — written; the next run uses it",
-                    setting["key"].as_str().unwrap_or(key),
-                    setting["value"].as_str().unwrap_or(value)
-                )),
+                Ok(setting) => {
+                    let k = setting["key"].as_str().unwrap_or(key);
+                    let secret = setting["secret"].as_bool().unwrap_or(false);
+                    let shown = if secret {
+                        "(set)"
+                    } else {
+                        setting["value"].as_str().unwrap_or("(not set)")
+                    };
+                    let applies = setting["applies"].as_str().unwrap_or("next run");
+                    let mut text = format!("{k} = {shown} — written; {applies}");
+                    if let Some(err) = setting["reload_error"].as_str() {
+                        text.push_str(&format!(
+                            " (live reload failed; previous runtime kept: {err})"
+                        ));
+                    }
+                    Answer::said(text)
+                }
                 Err((_, why)) => Answer::refused(why),
             }
         }
@@ -200,7 +212,7 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
                 Some(id) => st.agent_for(id),
                 // No session yet: nothing to compact, and the dashboard's agent is what the next
                 // turn will run on.
-                None => Ok(st.agent.clone()),
+                None => Ok(st.agent()),
             };
             match agent {
                 Ok(Some(agent)) => {
@@ -322,7 +334,7 @@ fn reasoning_line(answer: &serde_json::Value) -> String {
 }
 
 fn reasoning_readout(st: &AppState) -> String {
-    let Some(agent) = st.agent.as_ref() else {
+    let Some(agent) = st.agent() else {
         return crate::app::unconfigured(st);
     };
     let report = agent.reasoning_report();
@@ -350,7 +362,8 @@ fn reasoning_readout(st: &AppState) -> String {
 /// already carries them.
 fn status_readout(st: &AppState, session: Option<&str>) -> String {
     let model = st.current_model().unwrap_or_else(|| "(none)".into());
-    let window = st.agent.as_ref().map(|a| a.context_window()).unwrap_or(0);
+    let agent = st.agent();
+    let window = agent.as_ref().map(|a| a.context_window()).unwrap_or(0);
     let mut out = format!(
         "model: {model}\ncontext window: {}",
         match window {
@@ -358,7 +371,7 @@ fn status_readout(st: &AppState, session: Option<&str>) -> String {
             n => format!("{n} tokens"),
         }
     );
-    if let Some(agent) = st.agent.as_ref() {
+    if let Some(agent) = agent.as_ref() {
         out.push_str(&format!(
             "\neffort: {} — {}",
             agent.reasoning_report().label,

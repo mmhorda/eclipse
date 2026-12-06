@@ -170,8 +170,8 @@ mod settings;
 pub use check::{unknown_keys_in_file, UnknownKey};
 pub use migrate::{baseline_path, plan as migration_plan, Change, Plan};
 pub use settings::{
-    about, choices, parse_value, set_in_text, set_list_in_text, unset_in_text, Applies, Kind,
-    Setting,
+    about, choices, parse_value, section_about, set_in_text, set_list_in_text, unset_in_text,
+    Applies, Kind, Setting,
 };
 
 /// `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
@@ -2650,6 +2650,56 @@ impl Config {
         find_route(&self.declared_routes(), wanted).cloned()
     }
 
+    /// Every config key that names the route `name`, derived from the parsed config fields.
+    ///
+    /// Built directly from the struct rather than a string scan so it cannot miss a key that
+    /// [`Self::validate_routes`] checks: a removal tool that leaves one reference behind leaves a
+    /// file the next load refuses.
+    pub fn route_references(&self, name: &str) -> Vec<&'static str> {
+        let wanted = name.trim();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let mut refs = Vec::new();
+        if self
+            .provider
+            .fallback
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|r| r.trim() == wanted))
+        {
+            refs.push("provider.fallback");
+        }
+        for (path, slot) in [
+            ("provider.aux", self.provider.aux.as_deref()),
+            ("provider.approver", self.provider.approver.as_deref()),
+            ("provider.title", self.provider.title.as_deref()),
+            ("provider.judge", self.provider.judge.as_deref()),
+            ("provider.delegate", self.provider.delegate.as_deref()),
+        ] {
+            if slot.is_some_and(|r| r.trim() == wanted) {
+                refs.push(path);
+            }
+        }
+        if self.vision.route.trim() == wanted {
+            refs.push("vision.route");
+        }
+        if self.audio.transcribe.trim() == wanted {
+            refs.push("audio.transcribe");
+        }
+        if self.audio.speak.trim() == wanted {
+            refs.push("audio.speak");
+        }
+        if self
+            .flares
+            .routes
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|r| r.trim() == wanted))
+        {
+            refs.push("flares.routes");
+        }
+        refs
+    }
+
     /// Check the route table: every rule is something a run would otherwise find out halfway
     /// through, and each message names the route or the key at fault.
     ///
@@ -3829,25 +3879,26 @@ pub struct NewRoute<'a> {
     pub api_key_env: Option<&'a str>,
 }
 
-/// Append one route block to the end of the file.
+/// Append one route block using the shared `[[provider.route]]` renderer.
 ///
-/// `toml_set_string` edits one line inside one section; an array-of-tables entry is a block, and the
-/// only safe place for it is the end of the file: a `[[provider.route]]` written directly under the
-/// `[provider]` header makes every key that follows a key of the route table, and TOML then refuses
-/// the file with `duplicate key`. Appending changes nothing above it, which is the same rule the
-/// line writer keeps — the file a person edited, comments and order included, survives byte for
-/// byte.
+/// `toml_set_string` edits one line inside one section; an array-of-tables entry is a block, so
+/// this delegates to the route block inserter: after the last `[[provider.route]]` block, or at
+/// the end of the file when there are none. Everything above it — comments and order included —
+/// survives byte for byte.
 pub fn append_route(text: &str, route: &NewRoute<'_>) -> String {
-    let mut out = text.trim_end().to_string();
-    out.push_str("\n\n[[provider.route]]\n");
-    out.push_str(&format!("name = \"{}\"\n", escape_toml(route.name)));
-    out.push_str(&format!("base_url = \"{}\"\n", escape_toml(route.base_url)));
-    out.push_str(&format!("model = \"{}\"\n", escape_toml(route.model)));
-    out.push_str(&format!("profile = \"{}\"\n", escape_toml(route.profile)));
-    if let Some(var) = route.api_key_env {
-        out.push_str(&format!("api_key_env = \"{}\"\n", escape_toml(var)));
-    }
-    out
+    let entry = RouteConfig {
+        name: route.name.to_string(),
+        max_parallel: None,
+        group: None,
+        config: ProviderConfig {
+            base_url: route.base_url.to_string(),
+            model: route.model.to_string(),
+            profile: (!route.profile.is_empty()).then(|| route.profile.to_string()),
+            api_key_env: route.api_key_env.map(str::to_string),
+            ..Default::default()
+        },
+    };
+    insert_route_block(text, &entry)
 }
 
 /// Set `[section] key = "value"` in this TOML text and return the whole text back.
@@ -3876,10 +3927,10 @@ pub fn toml_set_value(text: &str, section: &str, key: &str, value: &str) -> Stri
 // would delete every comment a person wrote, which is the one thing `toml_set_value` exists to
 // avoid.
 
-/// One `[[mcp]]` block: its line range (`end` exclusive) and the name it declares, if the block
-/// reads at all. A malformed block keeps its place and has no name, so no name-based verb can
-/// silently match it.
-struct McpSpan {
+/// One array-of-tables block (`[[mcp]]` or `[[provider.route]]`): its line range (`end`
+/// exclusive) and the name it declares, if the block reads at all. A malformed block keeps its
+/// place and has no name, so no name-based verb can silently match it.
+struct BlockSpan {
     name: Option<String>,
     start: usize,
     end: usize,
@@ -3889,15 +3940,20 @@ fn is_table_header(trimmed: &str) -> bool {
     trimmed.starts_with('[')
 }
 
-fn mcp_spans(lines: &[String]) -> Vec<McpSpan> {
-    let mut spans: Vec<McpSpan> = Vec::new();
+fn array_spans(
+    lines: &[String],
+    header: &str,
+    parse_name: impl Fn(&str) -> Option<String>,
+) -> Vec<BlockSpan> {
+    let mut spans: Vec<BlockSpan> = Vec::new();
     let mut open: Option<usize> = None;
     let mut closed_by_header = true;
+    let mut depth = 0;
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if open.is_some() && is_table_header(trimmed) {
+        if open.is_some() && depth == 0 && is_table_header(trimmed) {
             if let Some(start) = open.take() {
-                spans.push(McpSpan {
+                spans.push(BlockSpan {
                     name: None,
                     start,
                     end: i,
@@ -3905,12 +3961,16 @@ fn mcp_spans(lines: &[String]) -> Vec<McpSpan> {
                 closed_by_header = true;
             }
         }
-        if trimmed == "[[mcp]]" {
+        if depth == 0 && trimmed == header {
             open = Some(i);
+            continue;
+        }
+        if open.is_some() && !trimmed.starts_with('#') {
+            depth = (depth + bracket_depth(line)).max(0);
         }
     }
     if let Some(start) = open {
-        spans.push(McpSpan {
+        spans.push(BlockSpan {
             name: None,
             start,
             end: lines.len(),
@@ -3918,8 +3978,8 @@ fn mcp_spans(lines: &[String]) -> Vec<McpSpan> {
         closed_by_header = false;
     }
     // A block ends where the next one *starts being described*, not where its header sits: blank
-    // lines and the comment directly above the next `[[mcp]]` are the next entry's. Trimming them
-    // here is what keeps `disabled` out from under that comment, and what stops a removal from
+    // lines and the comment directly above the next table header are the next entry's. Trimming
+    // them here is what keeps a new key out from under that comment, and what stops a removal from
     // taking the neighbour's note with it. The last block keeps its trailing lines — at the end of
     // the file there is nobody else they could belong to.
     let count = spans.len();
@@ -3937,11 +3997,137 @@ fn mcp_spans(lines: &[String]) -> Vec<McpSpan> {
     }
     for span in &mut spans {
         let body = lines[span.start + 1..span.end].join("\n");
-        span.name = toml::from_str::<crate::mcp::Spec>(&body)
-            .ok()
-            .map(|spec| spec.name);
+        span.name = parse_name(&body);
     }
     spans
+}
+
+fn mcp_spans(lines: &[String]) -> Vec<BlockSpan> {
+    array_spans(lines, "[[mcp]]", |body| {
+        toml::from_str::<crate::mcp::Spec>(body)
+            .ok()
+            .map(|spec| spec.name)
+    })
+}
+
+fn route_spans(lines: &[String]) -> Vec<BlockSpan> {
+    array_spans(lines, "[[provider.route]]", |body| {
+        toml::from_str::<RouteConfig>(body)
+            .ok()
+            .map(|route| route.name)
+            .filter(|name| !name.is_empty())
+    })
+}
+
+/// Insert a rendered array-of-tables block right after the last existing block, or at EOF.
+fn insert_block_after_last(lines: &mut Vec<String>, spans: &[BlockSpan], rendered: &str) {
+    match spans.last() {
+        Some(last) => {
+            let at = last.end;
+            let mut fresh: Vec<String> = Vec::new();
+            // One blank line between entries; a block that already ends with one does not get two.
+            if at > 0 && !lines[at - 1].trim().is_empty() {
+                fresh.push(String::new());
+            }
+            fresh.extend(rendered.lines().map(str::to_string));
+            if at < lines.len() && !lines[at].trim().is_empty() {
+                fresh.push(String::new());
+            }
+            lines.splice(at..at, fresh);
+        }
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.extend(rendered.lines().map(str::to_string));
+        }
+    }
+}
+
+/// Delete a block plus the `#` comment lines attached directly above it and one trailing blank.
+fn remove_span_lines(lines: &mut Vec<String>, span: &BlockSpan) {
+    // A comment directly above the header describes this entry, so it goes with it — stopping at
+    // the first blank line, which is where the previous entry's own trailing note lives.
+    let mut start = span.start;
+    while start > 0 && lines[start - 1].trim_start().starts_with('#') {
+        start -= 1;
+    }
+    // Take the blank line *after* the block with it when there is one, so removing an entry does
+    // not leave a hole where the next entry's separation used to be.
+    let mut end = span.end;
+    if end < lines.len() && lines[end].trim().is_empty() {
+        end += 1;
+    }
+    lines.drain(start..end);
+}
+
+fn rendered_key_lines(rendered: &str) -> Vec<(String, String)> {
+    rendered
+        .lines()
+        .skip(1) // the `[[...]]` header, which stays where it is
+        .filter_map(|line| key_of(line).map(|key| (key, line.to_string())))
+        .collect()
+}
+
+/// Rewrite only the keys whose rendered value changed inside `span`, preserving every unchanged
+/// line (including multi-line values, comments and trailing inline comments) byte for byte.
+fn splice_block_diff(
+    lines: &mut Vec<String>,
+    span: &BlockSpan,
+    old_rendered: &str,
+    new_rendered: &str,
+) {
+    let old: BTreeMap<String, String> = rendered_key_lines(old_rendered).into_iter().collect();
+    let new_order = rendered_key_lines(new_rendered);
+    let new: BTreeMap<String, String> = new_order.iter().cloned().collect();
+    let start = (span.start + 1).min(lines.len());
+    let end = span.end.min(lines.len());
+    // Walk the block one key (plus its continuation lines) at a time and keep everything the new
+    // entry still says in the same place.
+    let block: Vec<String> = lines[start..end].to_vec();
+    let mut rebuilt: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < block.len() {
+        let line = &block[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            rebuilt.push(line.clone());
+            i += 1;
+            continue;
+        }
+        let first = i;
+        let mut depth = bracket_depth(line);
+        i += 1;
+        while depth > 0 && i < block.len() {
+            depth += bracket_depth(&block[i]);
+            i += 1;
+        }
+        match key_of(&block[first]) {
+            Some(key) => {
+                seen.push(key.clone());
+                match (old.get(&key), new.get(&key)) {
+                    // Unchanged: the file's own line(s), byte for byte.
+                    (Some(was), Some(is)) if was == is => {
+                        rebuilt.extend(block[first..i].iter().cloned())
+                    }
+                    // Explicit default that was not edited: keep it untouched.
+                    (None, None) => rebuilt.extend(block[first..i].iter().cloned()),
+                    (_, Some(is)) => rebuilt.push(is.clone()),
+                    // Cleared back to its default: the line goes, and nothing else moves.
+                    (Some(_), None) => {}
+                }
+            }
+            // A line that names no key is somebody's text; it is never dropped.
+            None => rebuilt.extend(block[first..i].iter().cloned()),
+        }
+    }
+    for (key, line) in &new_order {
+        if !seen.contains(key) {
+            rebuilt.push(line.clone());
+        }
+    }
+    lines.splice(start..end, rebuilt);
 }
 
 /// Collapse runs of blank lines left behind by a removal. Comments are never touched: a file that
@@ -4064,24 +4250,7 @@ pub fn mcp_add(text: &str, entry: &crate::mcp::Spec) -> std::result::Result<Stri
         ));
     }
     let rendered = render_mcp_entry(entry);
-    match spans.last() {
-        Some(last) => {
-            let at = last.end;
-            let mut fresh: Vec<String> = Vec::new();
-            // One blank line between entries; a block that already ends with one does not get two.
-            if at > 0 && !lines[at - 1].trim().is_empty() {
-                fresh.push(String::new());
-            }
-            fresh.extend(rendered.lines().map(str::to_string));
-            lines.splice(at..at, fresh);
-        }
-        None => {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.extend(rendered.lines().map(str::to_string));
-        }
-    }
+    insert_block_after_last(&mut lines, &spans, &rendered);
     let out = join_lines(tidy_blanks(lines));
     readback_mcp(&out, &entry.name, |spec| spec == entry)
 }
@@ -4101,19 +4270,7 @@ pub fn mcp_remove(text: &str, name: &str) -> std::result::Result<String, String>
             )
         });
     };
-    // A comment directly above the header describes this entry, so it goes with it — stopping at
-    // the first blank line, which is where the previous entry's own trailing note lives.
-    let mut start = span.start;
-    while start > 0 && lines[start - 1].trim_start().starts_with('#') {
-        start -= 1;
-    }
-    // Take the blank line *after* the block with it when there is one, so removing an entry does
-    // not leave a hole where the next entry's separation used to be.
-    let mut end = span.end;
-    if end < lines.len() && lines[end].trim().is_empty() {
-        end += 1;
-    }
-    lines.drain(start..end);
+    remove_span_lines(&mut lines, span);
     readback_mcp_absent(&join_lines(tidy_blanks(lines)), name)
 }
 
@@ -4192,61 +4349,12 @@ pub fn mcp_update(
     after
         .validate()
         .map_err(|why| format!("that entry is not usable, so nothing was saved: {why}"))?;
-    let rendered = |spec: &crate::mcp::Spec| -> BTreeMap<String, String> {
-        render_mcp_entry(spec)
-            .lines()
-            .skip(1) // the `[[mcp]]` header, which stays where it is
-            .filter_map(|line| key_of(line).map(|key| (key, line.to_string())))
-            .collect()
-    };
-    let (old, new) = (rendered(&before), rendered(&after));
-    let (mut start, mut end) = (span.start + 1, span.end);
-    // Walk the block one key (plus its continuation lines) at a time and keep everything the new
-    // entry still says in the same place.
-    let block: Vec<String> = lines[start..end].to_vec();
-    let mut rebuilt: Vec<String> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < block.len() {
-        let line = &block[i];
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            rebuilt.push(line.clone());
-            i += 1;
-            continue;
-        }
-        let first = i;
-        let mut depth = bracket_depth(line);
-        i += 1;
-        while depth > 0 && i < block.len() {
-            depth += bracket_depth(&block[i]);
-            i += 1;
-        }
-        match key_of(&block[first]) {
-            Some(key) => {
-                seen.push(key.clone());
-                match (old.get(&key), new.get(&key)) {
-                    // Unchanged: the file's own line, byte for byte.
-                    (Some(was), Some(is)) if was == is => {
-                        rebuilt.extend(block[first..i].iter().cloned())
-                    }
-                    (_, Some(is)) => rebuilt.push(is.clone()),
-                    // Cleared to its default: the line goes, and nothing else moves.
-                    (_, None) => {}
-                }
-            }
-            // A line that names no key is somebody's text; it is never dropped.
-            None => rebuilt.extend(block[first..i].iter().cloned()),
-        }
-    }
-    for (key, line) in &new {
-        if !seen.contains(key) {
-            rebuilt.push(line.clone());
-        }
-    }
-    start = start.min(lines.len());
-    end = end.min(lines.len());
-    lines.splice(start..end, rebuilt);
+    splice_block_diff(
+        &mut lines,
+        span,
+        &render_mcp_entry(&before),
+        &render_mcp_entry(&after),
+    );
     let out = join_lines(lines);
     readback_mcp(&out, name, |spec| spec == &after)
 }
@@ -4332,6 +4440,472 @@ fn readback_mcp_absent(text: &str, name: &str) -> std::result::Result<String, St
     Ok(text.to_string())
 }
 
+// ── `[[provider.route]]` entries ─────────────────────────────────────────────────────────────
+//
+// Mirror of the `[[mcp]]` editor above: pure text transformations over line spans so hand-written
+// routes, inline comments, multi-line values and ordering survive byte for byte. Every write is
+// proved by re-parsing the resulting text before returning it.
+
+/// Whether `var` is a valid environment variable name and not a pasted API key.
+fn is_valid_env_var_name(var: &str) -> bool {
+    const SECRET_PREFIXES: &[&str] = &[
+        "sk_", "gsk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "hf_", "AIza", "AKIA",
+    ];
+    if var.is_empty() || var.len() > 64 {
+        return false;
+    }
+    if SECRET_PREFIXES.iter().any(|p| var.starts_with(p)) {
+        return false;
+    }
+    let mut chars = var.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Check one `[[provider.route]]` entry before any writer touches `config.toml`.
+///
+/// Shared between the text editor and the web layer so both enforce the exact same rules on route
+/// names, endpoints, models, variable names and wire profiles, naming the route and the offending
+/// field in every refusal.
+pub fn validate_route(route: &RouteConfig) -> std::result::Result<(), String> {
+    let name_ok = !route.name.is_empty()
+        && route.name.len() <= 32
+        && route
+            .name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !name_ok {
+        return Err(format!(
+            "route {:?}: `name` must be 1–32 letters, digits, `-` or `_`",
+            route.name
+        ));
+    }
+    let base_url = route.config.base_url.trim();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return Err(format!(
+            "route `{}`: `base_url` must start with `http://` or `https://`",
+            route.name
+        ));
+    }
+    let parsed = reqwest::Url::parse(base_url).map_err(|e| {
+        format!(
+            "route `{}`: `base_url` is not a valid URL ({e})",
+            route.name
+        )
+    })?;
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err(format!(
+            "route `{}`: `base_url` must include a host",
+            route.name
+        ));
+    }
+    if route.config.model.trim().is_empty() {
+        return Err(format!("route `{}`: `model` must not be empty", route.name));
+    }
+    if route
+        .config
+        .api_key_env
+        .as_deref()
+        .is_some_and(|var| !is_valid_env_var_name(var))
+    {
+        // Never echo the value: someone may have pasted a real API key here.
+        return Err(format!(
+            "route `{}`: `api_key_env` must be an environment variable name (letters, digits and \
+             `_`), never the key itself",
+            route.name
+        ));
+    }
+    if route
+        .config
+        .profile
+        .as_deref()
+        .is_some_and(|p| p.trim().is_empty() || p.chars().any(char::is_whitespace))
+    {
+        return Err(format!(
+            "route `{}`: `profile` must not be empty",
+            route.name
+        ));
+    }
+    if route.config.fallback.is_some()
+        || route.config.aux.is_some()
+        || route.config.approver.is_some()
+        || route.config.title.is_some()
+        || route.config.judge.is_some()
+        || route.config.delegate.is_some()
+        || !route.config.route.is_empty()
+    {
+        return Err(format!(
+            "route `{}`: `fallback`, `aux`, `approver`, `title`, `judge`, `delegate` and `route` \
+             belong directly under [provider], not inside a route",
+            route.name
+        ));
+    }
+    Ok(())
+}
+
+/// Render one `[[provider.route]]` block, emitting `name` first and only the keys that differ from
+/// [`ProviderConfig::default`].
+fn render_route_entry(route: &RouteConfig) -> String {
+    let quote = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let defaults = ProviderConfig::default();
+    let c = &route.config;
+    let mut out = String::from("[[provider.route]]\n");
+    out.push_str(&format!("name = {}\n", quote(&route.name)));
+    if !c.base_url.is_empty() {
+        out.push_str(&format!("base_url = {}\n", quote(&c.base_url)));
+    }
+    if !c.model.is_empty() {
+        out.push_str(&format!("model = {}\n", quote(&c.model)));
+    }
+    if let Some(profile) = c.profile.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("profile = {}\n", quote(profile)));
+    }
+    if let Some(var) = c.api_key_env.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("api_key_env = {}\n", quote(var)));
+    }
+    if let Some(key) = c.api_key.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("api_key = {}\n", quote(key)));
+    }
+    if let Some(n) = route.max_parallel {
+        out.push_str(&format!("max_parallel = {n}\n"));
+    }
+    if let Some(group) = route.group.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("group = {}\n", quote(group)));
+    }
+    if let Some(temp) = c.temperature {
+        out.push_str(&format!("temperature = {}\n", toml::Value::Float(temp)));
+    }
+    if let Some(top_p) = c.top_p {
+        out.push_str(&format!("top_p = {}\n", toml::Value::Float(top_p)));
+    }
+    if let Some(max_tokens) = c.max_tokens {
+        out.push_str(&format!("max_tokens = {max_tokens}\n"));
+    }
+    if let Some(seed) = c.seed {
+        out.push_str(&format!("seed = {seed}\n"));
+    }
+    if let Some(stops) = &c.stop {
+        let items: Vec<String> = stops.iter().map(|s| quote(s)).collect();
+        out.push_str(&format!("stop = [{}]\n", items.join(", ")));
+    }
+    if let Some(effort) = c.reasoning_effort.as_deref().filter(|s| !s.is_empty()) {
+        out.push_str(&format!("reasoning_effort = {}\n", quote(effort)));
+    }
+    if let Some(parallel) = c.parallel_tool_calls {
+        out.push_str(&format!("parallel_tool_calls = {parallel}\n"));
+    }
+    if let Some(vision) = c.vision {
+        out.push_str(&format!("vision = {vision}\n"));
+    }
+    if let Some(choice) = &c.tool_choice {
+        out.push_str(&format!(
+            "tool_choice = {}\n",
+            quote(choice.as_config_str())
+        ));
+    }
+    if c.timeout_secs != defaults.timeout_secs {
+        out.push_str(&format!("timeout_secs = {}\n", c.timeout_secs));
+    }
+    if c.stream != defaults.stream {
+        out.push_str(&format!("stream = {}\n", c.stream));
+    }
+    if c.max_retries != defaults.max_retries {
+        out.push_str(&format!("max_retries = {}\n", c.max_retries));
+    }
+    if c.retry_after_send != defaults.retry_after_send {
+        out.push_str(&format!("retry_after_send = {}\n", c.retry_after_send));
+    }
+    if c.retry_base_delay_ms != defaults.retry_base_delay_ms {
+        out.push_str(&format!(
+            "retry_base_delay_ms = {}\n",
+            c.retry_base_delay_ms
+        ));
+    }
+    if c.context_budget_tokens != defaults.context_budget_tokens {
+        out.push_str(&format!(
+            "context_budget_tokens = {}\n",
+            c.context_budget_tokens
+        ));
+    }
+    if let Some(value) = c
+        .extra_body
+        .as_ref()
+        .and_then(|extra| toml::Value::try_from(extra).ok())
+    {
+        out.push_str(&format!("extra_body = {value}\n"));
+    }
+    out
+}
+
+fn insert_route_block(text: &str, route: &RouteConfig) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = route_spans(&lines);
+    let rendered = render_route_entry(route);
+    insert_block_after_last(&mut lines, &spans, &rendered);
+    join_lines(tidy_blanks(lines))
+}
+
+/// Add one `[[provider.route]]` block to this config text, returning the new text.
+///
+/// Inserted directly after the last existing `[[provider.route]]` block (or at the end of the file
+/// when there are none) so hand-written routes, unrelated sections and comments survive byte for
+/// byte. Only keys that differ from [`ProviderConfig::default`] are written, with `name` first.
+pub fn route_add(text: &str, route: &RouteConfig) -> std::result::Result<String, String> {
+    validate_route(route)
+        .map_err(|why| format!("that route is not usable, so nothing was saved: {why}"))?;
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = route_spans(&lines);
+    if let Some(existing) = spans
+        .iter()
+        .find(|s| s.name.as_deref() == Some(&route.name))
+    {
+        return Err(format!(
+            "route `{}` is already declared at line {} — remove `{}` first, or edit that route",
+            route.name,
+            existing.start + 1,
+            route.name
+        ));
+    }
+    let out = insert_route_block(text, route);
+    readback_route(&out, &route.name, |r| r == route)
+}
+
+/// Change the `[[provider.route]]` entry called `name` in place.
+///
+/// `change` is handed the route the file currently declares so keys a surface does not display are
+/// never silently cleared. Only lines whose rendered value changed are rewritten: unchanged keys
+/// keep their exact original bytes (including multi-line values and inline comments), cleared keys
+/// leave the block, and new keys are appended at the block's end. Renaming is refused because a
+/// rename is a remove and an add.
+pub fn route_update(
+    text: &str,
+    name: &str,
+    change: impl FnOnce(&mut RouteConfig),
+) -> std::result::Result<String, String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = route_spans(&lines);
+    let Some(span) = spans.iter().find(|s| s.name.as_deref() == Some(name)) else {
+        let known: Vec<&str> = spans.iter().filter_map(|s| s.name.as_deref()).collect();
+        return Err(if known.is_empty() {
+            format!("no `[[provider.route]]` entry for `{name}` in this file")
+        } else {
+            format!(
+                "no `[[provider.route]]` entry for `{name}`; this file declares {}",
+                known.join(", ")
+            )
+        });
+    };
+    let body = lines[span.start + 1..span.end].join("\n");
+    let before: RouteConfig = toml::from_str(&body).map_err(|e| {
+        format!(
+            "the route `{name}` at line {} does not read as it stands, so nothing was saved: {}",
+            span.start + 1,
+            settings::one_line(&e.to_string())
+        )
+    })?;
+    let mut after = before.clone();
+    change(&mut after);
+    if after.name != name {
+        return Err(format!(
+            "an edit does not rename: `{name}` stays `{name}` — remove the route and add the new \
+             name instead"
+        ));
+    }
+    validate_route(&after)
+        .map_err(|why| format!("that route is not usable, so nothing was saved: {why}"))?;
+    splice_block_diff(
+        &mut lines,
+        span,
+        &render_route_entry(&before),
+        &render_route_entry(&after),
+    );
+    let out = join_lines(lines);
+    readback_route(&out, name, |r| r == &after)
+}
+
+/// Remove the `[[provider.route]]` entry called `name`, taking any `#` comment lines attached
+/// directly above it and one trailing blank line.
+///
+/// Leaves keys in other sections untouched; call [`route_detach_and_remove`] when references to
+/// `name` should be cleared before removing the block.
+pub fn route_remove(text: &str, name: &str) -> std::result::Result<String, String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = route_spans(&lines);
+    let Some(span) = spans.iter().find(|s| s.name.as_deref() == Some(name)) else {
+        let known: Vec<&str> = spans.iter().filter_map(|s| s.name.as_deref()).collect();
+        return Err(if known.is_empty() {
+            format!("no `[[provider.route]]` entry for `{name}` in this file")
+        } else {
+            format!(
+                "no `[[provider.route]]` entry for `{name}`; this file declares {}",
+                known.join(", ")
+            )
+        });
+    };
+    remove_span_lines(&mut lines, span);
+    readback_route_absent(&join_lines(tidy_blanks(lines)), name)
+}
+
+/// List the route names declared in this config text, for a chooser.
+///
+/// Includes `default` first when `[provider]` declares a connection, followed by each
+/// `[[provider.route]]` name in file order.
+pub fn route_names_in_text(text: &str) -> std::result::Result<Vec<String>, String> {
+    let cfg = parse_text(text).map_err(|e| settings::one_line(&e.to_string()))?;
+    let mut names = Vec::new();
+    if cfg.provider.declares_connection() {
+        names.push(DEFAULT_ROUTE.to_string());
+    }
+    names.extend(cfg.provider.route.into_iter().map(|r| r.name));
+    Ok(names)
+}
+
+/// List every config key in `text` that names the route `name`.
+///
+/// Parses `text` and delegates to [`Config::route_references`] so the answer cannot disagree with
+/// [`Config::validate_routes`].
+pub fn route_references_in_text(
+    text: &str,
+    name: &str,
+) -> std::result::Result<Vec<&'static str>, String> {
+    let cfg = parse_text(text).map_err(|e| settings::one_line(&e.to_string()))?;
+    Ok(cfg.route_references(name))
+}
+
+/// Detach `name` from every key that references it, then remove its `[[provider.route]]` block.
+///
+/// Removes `name` from list keys (`provider.fallback`, `flares.routes`) — commenting the key out
+/// when the list would become empty, because an empty list is a load error — comments out any
+/// single-value role key pointing at it, then removes the block. Returns the edited text and the
+/// keys that were detached so a caller can report them.
+pub fn route_detach_and_remove(
+    text: &str,
+    name: &str,
+) -> std::result::Result<(String, Vec<&'static str>), String> {
+    let cfg = parse_text(text).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            settings::one_line(&e.to_string())
+        )
+    })?;
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = route_spans(&lines);
+    if !spans.iter().any(|s| s.name.as_deref() == Some(name)) {
+        let known: Vec<&str> = spans.iter().filter_map(|s| s.name.as_deref()).collect();
+        return Err(if known.is_empty() {
+            format!("no `[[provider.route]]` entry for `{name}` in this file")
+        } else {
+            format!(
+                "no `[[provider.route]]` entry for `{name}`; this file declares {}",
+                known.join(", ")
+            )
+        });
+    }
+    let detached = cfg.route_references(name);
+    let mut edited = text.to_string();
+    let render_list = |items: &[String]| -> String {
+        let quoted: Vec<String> = items
+            .iter()
+            .map(|s| toml::Value::String(s.clone()).to_string())
+            .collect();
+        format!("[{}]", quoted.join(", "))
+    };
+    for &path in &detached {
+        match path {
+            "provider.fallback" => {
+                let remaining: Vec<String> = cfg
+                    .provider
+                    .fallback
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|r| r.trim() != name)
+                    .cloned()
+                    .collect();
+                if remaining.is_empty() {
+                    edited = toml_comment_out(&edited, "provider", "fallback");
+                } else {
+                    edited =
+                        toml_set_value(&edited, "provider", "fallback", &render_list(&remaining));
+                }
+            }
+            "flares.routes" => {
+                let remaining: Vec<String> = cfg
+                    .flares
+                    .routes
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|r| r.trim() != name)
+                    .cloned()
+                    .collect();
+                if remaining.is_empty() {
+                    edited = toml_comment_out(&edited, "flares", "routes");
+                } else {
+                    edited = toml_set_value(&edited, "flares", "routes", &render_list(&remaining));
+                }
+            }
+            other => {
+                if let Some((section, key)) = other.split_once('.') {
+                    edited = toml_comment_out(&edited, section, key);
+                }
+            }
+        }
+    }
+    let out = route_remove(&edited, name)?;
+    let checked = parse_text(&out).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            settings::one_line(&e.to_string())
+        )
+    })?;
+    let leftover = checked.route_references(name);
+    if !leftover.is_empty() {
+        return Err(format!(
+            "route `{name}` is still referenced by {}; nothing was saved",
+            leftover.join(", ")
+        ));
+    }
+    Ok((out, detached))
+}
+
+fn readback_route(
+    text: &str,
+    name: &str,
+    ok: impl Fn(&RouteConfig) -> bool,
+) -> std::result::Result<String, String> {
+    let cfg = parse_text(text).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            settings::one_line(&e.to_string())
+        )
+    })?;
+    match cfg.provider.route.iter().find(|r| r.name == name) {
+        Some(route) if ok(route) => Ok(text.to_string()),
+        Some(_) => {
+            Err("the file would not read that route back as written; nothing was saved".into())
+        }
+        None => Err(format!(
+            "the edit lost route `{name}` on the way back in; nothing was saved"
+        )),
+    }
+}
+
+fn readback_route_absent(text: &str, name: &str) -> std::result::Result<String, String> {
+    let cfg = parse_text(text).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            settings::one_line(&e.to_string())
+        )
+    })?;
+    if cfg.provider.route.iter().any(|r| r.name == name) {
+        return Err(format!(
+            "route `{name}` survived the removal; nothing was saved"
+        ));
+    }
+    Ok(text.to_string())
+}
+
 /// Replace the line for `[section] key` with `replacement`, or insert one after the section header.
 ///
 /// The one traversal both a value and a comment go through, so "where a key's line goes" is decided
@@ -4343,8 +4917,8 @@ fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String
     let mut in_section = false;
     let mut header_at: Option<usize> = None;
     let mut commented_at: Option<usize> = None;
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim();
         if let Some(state) = header_state(trimmed, section) {
             in_section = state;
             if in_section && header_at.is_none() {
@@ -4355,17 +4929,19 @@ fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String
         if !in_section {
             continue;
         }
-        if let Some((k, _)) = key_value(trimmed) {
-            if k == key {
-                lines[i] = quoted;
-                return join_lines(lines);
+        if key_value(trimmed).is_some_and(|(k, _)| k == key) {
+            let mut depth = bracket_depth(&lines[i]);
+            let mut end = i + 1;
+            while depth > 0 && end < lines.len() {
+                depth += bracket_depth(&lines[end]);
+                end += 1;
             }
+            lines.splice(i..end, [quoted]);
+            return join_lines(lines);
         } else if let Some(rest) = trimmed.strip_prefix('#') {
             // `# key = "default"` is how the starter documents an optional key.
-            if let Some((k, _)) = key_value(rest.trim()) {
-                if k == key && commented_at.is_none() {
-                    commented_at = Some(i);
-                }
+            if key_value(rest.trim()).is_some_and(|(k, _)| k == key) && commented_at.is_none() {
+                commented_at = Some(i);
             }
         }
     }
@@ -4440,22 +5016,39 @@ pub fn stamp_version(text: &str, version: u32) -> std::result::Result<String, St
 pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut in_section = false;
-    for line in lines.iter_mut() {
-        let trimmed = line.trim();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
         if let Some(state) = header_state(trimmed, section) {
             in_section = state;
+            i += 1;
             continue;
         }
         if !in_section || trimmed.starts_with('#') {
+            i += 1;
             continue;
         }
-        if let Some((k, _)) = key_value(trimmed) {
-            if k == key {
-                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
-                *line = format!("{indent}# {trimmed}");
-                return join_lines(lines);
+        if key_value(trimmed).is_some_and(|(k, _)| k == key) {
+            let mut depth = bracket_depth(&lines[i]);
+            let commented = {
+                let indent: String = lines[i].chars().take_while(|c| c.is_whitespace()).collect();
+                format!("{indent}# {}", lines[i].trim())
+            };
+            lines[i] = commented;
+            i += 1;
+            while depth > 0 && i < lines.len() {
+                depth += bracket_depth(&lines[i]);
+                let sub_commented = {
+                    let sub_indent: String =
+                        lines[i].chars().take_while(|c| c.is_whitespace()).collect();
+                    format!("{sub_indent}# {}", lines[i].trim())
+                };
+                lines[i] = sub_commented;
+                i += 1;
             }
+            return join_lines(lines);
         }
+        i += 1;
     }
     join_lines(lines)
 }
@@ -7762,6 +8355,357 @@ model = \"cm\"
             .context
             .validate()
             .is_ok());
+    }
+
+    fn sample_route(name: &str, url: &str, model: &str) -> RouteConfig {
+        RouteConfig {
+            name: name.into(),
+            max_parallel: None,
+            group: None,
+            config: ProviderConfig {
+                base_url: url.into(),
+                model: model.into(),
+                profile: Some("custom".into()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_route_is_added_after_the_last_route_and_the_comments_survive() {
+        let before = "# header note\n\
+[provider]\n\
+base_url = \"http://127.0.0.1:8080/v1\"\n\
+model = \"main\"\n\
+\n\
+# first local route\n\
+[[provider.route]]\n\
+name = \"one\"\n\
+base_url = \"http://127.0.0.1:8081/v1\"\n\
+# max_tokens = 4096\n\
+model = \"m1\"\n\
+\n\
+# second local route\n\
+[[provider.route]]\n\
+name = \"two\"\n\
+base_url = \"http://127.0.0.1:8082/v1\"\n\
+model = \"m2\"\n\
+\n\
+# mcp server below\n\
+[[mcp]]\n\
+name = \"srv\"\n\
+command = \"echo\"\n";
+
+        let third = RouteConfig {
+            name: "three".into(),
+            max_parallel: Some(2),
+            group: None,
+            config: ProviderConfig {
+                base_url: "https://api.example.com/v1".into(),
+                model: "m3".into(),
+                profile: Some("openai".into()),
+                api_key_env: Some("EXAMPLE_API_KEY".into()),
+                ..Default::default()
+            },
+        };
+        let out = route_add(before, &third).expect("adding a third route succeeds");
+
+        // Every original line survives in its original order.
+        let mut cursor = 0;
+        for orig in before.lines() {
+            if orig.is_empty() {
+                continue;
+            }
+            let pos = out[cursor..]
+                .find(orig)
+                .unwrap_or_else(|| panic!("lost line {orig:?}:\n{out}"));
+            cursor += pos + orig.len();
+        }
+        // Inserted after the second route and before `[[mcp]]`.
+        let two_at = out.find("name = \"two\"").unwrap();
+        let three_at = out.find("name = \"three\"").unwrap();
+        let mcp_at = out.find("[[mcp]]").unwrap();
+        assert!(two_at < three_at && three_at < mcp_at, "{out}");
+        // Only non-default keys are emitted, with `name` first.
+        assert!(!out.contains("timeout_secs"), "{out}");
+        assert!(!out.contains("stream ="), "{out}");
+        assert!(
+            out.contains("[[provider.route]]\nname = \"three\""),
+            "{out}"
+        );
+
+        let cfg = parse_text(&out).expect("edited text parses");
+        let names: Vec<&str> = cfg.provider.route.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["one", "two", "three"]);
+        assert_eq!(cfg.provider.route[2], third);
+    }
+
+    #[test]
+    fn a_route_edit_rewrites_only_the_keys_that_changed() {
+        // A raw string, not a `\`-continued one: a continuation swallows the indentation of the
+        // next line, which is exactly the whitespace this test is about.
+        let before = r#"[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "main"
+
+[[provider.route]]
+name = "fast"
+base_url = "http://127.0.0.1:8081/v1" # local box
+model = "old-model"
+stop = [
+    "</s>",
+    "<|end|>",
+]
+
+[[provider.route]]
+name = "cloud"
+base_url = "https://api.example.com/v1"
+model = "big"
+"#;
+
+        let out = route_update(before, "fast", |r| {
+            r.config.model = "new-model".into();
+        })
+        .expect("updating model succeeds");
+
+        assert!(
+            out.contains("base_url = \"http://127.0.0.1:8081/v1\" # local box"),
+            "inline comment survived verbatim:\n{out}"
+        );
+        assert!(
+            out.contains("stop = [\n    \"</s>\",\n    \"<|end|>\",\n]"),
+            "multi-line value survived verbatim:\n{out}"
+        );
+        assert!(out.contains("model = \"new-model\""), "{out}");
+        assert!(!out.contains("model = \"old-model\""), "{out}");
+
+        let cfg = parse_text(&out).expect("edited text parses");
+        assert_eq!(cfg.provider.route[0].config.model, "new-model");
+        assert_eq!(
+            cfg.provider.route[0].config.stop,
+            Some(vec!["</s>".into(), "<|end|>".into()])
+        );
+        assert_eq!(cfg.provider.route[1].name, "cloud");
+        assert_eq!(cfg.provider.route[1].config.model, "big");
+
+        // Missing route is refused naming the requested route.
+        let err = route_update(before, "ghost", |_| {}).unwrap_err();
+        assert!(err.contains("ghost"), "{err}");
+    }
+
+    #[test]
+    fn a_cleared_route_key_leaves_the_block_and_a_new_one_is_appended() {
+        let before = "[provider]\n\
+base_url = \"http://127.0.0.1:8080/v1\"\n\
+model = \"main\"\n\
+\n\
+[[provider.route]]\n\
+name = \"fast\"\n\
+base_url = \"http://127.0.0.1:8081/v1\"\n\
+model = \"qwen3\"\n\
+max_tokens = 2048\n";
+
+        let out = route_update(before, "fast", |r| {
+            r.config.max_tokens = None;
+            r.config.vision = Some(true);
+        })
+        .expect("clearing one key and adding another succeeds");
+
+        assert!(!out.contains("max_tokens"), "cleared key removed:\n{out}");
+        assert!(
+            out.contains("model = \"qwen3\"\nvision = true\n"),
+            "new key appended at end of block:\n{out}"
+        );
+        let cfg = parse_text(&out).expect("edited text parses");
+        assert_eq!(cfg.provider.route[0].config.max_tokens, None);
+        assert_eq!(cfg.provider.route[0].config.vision, Some(true));
+    }
+
+    #[test]
+    fn a_route_removal_takes_its_comments_and_leaves_no_double_blank_line() {
+        let before = "[provider]\n\
+base_url = \"http://127.0.0.1:8080/v1\"\n\
+model = \"main\"\n\
+\n\
+# first route note\n\
+# second line of note\n\
+[[provider.route]]\n\
+name = \"one\"\n\
+base_url = \"http://127.0.0.1:8081/v1\"\n\
+model = \"m1\"\n\
+\n\
+# keep this note\n\
+[[provider.route]]\n\
+name = \"two\"\n\
+base_url = \"http://127.0.0.1:8082/v1\"\n\
+model = \"m2\"\n";
+
+        let after_first = route_remove(before, "one").expect("removing first route");
+        assert!(!after_first.contains("# first route note"), "{after_first}");
+        assert!(
+            !after_first.contains("# second line of note"),
+            "{after_first}"
+        );
+        assert!(after_first.contains("# keep this note"), "{after_first}");
+        assert!(!after_first.contains("\n\n\n"), "{after_first}");
+        let cfg = parse_text(&after_first).expect("parses after first removal");
+        assert_eq!(cfg.provider.route.len(), 1);
+        assert_eq!(cfg.provider.route[0].name, "two");
+
+        // Removing the last remaining route still leaves a valid file.
+        let after_last = route_remove(&after_first, "two").expect("removing last route");
+        assert!(!after_last.contains("[[provider.route]]"), "{after_last}");
+        assert!(!after_last.contains("# keep this note"), "{after_last}");
+        assert!(!after_last.contains("\n\n\n"), "{after_last}");
+        let cfg = parse_text(&after_last).expect("parses after last removal");
+        assert!(cfg.provider.route.is_empty());
+    }
+
+    #[test]
+    fn every_key_that_names_a_route_is_reported() {
+        let text = "[provider]\n\
+base_url = \"http://127.0.0.1:8080/v1\"\n\
+model = \"main\"\n\
+fallback = [\"default\", \"cheap\"]\n\
+aux = \"cheap\"\n\
+judge = \"other\"\n\
+\n\
+[vision]\n\
+route = \"cheap\"\n\
+\n\
+[audio]\n\
+speak = \"other\"\n\
+\n\
+[flares]\n\
+routes = [\"default\", \"cheap\"]\n\
+\n\
+[[provider.route]]\n\
+name = \"cheap\"\n\
+base_url = \"http://127.0.0.1:8081/v1\"\n\
+model = \"small\"\n\
+\n\
+[[provider.route]]\n\
+name = \"other\"\n\
+base_url = \"http://127.0.0.1:8082/v1\"\n\
+model = \"alt\"\n";
+
+        assert_eq!(
+            route_names_in_text(text).unwrap(),
+            vec!["default", "cheap", "other"]
+        );
+        assert_eq!(
+            route_references_in_text(text, "cheap").unwrap(),
+            vec![
+                "provider.fallback",
+                "provider.aux",
+                "vision.route",
+                "flares.routes",
+            ]
+        );
+        assert_eq!(
+            route_references_in_text(text, "other").unwrap(),
+            vec!["provider.judge", "audio.speak"]
+        );
+    }
+
+    #[test]
+    fn detaching_a_route_comments_out_a_list_it_would_empty() {
+        // Two routes in `fallback`: removing one leaves a valid single-element list, while
+        // `flares.routes` (which only named the removed route) and `aux` are commented out.
+        let two = "[provider]\n\
+base_url = \"http://127.0.0.1:8080/v1\"\n\
+model = \"main\"\n\
+fallback = [\"default\", \"cloud\"]\n\
+aux = \"cloud\"\n\
+\n\
+[flares]\n\
+routes = [\"cloud\"]\n\
+\n\
+[[provider.route]]\n\
+name = \"cloud\"\n\
+base_url = \"https://api.example.com/v1\"\n\
+model = \"big\"\n";
+
+        let (out, detached) = route_detach_and_remove(two, "cloud").expect("detach succeeds");
+        assert_eq!(
+            detached,
+            vec!["provider.fallback", "provider.aux", "flares.routes"]
+        );
+        assert!(out.contains("fallback = [\"default\"]"), "{out}");
+        assert!(out.contains("# aux = \"cloud\""), "{out}");
+        assert!(out.contains("# routes = [\"cloud\"]"), "{out}");
+        assert!(!out.contains("[[provider.route]]"), "{out}");
+        let cfg = parse_text(&out).expect("parses after detach");
+        cfg.validate_routes().expect("passes validate_routes");
+
+        // `fallback` naming only the removed route is commented out rather than left empty.
+        let solo = "[provider]\n\
+fallback = [\"only\"]\n\
+\n\
+[[provider.route]]\n\
+name = \"only\"\n\
+base_url = \"http://127.0.0.1:8081/v1\"\n\
+model = \"m\"\n";
+
+        let (out, detached) = route_detach_and_remove(solo, "only").expect("solo detach succeeds");
+        assert_eq!(detached, vec!["provider.fallback"]);
+        assert!(out.contains("# fallback = [\"only\"]"), "{out}");
+        assert!(!out.contains("fallback = []"), "{out}");
+        let cfg = parse_text(&out).expect("parses after solo detach");
+        assert_eq!(cfg.provider.fallback, None);
+        cfg.validate_routes().expect("passes validate_routes");
+    }
+
+    #[test]
+    fn a_route_name_is_checked_before_anything_is_written() {
+        let base = "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n";
+
+        // Empty name, space in name, dot in name.
+        for bad_name in ["", "my route", "my.route"] {
+            let route = sample_route(bad_name, "http://127.0.0.1:8081/v1", "m");
+            let err = validate_route(&route).unwrap_err();
+            assert!(err.contains("name"), "{bad_name:?}: {err}");
+            assert!(route_add(base, &route).is_err());
+        }
+
+        // `base_url` with no scheme or no host.
+        for bad_url in ["127.0.0.1:8081/v1", "http://"] {
+            let route = sample_route("fast", bad_url, "m");
+            let err = validate_route(&route).unwrap_err();
+            assert!(
+                err.contains("base_url") && err.contains("fast"),
+                "{bad_url:?}: {err}"
+            );
+        }
+
+        // Empty model.
+        let no_model = sample_route("fast", "http://127.0.0.1:8081/v1", "");
+        let err = validate_route(&no_model).unwrap_err();
+        assert!(err.contains("model") && err.contains("fast"), "{err}");
+
+        // Empty profile.
+        let mut empty_profile = sample_route("fast", "http://127.0.0.1:8081/v1", "m");
+        empty_profile.config.profile = Some(String::new());
+        let err = validate_route(&empty_profile).unwrap_err();
+        assert!(err.contains("profile") && err.contains("fast"), "{err}");
+
+        // Pasted API key in `api_key_env` is refused without echoing the secret.
+        for pasted in ["sk-live-supersecret123", "gsk_supersecret123456"] {
+            let mut route = sample_route("cloud", "https://api.example.com/v1", "m");
+            route.config.api_key_env = Some(pasted.into());
+            let err = validate_route(&route).unwrap_err();
+            assert!(
+                err.contains("api_key_env") && err.contains("cloud"),
+                "{pasted}: {err}"
+            );
+            assert!(!err.contains(pasted), "must never echo the secret: {err}");
+        }
+
+        // A normal entry is accepted.
+        let mut good = sample_route("cloud_1", "https://api.example.com/v1", "gpt-4o");
+        good.config.api_key_env = Some("OPENAI_API_KEY".into());
+        validate_route(&good).expect("normal route is accepted");
+        assert!(route_add(base, &good).is_ok());
     }
 }
 
