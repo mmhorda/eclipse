@@ -3937,6 +3937,9 @@
       deferredLine = null;
       busy = false; setGo('idle'); runId = null;
       paintStop(false);
+      // `#944`: a run writes files, so the workspace pane relists when one ends instead of showing
+      // what was there when it was opened. The pane listens for this; nothing else does.
+      document.dispatchEvent(new CustomEvent('eclipse:run-end'));
       // `#646`: words held for a run that never named itself — a turn that failed before its
       // `session` event — go back into the composer. Nothing was queued, so nothing is lost.
       if (held) {
@@ -5415,18 +5418,63 @@
   if (!pane || !btn || !tree) return;
   const KEY = 'eclipse.workspace.open';
   const join = (dir, name) => (dir === '.' || dir === '' ? name : dir.replace(/\/$/, '') + '/' + name);
-  const download = (path, name) => {
+  // One line for what went wrong, replaced rather than stacked: a refusal is a sentence, never a
+  // saved file (`#944`).
+  const say = (text) => {
+    const old = tree.querySelector('.err.say');
+    if (old) old.remove();
+    const line = document.createElement('div');
+    line.className = 'err say';
+    line.textContent = text;
+    tree.prepend(line);
+  };
+  // The bytes are fetched first and only handed to the browser on a 2xx. A plain anchor click on a
+  // refused path saved the server's `{"error": ...}` body under the file's name, so a page that said
+  // "that is a secret" wrote a file called `notes.txt` containing it.
+  const download = async (path, name) => {
+    let r;
+    try {
+      r = await fetch('/api/fs/download?path=' + encodeURIComponent(path), { credentials: 'same-origin' });
+    } catch (e) {
+      say('could not download ' + name);
+      return;
+    }
+    if (r.status === 401) { location.reload(); return; }
+    if (!r.ok) {
+      let why = 'the page does not serve ' + name;
+      try { const body = await r.json(); if (body && body.error) why = body.error; } catch (e) {}
+      say(why);
+      return;
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = '/api/fs/download?path=' + encodeURIComponent(path);
+    a.href = url;
     a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  };
+  // The root is listed once it *has* listed. The flag used to be set on the way into the fetch, so a
+  // failure looked like a loaded pane for the rest of the page's life (`#944`).
+  const ensureRoot = () => {
+    if (tree.dataset.loaded) return;
+    load('.', tree, true).then((ok) => {
+      if (ok) tree.dataset.loaded = '1';
+      else delete tree.dataset.loaded;
+    });
   };
   const setOpen = (open) => {
     pane.hidden = !open;
     btn.setAttribute('aria-expanded', String(open));
-    if (open && !tree.dataset.loaded) { tree.dataset.loaded = '1'; load('.', tree, true); }
+    if (open) ensureRoot();
     try { localStorage.setItem(KEY, open ? '1' : '0'); } catch (e) {}
   };
+  // A run ends with the tree changed underneath it: start the next open from the root again.
+  document.addEventListener('eclipse:run-end', () => {
+    tree.textContent = '';
+    delete tree.dataset.loaded;
+    if (!pane.hidden) ensureRoot();
+  });
   const toggle = () => setOpen(pane.hidden);
   btn.addEventListener('click', toggle);
   const close = document.getElementById('filesclose');
@@ -5439,19 +5487,25 @@
   });
   try { if (localStorage.getItem(KEY) === '1') setOpen(true); } catch (e) {}
 
+  // Resolves true when the level is on screen, so the caller can mark it loaded — and only then.
   async function load(path, container, isRoot) {
     let listed = null;
     try {
       const r = await fetch('/api/fs/list?path=' + encodeURIComponent(path), { credentials: 'same-origin' });
       if (r.ok) listed = await r.json();
+      if (r.status === 401) { location.reload(); return false; }
     } catch (e) { listed = null; }
     if (!listed) {
+      const old = container.querySelector('.err.retry');
+      if (old) old.remove();
       const err = document.createElement('div');
-      err.className = 'err';
+      err.className = 'err retry';
       err.textContent = 'could not list ' + (isRoot ? 'the workspace' : path);
       container.appendChild(err);
-      return;
+      return false;
     }
+    const stale = container.querySelector('.err.retry');
+    if (stale) stale.remove();
     const ul = document.createElement('ul');
     if (isRoot) ul.className = 'root';
     const entries = (listed.entries || []).slice().sort((a, b) => {
@@ -5466,13 +5520,29 @@
       row.textContent = entry.name;
       if (entry.kind === 'dir') {
         row.addEventListener('click', () => {
-          row.classList.toggle('open');
+          const open = row.classList.toggle('open');
           let child = li.querySelector('ul');
-          if (child) { child.hidden = !child.hidden; return; }
-          child = document.createElement('ul');
-          li.appendChild(child);
-          load(join(path, entry.name), child, false);
+          if (!child) {
+            child = document.createElement('ul');
+            li.appendChild(child);
+          }
+          child.hidden = !open;
+          // A failed listing used to leave an empty `<ul>` cached forever; now every open retries
+          // until one lands, and a level that landed is never re-requested.
+          if (open && !child.dataset.loaded) {
+            load(join(path, entry.name), child, false).then((ok) => {
+              if (ok) child.dataset.loaded = '1';
+              else delete child.dataset.loaded;
+            });
+          }
         });
+      } else if (entry.kind === 'link') {
+        // A link is its own kind. Drawn as a file it offered a download whose path the reader
+        // refuses, so the click saved an error body (`#944`).
+        row.className = 'entry link';
+        row.textContent = entry.name;
+        row.title = entry.name + ' is a symlink; the page does not follow it';
+        row.setAttribute('aria-disabled', 'true');
       } else {
         const size = document.createElement('span');
         size.className = 'size';
@@ -5493,6 +5563,7 @@
       ul.appendChild(more);
     }
     container.appendChild(ul);
+    return true;
   }
 })();
 </script>
