@@ -10782,6 +10782,29 @@ mod tests {
         assert!(!INDEX_HTML.contains("'/api/sidebar"));
     }
 
+    /// `#983`: Escape is a document-level key, so the rail's handler sees it wherever it is pressed.
+    /// On a wide screen the rail is a column, and Escape belongs to the find bar, the menus and the
+    /// attach sheet: the handler must only act on the overlay (#964's phone case).
+    #[test]
+    fn the_page_leaves_the_rail_alone_when_escape_closes_something_else() {
+        let start = INDEX_HTML
+            .find("document.addEventListener('keydown', e => {\n      if (e.key !== 'Escape'")
+            .expect("the rail's Escape handler");
+        let handler = &INDEX_HTML[start..start + 400];
+        assert!(
+            handler.contains("!narrowRail.matches"),
+            "the Escape close is not guarded by the overlay breakpoint: {handler}"
+        );
+        // The guard is the same fact the tap-outside handler already uses, not a second breakpoint.
+        assert!(
+            INDEX_HTML.contains("if (rail.hidden || !narrowRail.matches) return;"),
+            "the tap-outside handler still checks the viewport"
+        );
+        // The overlay keeps its way out, focus back on the toggle that closed it.
+        assert!(handler.contains("railSet(false);"), "{handler}");
+        assert!(handler.contains("railBtn.focus();"), "{handler}");
+    }
+
     #[test]
     fn the_page_has_a_cron_pane_that_talks_to_the_cron_routes() {
         for needle in [

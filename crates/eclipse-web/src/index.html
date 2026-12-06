@@ -5583,10 +5583,13 @@
   };
   if (rail && railBtn) {
     railBtn.addEventListener('click', () => railSet(rail.hidden));
-    // `Escape` closes it and leaves focus on the button that closed it, so the keyboard path back
-    // into the page does not start from the top of the document.
+    // `Escape` closes the overlay and leaves focus on the button that closed it, so the keyboard
+    // path back into the page does not start from the top of the document. Only the overlay is
+    // Escape's to close: on a wide screen the rail is a persistent column, and Escape belongs to the
+    // find bar, the menus and the attach sheet, whose document-level handlers never
+    // stopPropagation — so this one would shut the column while closing any of them (#983).
     document.addEventListener('keydown', e => {
-      if (e.key !== 'Escape' || rail.hidden) return;
+      if (e.key !== 'Escape' || rail.hidden || !narrowRail.matches) return;
       railSet(false);
       railBtn.focus();
     });
