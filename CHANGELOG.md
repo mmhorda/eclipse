@@ -6,6 +6,72 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.23.1] — 2026-12-06
+
+### Checkpoints
+
+- **A failed git call was read as an answer** (#970). `diff-index --quiet`, `read-tree`,
+  `ls-files` and `rm --cached` were judged by whether they spawned, not by whether they
+  succeeded, so a store git was failing on looked like "no changes" and a failed `ls-files` made
+  the oversize check silently pass. Every call now carries its exit status, its command and its
+  stderr into the error.
+- **The sweep's `gc --prune=now` ran after every project lock was dropped** (#971), so it could
+  prune objects a concurrent snapshot had written but no ref named yet. A store-level lock now
+  spans it: snapshots hold it shared, the gc takes it non-blocking exclusive and steps aside with
+  a warning rather than queueing, and a failed gc is no longer swallowed.
+- **A concurrent first `init` returned before `info/exclude` existed** (#972), so the loser's
+  snapshot ran `git add -A` with no exclusions and hashed `.env` and friends into the store.
+  A store now counts as built when `HEAD` **and** `info/exclude` exist, the exclude file is
+  written last through a temp name and a rename, and `init` is serialised on the store lock.
+- **The project record was written in place** (#973), so a crash mid-write left a truncated
+  record that every reader skipped — the project vanished from `status`, the retention sweep and
+  the size cap. It goes through the same temp-and-rename as the ledger now.
+- **`checkpoints restore` staged oversize untracked files** (#974) with an empty exclusion list,
+  hashing artefacts over `max_file_size_mb` into the store that `take` carefully keeps out. A
+  rollback now applies the same exclusion, so such a file is left alone rather than stored.
+
+### Memory
+
+- **A malformed bank answer read as an empty bank** (#978): `recall` defaulted a missing, null or
+  non-array `results` to nothing and `stats` defaulted a missing `total_nodes` to 0, so the model
+  was told the archive held nothing. Both are errors now, in the voice `reflect` already used.
+- **A settled run's bank retain could not be cancelled** (#979), so cancelling after the answer
+  landed waited for the bank's whole timeout. It races the cancel token; a cancelled retain is a
+  recorded not-landed report, never an error.
+- **`memory.bank_url` was checked for its scheme only** (#980). A URL carrying a query, a fragment
+  or a base path is refused at load with a sentence naming the part — the client appends its own
+  path, so that shape sent calls somewhere the config never described.
+- **`bank_retain = "settled"` was accepted with `backend = "file"`** (#981) and could never do
+  anything. The combination is refused at load, naming both keys.
+
+### MCP
+
+- **OAuth discovery skipped the issuer check when the document omitted `issuer`** (#976). The
+  check the comment says exists to refuse mix-ups only caught a document that lied, not one that
+  stayed silent. Absent and empty are both refused now.
+- **`mcp list` and `doctor` called a credential ready that `start` refuses** (#977): a credential
+  whose `resource` is empty or belongs to another URL was rejected by `start_http` while both
+  reporting surfaces showed a green row. Both now name the stale credential, pointing at
+  `eclipse mcp auth <name>`, from one helper shared with the enforcement.
+
+### Diagnostics
+
+- **`problems::collect` resolved the MCP token directory from the process environment** (#975)
+  while honouring the caller's env for the other three roots, so a report built with a fake `HOME`
+  read the real one. All four roots come from the env it was given.
+
+### Dashboard
+
+- **A symlinked hidden root leaked its target's entries into the workspace tree** (#982): the
+  reader canonicalised hidden roots and the listing did not, so the tree offered files the page
+  then refused to open. Both compare the canonical form now.
+- **Escape collapsed the session rail on a wide screen** (#983), where the rail is a persistent
+  column and Escape is also how the find bar, the menus and the attach sheet close — and the
+  collapse persisted across reloads. The document-level handler only acts on the phone overlay.
+- **A dropped non-image was read whole before the type check refused it** (#984): a several-
+  megabyte file became a data URL and stalled the composer to reach a refusal the paste path
+  never pays. `attachPictures` filters to `image/*` before the size check and the reader.
+
 ## [0.23.0] — 2026-12-06
 
 ### Memory
