@@ -6,6 +6,68 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.22.1] — 2026-12-06
+
+Twenty-four defects found by the project-wide audit, and nothing else: no feature moves here. Each
+one is a place where a surface said something that was not true — a checkpoint store that reported
+success and kept nothing, a credential the whole build disagreed about, a status bar describing an
+endpoint the request never reached.
+
+### Checkpoints
+
+- `prune` kept the **oldest** snapshots and orphaned the newest, so a pruned project's latest
+  restore point was the first thing thrown away (#927, critical).
+- `store/projects/` was read by retention, the size cap, `gc` and `status` and never written, so
+  the per-project limit, the store cap and the garbage collector all acted on nothing (#928).
+- A restore aborted whenever the agent had created a file the snapshot did not know about, instead
+  of deleting it (#929).
+- The size cap staged a blob before checking it, so a refused snapshot still cost the space (#930).
+- No lock and pid-only temp names: two snapshots at once collided, and a store with two projects
+  could interleave their index updates (#931, #953).
+- `sha256_file` hashed through symlinks, and a failed ledger write was swallowed (#932).
+- Every error path leaked a temp index (#933).
+- A failed `git diff` read as "no differences", so a snapshot recorded an empty commit (#934).
+
+### MCP and OAuth
+
+- `eclipse mcp auth` did not exist while five messages and two documents told the reader to run it;
+  the verb ships, and `--no-browser` covers a headless box (#935).
+- A plugin manifest could declare `auth = "oauth"`, and the credential file is keyed by name alone —
+  so a plugin called `ha` was sent `config.toml`'s token and a refresh wrote over it (#936).
+- Discovery trusted the server's own metadata: a plaintext endpoint, an issuer mismatch and a token
+  not scoped to its server are now refused (#937).
+- A credential did not record which server it was minted for, so repointing `url` sent it elsewhere
+  (#938).
+- Two refreshes at once spent the refresh token and wrote the same temp file; a refresh is now
+  serialised per credential path and detects rotation (#939).
+- A stray connection aborted the sign-in wait, and a silent client could hold it past its deadline
+  (#940).
+- A bare `401 WWW-Authenticate: Bearer` — legal, since `error` is optional — never refreshed (#941).
+- `doctor` printed "valid until unix second 0" for a credential with no recorded expiry (#946).
+- The token directory was read from the process environment, so a fake `HOME` reached the real
+  store (#949).
+- `mcp list` reported an unparseable credential as `unset` while `start` refused it (#950).
+
+### Routes
+
+- A route pinned by `/route` outside `[provider] fallback` was honoured by the sender and by nothing
+  else: the status bar, the compaction budget, the vision decision, the reasoning report and the
+  dashboard all described route 0. One resolver now answers for all of them, and the off-chain dial
+  is the object `provider_for_run` reads, so `/reasoning` reaches the request (#942).
+
+### Dashboard and CLI
+
+- `/api/fs` refused `.env` by the name a request used and then followed a workspace symlink to it;
+  every decision is now made on the canonical path, a FIFO is refused rather than opened, and a read
+  is bounded by the cap rather than by a length reported a moment earlier (#943).
+- The workspace pane marked a level loaded before the fetch that may fail, so a failure was cached
+  forever; it retries, relists when a run ends, draws a link as a link, and refuses to save an error
+  body as a download (#944).
+- An inline code span lost the spaces the model put inside it (#947).
+- A code fence's bar could overflow the pane at a narrow width (#948).
+- The `#911` SIGINT diagnostic parsed a 64-bit mask as `u32`, so it could not fire for its stated
+  cause, and blamed `nohup` for a mask the spawn had already cleared (#945).
+
 ## [0.22.0] — 2026-12-06
 
 An OAuth-protected MCP server can now be reached, and the dashboard and model picker each gain the
