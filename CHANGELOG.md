@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Dashboard
+
+- **The commentary beside a tool call keeps its line.** A model that says what it is about to do before
+  asking for a tool had those sentences erased from the transcript the moment the answer arrived: the
+  page kept one streaming bubble across the call, so a later segment appended to it and the final
+  message repainted that same box, and a short segment that never closed a line lost its whole text
+  with the streaming state. A tool call now seals the segment it follows — the words stay where they
+  were written, the answer is its own row, and a live run reads like a reload of the same session.
+
 ## [0.24.2] — 2026-12-06
 
 ### Dashboard

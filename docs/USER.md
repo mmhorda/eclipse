@@ -5115,6 +5115,12 @@ whole paragraph appearing at once, and it is why the dashboard streams the way t
 Inside a code fence the unfinished line wears the code font from the start, so it does not change
 shape when the closing marker arrives.
 
+A turn that uses tools also *says* something before most of them — "let me read the config first" — and
+that sentence is its own line in the transcript, the way the terminal prints it. It is not part of the
+reply: the reply is what the model writes after the last tool, and it never repaints the lines above
+it. A turn with three tool calls therefore reads as commentary, call, commentary, call, reply down the
+page, and opening the session again from the store draws exactly the same thing.
+
 The state is the page's, not the server's, and it is decided per read: open a stored session and it
 lands at its end; send a prompt and it follows, unless you have scrolled away.
 

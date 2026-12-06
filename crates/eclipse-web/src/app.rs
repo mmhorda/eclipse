@@ -12428,6 +12428,32 @@ mod tests {
         );
     }
 
+    /// `#1028`: commentary beside a tool call is a segment of its own. Core emits `Message`
+    /// only for a reply with no tool calls, so that text arrives as `md`/`delta` frames and never
+    /// as a message of its own. The page used to keep one bubble live across the call, so the next
+    /// segment appended to it and the final answer repainted the same box — the commentary showed
+    /// for a moment and was gone, while the terminal printed it and a reload drew it.
+    #[test]
+    fn commentary_beside_a_tool_call_keeps_its_own_row() {
+        assert!(
+            INDEX_HTML.contains("function sealLive()"),
+            "one place that ends a streamed segment"
+        );
+        // The definition plus both call boundaries: arguments that arrive as deltas, and a call
+        // that lands whole. Missing either one is the bug back on half the providers.
+        assert_eq!(
+            INDEX_HTML.matches("sealLive()").count(),
+            3,
+            "the definition and the two call boundaries"
+        );
+        // The sealed bubble keeps its unfinished line: the tail is text, not a cursor, so the seal
+        // drops its ownership rather than the span.
+        assert!(
+            INDEX_HTML.contains("mdTailSpan = null;\n    live = null;"),
+            "the tail stays in the segment it belongs to"
+        );
+    }
+
     /// `#1020`: the reply's unfinished line is drawn as the delta arrives, not held back until
     /// its newline. `#901` paints completed lines from spans — right for markdown, since half of
     /// `**bold**` is not a bold span — but that made the paint rate proportional to line length:
