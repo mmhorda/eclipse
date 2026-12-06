@@ -4466,6 +4466,38 @@ Streamable HTTP is what this build speaks — one `POST` per message, `Mcp-Sessi
 server issues one, and an answer that may be a JSON body or an event stream. Legacy SSE (`GET /sse`)
 is not implemented; Home Assistant and everything else current speaks Streamable HTTP.
 
+**A server that wants an OAuth token instead** says so with `auth = "oauth"`, and a verb mints the
+credential:
+
+```toml
+[[mcp]]
+name = "mail"
+transport = "http"
+url = "https://mail.example.com/mcp"
+auth = "oauth"                                  # instead of `token_env`
+```
+
+```sh
+eclipse mcp add mail --url https://mail.example.com/mcp --oauth   # write the entry…
+eclipse mcp auth mail                                             # …then mint the credential
+eclipse mcp auth mail --no-browser --timeout 600                  # headless: print the URL instead
+```
+
+The flow is authorization-code + PKCE against the server's own metadata (RFC 9728 discovery, RFC 8414
+authorization-server metadata, RFC 7591 registration), with the redirect on `127.0.0.1`. It writes
+`<state>/mcp-tokens/<name>.json` at mode 0600 and prints the path and the granted scope — never the
+token. Three rules are checked rather than assumed: every endpoint must be `https` (plaintext is
+allowed only for a loopback server), the metadata must name the issuer it was served from, and the
+authorization request and the token exchange both carry `resource=<url>`, so the token is scoped to
+this one server. The file records that `url` too: repointing the entry at another host refuses to
+send the old credential there and names both URLs.
+
+A 401 from that server is answered with exactly one refresh and one replay of the same request, using
+the refresh token in the file; a second 401 is reported as the server's refusal and is never looped.
+`eclipse mcp remove <name>` deletes the entry *and* its credential file — a token nothing points at
+is a credential waiting for a name to be reused. `doctor` reports whether the file exists, whether it
+can be read, when it expires and whether it can renew itself.
+
 What to expect:
 
 - A stdio server is started once, on the first call, and kept for the life of the process; it is
@@ -4510,9 +4542,10 @@ hangs at startup, or when a run must not pay for a process it will not use. It i
 every command that builds a registry, `cron` included — a scheduled job never spawns a server the
 flag excluded.
 
-Deliberately out of scope: MCP resources, prompts, sampling, OAuth discovery, and the legacy SSE
-transport. This build imports *tools*; Streamable HTTP is in (`transport = "http"`, `#502`) because
-a server that speaks only HTTP is otherwise unreachable, and OAuth waits for a target that needs it.
+Deliberately out of scope: MCP resources, prompts, sampling and the legacy SSE transport. This build
+imports *tools*; Streamable HTTP is in (`transport = "http"`, `#502`) because a server that speaks
+only HTTP is otherwise unreachable, and OAuth in (`auth = "oauth"`, `#803`, `#935`) because a hosted
+server that wants a grant has no other way in.
 
 ### What a tool command receives
 

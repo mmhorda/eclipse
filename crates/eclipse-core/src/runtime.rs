@@ -2047,7 +2047,7 @@ impl Agent {
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env))
             .with_mcp(plugins::McpSettings::from_config(cfg))
-            .with_config_mcp(cfg);
+            .with_config_mcp_env(cfg, env);
         let mut routes = Vec::with_capacity(chain.routes.len());
         let mut route_dials: Vec<crate::reasoning::Shared> = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {
