@@ -2580,8 +2580,32 @@ impl Config {
             .route
             .iter()
             .map(|r| r.name.clone())
-            .filter(|name| !chain.contains(name))
+            .filter(|name| !chain.contains(name) && !self.media_only_route(name))
             .collect()
+    }
+
+    /// Whether the only thing that sends to `name` is an audio lane: `[audio] transcribe` or
+    /// `[audio] speak`.
+    ///
+    /// The audio lanes are routes by the same rule as `aux` (`#648`), so they appear beside the
+    /// chat routes — but a picker row means "pin a turn here", and a whisper or an OmniVoice
+    /// endpoint has nothing to answer a turn with. A route that is in the chain, or that any
+    /// other role names, is not media-only: an endpoint that transcribes *and* chats is two
+    /// things, and the second one is a chat route. Filtering here, rather than in a front-end,
+    /// is what keeps the dashboard picker and `/model` from disagreeing.
+    fn media_only_route(&self, name: &str) -> bool {
+        if self.audio.transcribe.trim() != name && self.audio.speak.trim() != name {
+            return false;
+        }
+        let others = [
+            self.provider.aux.as_deref().unwrap_or(""),
+            self.provider.delegate.as_deref().unwrap_or(""),
+            self.provider.approver.as_deref().unwrap_or(""),
+            self.provider.title.as_deref().unwrap_or(""),
+            self.provider.judge.as_deref().unwrap_or(""),
+            self.vision.route.trim(),
+        ];
+        !others.iter().any(|role| !role.is_empty() && *role == name)
     }
 
     /// The names `[provider] fallback` lists, or the single hop the chain means without a list.
@@ -5310,6 +5334,39 @@ mod tests {
     /// `#730`: `[provider] fallback` is the chain, so a route declared beside it is reachable only
     /// by `--route NAME` — and nothing said so. A route a role names does reach a request, so it is
     /// not this finding's business.
+
+    /// An audio lane is a route like `aux` is, but a picker row is an offer to pin a *turn*
+    /// there, and a transcribe or speak endpoint cannot answer one. It leaves the picker; a route
+    /// that chats as well as transcribes stays, because that is a chat route with a second job.
+    #[test]
+    fn a_route_only_an_audio_lane_uses_is_not_a_chat_model() {
+        let mut cfg = Config::default();
+        let route = |name: &str| RouteConfig {
+            name: name.to_string(),
+            max_parallel: None,
+            group: None,
+            config: ProviderConfig::default(),
+        };
+        cfg.provider.route = vec![route("voice"), route("both"), route("chat")];
+        cfg.provider.fallback = Some(vec!["chat".into()]);
+        cfg.audio.transcribe = "voice".into();
+        cfg.audio.speak = "both".into();
+        cfg.provider.judge = Some("both".into());
+        let pickable = cfg.pickable_routes_outside_chain();
+        assert!(
+            !pickable.contains(&"voice".to_string()),
+            "an audio-only lane is not offered as a chat model: {pickable:?}"
+        );
+        assert!(
+            pickable.contains(&"both".to_string()),
+            "a route that is also a judge is a chat route: {pickable:?}"
+        );
+        assert!(
+            !pickable.contains(&"chat".to_string()),
+            "the chain is not off-chain"
+        );
+    }
+
     #[test]
     fn a_declared_route_the_chain_does_not_name_is_reported() {
         let cfg = Config::from_toml_str(
