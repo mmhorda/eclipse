@@ -6,6 +6,113 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-06
+
+### Dashboard
+
+- **There is a terminal** (#813). `Ctrl+Shift+\` or the `>_` button beside the folder's opens your
+  own shell in the workspace — `$SHELL`, as your user, not the agent's sandbox — as a drawer at the
+  bottom of the chat column: the transcript gives up the height and the composer moves up, so nothing
+  is covered. Bytes go over one websocket to a real pty; four gates run before anything is spawned
+  (`4401` no session, `4403` foreign or absent `Origin`, `4404` off, `4409` a shell already held) and
+  each answers with a close code and a sentence the pane can draw. Closing the drawer kills the
+  shell's whole process group before the slot is released, so a reopen gets a fresh shell. Off unless
+  `[web] terminal = true`; `CONFIG_VERSION` moves to 12. xterm.js 6.0.0 is vendored into the binary,
+  not fetched at run time — `crates/eclipse-web/static/terminal/VENDORED.md` records the version and
+  the three hashes. The page's CSP needed `'self'` in `script-src`/`style-src` for that; no remote
+  host was added.
+- **The workspace toggle was the one control on that row the browser drew itself** (#1010). It sat
+  between `effort` and the model, so a pane switch read as a third setting in a row of settings, and
+  it was a raw user-agent button a word wide and a hair taller than the pills beside it. It is the
+  row's last control now, sharing the rail toggle's shape and its one CSS rule; the model menu hangs
+  from a wrapper around the pill so it no longer opens over the control after it.
+- **A saved setting could leave the dashboard unable to reload its own config** (#998). The write
+  landed first and the read-back failed afterwards — a bank with no address, retain on the file
+  backend — leaving a file every later reload failed on: settings, problems and MCP answered 500 with
+  no way back. `config set`, `/set` and the dashboard now share one proved write that returns the text
+  to save *and* the config it loads as, and writes nothing until both are proved.
+- **Three disconnects at the sign-in form locked everyone out until a restart** (#1000). The throttle
+  claimed a slot and released it only on a wrong answer or a reset, so a client that went away while
+  the comparison ran leaked one. The slot is a guard now.
+- **Picking an off-chain model left the readout naming a different provider** (#999): `POST
+  /api/model` reported the chain's first route while its sibling used the pin.
+- **A file card saved the server's error body under the file's name** (#1006). The card downloads
+  through the same fetch-first path as the tree, so a refusal is a sentence; a symlinked directory is
+  reported as the directory it is instead of a file that will not open; and a clipboard carrying text
+  *and* an image keeps the text.
+
+### Plugins
+
+- **A manifest could grant itself `policy = "allow"` and `override = true`** (#1012). Both are the
+  plugin's own word, and both were honoured: a tool that runs without a card, or one that replaces a
+  built-in. `[plugins] trust` is the config's answer — `"plugin:tool"` for one tool, `"plugin"` for
+  everything it ships. Without an entry an `allow` tool still loads and asks rather than breaking a
+  working install, and an override is refused with a problem naming the entry to add. An MCP server
+  declared by a manifest is held to the same rule. `CONFIG_VERSION` 11, `starter-v11.keys`, and a
+  migration that adds the key empty, because the config states what it trusts.
+- **`doctor` names the tools a manifest grants itself** (#1003), so an install that had been running
+  on a plugin's word can see it before deciding what to trust.
+
+### Checkpoints
+
+- **A rollback deleted files the snapshot never held, and could not itself be undone** (#988).
+  `restore` now snapshots the tree before it replaces it, lists deletions separately instead of
+  filing them under "restored", and takes `--dry-run`.
+- **A store git that could not read the tree was read as "no ref"** (#989), so the next `take` wrote
+  a root commit over the chain. Exit 1 is absence; anything else is an error naming the command.
+- **The size cap walked every project down to one snapshot and still reported over cap** (#990):
+  each pass drops one snapshot, reclaims and re-measures.
+- **`restore` applied the oversize exclusion to files the snapshot holds** (#991), so a tracked file
+  grown past the cap was neither restored nor named.
+- **`prune` deleted a project record when its directory was missing** (#992), from a read. It ages
+  the orphan out now, ref and record together; a failed prune is reported rather than read as
+  "inside its caps" (#1004); a zero-byte `info/exclude` is not a built store; and a verb run from a
+  subdirectory resolves the project the way the snapshot was keyed.
+
+### TUI
+
+- **A pasted line beginning with `/` or `!` ran before anyone could see it** (#994). The clipboard
+  arrived as `[Pasted #1: 2 line(s)]`, and Enter expanded the chips before deciding what the line
+  was — so `/yolo on` rewrote the config and `!cmd` reached the shell from a line the person never
+  read. The decision uses the typed line now: a line that begins with a chip is a prompt.
+- **Ctrl-Y, Alt-Y and Alt-2 answered an approval card** (#995), because the answer arms matched the
+  character alone; **a cursor key moved the choice under a type-ahead Enter** (#996), so movement now
+  waits for the card to settle while Enter and Esc stay live; and **a second gate overwrote the first
+  card**, which was then answered for the person (#997) — cards queue, and a dropped sender reads as
+  timed out.
+- **The modal stack is one value** (#994–#996). `App::overlay()` names the surface that owns the
+  keyboard in precedence order and `act` dispatches on it, with one table driving every key class
+  through every overlay and exhaustive matches, so a new overlay fails the build instead of escaping
+  the table.
+- **A one- or two-cell pane had a budget of zero** (#1005): `margin(width)` is the one place that
+  decides whether the reply keeps its two cells of margin, and all three writers ask it.
+- **Startup warnings go to the screen instead of stderr** (#1005), which the interface clears;
+  quitting with a run in flight cancels it; and the SIGTERM/SIGHUP/SIGINT handlers are put back when
+  the interface returns.
+
+### Diagnostics
+
+- **`doctor` was `ok` on a bank that `memory list` refused** (#1007): it stopped at the status line,
+  so a `200` with no `total_nodes` was green in one place and an error in the other — and `doctor` is
+  the one a person checks. `stats_of` is the single reader for both, and the row prints the count it
+  holds rather than claiming a number it never looked at.
+- **An MCP `token_env` was read from the process environment** (#1007) while `.env` came from the
+  config, so a caller passing its own environment resolved a token the config was not written
+  against. `#516`'s order stands: the process environment still wins over `.env`.
+- **A `/route` pin did not reach the children it bounded** (#1001): after `/route b`, a subagent that
+  asked for no route still went to route 0, and a child naming `b` was refused by a pin nobody held.
+  The tool reads the same cell `set_route_override` writes.
+- **A judge wrapped around a gate that can never show a card claimed it could** (#962): the `Judge`
+  wrapper was still missing `can_ask`. The chain the loop hands a tool —
+  `SerialApprover(Judge(Logging(front)))` — is now driven through all four methods with the ruling
+  counts asserted.
+
+### Build
+
+- **`mcp auth` was printed for a whole release while the command did not exist** (#992).
+  `scripts/check-command-words.sh` reads the subcommands out of the CLI's enums and fails on any
+  `eclipse <group> <verb>` printed elsewhere that is not one; it runs first in `verify.sh`.
+
 ## [0.23.1] — 2026-12-06
 
 ### Checkpoints
