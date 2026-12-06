@@ -1798,6 +1798,17 @@
   // `md` event already, so the fragment after the last newline is drawn as plain text and
   // replaced when its newline lands. It is deliberately not parsed: re-parsing a growing line on
   // every token would bring back the repaint-on-close `#901` removed.
+  // `#1028`: a segment ends where a tool call begins, because the commentary beside a call is
+  // its own row — the way the terminal prints it. The tail span stays inside the sealed bubble:
+  // it is part of that segment's text, not a cursor, so only its ownership is dropped and the
+  // next segment paints its own.
+  function sealLive() {
+    mdSoFar = '';
+    mdFences = 0;
+    mdTailSpan = null;
+    live = null;
+  }
+
   function mdTailReset() {
     mdSoFar = '';
     mdFences = 0;
@@ -4830,7 +4841,7 @@
         // Arguments arriving for a call that is still being composed. What arrives is JSON for a
         // row that does not exist yet, so the placeholder says that and nothing else: streaming
         // the payload onto the screen was the wall of text this change removes.
-        thinking = null; live = null;
+        thinking = null; sealLive();
         if (!composing) {
           composing = add('tool', '→ working out a tool call…');
           composing.classList.add('composing');
@@ -4842,6 +4853,12 @@
       case 'tool_call': {
         const row = addCall(data.name, data.arguments, data.summary, 'running', data.call_id);
         if (composing) { composing.replaceWith(row); composing = null; }
+        // `#1028`: the words streamed before a call are that call's own commentary, and core
+        // sends `message` only for a reply with no tool calls, so this text never gets an event of
+        // its own. With the bubble still live the next segment appended to it and the final
+        // `message` repainted that same box — the commentary flashed and was gone. Sealing is
+        // what gives every segment the row the terminal prints and a replay already draws.
+        sealLive();
         endBlocks();
         break;
       }
