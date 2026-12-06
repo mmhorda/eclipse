@@ -6,6 +6,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Dashboard
+
+- A picture could only arrive through the `+` menu: a file dropped on the composer did nothing and
+  a pasted screenshot was read as empty text and lost (#963). One `attachPictures` now has three
+  doors — the picker, a drop on the composer, and the clipboard — so the 2 MiB cap, the four types
+  and the chip are one set of rules. Text paste is unchanged.
+
 ### Questions
 
 - A question raised by a run reached no front at all: the wrappers the loop puts around the run's
