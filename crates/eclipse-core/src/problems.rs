@@ -123,7 +123,10 @@ pub fn collect(cfg: &Config, env: EnvFn) -> Report {
     let loaded = crate::plugins::load(&plugin_dirs, &cfg.plugins.enabled)
         .with_scripts_dir(cfg.scripts_dir(env))
         .with_mcp(crate::plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg);
+        // `#975`: every other root above comes from the env this report was handed, and the
+        // token directory is derived from `state_dir` — so it comes from the same env. Reading
+        // the process's own `HOME` would report on a store nobody asked about (`#949`).
+        .with_config_mcp_env(cfg, env);
     let mut report = Report::default();
 
     // What was *searched* is part of the answer: "nothing to fix" over zero directories is a
@@ -538,6 +541,39 @@ mod tests {
                 .iter()
                 .any(|p| p.kind == Kind::Context && p.text.contains("not valid UTF-8")),
             "{report:?}"
+        );
+    }
+    /// `#975`: the report describes the environment it was handed. The MCP token directory is
+    /// derived from `state_dir`, which `HOME` decides — so a fake environment with a planted
+    /// credential must be the directory read. The planted file carries no access token, and
+    /// `start` refuses it *by path*: that sentence is the proof of whose home was consulted.
+    #[test]
+    fn the_report_reads_the_mcp_token_dir_of_the_environment_it_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("fake-home");
+        let tokens = home.join(".eclipse/state/mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        std::fs::write(
+            tokens.join("ha.json"),
+            r#"{"access_token":"","token_endpoint":"http://127.0.0.1:1/token","client_id":"x"}"#,
+        )
+        .unwrap();
+        let cfg = Config::from_toml_str(
+            "[[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\n\
+             auth = \"oauth\"\n",
+        )
+        .unwrap();
+        let env = [("HOME".to_string(), home.display().to_string())];
+        let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        let report = collect(&cfg, &lookup);
+        let text = format!("{:?}", report.problems);
+        assert!(
+            text.contains(&tokens.join("ha.json").display().to_string()),
+            "the planted credential is the one read: {text}"
+        );
+        assert!(
+            !text.contains("there is no OAuth credential"),
+            "the process's own home was consulted instead: {text}"
         );
     }
 }
