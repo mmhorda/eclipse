@@ -910,6 +910,11 @@ card on, so the tool answers in one sentence that says so — `--yes` approves t
 pick an answer — and the run carries on from that sentence. Being told you are alone is a different
 thing from being told the answer is A.
 
+A **subagent** gets a third answer, and it is a refusal that names the subagent. A child's turn has
+nowhere to wait — the parent is inside its own `delegate` call, so there is no boundary at which the
+run could stop — and a sentence saying the run is unattended would send the model looking for a way
+round a wall that is really one layer up.
+
 A question whose process is killed is recorded as a waiting call, the way a pending approval is, and
 `eclipse approve <session>` lists it. This build cannot hand it words from there: a question has to
 be asked again by a front that can draw it. The rest of the feature — the three fronts, the refusal

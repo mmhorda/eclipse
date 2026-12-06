@@ -465,6 +465,14 @@ impl Approver for SerialApprover<'_> {
         self.inner.answer(call).await
     }
 
+    /// `#962`: held, then forwarded — the second gate onto the same front gets the first gate's
+    /// reason. Two menus open at once over one terminal is the same bug as two approval cards,
+    /// and a question that reaches a person through a wrapper is still one person answering.
+    async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
+        let _held = self.gate.lock().await;
+        self.inner.ask(asked).await
+    }
+
     fn can_ask(&self) -> bool {
         self.inner.can_ask()
     }
@@ -506,6 +514,14 @@ impl Approver for Logging<'_> {
             );
         }
         answered
+    }
+
+    /// `#962`: forwarded, and deliberately not written down. `log_decision` takes a
+    /// [`Decision`](crate::approvals::Decision); an answer to a question is words, and recording
+    /// one would put a sentence in a column of verdicts. The log's subject is "may this run", and
+    /// a question is not one of those.
+    async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
+        self.inner.ask(asked).await
     }
 
     fn can_ask(&self) -> bool {
@@ -7408,6 +7424,118 @@ mod tests {
         );
         assert_eq!(rows[0].call.call_id, "c1");
         assert!(rows[0].is_waiting());
+    }
+
+    /// A front that can put a question to a person (`#962`) — the modal, the dashboard card, the
+    /// `--yes` sentence: it records that it was reached and answers with the words a person
+    /// pressed, the way every real front does.
+    #[derive(Default)]
+    struct Words {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Words {
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl Approver for Words {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            crate::approvals::Decision::Allow
+        }
+
+        async fn ask(&self, _: &crate::question::Asked) -> crate::question::Answer {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::question::Answer::answered([WORDS.to_string()])
+        }
+    }
+
+    const WORDS: &str = "the careful lane";
+
+    fn asked() -> crate::question::Asked {
+        crate::question::Asked {
+            question: "Which lane?".into(),
+            options: vec![
+                crate::question::Offered {
+                    label: "fast".into(),
+                    description: None,
+                },
+                crate::question::Offered {
+                    label: WORDS.into(),
+                    description: None,
+                },
+            ],
+            multi: false,
+        }
+    }
+
+    /// `#962`: every wrapper the loop puts around the front's approver dropped `ask` on the floor,
+    /// because it is a defaulted method and they compile without it. `SerialApprover` is the last
+    /// in that chain — the one the tool is actually handed — so a question sent here came back as
+    /// the trait's unattended sentence however capable the front behind it was.
+    #[tokio::test]
+    async fn a_serial_approver_forwards_a_question_to_the_front() {
+        let front = Words::default();
+        let serial = SerialApprover {
+            inner: &front,
+            gate: tokio::sync::Mutex::new(()),
+        };
+        let answered = serial.ask(&asked()).await;
+        assert_eq!(front.asked(), 1, "the front was never handed the question");
+        assert!(
+            matches!(&answered, crate::question::Answer::Answered(w) if w == &[WORDS.to_string()]),
+            "{answered:?}"
+        );
+    }
+
+    /// `#962`: `Logging` records verdicts. An answer to a question is words, not one of the three
+    /// the column holds, so it forwards unchanged and writes nothing — a sentence in a column of
+    /// `allow|deny` reads as a ruling nobody gave.
+    #[tokio::test]
+    async fn a_logging_approver_forwards_a_question_without_writing_a_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = Words::default();
+        let logging = Logging {
+            inner: &front,
+            store: SessionStore::new(dir.path().join("sessions")),
+            session: "s1".into(),
+        };
+        let answered = logging.ask(&asked()).await;
+        assert_eq!(front.asked(), 1, "the front was never handed the question");
+        assert!(
+            matches!(answered, crate::question::Answer::Answered(_)),
+            "{answered:?}"
+        );
+    }
+
+    /// `#962`, and `#714`'s own acceptance line: a run calls `question` and the front answers it,
+    /// and the model reads the words back. The wrapper tests above call `ask` directly; this one
+    /// runs the chain the loop builds — `SerialApprover` around `Logging` around the front — so
+    /// the next wrapper that forgets `ask` fails here instead of in somebody's session.
+    #[tokio::test]
+    async fn a_run_that_asks_reaches_the_front_and_the_model_reads_the_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call(
+                "q1",
+                "question",
+                r#"{"question":"Which lane?","options":[{"label":"fast"},{"label":"the careful lane"}]}"#,
+            ),
+            Message::assistant("noted"),
+        ]);
+        let front = Words::default();
+        let a = agent(provider.clone(), dir.path(), 4);
+        a.run(None, "pick a lane", &front, &|_| {}).await.unwrap();
+        assert_eq!(front.asked(), 1, "the question never reached the front");
+        let seen = provider.seen.lock().unwrap();
+        let last = serde_json::to_string(seen.last().unwrap()).unwrap();
+        assert!(
+            last.contains(WORDS),
+            "the model never read the chosen words: {last}"
+        );
     }
 
     /// Two calls of one assistant message that both stop at the gate are two rows, not one. Each

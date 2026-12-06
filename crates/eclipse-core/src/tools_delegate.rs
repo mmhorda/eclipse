@@ -316,6 +316,21 @@ impl Approver for ChildApprover<'_> {
     fn can_ask(&self) -> bool {
         self.inner.can_ask()
     }
+
+    /// `#962`: refused by name, because the reason is not "the run is unattended".
+    ///
+    /// A child's turn has nowhere to wait for an answer (§`no_waiting`): the parent is inside its
+    /// own `delegate` call, so there is no boundary at which it could stop. The trait's default
+    /// says the *run* has nobody to ask, which reads as a fact about the session and sends the
+    /// model looking for a way round. The truth is that this question was raised one layer too
+    /// deep, and the sentence says so.
+    async fn ask(&self, _asked: &crate::question::Asked) -> crate::question::Answer {
+        crate::question::Answer::Declined(format!(
+            "a subagent on {} cannot put a question to a person: its turn has nowhere to wait for \
+             an answer. Ask from your own turn, where the run can pause and a person can answer",
+            self.route
+        ))
+    }
 }
 
 /// What a child is built with that does not depend on the call.
@@ -1026,6 +1041,64 @@ mod tests {
                 },
             }],
         )
+    }
+
+    /// `#962`: a child's question is refused in a sentence that names the child.
+    ///
+    /// A subagent's turn has nowhere to wait for an answer, so the refusal is right — but the
+    /// trait's default blames the *run* for being unattended, which sends the model looking for a
+    /// way round a wall that is really one layer up. The sentence has to say which subagent, and
+    /// the front must not be asked at all.
+    #[tokio::test]
+    async fn a_subagents_question_is_refused_in_a_sentence_that_names_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Front(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for Front {
+            async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+                crate::approvals::Decision::Allow
+            }
+
+            async fn ask(&self, _: &crate::question::Asked) -> crate::question::Answer {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                crate::question::Answer::answered(["yes".to_string()])
+            }
+        }
+
+        let front = Front::default();
+        let child = ChildApprover {
+            inner: &front,
+            route: "researcher",
+        };
+        let asked = crate::question::Asked {
+            question: "Which file?".into(),
+            options: vec![
+                crate::question::Offered {
+                    label: "a".into(),
+                    description: None,
+                },
+                crate::question::Offered {
+                    label: "b".into(),
+                    description: None,
+                },
+            ],
+            multi: false,
+        };
+        match crate::tools::Approver::ask(&child, &asked).await {
+            crate::question::Answer::Declined(why) => {
+                assert!(why.contains("researcher"), "names the child: {why}");
+                assert!(why.contains("subagent"), "says what it is: {why}");
+            }
+            other => panic!("a child must not answer on its own: {other:?}"),
+        }
+        assert_eq!(
+            front.0.load(Ordering::Relaxed),
+            0,
+            "the front was asked on the child's behalf"
+        );
     }
 
     #[tokio::test]
