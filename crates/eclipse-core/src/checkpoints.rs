@@ -64,6 +64,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Trailer carrying the take time, so a listing can say *when* without trusting the git clock.
 pub const TAKEN_AT: &str = "Eclipse-Taken-At";
 
+/// Trailer naming one file the size cap left out of a snapshot, one line per file.
+///
+/// A snapshot that silently lacks a file is a snapshot that lies about the tree; naming the file
+/// on the commit is what lets `checkpoints list` say so.
+pub const SKIPPED: &str = "Eclipse-Skipped";
+
 /// What a snapshot never captures. Build output is regenerable, a dependency tree is a download,
 /// VCS metadata belongs to the repo's own history, and `.env` is a secret: a copy of one in a
 /// store that never expires is a liability, not a backup.
@@ -162,6 +168,16 @@ pub struct Entry {
     pub reason: String,
     /// Unix seconds the snapshot was taken.
     pub taken_at: i64,
+    /// Files the size cap left out of this snapshot, named so a listing can say it is partial.
+    pub skipped: Vec<String>,
+}
+
+/// One snapshot commit, as `prune` needs it to write the kept ones again.
+struct Commit {
+    hash: String,
+    tree: String,
+    taken_at: i64,
+    message: String,
 }
 
 /// What a restore did, in the words a terminal prints.
@@ -322,22 +338,33 @@ impl Checkpoints {
         }
         let hash = project_hash(dir);
         let refname = format!("refs/eclipse/{hash}");
+        // One writer per project at a time. Two threads of one run shared a temp index name and
+        // a ledger temp path, so the loser's rename could fail with `ENOENT` (#931).
+        let lock = ProjectLock::acquire(&self.base, &hash)?;
         let tip = self.rev(&refname);
 
         // A throwaway index per snapshot: seeding a long-lived one from the ref drifts as soon
         // as an exclusion changes, and a stale index stages nothing while reporting success.
         let dirs = self.base.join("indexes");
         fs::create_dir_all(&dirs).map_err(|e| e.to_string())?;
-        let index = dirs.join(format!(".{hash}.{}.tmp", std::process::id()));
-        let _ = fs::remove_file(&index);
+        let index = unique_temp(&dirs, &format!("{hash}-take"));
+        let _index = TempPath(index.clone());
         if let Some(tip) = tip.as_deref() {
             git(&store, dir, Some(&index), &["read-tree", tip]).map_err(|e| e.to_string())?;
         }
 
-        let add = self.add_args(dir);
+        // What not to stage is decided *before* git reads it: `git add` writes every file into
+        // the object store, so unstaging an oversize one afterwards leaves the blob behind
+        // (#930). `drop_oversize` below stays as the assertion for a file that grew in between.
+        let oversize = if self.max_file_size_mb > 0 {
+            self.oversize_paths(&store, dir, &index)?
+        } else {
+            Vec::new()
+        };
+
+        let add = self.add_args(dir, &oversize);
         let staged = git(&store, dir, Some(&index), &add).map_err(|e| e.to_string())?;
         if !staged.status.success() {
-            let _ = fs::remove_file(&index);
             return Err(String::from_utf8_lossy(&staged.stderr).trim().to_string());
         }
         if self.max_file_size_mb > 0 {
@@ -347,11 +374,13 @@ impl Checkpoints {
             // Nothing staged and no history: an empty project is not a snapshot worth writing.
             let listed = git(&store, dir, Some(&index), &["ls-files", "--cached", "-z"])
                 .map_err(|e| e.to_string())?;
+            if !listed.status.success() {
+                return Err(String::from_utf8_lossy(&listed.stderr).trim().to_string());
+            }
             if String::from_utf8_lossy(&listed.stdout)
                 .trim_matches('\0')
                 .is_empty()
             {
-                let _ = fs::remove_file(&index);
                 return Err("nothing to snapshot".into());
             }
         }
@@ -365,7 +394,6 @@ impl Checkpoints {
             )
             .map_err(|e| e.to_string())?;
             if cmp.status.code() == Some(0) {
-                let _ = fs::remove_file(&index);
                 return Err("no changes since the last snapshot".into());
             }
         }
@@ -373,7 +401,13 @@ impl Checkpoints {
         let tree =
             stdout(git(&store, dir, Some(&index), &["write-tree"]).map_err(|e| e.to_string())?)
                 .ok_or_else(|| "write-tree produced no tree".to_string())?;
-        let message = format!("{}\n\n{TAKEN_AT}: {taken_at}.000000", one_line(reason));
+        // The files the cap left out are named on the commit, so a listing can say the snapshot
+        // is missing them rather than describing a tree that never had them (#930).
+        let mut message = format!("{}\n", one_line(reason));
+        for rel in &oversize {
+            message.push_str(&format!("\n{SKIPPED}: {rel}"));
+        }
+        message.push_str(&format!("\n\n{TAKEN_AT}: {taken_at}.000000"));
         let mut commit_args = vec![
             "commit-tree",
             tree.as_str(),
@@ -385,18 +419,31 @@ impl Checkpoints {
             commit_args.push("-p");
             commit_args.push(tip);
         }
-        let commit =
-            stdout(git(&store, dir, Some(&index), &commit_args).map_err(|e| e.to_string())?)
-                .ok_or_else(|| "commit-tree produced no commit".to_string())?;
+        let commit = stdout(
+            git_with_env(
+                &store,
+                dir,
+                Some(&index),
+                &commit_args,
+                &[
+                    ("GIT_AUTHOR_DATE", &format!("{taken_at} +0000")),
+                    ("GIT_COMMITTER_DATE", &format!("{taken_at} +0000")),
+                ],
+            )
+            .map_err(|e| e.to_string())?,
+        )
+        .ok_or_else(|| "commit-tree produced no commit".to_string())?;
         let mut update = vec!["update-ref", refname.as_str(), commit.as_str()];
         if let Some(tip) = tip.as_deref() {
             update.push(tip);
         }
         let updated = git(&store, dir, None, &update).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(&index);
         if !updated.status.success() {
             return Err(String::from_utf8_lossy(&updated.stderr).trim().to_string());
         }
+        self.record_project(dir, &hash);
+        // Released before the sweep: `prune` takes the same lock, and a lock never nests.
+        drop(lock);
         // The per-project cap is cheap (one log call) and is what keeps a long session's store
         // linear; the store-wide sweep costs a `du` and a possible `gc`, so it is throttled.
         self.prune_project(dir);
@@ -404,12 +451,51 @@ impl Checkpoints {
         Ok(())
     }
 
-    /// `git add -A` over the working directory, minus a store that lives inside it.
+    /// The files the size cap leaves out, decided before `git add` reads them.
+    ///
+    /// `ls-files -m -o` is the cheap superset: modified tracked files, which were under the cap
+    /// when they entered and may have grown since, and untracked ones, which git has not seen at
+    /// all. Reading a length here is a stat, not a hash — the bytes are only read by the `add`
+    /// that no longer sees them.
+    fn oversize_paths(
+        &self,
+        store: &Path,
+        dir: &Path,
+        index: &Path,
+    ) -> Result<Vec<String>, String> {
+        let cap = self.max_file_size_mb.saturating_mul(1024 * 1024);
+        let out = git(
+            store,
+            dir,
+            Some(index),
+            &["ls-files", "-m", "-o", "--exclude-standard", "-z"],
+        )
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let mut oversize = Vec::new();
+        for rel in String::from_utf8_lossy(&out.stdout).split('\0') {
+            if rel.is_empty() || !is_safe_relative(rel) {
+                continue;
+            }
+            // `metadata` on purpose: a link to a huge file is just as much a huge thing to copy
+            // into the store as the file itself.
+            if fs::metadata(dir.join(rel)).is_ok_and(|meta| meta.len() > cap) {
+                oversize.push(rel.to_string());
+            }
+        }
+        oversize.sort();
+        Ok(oversize)
+    }
+
+    /// `git add -A` over the working directory, minus a store that lives inside it and minus the
+    /// files the size cap refuses.
     ///
     /// The store sits under `state/checkpoints`, which is inside `~/.eclipse` — a workspace that
     /// is the home directory itself would otherwise stage the previous snapshot's packfiles into
     /// the next one and grow by its own size every time.
-    fn add_args(&self, dir: &Path) -> Vec<String> {
+    fn add_args(&self, dir: &Path, oversize: &[String]) -> Vec<String> {
         let mut args = vec![
             "add".to_string(),
             "-A".to_string(),
@@ -419,7 +505,35 @@ impl Checkpoints {
         if let Some(rel) = relative_inside(&self.base, dir) {
             args.push(format!(":(exclude){rel}"));
         }
+        // `literal` because a file name may carry a glob character, and the exclusion has to
+        // name that one file and not a pattern.
+        for rel in oversize {
+            args.push(format!(":(exclude,literal){rel}"));
+        }
         args
+    }
+
+    /// Remember which directory a project hash names, so the sweep can list and age it.
+    ///
+    /// git holds the snapshots and nothing about the directory they were taken from, and a record
+    /// nothing writes is what left `store/projects/` empty and every cap that reads it dead
+    /// (#928). Best effort: a snapshot that landed is worth more than its bookkeeping.
+    fn record_project(&self, dir: &Path, hash: &str) {
+        let path = self.store().join("projects").join(format!("{hash}.json"));
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let document = json!({
+            "workdir": dir.to_string_lossy(),
+            "ref": format!("refs/eclipse/{hash}"),
+            "updated_at": now_secs(),
+        });
+        if let Ok(text) = serde_json::to_string(&document) {
+            let _ = fs::write(&path, text);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -448,7 +562,7 @@ impl Checkpoints {
             &[
                 "--no-pager",
                 "log",
-                "--format=%H%x1f%s%x1f%ct%x1e",
+                "--format=%H%x1f%s%x1f%ct%x1f%B%x1e",
                 "-n",
                 &self.max_snapshots.to_string(),
                 refname.as_str(),
@@ -463,6 +577,10 @@ impl Checkpoints {
     }
 
     /// Every project the store knows about: `(directory, snapshots)`.
+    ///
+    /// The records under `store/projects/` are the only place the directory behind a project hash
+    /// exists; a record whose directory is gone is dropped rather than listed forever, so the
+    /// sweep cannot keep failing on it.
     pub fn projects(&self) -> Vec<(PathBuf, usize)> {
         let store = self.store();
         let Ok(entries) = fs::read_dir(store.join("projects")) else {
@@ -479,8 +597,13 @@ impl Checkpoints {
             let Some(dir) = value.get("workdir").and_then(Value::as_str) else {
                 continue;
             };
-            let count = self.list_dir(Path::new(dir)).len();
-            out.push((PathBuf::from(dir), count));
+            let dir = PathBuf::from(dir);
+            if !dir.is_dir() {
+                let _ = fs::remove_file(entry.path());
+                continue;
+            }
+            let count = self.list_dir(&dir).len();
+            out.push((dir, count));
         }
         out.sort();
         out
@@ -527,6 +650,19 @@ impl Checkpoints {
             args.push(file);
         }
         let out = git(&store, &dir, None, &args).map_err(|e| e.to_string())?;
+        // A non-zero exit is git failing to compute the diff (a missing object, a bad path), not
+        // "nothing changed": the empty stdout must not become the answer (#934).
+        if !out.status.success() {
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if why.is_empty() {
+                format!(
+                    "git diff exited {} for snapshot {commit}",
+                    out.status.code().unwrap_or(-1)
+                )
+            } else {
+                why
+            });
+        }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
@@ -550,17 +686,20 @@ impl Checkpoints {
         let commit = self.resolve(&dir, rev)?;
         let store = self.store();
         let hash = project_hash(&dir);
+        // The ledger and the ref are read-modify-written here, so this holds the lock a snapshot
+        // takes (#931).
+        let _lock = ProjectLock::acquire(&self.base, &hash)?;
         let dirs = self.base.join("indexes");
         fs::create_dir_all(&dirs).map_err(|e| e.to_string())?;
-        let index = dirs.join(format!(".restore-{hash}.{}.tmp", std::process::id()));
-        let _ = fs::remove_file(&index);
+        let index = unique_temp(&dirs, &format!("{hash}-restore"));
+        let _index = TempPath(index.clone());
 
         // Stage the current tree into a throwaway index seeded from the snapshot: the name-only
         // diff against the commit is then exactly "what changed since", new files included.
         let changed = (|| -> Result<Vec<String>, String> {
             git(&store, &dir, Some(&index), &["read-tree", commit.as_str()])
                 .map_err(|e| e.to_string())?;
-            let add = self.add_args(&dir);
+            let add = self.add_args(&dir, &[]);
             let staged = git(&store, &dir, Some(&index), &add).map_err(|e| e.to_string())?;
             if !staged.status.success() {
                 return Err(String::from_utf8_lossy(&staged.stderr).trim().to_string());
@@ -572,14 +711,21 @@ impl Checkpoints {
                 &["diff", "--name-only", "-z", "--cached", commit.as_str()],
             )
             .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
             Ok(String::from_utf8_lossy(&out.stdout)
                 .split('\0')
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect())
         })();
-        let _ = fs::remove_file(&index);
         let changed = changed?;
+
+        // What the snapshot actually holds. `git checkout` aborts the whole restore when one path
+        // in its pathspec is absent from the commit, and a file the agent created after the
+        // snapshot is exactly that (#929).
+        let in_snapshot = self.paths_in(&store, &dir, &commit)?;
 
         let ledger = self.load_ledger(&dir);
         // No ledger means nothing was ever recorded as the agent's, so the question safe mode
@@ -587,6 +733,7 @@ impl Checkpoints {
         let nothing_recorded = ledger.is_empty();
         let mut report = Restored::default();
         let mut put_back: Vec<String> = Vec::new();
+        let mut remove: Vec<String> = Vec::new();
         for rel in changed {
             if !is_safe_relative(&rel) {
                 report.skipped.push(rel);
@@ -608,24 +755,45 @@ impl Checkpoints {
                 (Some(_), None) => true,
                 _ => false,
             };
-            if all || nothing_recorded || untouched {
-                put_back.push(rel.clone());
-                report.restored.push(rel);
-            } else {
+            if !(all || nothing_recorded || untouched) {
                 report.skipped.push(rel);
+                continue;
             }
+            if in_snapshot.contains(&rel) {
+                put_back.push(rel.clone());
+            } else {
+                // Absent from the snapshot, so putting the tree back means the file goes away.
+                remove.push(rel.clone());
+            }
+            report.restored.push(rel);
         }
+        // The same throwaway index, so a checkout cannot collide with a concurrent snapshot on the
+        // store's own `index.lock` (#931).
         if !put_back.is_empty() {
             let mut args = vec!["checkout", commit.as_str(), "--"];
             args.extend(put_back.iter().map(String::as_str));
-            let out = git(&store, &dir, None, &args).map_err(|e| e.to_string())?;
+            let out = git(&store, &dir, Some(&index), &args).map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
-            // What is on disk now came from the snapshot, so the ledger has to say so: a second
-            // safe restore must not read its own work as somebody's hand-edit.
+        }
+        for rel in &remove {
+            let path = dir.join(rel);
+            // A directory is not something the agent created as a file; leave it and say nothing.
+            if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+                fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+        }
+        // What is on disk now came from the snapshot, so the ledger has to say so: a second safe
+        // restore must not read its own work as somebody's hand-edit. A ledger that cannot be
+        // written fails the restore, because the next safe restore would read a ledger describing
+        // a tree it is not looking at (#932).
+        if !report.restored.is_empty() {
             let mut updated = ledger;
-            for rel in &report.restored {
+            for rel in &remove {
+                updated.remove(rel);
+            }
+            for rel in &put_back {
                 if let Some(digest) = sha256_file(&dir.join(rel)) {
                     let mut row = Map::new();
                     row.insert("sha256".into(), Value::String(digest));
@@ -633,11 +801,31 @@ impl Checkpoints {
                     updated.insert(rel.clone(), Value::Object(row));
                 }
             }
-            self.save_ledger(&dir, &updated);
+            self.save_ledger(&dir, &updated)?;
         }
         report.restored.sort();
         report.skipped.sort();
         Ok(report)
+    }
+
+    /// The paths one commit holds, so a restore can tell "put this back" from "this did not exist
+    /// yet".
+    fn paths_in(&self, store: &Path, dir: &Path, commit: &str) -> Result<HashSet<String>, String> {
+        let out = git(
+            store,
+            dir,
+            None,
+            &["ls-tree", "-r", "--name-only", "-z", commit],
+        )
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
     // ------------------------------------------------------------------
@@ -670,6 +858,9 @@ impl Checkpoints {
         let Some(digest) = sha256_file(&abs) else {
             return;
         };
+        let Ok(_lock) = ProjectLock::acquire(&self.base, &project_hash(&dir)) else {
+            return;
+        };
         let mut ledger = self.load_ledger(&dir);
         let mut row = Map::new();
         row.insert("sha256".into(), Value::String(digest));
@@ -691,7 +882,9 @@ impl Checkpoints {
                 ledger.remove(&key);
             }
         }
-        self.save_ledger(&dir, &ledger);
+        // Best effort: a ledger that cannot be written costs a rollback its safety, not the write
+        // itself — the file this describes has already landed.
+        let _ = self.save_ledger(&dir, &ledger);
     }
 
     fn ledger_path(&self, dir: &Path) -> PathBuf {
@@ -710,16 +903,20 @@ impl Checkpoints {
         }
     }
 
-    fn save_ledger(&self, dir: &Path, ledger: &Map<String, Value>) {
+    fn save_ledger(&self, dir: &Path, ledger: &Map<String, Value>) -> Result<(), String> {
         let path = self.ledger_path(dir);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let text = serde_json::to_string(&Value::Object(ledger.clone())).unwrap_or_default();
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, text).is_ok() {
-            let _ = fs::rename(&tmp, &path);
-        }
+        let Some(parent) = path.parent() else {
+            return Err(format!("{} has no directory", path.display()));
+        };
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        let text = serde_json::to_string(&Value::Object(ledger.clone()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        // A fixed `<hash>.json.tmp` was one name for every writer in every process, so two of them
+        // truncated each other's temp file (#931).
+        let tmp = unique_temp(parent, "ledger");
+        let _guard = TempPath(tmp.clone());
+        fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     // ------------------------------------------------------------------
@@ -793,111 +990,159 @@ impl Checkpoints {
     }
 
     fn prune_project_with(&self, dir: &Path, retention: bool) -> usize {
-        let store = self.store();
-        let hash = project_hash(dir);
-        let refname = format!("refs/eclipse/{hash}");
-        let Some(tip) = self.rev(&refname) else {
-            return 0;
-        };
-        let Ok(out) = git(
-            &store,
-            dir,
-            None,
-            &["--no-pager", "log", "--format=%H%x1f%ct%x1e", &refname],
-        ) else {
-            return 0;
-        };
-        if !out.status.success() {
-            return 0;
-        }
-        let commits: Vec<(String, i64)> = String::from_utf8_lossy(&out.stdout)
-            .split('\x1e')
-            .filter_map(|row| {
-                let row = row.trim_matches('\n');
-                let (hash, ts) = row.split_once('\x1f')?;
-                Some((hash.to_string(), ts.trim().parse().ok()?))
-            })
-            .collect();
-        if commits.is_empty() {
-            return 0;
-        }
+        self.drop_down_to(dir, |commits| self.keep_count(commits, retention))
+    }
+
+    /// How many of the newest snapshots a project keeps.
+    fn keep_count(&self, commits: &[Commit], retention: bool) -> usize {
         let mut keep = commits.len().min(self.max_snapshots);
         if retention && self.retention_days > 0 {
             let cutoff = now_secs() - (self.retention_days as i64) * 86_400;
-            let recent = commits.iter().take_while(|(_, ts)| *ts >= cutoff).count();
-            // The newest snapshot always survives: a store that deleted its own tip would make
-            // the last edit unrecoverable to save bytes.
+            let recent = commits.iter().take_while(|c| c.taken_at >= cutoff).count();
+            // The newest snapshot always survives: a store that deleted its own tip would make the
+            // last edit unrecoverable to save bytes.
             keep = keep.min(recent.max(1));
         }
+        keep
+    }
+
+    /// Leave only the newest `keep(commits)` snapshots reachable for one project, and return how
+    /// many became unreachable.
+    ///
+    /// The ref is moved to a chain written from the kept trees, oldest first. A commit's parent is
+    /// part of its hash, so a linear chain cannot drop its oldest entries in place; pointing the
+    /// ref at an ancestor — what this used to do — *kept* the oldest and orphaned the newest,
+    /// including the snapshot taken immediately before the sweep (#927).
+    fn drop_down_to(&self, dir: &Path, keep: impl Fn(&[Commit]) -> usize) -> usize {
+        let store = self.store();
+        let hash = project_hash(dir);
+        let refname = format!("refs/eclipse/{hash}");
+        // The ref is read, rewritten and moved: one writer at a time (#931).
+        let Ok(_lock) = ProjectLock::acquire(&self.base, &hash) else {
+            return 0;
+        };
+        let Some(tip) = self.rev(&refname) else {
+            return 0;
+        };
+        let Ok(commits) = self.chain(&store, dir, &refname) else {
+            return 0;
+        };
+        if commits.is_empty() {
+            return 0;
+        }
+        let keep = keep(&commits).clamp(1, commits.len());
         if keep >= commits.len() {
             return 0;
         }
-        let new_tip = commits[keep - 1].0.as_str();
-        let moved = git(
-            &store,
-            dir,
-            None,
-            &["update-ref", refname.as_str(), new_tip, tip.as_str()],
-        );
-        let dropped = commits.len() - keep;
-        match moved {
-            Ok(out) if out.status.success() => dropped,
-            _ => 0,
-        }
+        self.rewrite_chain(&store, dir, &refname, &commits, keep, &tip)
+            .unwrap_or(0)
     }
 
-    /// Reclaim one snapshot's worth of space: the project holding the most snapshots gives up
-    /// its oldest one, by moving its ref forward to the next commit.
+    /// One project's snapshots, newest first.
+    fn chain(&self, store: &Path, dir: &Path, refname: &str) -> Result<Vec<Commit>, String> {
+        let out = git(
+            store,
+            dir,
+            None,
+            &[
+                "--no-pager",
+                "log",
+                "--format=%H%x1f%T%x1f%ct%x1f%B%x00",
+                refname,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter_map(|row| {
+                let row = row.trim_start_matches('\n');
+                let mut parts = row.splitn(4, '\x1f');
+                Some(Commit {
+                    hash: parts.next()?.trim().to_string(),
+                    tree: parts.next()?.trim().to_string(),
+                    taken_at: parts.next()?.trim().parse().ok()?,
+                    message: parts.next().unwrap_or_default().trim_end().to_string(),
+                })
+            })
+            .filter(|commit| !commit.hash.is_empty())
+            .collect())
+    }
+
+    /// Write the newest `keep` snapshots again as a chain rooted at the oldest of them, and move
+    /// the ref to the new tip.
     ///
-    /// A chain cannot lose its oldest commit in place — commits are immutable — but pointing the
-    /// ref at the second-oldest does exactly that: everything older becomes unreachable. The
-    /// newest snapshot always survives, because a store that dropped its own tip would make the
-    /// last edit the one thing it could not recover.
+    /// Trees are shared with the originals, so a rewrite costs one commit object per kept
+    /// snapshot, not a copy of the tree. Each commit keeps its recorded date, which is what
+    /// `retention_days` reads.
+    fn rewrite_chain(
+        &self,
+        store: &Path,
+        dir: &Path,
+        refname: &str,
+        commits: &[Commit],
+        keep: usize,
+        tip: &str,
+    ) -> Result<usize, String> {
+        let mut parent: Option<String> = None;
+        // `commits` is newest-first, so the kept ones are its head and the chain is written from
+        // the end of that head backwards.
+        for commit in commits[..keep].iter().rev() {
+            let date = format!("{} +0000", commit.taken_at);
+            let mut args = vec![
+                "commit-tree",
+                commit.tree.as_str(),
+                "-m",
+                commit.message.as_str(),
+                "--no-gpg-sign",
+            ];
+            if let Some(parent) = parent.as_deref() {
+                args.push("-p");
+                args.push(parent);
+            }
+            let made = git_with_env(
+                store,
+                dir,
+                None,
+                &args,
+                &[("GIT_AUTHOR_DATE", &date), ("GIT_COMMITTER_DATE", &date)],
+            )
+            .map_err(|e| e.to_string())?;
+            let made = stdout(made).ok_or_else(|| "commit-tree produced no commit".to_string())?;
+            parent = Some(made);
+        }
+        let new_tip = parent.ok_or_else(|| "nothing kept".to_string())?;
+        let moved = git(
+            store,
+            dir,
+            None,
+            &["update-ref", refname, new_tip.as_str(), tip],
+        )
+        .map_err(|e| e.to_string())?;
+        if !moved.status.success() {
+            return Err(String::from_utf8_lossy(&moved.stderr).trim().to_string());
+        }
+        Ok(commits.len() - keep)
+    }
+
+    /// Reclaim one snapshot's worth of space: the project holding the most snapshots gives up its
+    /// oldest one.
+    ///
+    /// The same primitive as the cap, so there is one place that knows how a chain is shortened.
+    /// The newest snapshot always survives, because a store that dropped its own tip would make
+    /// the last edit the one thing it could not recover.
     fn drop_oldest_anywhere(&self) -> bool {
-        let store = self.store();
         let fullest = self
             .projects()
             .into_iter()
             .filter(|(_, count)| *count > 1)
             .max_by_key(|(_, count)| *count);
-        let Some((dir, count)) = fullest else {
+        let Some((dir, _)) = fullest else {
             return false;
         };
-        let hash = project_hash(&dir);
-        let refname = format!("refs/eclipse/{hash}");
-        let Ok(out) = git(
-            &store,
-            &dir,
-            None,
-            &[
-                "--no-pager",
-                "log",
-                "--format=%H",
-                "-n",
-                &(count - 1).to_string(),
-                refname.as_str(),
-            ],
-        ) else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        let log = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut commits: Vec<&str> = log
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-        if commits.len() < 2 {
-            return false;
-        }
-        // `log -n (count-1)` is newest-first; its last entry is the oldest one that survives.
-        let new_tip = commits.pop().unwrap_or_default();
-        matches!(
-            git(&store, &self.workspace, None, &["update-ref", refname.as_str(), new_tip]),
-            Ok(out) if out.status.success()
-        )
+        self.drop_down_to(&dir, |commits| commits.len().saturating_sub(1)) == 1
     }
 
     // ------------------------------------------------------------------
@@ -906,6 +1151,10 @@ impl Checkpoints {
 
     fn init(&self) -> Result<(), String> {
         let store = self.store();
+        // A temp file a killed process left behind: the drop guard cannot run when the process is
+        // killed outright, and nothing else references these (#933). Only old ones, because a temp
+        // belongs to a live writer for as long as its snapshot takes.
+        self.sweep_temps(&self.base, 86_400);
         if store.join("HEAD").exists() {
             return Ok(());
         }
@@ -917,7 +1166,12 @@ impl Checkpoints {
             .output()
             .map_err(|e| format!("ran git: {e}"))?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            // Two threads of one run, or two runs, can reach this at the same time; the loser's
+            // `git init` trips over the winner's template copy. A store that now has a `HEAD` is
+            // the answer, and the setup below is idempotent, so both of them do it.
+            if !store.join("HEAD").exists() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
         }
         // `bare` refuses path-based operations unless a work tree is named; every call here
         // names one, and this keeps a stray `git status` from being an error.
@@ -930,10 +1184,38 @@ impl Checkpoints {
         fs::create_dir_all(&info).map_err(|e| e.to_string())?;
         fs::write(info.join("exclude"), format!("{}\n", EXCLUDES.join("\n")))
             .map_err(|e| e.to_string())?;
-        for dir in ["indexes", "ledgers", "projects"] {
+        for dir in ["indexes", "ledgers", "projects", "locks"] {
             fs::create_dir_all(store.join(dir)).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Delete temp files under `indexes/` and `ledgers/` older than `max_age` seconds.
+    fn sweep_temps(&self, base: &Path, max_age: u64) {
+        for dir in ["indexes", "ledgers"] {
+            let Ok(entries) = fs::read_dir(base.join(dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_temp = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().starts_with('.'))
+                    .unwrap_or(false);
+                if !is_temp {
+                    continue;
+                }
+                let stale = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() > max_age);
+                if stale {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
     }
 
     fn rev(&self, refname: &str) -> Option<String> {
@@ -1039,6 +1321,21 @@ fn git<S: AsRef<std::ffi::OsStr>>(
     index: Option<&Path>,
     args: &[S],
 ) -> std::io::Result<std::process::Output> {
+    git_with_env(store, workdir, index, args, &[])
+}
+
+/// [`git`] with extra environment.
+///
+/// Only one caller needs it: rewriting a chain keeps each snapshot's committer date, and a date
+/// is not an argument — `prune` that stamped everything "now" would make a two-day-old snapshot
+/// outlive `retention_days` forever.
+fn git_with_env<S: AsRef<std::ffi::OsStr>>(
+    store: &Path,
+    workdir: &Path,
+    index: Option<&Path>,
+    args: &[S],
+    envs: &[(&str, &str)],
+) -> std::io::Result<std::process::Output> {
     let mut cmd = Command::new("git");
     cmd.arg("--git-dir")
         .arg(store)
@@ -1049,6 +1346,9 @@ fn git<S: AsRef<std::ffi::OsStr>>(
         .args(["-c", "commit.gpgsign=false"]);
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
+    }
+    for (key, value) in envs {
+        cmd.env(key, value);
     }
     cmd.args(args)
         .current_dir(workdir)
@@ -1065,6 +1365,78 @@ fn git<S: AsRef<std::ffi::OsStr>>(
         .env("GIT_COMMITTER_EMAIL", "checkpoints@invalid")
         .stdin(Stdio::null())
         .output()
+}
+
+/// One advisory lock per project, held across the read-modify-write of that project's ref, index
+/// and ledger.
+///
+/// `flock` rather than a lock file: the kernel drops it when the last handle closes, so a run that
+/// is killed outright cannot leave the next one waiting forever. Per project rather than per
+/// store, so two workspaces still take snapshots in parallel.
+struct ProjectLock {
+    // Held for its file description: closing it is what releases the lock.
+    #[allow(dead_code)]
+    file: fs::File,
+}
+
+impl ProjectLock {
+    fn acquire(base: &Path, hash: &str) -> Result<Self, String> {
+        let dir = base.join("locks");
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join(hash);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        lock_exclusive(&file).map_err(|e| format!("could not lock {}: {e}", path.display()))?;
+        Ok(Self { file })
+    }
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: the fd belongs to this live `File` and the call takes no pointer; the lock lives as
+    // long as the file description does.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Without `flock` there is no cross-process exclusion: two runs behave as they did before the
+/// lock existed, and the per-writer temp names below still keep their writes apart.
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// A path that deletes itself when it goes out of scope, however the function leaves.
+///
+/// Every early `?` in [`Checkpoints::take`] and [`Checkpoints::restore`] used to leave a
+/// throwaway index in the store; this is the unlink that cannot be forgotten.
+struct TempPath(PathBuf);
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// A name no second writer can pick. A pid is one *process*, and the threads of one run share it,
+/// which is exactly how two snapshots collided on one temp index.
+fn unique_temp(dir: &Path, tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    dir.join(format!(".{tag}.{}.{n}.{nanos:09}.tmp", std::process::id()))
 }
 
 fn stdout(out: std::process::Output) -> Option<String> {
@@ -1086,6 +1458,7 @@ fn one_line(text: &str) -> String {
 }
 
 fn parse_log(text: &str) -> Vec<Entry> {
+    let prefix = format!("{SKIPPED}:");
     text.split('\x1e')
         .filter_map(|row| {
             let row = row.trim_matches('\n');
@@ -1096,11 +1469,19 @@ fn parse_log(text: &str) -> Vec<Entry> {
                 .next()
                 .and_then(|ts| ts.trim().parse().ok())
                 .unwrap_or(0);
+            let body = parts.next().unwrap_or_default();
+            let skipped: Vec<String> = body
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix(prefix.as_str()))
+                .map(|rel| rel.trim().to_string())
+                .filter(|rel| !rel.is_empty())
+                .collect();
             (!hash.is_empty()).then(|| Entry {
                 short: hash.chars().take(8).collect(),
                 hash,
                 reason,
                 taken_at,
+                skipped,
             })
         })
         .collect()
@@ -1211,18 +1592,35 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 /// sha256 of a file, hex. `None` when it cannot be read (gone, a directory, permission).
+///
+/// A symlink is hashed as the link it is — the target string — because that is what the snapshot
+/// stored. Hashing through it made a link and its target indistinguishable to the safe-restore
+/// check, so a restore could overwrite a file the agent never touched (#932).
 fn sha256_file(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buf).ok()?;
-        if read == 0 {
-            break;
+    let meta = fs::symlink_metadata(path).ok()?;
+    let digest = if meta.file_type().is_symlink() {
+        let target = fs::read_link(path).ok()?;
+        // The prefix keeps a link from ever colliding with a regular file whose bytes happen to
+        // be that path.
+        ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("symlink:{}", target.to_string_lossy()).as_bytes(),
+        )
+    } else if meta.is_file() {
+        let mut file = fs::File::open(path).ok()?;
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buf).ok()?;
+            if read == 0 {
+                break;
+            }
+            ctx.update(&buf[..read]);
         }
-        ctx.update(&buf[..read]);
-    }
-    let digest = ctx.finish();
+        ctx.finish()
+    } else {
+        return None;
+    };
     Some(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -1563,5 +1961,294 @@ mod tests {
         assert!(!is_safe_relative("../etc/passwd"));
         assert!(!is_safe_relative("/etc/passwd"));
         assert!(!is_safe_relative(""));
+    }
+
+    fn cfg_with(
+        max_snapshots: usize,
+        max_file_size_mb: u64,
+        retention_days: u64,
+    ) -> CheckpointsConfig {
+        CheckpointsConfig {
+            enabled: true,
+            max_snapshots,
+            max_total_size_mb: 0,
+            max_file_size_mb,
+            retention_days,
+            min_interval_hours: 24,
+        }
+    }
+
+    /// The sweep keeps the newest snapshots. `git log` is newest-first, so pointing the ref at an
+    /// ancestor kept the oldest and orphaned the newest — including the one just taken (#927).
+    #[test]
+    fn the_sweep_keeps_the_newest_snapshots_reachable() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("sweep-newest");
+        let cp = Checkpoints::new(&cfg_with(2, 10, 0), work.0.join(".store"), work.0.clone());
+        let file = work.0.join("a.txt");
+        for i in 0..5 {
+            fs::write(&file, format!("v{i}\n")).unwrap();
+            cp.new_turn();
+            assert!(cp.capture_file(&file, "edit"));
+        }
+
+        let store = cp.store();
+        let refname = format!("refs/eclipse/{}", project_hash(&work.0));
+        let count = git(
+            &store,
+            &work.0,
+            None,
+            &["rev-list", "--count", refname.as_str()],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&count.stdout).trim(),
+            "2",
+            "the chain holds the two newest and no orphaned ancestors"
+        );
+
+        // The snapshot taken immediately before the sweep is the newest one, and it has to be the
+        // one a rollback reaches for.
+        fs::write(&file, "gone\n").unwrap();
+        cp.restore(&work.0, "1", None, false)
+            .expect("restore newest");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v4\n");
+    }
+
+    /// A snapshot leaves a record the sweep can find. `store/projects/` was created and never
+    /// written, so every cap that reads it was dead (#928).
+    #[test]
+    fn the_store_lists_its_projects_after_a_snapshot() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("projects");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        assert!(cp.capture_file(&file, "first"));
+
+        let projects = cp.projects();
+        assert_eq!(projects.len(), 1, "{projects:?}");
+        assert_eq!(projects[0].0, fs::canonicalize(&work.0).unwrap());
+        assert_eq!(projects[0].1, 1);
+    }
+
+    /// `retention_days` ages a snapshot out on the sweep, and the newest still survives when it is
+    /// the only one left (#928).
+    #[test]
+    fn retention_removes_a_snapshot_past_its_days() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("retention");
+        let cp = Checkpoints::new(&cfg_with(20, 10, 1), work.0.join(".store"), work.0.clone());
+        let file = work.0.join("a.txt");
+        fs::write(&file, "old\n").unwrap();
+        cp.new_turn();
+        assert!(cp.capture_at(&work.0, "old edit", now_secs() - 2 * 86_400));
+        fs::write(&file, "new\n").unwrap();
+        cp.new_turn();
+        assert!(cp.capture_at(&work.0, "recent edit", now_secs()));
+        assert_eq!(cp.list(&work.0).len(), 2);
+
+        assert_eq!(cp.prune(), 1, "the two-day-old snapshot aged out");
+        let entries = cp.list(&work.0);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].reason, "recent edit");
+    }
+
+    /// A file the agent created after the snapshot is a deletion to undo, not a path for
+    /// `git checkout`: one absent path aborted the whole restore (#929).
+    #[test]
+    fn a_restore_after_a_new_file_is_created_still_works() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("created");
+        let notes = work.0.join("notes.md");
+        fs::write(&notes, "original\n").unwrap();
+        assert!(cp.capture_file(&notes, "before patch"));
+        fs::write(&notes, "the agent's rewrite\n").unwrap();
+        fs::write(work.0.join("created.md"), "made after the snapshot\n").unwrap();
+
+        let report = cp.restore(&work.0, "1", None, true).expect("restore --all");
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "original\n");
+        assert!(
+            !work.0.join("created.md").exists(),
+            "a file the snapshot never held is removed"
+        );
+        assert!(
+            report.restored.contains(&"created.md".to_string()),
+            "{report:?}"
+        );
+    }
+
+    /// A file over the cap is never handed to `git add`. It used to be written into the object
+    /// store and then unstaged, so the cap cost the disk it was written to save (#930).
+    #[test]
+    fn a_file_over_the_cap_never_enters_the_object_store() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("cap-blob");
+        let cp = Checkpoints::new(&cfg_with(20, 1, 0), work.0.join(".store"), work.0.clone());
+        let file = work.0.join("small.txt");
+        fs::write(&file, "kept\n").unwrap();
+        fs::write(work.0.join("big.bin"), vec![7u8; 2 * 1024 * 1024]).unwrap();
+        assert!(cp.capture_file(&file, "first"));
+
+        let objects = cp.store().join("objects");
+        assert!(
+            dir_size(&objects) < 1024 * 1024,
+            "the 2 MB file never became a blob ({} bytes)",
+            dir_size(&objects)
+        );
+        let entries = cp.list(&work.0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].skipped, vec!["big.bin".to_string()]);
+    }
+
+    /// Two snapshots at once. The shared temp index name and the pid-only ledger temp used to make
+    /// one of them fail with `ENOENT` (#931).
+    #[test]
+    fn two_snapshots_taken_at_once_do_not_collide() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("concurrent");
+        let cp = Arc::new(Checkpoints::new(
+            &cfg_with(20, 10, 0),
+            work.0.join(".store"),
+            work.0.clone(),
+        ));
+        fs::write(work.0.join("a.txt"), "a\n").unwrap();
+        fs::write(work.0.join("b.txt"), "b\n").unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for tag in ["one", "two"] {
+            let cp = Arc::clone(&cp);
+            let dir = work.0.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cp.take(&dir, tag, now_secs())
+            }));
+        }
+        for handle in handles {
+            match handle.join().expect("thread") {
+                Ok(()) => {}
+                // `git add -A` cannot tell the two apart, so "no changes" is a correct answer; a
+                // colliding index or a lost temp file is not.
+                Err(why) => assert_eq!(why, "no changes since the last snapshot"),
+            }
+        }
+        assert!(!cp.list(&work.0).is_empty());
+    }
+
+    /// A symlink is hashed as the link it is. Hashing through it made a link and its target look
+    /// the same to the safe-restore check (#932).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_hashed_as_a_link_not_its_target() {
+        let work = Temp::new("symlink-hash");
+        let target = work.0.join("real.txt");
+        fs::write(&target, "the bytes behind the link\n").unwrap();
+        let link = work.0.join("pointer.txt");
+        std::os::unix::fs::symlink("real.txt", &link).unwrap();
+
+        let link_digest = sha256_file(&link).expect("link digest");
+        assert_ne!(link_digest, sha256_file(&target).expect("target digest"));
+        assert_eq!(
+            sha256_file(&link).unwrap(),
+            link_digest,
+            "stable across reads"
+        );
+    }
+
+    /// A restore that cannot record what it did fails: the next safe restore would otherwise read
+    /// a ledger describing a tree it is not looking at (#932).
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_cannot_write_its_ledger_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("ledger-fail");
+        let file = work.0.join("notes.md");
+        fs::write(&file, "original\n").unwrap();
+        assert!(cp.capture_file(&file, "before patch"));
+        fs::write(&file, "changed\n").unwrap();
+
+        let ledgers = cp.base.join("ledgers");
+        fs::create_dir_all(&ledgers).unwrap();
+        let before = fs::metadata(&ledgers).unwrap().permissions();
+        let mut locked = before.clone();
+        locked.set_mode(0o500);
+        fs::set_permissions(&ledgers, locked).unwrap();
+        let result = cp.restore(&work.0, "1", None, true);
+        fs::set_permissions(&ledgers, before).unwrap();
+
+        let why = result.expect_err("a restore that cannot record what it did must fail");
+        assert!(why.contains("ledgers"), "{why}");
+    }
+
+    /// A completed snapshot leaves no index behind, and one a killed run abandoned is swept
+    /// (#933).
+    #[test]
+    fn a_temp_index_is_never_left_behind() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("temp-index");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        assert!(cp.capture_file(&file, "first"));
+
+        let indexes = cp.base.join("indexes");
+        let left: Vec<_> = fs::read_dir(&indexes).unwrap().flatten().collect();
+        assert!(
+            left.is_empty(),
+            "a finished snapshot keeps no index: {left:?}"
+        );
+
+        let stale = indexes.join(".dead-beef.1.2.000000000.tmp");
+        fs::write(&stale, "an index from a killed run").unwrap();
+        let handle = fs::File::options().write(true).open(&stale).unwrap();
+        handle
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
+            .unwrap();
+        drop(handle);
+        cp.init().expect("init");
+        assert!(!stale.exists(), "an abandoned index is swept at init");
+    }
+
+    /// A git failure is not "no difference". The empty stdout used to exit 0 and print that the
+    /// tree agreed with the snapshot (#934).
+    #[test]
+    fn a_diff_that_git_cannot_compute_is_an_error() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("diff-fail");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        assert!(cp.capture_file(&file, "first"));
+        let commit = cp.list(&work.0)[0].hash.clone();
+
+        // Remove the blob, not the commit: the revision still resolves, so the failure lands in
+        // `git diff` rather than in the listing.
+        let rev = format!("{commit}:a.txt");
+        let out = git(&cp.store(), &work.0, None, &["rev-parse", rev.as_str()]).unwrap();
+        let blob = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        fs::remove_file(cp.store().join("objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+
+        let why = cp
+            .diff(&work.0, &commit, None)
+            .expect_err("a missing object is an error, not an empty diff");
+        assert!(!why.is_empty());
     }
 }
