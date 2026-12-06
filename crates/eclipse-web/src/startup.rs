@@ -169,6 +169,10 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
             (None, Some(e.to_string()))
         }
     };
+    // `AppState::new` wraps the live runtime (agent, bots, model name, config error) in a single
+    // `RwLock`. A later dashboard write to a `NextRun` setting or to `/api/routes*` rebuilds that
+    // runtime without re-probing the advertised window (which stays a startup cost) and swaps it
+    // atomically so "the next run uses it" means the next message, not the next process.
     let mut state = AppState::new(agent, store, model_name, config_error, token, login_ttl)
         .with_credentials(credentials)
         // `#509`: one agent per declared bot. A bot's declaration is read with the same config the

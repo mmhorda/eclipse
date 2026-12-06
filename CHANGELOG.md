@@ -6,6 +6,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Dashboard
+
+- **Provider and route management API (`/api/routes`).** Added `GET /api/routes`,
+  `POST /api/routes`, `PUT /api/routes/:name`, `DELETE /api/routes/:name` (with `409`
+  `referenced_by` protection and `?detach=true`), `PUT /api/routes/roles` (atomic role updates
+  with effective resolution), and `POST /api/routes/test` (5 s `/models` probe answering HTTP 200
+  with structured errors and never echoing secrets). All writes prove the edited text before
+  writing `0600`, preserve comments and unedited keys, and redact `base_url` userinfo in responses.
+- **Honest settings rows and `/set` replies.** `GET /api/settings` now returns `value: null`
+  instead of `"(not set)"` for unset optional keys, adds `optional`, `words` (for
+  `agent.max_iterations`), `about_group` (from `section_about`), `path` (`~`-shortened), and
+  `section_order`. The composer's `/set` command now reports the server's `applies` text and never
+  echoes a secret's value.
+- **Live runtime reload after config writes.** The dashboard's live agent, bots, model name, and
+  config error now sit behind one `RwLock<Runtime>`. Writing any `NextRun` setting or any
+  `/api/routes*` change rebuilds the runtime atomically so the next message uses the new config
+  without restarting the server (keeping the previous runtime if a rebuild fails, while `[web]`
+  and `[gateway]` keys still require a restart).
+
 ## [0.24.1] — 2026-12-06
 
 ### Dashboard

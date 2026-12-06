@@ -50,7 +50,7 @@ async fn probe_reachable(agent: &Agent, cfg: &Config) -> bool {
 /// cache, so a stopped model is reported as a fact rather than as a timeout inside a
 /// conversation.
 pub fn spawn_model_probe(state: Shared, cfg: Config) {
-    let Some(agent) = state.agent.clone() else {
+    let Some(agent) = state.agent() else {
         return;
     };
     tokio::spawn(async move {
@@ -133,7 +133,7 @@ pub fn spawn_session_prune(state: Shared, cfg: Config) {
     if ttl == 0 {
         return;
     }
-    let Some(agent) = state.agent.clone() else {
+    let Some(agent) = state.agent() else {
         return;
     };
     tokio::spawn(async move {

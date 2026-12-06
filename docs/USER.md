@@ -5375,6 +5375,27 @@ the top of this file).
   before the row redraws, so a value the parser took differently than you meant shows that way. A
   `[web]` key says it needs a dashboard restart rather than "the next run", in the alert colour,
   because that is the one people get wrong.
+
+### Configuring a provider from the dashboard
+
+Open **Settings** from the header and switch to the **Providers / Routes** view (backed by
+`/api/routes`) to inspect or edit `[provider]`, add or edit `[[provider.route]]` entries, and
+assign routing roles (`fallback`, `aux`, `approver`, `title`, `judge`, `delegate`, `vision.route`,
+`audio.transcribe`, `audio.speak`, `flares.routes`) without editing `config.toml` by hand.
+
+- **Test** (`POST /api/routes/test`) probes a draft or saved endpoint with `GET <base_url>/models`
+  (5 s timeout) using the same key resolution a run uses (process environment, then `.env`, then any
+  key in the form) and reports whether it answered, its latency, where the key resolved from, and
+  the models it listed — never echoing the key.
+- **Deleting a route a role names** is refused with the list of keys that reference it
+  (`referenced_by`). Confirming the detach (`?detach=true`) removes the route from those role keys
+  and deletes its `[[provider.route]]` block in one proved edit so the file still loads. Under a
+  profile overlay, a route declared only in the base file cannot be deleted from the overlay.
+- **When a change takes effect:** a provider, route, or `NextRun` setting write rebuilds the live
+  agent immediately, so it applies to the next message (while an in-flight turn finishes on the
+  agent it started with), whereas `[web]` and `[gateway]` keys still require restarting the
+  process.
+
 - **The three files that tell the agent who it is are editable there too.** Beside the keys, the
   window's rail lists `AGENT.md`, `USER.md` and `MEMORY.md` with their sizes, and each opens as a
   textarea over the file as it is stored — `§` between the memory entries and all, because that is
