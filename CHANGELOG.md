@@ -6,12 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-### Dashboard
+## [0.23.0] — 2026-12-06
 
-- A picture could only arrive through the `+` menu: a file dropped on the composer did nothing and
-  a pasted screenshot was read as empty text and lost (#963). One `attachPictures` now has three
-  doors — the picker, a drop on the composer, and the clipboard — so the 2 MiB cap, the four types
-  and the chip are one set of rules. Text paste is unchanged.
+### Memory
+
+- `[memory] backend = "hindsight"` puts an external memory bank behind the `memory` tool: `recall`
+  and `reflect` search it, `add` retains to it, and `MEMORY.md` stays the identity layer on disk and
+  in every prompt (#802). Off by default; `bank_allow_cloud = false` refuses a bank that is not on
+  this machine or this LAN, and every retain is redacted before it leaves the box.
+- `bank_retain = "settled"` hands each finished run's own prompt and answer to the bank once. A
+  failed retain is a `doctor` row and a problems line, never a failed run. `CONFIG_VERSION` 10.
 
 ### Questions
 
@@ -31,20 +35,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Dashboard
 
+- A picture could only arrive through the `+` menu: a file dropped on the composer did nothing and
+  a pasted screenshot was read as empty text and lost (#963). One `attachPictures` now has three
+  doors — the picker, a drop on the composer, and the clipboard — so the 2 MiB cap, the four types
+  and the chip are one set of rules. Text paste is unchanged.
 - The session sidebar was a fixed 260 px column with no way to close it, which left a phone about
   130 px of chat and put the composer under the address bar (#964). It now closes from a `☰` in the
   stats row (`Ctrl+B`), remembers the choice, opens closed on a first visit under 720 px, and below
   that breakpoint floats over the transcript instead of pushing it. `100dvh` keeps the composer
   above a phone's chrome.
-
-### Memory
-
-- `[memory] backend = "hindsight"` puts an external memory bank behind the `memory` tool: `recall`
-  and `reflect` search it, `add` retains to it, and `MEMORY.md` stays the identity layer on disk and
-  in every prompt (#802). Off by default; `bank_allow_cloud = false` refuses a bank that is not on
-  this machine or this LAN, and every retain is redacted before it leaves the box.
-- `bank_retain = "settled"` hands each finished run's own prompt and answer to the bank once. A
-  failed retain is a `doctor` row and a problems line, never a failed run. `CONFIG_VERSION` 10.
 
 ## [0.22.1] — 2026-12-06
 
