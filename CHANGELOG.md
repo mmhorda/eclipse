@@ -6,6 +6,26 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.1] — 2026-12-06
+
+### Dashboard
+
+- **A streamed reply paints at the token rate, not at the line rate** (#1020). `#901` made the page
+  draw a reply from parsed spans, which is right for markdown — half of `**bold**` is not a bold
+  span — and tied the paint rate to the newline: a long paragraph against a local model was ~0.4 s of
+  silence and then the whole paragraph at once, while the same code against a fast cloud model was
+  invisible. The raw delta was already in every `md` event and the page discarded it. The fragment
+  after the last newline is drawn now as a plain `.md-tail` span, replaced on each event and gone the
+  moment its newline lands and the server's painted row takes over. Inside an open fence the tail
+  wears the code font, and the marker count is taken over the whole segment, so a ``` split across
+  two deltas still counts once. It is cleared at the three places a segment ends — `endBlocks`, a
+  fresh bubble, and the final `message`, whose text replaces the bubble whole — so a tool-call turn
+  cannot leave a fragment standing above the call. It is deliberately not parsed: re-parsing a
+  growing line on every token is the repaint-on-close `#901` removed. The tail pins the pane rather
+  than calling `follow()`, which counts the deltas a reader scrolled away from. `docs/USER.md`'s
+  event table still said `delta` where the server has sent `md` since `#901`; the row is right now,
+  and the streaming prose describes the tail.
+
 ## [0.24.0] — 2026-12-06
 
 ### Dashboard
