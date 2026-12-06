@@ -119,6 +119,24 @@ const MARK_SVG: &str = include_str!("../static/eclipse-mark.svg");
 /// The multi-size icon, byte for byte — the geometry of the same mark, already rasterised.
 const FAVICON_ICO: &[u8] = include_bytes!("../static/eclipse.ico");
 
+/// `#813`: the terminal pane's renderer, vendored under `static/terminal/` and compiled in like
+/// every other asset — `VENDORED.md` beside them records the versions and the three hashes, and
+/// they are upstream releases rather than this project's code. Served without a login for the
+/// same reason the mark is: the page asks for them with `defer`, so the request can arrive
+/// before a cookie exists, and a 401 there is a blank pane with no clue in it.
+const XTERM_JS: &str = include_str!("../static/terminal/xterm.js");
+const XTERM_CSS: &str = include_str!("../static/terminal/xterm.css");
+const ADDON_FIT_JS: &str = include_str!("../static/terminal/addon-fit.js");
+
+/// The paths those three are served under. One list, because two rules read it: they are public
+/// (see [`public_path`]) and they are the only responses in this process allowed to be cached
+/// (see [`guard_local_origin`]).
+const TERMINAL_ASSETS: [&str; 3] = [
+    "/static/terminal/xterm.js",
+    "/static/terminal/xterm.css",
+    "/static/terminal/addon-fit.js",
+];
+
 /// `GET /logo.svg`: the mark in this build's colours.
 ///
 /// The source SVG names its own four colours (`#FF8A2B` halo, `#FFB45E` bloom, `#FFF7E8` ring,
@@ -989,6 +1007,11 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // will use, and a sign-in page with a blank icon is exactly what #247 set out to fix.
         .route("/logo.svg", get(logo))
         .route("/favicon.ico", get(favicon))
+        // `#813`: the terminal pane's vendored renderer, in the same unauthenticated group and
+        // for the same reason — inert upstream files, asked for before the cookie is read.
+        .route("/static/terminal/xterm.js", get(xterm_js))
+        .route("/static/terminal/xterm.css", get(xterm_css))
+        .route("/static/terminal/addon-fit.js", get(addon_fit_js))
         // Cron: the same jobs `eclipse cron` reads and the timer runs. Every write goes through
         // the store functions the CLI calls, and the layer's CSRF/origin guard covers these
         // routes with no per-handler ceremony.
@@ -1120,18 +1143,24 @@ fn login_html(mode: &str, error: &str, hint: &str) -> Html<String> {
     )
 }
 
-/// Everything except `/healthz`, the login/logout routes and the two icons needs a valid login
-/// cookie. The icons are here because a browser asks for them *before* anyone signs in — a sign-in
-/// page with a blank tab icon is the thing #247 set out to fix — and because a mark is not a secret;
-/// the response carries no state and no config.
+/// The paths that answer without a cookie.
+///
+/// A browser asks for the icons *before* anyone signs in — a sign-in page with a blank tab icon is
+/// the thing #247 set out to fix — and it asks for the terminal's libraries with `defer`, which can
+/// beat the cookie too (`#813`). None of them is a secret: a mark, an icon, and two MIT-licensed
+/// upstream releases, served with no state and no config in the response.
+fn public_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/healthz" | "/login" | "/logout" | "/logo.svg" | "/favicon.ico"
+    ) || TERMINAL_ASSETS.contains(&path)
+}
+
+/// Everything except [`public_path`] needs a valid login cookie.
 /// Without one, `/` answers 401 with the login form and everything else 401 with JSON.
 async fn require_login(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if matches!(
-        path,
-        "/healthz" | "/login" | "/logout" | "/logo.svg" | "/favicon.ico"
-    ) || is_logged_in(&st, req.headers())
-    {
+    if public_path(path) || is_logged_in(&st, req.headers()) {
         return next.run(req).await;
     }
     if path == "/" {
@@ -1626,7 +1655,12 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Every response in this process is uncacheable but the terminal's vendored libraries, which
+    // are inert, 486 KB, and asked for again on every page load: their handler sets a one-year
+    // `immutable` lifetime and this layer would otherwise overwrite it with `no-store` (`#813`).
+    if !TERMINAL_ASSETS.contains(&path.as_str()) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -2002,6 +2036,39 @@ async fn favicon() -> impl IntoResponse {
         ],
         FAVICON_ICO,
     )
+}
+
+/// A vendored terminal asset: the bytes, their type, and a one-year `immutable` cache.
+///
+/// The path carries no version — `VENDORED.md` beside the files does — so replacing one means
+/// replacing the file and the recorded hash in the same commit, and a browser that had already
+/// loaded it keeps the old bytes until its cache is cleared. That is the trade the plan asked
+/// for in exchange for not re-sending 477 KB per page view; do not hand-edit a file under
+/// `static/terminal/` and expect the change to arrive.
+fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
+    (
+        [
+            ("content-type", content_type),
+            ("cache-control", "public, max-age=31536000, immutable"),
+        ],
+        body,
+    )
+}
+
+/// `GET /static/terminal/xterm.js` — the renderer, `@xterm/xterm` 6.0.0.
+async fn xterm_js() -> impl IntoResponse {
+    asset("text/javascript; charset=utf-8", XTERM_JS)
+}
+
+/// `GET /static/terminal/xterm.css` — the renderer's stylesheet.
+async fn xterm_css() -> impl IntoResponse {
+    asset("text/css; charset=utf-8", XTERM_CSS)
+}
+
+/// `GET /static/terminal/addon-fit.js` — `@xterm/addon-fit` 0.11.0, which sizes the grid to the
+/// pane. Without it the terminal is 80x24 whatever shape the drawer is.
+async fn addon_fit_js() -> impl IntoResponse {
+    asset("text/javascript; charset=utf-8", ADDON_FIT_JS)
 }
 
 /// `GET /healthz` — up, or a full report to the person who is signed in.
@@ -8995,6 +9062,50 @@ mod tests {
             !page.contains("{{"),
             "a placeholder was left unfilled, and would render literally"
         );
+    }
+
+    /// `#813`: the terminal's renderer is served, and served without a login.
+    ///
+    /// The page asks for these three with `defer`, which can beat any cookie the browser keeps;
+    /// a 401 there is a terminal that never opens and says nothing. Nothing in them is a secret —
+    /// they are `@xterm/xterm` 6.0.0 and `@xterm/addon-fit` 0.11.0 exactly as published.
+    #[tokio::test]
+    async fn the_terminal_assets_are_served_without_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+
+        for (path, kind, probe) in [
+            ("/static/terminal/xterm.js", "javascript", "!function"),
+            ("/static/terminal/addon-fit.js", "javascript", "!function"),
+            ("/static/terminal/xterm.css", "css", "xterm"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(anon("GET", path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            let ct = r.headers()["content-type"]
+                .to_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(ct.starts_with(&format!("text/{kind}")), "{path}: {ct}");
+            assert_eq!(
+                r.headers()["cache-control"],
+                "public, max-age=31536000, immutable",
+                "{path}"
+            );
+            let body = text(r).await;
+            match kind {
+                // The two libraries are UMD bundles and open with the wrapper; the stylesheet
+                // opens with its own copyright, so it is only asked to name the library.
+                "javascript" => assert!(
+                    body.starts_with(probe),
+                    "{path} does not begin with {probe}, so it is not the library"
+                ),
+                _ => assert!(body.contains(probe), "{path} does not name xterm"),
+            }
+        }
     }
 
     /// `#247`: the mark is served, its colours are the palette's, and the tab has an icon.
