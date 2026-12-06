@@ -162,7 +162,12 @@ impl Bank {
 
     /// `POST …/memories/recall`: facts ranked for this query, up to the budget's worth.
     pub async fn recall(&self, query: &str) -> Result<Vec<Fact>, String> {
-        let body = json!({ "query": query, "max_tokens": self.budget_tokens });
+        // `#1007`: a query is model-authored and may quote whatever it was just shown, so it goes
+        // through the same redaction a retained document does. Only `retain` did.
+        let body = json!({
+            "query": crate::redact::redact(query, &[]).text,
+            "max_tokens": self.budget_tokens
+        });
         let client = self.client()?;
         let value = self
             .json(
@@ -188,7 +193,7 @@ impl Bank {
     /// `POST …/reflect`: the bank's own synthesis over what it holds. One answer, not a list, and
     /// the caller shows it as prose because that is what it is.
     pub async fn reflect(&self, query: &str) -> Result<String, String> {
-        let body = json!({ "query": query });
+        let body = json!({ "query": crate::redact::redact(query, &[]).text });
         // Not `self.timeout`: a reflect is a model loop over the bank's own store, not one query,
         // and a 20-second cap turned the first attempt of every reflect on a busy server into a
         // failure — seen live, before this line. The floor is the point; a larger configured

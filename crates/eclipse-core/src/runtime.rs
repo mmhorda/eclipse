@@ -1136,14 +1136,14 @@ impl Agent {
             Some(r) => (r.model, r.endpoint),
             None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
         };
-        let window = crate::provider::advertised_context_window(
-            &endpoint,
-            cfg.provider.api_key.as_deref(),
-            &model,
-            timeout,
-        )
-        .await
-        .unwrap_or(0);
+        // `#1002`: the endpoint may be a pinned, off-chain route with its own credential. Sending
+        // route 0's key to it pairs a secret with a host the config never paired it with — or 401s,
+        // leaving the window unknown so compaction never fires.
+        let key = self.effective_cfg().and_then(|route| route.api_key);
+        let window =
+            crate::provider::advertised_context_window(&endpoint, key.as_deref(), &model, timeout)
+                .await
+                .unwrap_or(0);
         self.set_advertised_window(window);
         self.context_budget()
     }
