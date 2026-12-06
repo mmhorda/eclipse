@@ -10691,6 +10691,57 @@ mod tests {
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 
+    /// `#963`: a picture has one way in and three doors — the picker, a file dropped on the
+    /// composer, and the clipboard — so the cap, the accepted types and the chip cannot drift
+    /// apart. Before this, the drop did nothing and a pasted screenshot was read as an empty
+    /// string, which is what a plain keypress looks like.
+    #[test]
+    fn the_page_attaches_a_picture_from_the_picker_a_drop_and_the_clipboard() {
+        assert_eq!(
+            INDEX_HTML.matches("async function attachPictures(").count(),
+            1,
+            "one function owns the rules"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("const PICTURE_MAX_BYTES").count(),
+            1,
+            "one constant holds the cap"
+        );
+        for door in [
+            "pictureInput.addEventListener('change'",
+            "composerBox.addEventListener('drop'",
+            "attachPictures(e.dataTransfer.files)",
+            "attachPictures(pictures)",
+        ] {
+            assert!(
+                INDEX_HTML.contains(door),
+                "the picture path opens from {door}"
+            );
+        }
+        // The picker's own copy of the rules is gone: it calls the one function like the others.
+        assert!(
+            !INDEX_HTML.contains("attached.push({ kind: 'image', name: f.name"),
+            "the picker kept its own copy of the rules"
+        );
+        // The composer is the drop target, and a drag over it cancels the browser's handling —
+        // without that, dropping a PNG opens the picture and the draft is gone.
+        for needle in [
+            "for (const kind of ['dragenter', 'dragover'])",
+            "e.dataTransfer.dropEffect = 'copy'",
+            "markDrop(true)",
+            "markDrop(false)",
+            "if (!composerBox.contains(e.relatedTarget)) markDrop(false)",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the drop target has {needle}");
+        }
+        // A clipboard screenshot has no name at all, and the chip is the only thing that says
+        // which picture is on its way.
+        assert!(INDEX_HTML.contains("f.name || 'pasted image'"));
+        // Text paste is untouched: a sentence still lands at the caret and a big one is a chip.
+        assert!(INDEX_HTML.contains("if (!text || fitsInline(text)) return;"));
+        assert!(INDEX_HTML.contains("pastes.push({ chip, text });"));
+    }
+
     #[test]
     fn the_page_has_a_cron_pane_that_talks_to_the_cron_routes() {
         for needle in [

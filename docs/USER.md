@@ -5283,7 +5283,11 @@ the top of this file).
   decides whether the turn model sees it directly or reads a description). **audio…** reads an
   audio clip and transcribes it through `[audio] transcribe` before the turn starts, entering the
   stored user message as a labelled transcript block (or refuses honestly naming `[audio]
-  transcribe` when unset). Each attachment is a chip above the box that says what it is and how
+  transcribe` when unset). A picture does not need the menu to be found: **drop** one on the
+  composer, or **paste** a screenshot into it, and the same chip appears — the cap, the four types
+  and the chip are one set of rules with three doors, and a clipboard picture with no name at all
+  is called `pasted image`. Dropping outside the composer attaches nothing, and the page says the
+  composer is the target while a file is over it. Each attachment is a chip above the box that says what it is and how
   much of it
   there is, and its `×` removes it before sending. A turn can be the attachment alone — "this is the
   file" needs no sentence. Two caps, both refused in words rather than quietly: 64 KiB per file and

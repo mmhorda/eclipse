@@ -480,6 +480,9 @@
   #thinkall:hover { color:var(--fg); border-color:var(--dim); }
   .msg.composing { opacity:.7; }
   #form { display:flex; flex-direction:column; gap:8px; padding:14px 20px; border-top:1px solid var(--line); width:100%; }
+  /* The composer under a dragged file (#963): the page says where it will land before the drop
+     does, and nothing else on the page marks itself. */
+  #composer.dropping { outline: 2px dashed var(--line); outline-offset: -2px; }
   #composer { display:flex; gap:8px; align-items:flex-start; }
   #pastes { display:flex; flex-wrap:wrap; gap:6px; }
   #pastes[hidden] { display:none; }
@@ -3532,7 +3535,17 @@
   }
 
   input.addEventListener('paste', e => {
-    const text = (e.clipboardData || window.clipboardData).getData('text');
+    const data = e.clipboardData || window.clipboardData;
+    // A screenshot is not text: `getData('text')` is empty for one, which is exactly what a plain
+    // keypress looks like — so the old handler returned and the picture was never sent. Pictures
+    // go where the picker's go (#963); text keeps the caret, the chip and all.
+    const pictures = Array.from((data && data.files) || []).filter(f => f.type && f.type.startsWith('image/'));
+    if (pictures.length) {
+      e.preventDefault();
+      attachPictures(pictures);
+      return;
+    }
+    const text = data.getData('text');
     if (!text || fitsInline(text)) return;   // a path or a sentence lands where the caret is
     e.preventDefault();
     const chip = chipFor(text);
@@ -3672,39 +3685,80 @@
     input.focus();
   });
 
+  // One way in for a picture, three doors (#963): the picker, a file dropped on the composer, and
+  // the clipboard. The cap, the accepted types and the chip live here and nowhere else, so a door
+  // cannot drift from the others — which is what a second copy of these rules in the `+` row did.
+  //
+  // The composer is the drop target, not the page (#963). A picture dragged over the transcript or
+  // a code block is somebody reading, and the browser's default for a dropped file — open it, or
+  // navigate away and lose the draft — is never what was meant.
+  const composerBox = document.getElementById('composer');
+  function carriesFiles(e) {
+    const types = e.dataTransfer && e.dataTransfer.types;
+    return !!types && Array.prototype.indexOf.call(types, 'Files') >= 0;
+  }
+  function markDrop(on) { composerBox.classList.toggle('dropping', on); }
+  for (const kind of ['dragenter', 'dragover']) {
+    composerBox.addEventListener(kind, e => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      markDrop(true);
+    });
+  }
+  composerBox.addEventListener('dragleave', e => {
+    if (!composerBox.contains(e.relatedTarget)) markDrop(false);
+  });
+  composerBox.addEventListener('drop', e => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    markDrop(false);
+    attachPictures(e.dataTransfer.files);
+  });
+
   // 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
-  // sentence rather than a request that dies halfway.
-  pictureInput.addEventListener('change', async e => {
-    const f = e.target.files && e.target.files[0];
-    e.target.value = '';
-    if (!f) return;
-    if (f.size > PICTURE_MAX_BYTES) {
-      status.textContent = f.name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
-        Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
-      return;
+  // sentence rather than a request that dies halfway. Several files are all attached, in order.
+  async function attachPictures(files) {
+    let last = '';
+    for (const f of Array.from(files || [])) {
+      // A clipboard screenshot has no name at all, and the chip is what tells a person which
+      // picture they are sending.
+      const name = f.name || 'pasted image';
+      if (f.size > PICTURE_MAX_BYTES) {
+        status.textContent = name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
+          Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
+        continue;
+      }
+      let url;
+      try {
+        url = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error || 'could not read it');
+          reader.readAsDataURL(f);
+        });
+      } catch (err) {
+        status.textContent = name + ' could not be read: ' + err;
+        continue;
+      }
+      const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
+      if (!PICTURE_TYPES.includes(mime)) {
+        status.textContent = name + ' is ' + (mime || 'an unknown type') +
+          '; this build carries ' + PICTURE_TYPES.join(', ');
+        continue;
+      }
+      attached.push({ kind: 'image', name, value: url });
+      last = 'attached picture: ' + name + ' · ' + Math.round(f.size / 1024) + ' KB';
     }
-    let url;
-    try {
-      url = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error || 'could not read it');
-        reader.readAsDataURL(f);
-      });
-    } catch (err) {
-      status.textContent = f.name + ' could not be read: ' + err;
-      return;
-    }
-    const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
-    if (!PICTURE_TYPES.includes(mime)) {
-      status.textContent = f.name + ' is ' + (mime || 'an unknown type') +
-        '; this build carries ' + PICTURE_TYPES.join(', ');
-      return;
-    }
-    attached.push({ kind: 'image', name: f.name, value: url });
     renderAttached();
-    status.textContent = 'attached picture: ' + f.name + ' · ' + Math.round(f.size / 1024) + ' KB';
+    if (last) status.textContent = last;
     input.focus();
+  }
+
+  pictureInput.addEventListener('change', e => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    attachPictures(files);
   });
 
   audioInput.addEventListener('change', async e => {
