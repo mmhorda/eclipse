@@ -2890,6 +2890,23 @@ blobs across projects and snapshots. Per project, keyed by `sha256(canonical dir
 `refs/eclipse/<hash>`, a record under `projects/`, an advisory lock under `locks/`, and the
 agent-write ledger under `ledgers/`. The project's own `.git` is never read or written.
 
+**Two locks, deliberately.** `ProjectLock` is per project so two workspaces still snapshot in
+parallel; `StoreLock` is per *store* and covers the operations git does across projects. A snapshot
+holds it shared from `read-tree` to `update-ref`, while the sweep's `gc --prune=now` takes it
+non-blocking exclusive — so a gc cannot delete blobs a snapshot has written but no ref names yet; it
+steps aside with a warning instead of queueing behind a slow snapshot. A first `init` takes it
+exclusive, so two processes cannot race `info/exclude` into existence and stage `.env` before it
+lands: a store counts as built when `HEAD` **and** `info/exclude` exist, and the exclude file is
+written last through a temp name and a rename, so it doubles as the completion marker. The project
+record under `projects/` is replaced the same way — best effort, but never half a file.
+
+**A failed git is not an answer.** Every call is judged by its exit status as well as its spawn
+result, with the command and its stderr in the message: `diff-index --quiet` keeps its documented
+three-way reading (0 same, 1 differ, anything else an error), and `read-tree`, `ls-files` and
+`rm --cached` have to succeed rather than merely run. The same rule is what keeps an oversize
+untracked file out of a rollback: `restore` stages with the `oversize_paths` exclusion `take`
+computes, because a blob written into the store is not removed by unstaging it afterwards.
+
 **Why the ref is rewritten when it shrinks.** A snapshot's parent commit is part of its hash, so a
 linear chain cannot lose its oldest entries in place: pointing the ref at an ancestor makes
 everything *newer* than that ancestor unreachable, which kept the oldest snapshots and orphaned the

@@ -293,8 +293,9 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 /// disk and never from the network. `doctor` starts what it must describe (`check_plugins`), but a
 /// credential is a fact about this machine's files, and `#764` is the standing proof of what
 /// happens when a doctor row turns into a request: the row hangs, or the server's outage reads as
-/// the credential's problem. Two sentences, then: the file is there (with or without a refresh
-/// token, expiring or not), or the flow that writes it has never been run.
+/// the credential's problem. The shapes, then: the file is there (with or without a refresh token,
+/// expiring or not), it was minted for a resource this entry no longer points at — which `start`
+/// refuses, so `doctor` says so first (`#977`) — or the flow that writes it has never been run.
 fn check_mcp_oauth(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     let entries: Vec<&crate::mcp::Spec> = cfg
         .mcp
@@ -358,6 +359,18 @@ fn check_mcp_oauth(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                 .fix(format!("run `eclipse mcp auth {}`", entry.name)),
             ),
             crate::mcp_oauth::TokenState::Ready(file) => {
+                // `#977`: `start` refuses a credential whose recorded resource is empty or another
+                // server's, so reporting the file as Ok here would promise a call that cannot be
+                // made. Same sentence, same fix as `Server::start_http`.
+                if let Some(why) = entry.url.as_deref().and_then(|url| {
+                    crate::mcp::credential_binding_refusal(&entry.name, &path, &file.resource, url)
+                }) {
+                    found.push(
+                        Finding::new(Level::Warn, "plugins", why)
+                            .fix(format!("run `eclipse mcp auth {}`", entry.name)),
+                    );
+                    continue;
+                }
                 let now = crate::mcp_oauth::now_unix();
                 let expired = file.expires_at.is_some_and(|ts| ts < now);
                 // `#946`: branch on whether an expiry was recorded *first*. Reporting `expired =
@@ -1672,6 +1685,74 @@ mod tests {
         assert_eq!(found.level, Level::Warn, "{}", found.detail);
         let fix = found.fix.as_deref().expect("a fix");
         assert!(fix.contains("eclipse mcp auth ha"), "{fix}");
+    }
+
+    /// `#977`: `start` refuses a credential minted for another server, so `doctor` must not call the
+    /// same file Ok — the row is the refusal, in the words `Server::start_http` uses, with the verb
+    /// that mints one for this entry. A file that records no resource at all reads the same way.
+    #[test]
+    fn a_credential_minted_for_another_server_is_a_warn_not_an_ok_row() {
+        let (dir, env) = temp();
+        let tokens = dir.path().join(".eclipse").join("state").join("mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let now = crate::mcp_oauth::now_unix();
+        let file = |resource: &str| crate::mcp_oauth::TokenFile {
+            access_token: "do-not-read".into(),
+            refresh_token: Some("do-not-read-either".into()),
+            expires_at: Some(now + 3600),
+            token_endpoint: "https://old.example/token".into(),
+            client_id: "dyn-client".into(),
+            client_secret: None,
+            scope: None,
+            issuer: None,
+            authorized_at: Some(now),
+            resource: resource.into(),
+        };
+        crate::mcp_oauth::write_token_file(
+            &tokens.join("ha.json"),
+            &file("https://old.example/mcp"),
+        )
+        .unwrap();
+        crate::mcp_oauth::write_token_file(&tokens.join("unbound.json"), &file("")).unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"https://new.example/mcp\"\nauth = \"oauth\"\ndisabled = true\n\
+             [[mcp]]\nname = \"unbound\"\ntransport = \"http\"\nurl = \"https://new.example/mcp\"\nauth = \"oauth\"\ndisabled = true\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let row = |needle: &str| {
+            areas(&findings, "plugins")
+                .into_iter()
+                .find(|f| f.detail.contains(needle))
+                .unwrap_or_else(|| panic!("no row about `{needle}`: {findings:?}"))
+        };
+
+        let stale = row("was minted for https://old.example/mcp");
+        assert_eq!(stale.level, Level::Warn, "{}", stale.detail);
+        assert!(
+            stale
+                .detail
+                .contains("this entry now points at https://new.example/mcp"),
+            "{}",
+            stale.detail
+        );
+        assert!(
+            !stale.detail.contains("do-not-read"),
+            "a row is not a place for a value"
+        );
+        assert_eq!(
+            stale.fix.as_deref(),
+            Some("run `eclipse mcp auth ha`"),
+            "the verb, not a symptom"
+        );
+
+        let unbound = row("records no resource");
+        assert_eq!(unbound.level, Level::Warn, "{}", unbound.detail);
+        assert_eq!(
+            unbound.fix.as_deref(),
+            Some("run `eclipse mcp auth unbound`")
+        );
     }
 
     /// `#803`: a live, refreshable credential is an ok row — and the row prints the path, never

@@ -10782,6 +10782,60 @@ mod tests {
         assert!(!INDEX_HTML.contains("'/api/sidebar"));
     }
 
+    /// `#983`: Escape is a document-level key, so the rail's handler sees it wherever it is pressed.
+    /// On a wide screen the rail is a column, and Escape belongs to the find bar, the menus and the
+    /// attach sheet: the handler must only act on the overlay (#964's phone case).
+    #[test]
+    fn the_page_leaves_the_rail_alone_when_escape_closes_something_else() {
+        let start = INDEX_HTML
+            .find("document.addEventListener('keydown', e => {\n      if (e.key !== 'Escape'")
+            .expect("the rail's Escape handler");
+        let handler = &INDEX_HTML[start..start + 400];
+        assert!(
+            handler.contains("!narrowRail.matches"),
+            "the Escape close is not guarded by the overlay breakpoint: {handler}"
+        );
+        // The guard is the same fact the tap-outside handler already uses, not a second breakpoint.
+        assert!(
+            INDEX_HTML.contains("if (rail.hidden || !narrowRail.matches) return;"),
+            "the tap-outside handler still checks the viewport"
+        );
+        // The overlay keeps its way out, focus back on the toggle that closed it.
+        assert!(handler.contains("railSet(false);"), "{handler}");
+        assert!(handler.contains("railBtn.focus();"), "{handler}");
+    }
+
+    /// `#984`: a drop used to hand every file straight to `attachPictures`, which read the bytes and
+    /// only then tested the type — a 4 MB `.zip` became a 5.3 MB data URL before being refused. The
+    /// filter runs at the top of the one function both doors share, ahead of the cap and the reader.
+    #[test]
+    fn the_page_refuses_a_dropped_non_picture_before_it_reads_it() {
+        let start = INDEX_HTML
+            .find("async function attachPictures(")
+            .expect("the one picture function");
+        let body = &INDEX_HTML[start..];
+        let filter = body
+            .find("startsWith('image/')")
+            .expect("the picture type filter");
+        let reader = body.find("new FileReader()").expect("the reader");
+        assert!(
+            filter < reader,
+            "the type filter runs before the file is read"
+        );
+        // Both doors still reach the same function, and the paste door keeps its own early filter so
+        // clipboard text is not diverted into the picture path.
+        assert!(INDEX_HTML.contains("attachPictures(e.dataTransfer.files)"));
+        assert!(INDEX_HTML.contains("attachPictures(pictures)"));
+        assert!(
+            !body[..filter].contains("readAsDataURL"),
+            "nothing is read before the filter"
+        );
+        // The accepted list is still the one the server enforces.
+        assert!(INDEX_HTML.contains(
+            "const PICTURE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];"
+        ));
+    }
+
     #[test]
     fn the_page_has_a_cron_pane_that_talks_to_the_cron_routes() {
         for needle in [
