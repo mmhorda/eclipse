@@ -1345,11 +1345,13 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             );
         }
 
-        // `#903`: a hide that covers a file eclipse itself reads *before it can do anything* is
-        // not a leak, it is a broken tool. Config load reads the `.env` chain for every subcommand
-        // (`Dotenv::load`), and a hidden file is bound over with something empty that a program can
-        // read — so hiding this one used to make `eclipse <verb>` die with `EACCES` from inside the
-        // agent's own shell, which reads like a permission problem rather than a setting.
+        // `#903`: a hide that covers a file eclipse itself reads *before it can do anything* is not
+        // a leak, it is a trap. Config load reads the `.env` chain for every subcommand
+        // (`Dotenv::load`), and a hidden file reads as empty — so hiding this one means an agent-run
+        // `eclipse` starts without those values and reports whatever needs them as missing, from a
+        // setting that looks like it is only about shell commands. (Before #903 the hidden file
+        // failed to open instead, so every `eclipse <verb>` died with `Permission denied`; this row
+        // used to say that, which stopped being true the moment the hide started working.)
         let home = env("HOME").map(PathBuf::from);
         // `~`-expanded, then canonical, so a hide written as `~/.eclipse/.env` and a `.env` the
         // loader reached by absolute path compare equal even through a symlinked home.
@@ -1375,14 +1377,15 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     "shell",
                     format!(
                         "shell_isolate_hide hides {}, which eclipse reads at startup: every \
-                         `eclipse` command the agent runs fails with `Permission denied`",
+                         `eclipse` command the agent runs starts without those values, and one \
+                         that needs them reports it as missing",
                         breaking.join(", ")
                     ),
                 )
                 .fix(
-                    "drop it from shell_isolate_hide: the file is hidden from the command's \
-                     environment already, and hiding it from the agent's own binary costs it the \
-                     only tool that could describe itself",
+                    "drop it from shell_isolate_hide if an agent-run `eclipse` should use those \
+                     values; keep it and expect a subcommand that needs one to say it is missing \
+                     rather than that the file is hidden",
                 ),
             );
         }
@@ -2070,6 +2073,11 @@ model = "m"
             .unwrap_or_else(|| panic!("{findings:#?}"));
         assert_eq!(warned.level, Level::Warn);
         assert!(warned.detail.contains(".env"), "{:?}", warned.detail);
+        assert!(
+            warned.detail.contains("starts without those values"),
+            "the row says what the hide costs now that a hidden file reads as empty: {:?}",
+            warned.detail
+        );
         assert!(
             warned
                 .fix
