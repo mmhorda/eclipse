@@ -351,7 +351,12 @@ pub fn reply_fragment(text: &str, width: usize) -> Vec<Line<'static>> {
     if body.trim().is_empty() {
         return Vec::new();
     }
-    reply_lines(body, 0, body.chars().count(), width.saturating_sub(2), "  ")
+    // The two cells of margin are the frame's; at a width that cannot hold them, the margin goes
+    // rather than the content. Two cells of indent in a one-cell pane is a row the terminal
+    // re-wraps however the bar is drawn (`#948`).
+    let indent = if width > 2 { "  " } else { "" };
+    let budget = width.saturating_sub(indent.chars().count());
+    reply_lines(body, 0, body.chars().count(), budget, indent)
 }
 
 /// The style one span of a reply is drawn in (`#901`).
@@ -485,9 +490,12 @@ fn reply_lines(
             }
             md::LineKind::Body => (Style::default(), line.spans.clone(), None),
         };
-        // A code line gives up two cells to the bar, so it wraps that much narrower; every other
-        // line uses the full width.
-        let budget = if gutter.is_some() {
+        // A code line gives up two cells to the bar, so it wraps that much narrower — but only when
+        // the bar itself fits. At a width of one or two the bar is wider than the pane, so drawing it
+        // guarantees a row the terminal re-wraps, which is `#918` coming back from the other side
+        // (#948).
+        let bar = gutter.filter(|_| width > 2);
+        let budget = if bar.is_some() {
             width.saturating_sub(2).max(1)
         } else {
             width
@@ -495,7 +503,7 @@ fn reply_lines(
         for row in styled_rows(&spans, budget) {
             let mut parts = Vec::with_capacity(row.len() + 2);
             parts.push(Span::styled(indent.to_string(), Style::default()));
-            if let Some(bar) = gutter {
+            if let Some(bar) = bar {
                 parts.push(Span::styled(bar.to_string(), Style::default().fg(DIM)));
             }
             for (text, style) in row {
@@ -4629,6 +4637,59 @@ mod layout_tests {
             tail_first * 10 < tail_last,
             "drawing the last turn ({tail_first:?}) is not an order of magnitude cheaper than \
                  laying out 4000 blocks ({tail_last:?}): the window is still layouting history"
+        );
+    }
+
+    /// `#948`: at every width the frame is given, no drawn row is wider than it. The bar used to be
+    /// drawn at widths of one and two cells, where it is itself wider than the pane, and the indent
+    /// alone overflowed there too — both are now dropped rather than drawn past the edge.
+    #[test]
+    fn a_code_fence_never_draws_a_row_wider_than_the_pane() {
+        let text = "before\n```\nlet long_name = 1;\n```\nafter";
+        for width in 1..=8usize {
+            let lines = reply_fragment(text, width);
+            assert!(!lines.is_empty(), "width {width} drew nothing");
+            for line in &lines {
+                let cells: usize = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.chars().count())
+                    .sum();
+                assert!(
+                    cells <= width,
+                    "width {width}: {cells} cells in {:?}",
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                );
+            }
+        }
+    }
+
+    /// The bar is still on every row of a wrapped code block at a normal width (`#918`).
+    #[test]
+    fn the_gutter_survives_the_narrow_width_guard() {
+        let text = "```\nlet long_name_here = 1;\n```";
+        let lines = reply_fragment(text, 20);
+        let code_rows: Vec<String> = lines
+            .iter()
+            .skip(1)
+            .take_while(|line| {
+                line.spans.iter().any(|span| span.content.contains('│'))
+                    || line.spans.iter().all(|span| span.content.trim().is_empty())
+            })
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(code_rows.len() > 1, "the line should wrap: {code_rows:?}");
+        assert!(
+            code_rows.iter().all(|row| row.contains('│')),
+            "every wrapped row keeps the bar: {code_rows:?}"
         );
     }
 }

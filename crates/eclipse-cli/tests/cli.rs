@@ -1350,12 +1350,16 @@ fn unblock_ctrl_c() -> std::io::Result<()> {
 
 /// #911: the child's own blocked-signal mask, read from `/proc` while it is still alive. Used
 /// to say *why* a cancellation test could not pass when it could not.
+///
+/// `SigBlk` is a **64-bit** mask printed as sixteen hex digits. Parsing it as `u32` overflowed —
+/// returning `None` — as soon as any bit above 32 was set, which is the normal state on a machine
+/// with realtime signals blocked, so the diagnostic silently never fired (#945).
 #[cfg(unix)]
-fn child_sigblk(pid: u32) -> Option<u32> {
+fn child_sigblk(pid: u32) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("SigBlk:") {
-            return u32::from_str_radix(rest.trim(), 16).ok();
+            return u64::from_str_radix(rest.trim(), 16).ok();
         }
     }
     None
@@ -1387,7 +1391,7 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
         .expect("the run never reached the provider");
 
     // #911: read the child's mask before the kill, so a long wait can name a blocked signal
-    // instead of blaming the product for a launcher's doing.
+    // instead of reading it as "Ctrl-C waits".
     let blocked = child_sigblk(child.id());
 
     let started = std::time::Instant::now();
@@ -1395,14 +1399,15 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
     let out = child.wait_with_output().unwrap();
     let elapsed = started.elapsed();
-    // #911: SigBlk bit i-1 is signal i, so 0b110 is SIGINT (2) and SIGQUIT (3). A child
-    // started with either blocked can never be cancelled by this test: say that, because
-    // "Ctrl-C must not wait" would read a launcher fact as a product bug.
-    let blocked_int_or_quit = matches!(blocked, Some(m) if m & 0b110 != 0);
+    // #911: SigBlk bit i-1 is signal i, so 0b110 is SIGINT (2) and SIGQUIT (3). The harness clears
+    // both before `exec`, so a child observed with either blocked had it blocked by the *product*:
+    // say that, and print the mask, rather than blaming a launcher that the spawn already
+    // corrected for (#945).
+    let blocked_int_or_quit = matches!(blocked, Some(mask) if mask & 0b110 != 0);
     if elapsed >= Duration::from_secs(10) && blocked_int_or_quit {
         panic!(
-            "the child was started with SIGINT blocked, so this run cannot test cancellation: \
-             run the suite without nohup/backgrounding (inherited SigBlk: {blocked:?})"
+            "SIGINT is blocked in the child (SigBlk: {:016x}), so this run cannot test              cancellation — the harness clears SIGINT and SIGQUIT before exec, so the product              set this mask",
+            blocked.unwrap_or(0)
         );
     }
     assert!(
