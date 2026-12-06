@@ -175,6 +175,9 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
         // rest of the process runs on — same provider, same store, same permissions — so a bot
         // differs in its instructions, its memory file and its skills and in nothing else.
         .with_bots(&cfg, &process_env)
+        // `#813`: the header's terminal button, and the socket behind it. Off unless the file
+        // asks; read here because it is a `[web]` key and every one of those is a startup read.
+        .with_terminal(&cfg, &process_env)
         // The settings page reads and writes this file, so the process has to say which one
         // it was started with — including the overlay, which is where a profile's writes go.
         .with_config_path(

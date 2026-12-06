@@ -606,6 +606,97 @@ impl Logins {
     }
 }
 
+/// `#813`: the one terminal this process serves.
+///
+/// One process, one shell. A second tab is refused rather than typing into the first tab's shell,
+/// which is corruption nobody can see: two prompts interleaved in one pty look exactly like one
+/// shell that has gone mad. The slot is the lock that makes "one" true, and it sits beside the
+/// config that turned the pane on so the two cannot disagree.
+pub struct TerminalSlot {
+    /// `[web] terminal`. False means no toggle in the header and `4404` on the socket.
+    pub enabled: bool,
+    /// The workspace root: the shell's `cwd`, the same directory the agent writes into. Empty on a
+    /// slot built without a config, which is every unit test of this module.
+    pub workspace: std::path::PathBuf,
+    /// The shell that is running, if one is. A `u32` because a pid outliving the socket is what the
+    /// close path has to kill. `Some(0)` is a claim whose pty has not been spawned yet, so a second
+    /// connection cannot slip through the gate while the first is still being made.
+    held: Mutex<Option<u32>>,
+}
+
+impl TerminalSlot {
+    /// A terminal that is off and owns nothing: every `AppState` built without a config, and a
+    /// process whose file says `terminal = false`.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            workspace: std::path::PathBuf::new(),
+            held: Mutex::new(None),
+        }
+    }
+
+    /// The slot a config asks for: `[web] terminal`, and the workspace the shell starts in.
+    pub fn new(enabled: bool, workspace: std::path::PathBuf) -> Self {
+        Self {
+            enabled,
+            workspace,
+            held: Mutex::new(None),
+        }
+    }
+
+    /// Take the terminal. `false` when a connection already holds it — the gate that makes "one
+    /// shell" a fact rather than a hope.
+    pub fn claim(&self) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() {
+            return false;
+        }
+        *held = Some(0);
+        true
+    }
+
+    /// Record the pid the claim became. Only while the claim is live, so a release followed by a
+    /// late spawn cannot take the slot back.
+    pub fn set_pid(&self, pid: u32) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() {
+            *held = Some(pid);
+        }
+    }
+
+    /// The running shell's pid, or `None` when nothing is running or the spawn has not landed yet.
+    pub fn pid(&self) -> Option<u32> {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|pid| *pid != 0)
+    }
+
+    /// Whether a connection holds the terminal, spawn or no spawn.
+    pub fn claimed(&self) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Give it back. Idempotent, because the close path and the refusal path can both reach it.
+    pub fn release(&self) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The directory the shell starts in. A slot built without a config has no workspace, and a
+    /// shell with an empty `cwd` cannot start, so that case falls back to this process's own
+    /// directory rather than failing in a way nobody could read.
+    pub fn cwd(&self) -> std::path::PathBuf {
+        if self.workspace.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        } else {
+            self.workspace.clone()
+        }
+    }
+}
+
 pub struct AppState {
     /// `None` when the provider is not configured; the dashboard still starts.
     pub agent: Option<Arc<Agent>>,
@@ -688,6 +779,9 @@ pub struct AppState {
     /// for every config without `[bots]`, which is what keeps the page identical for someone who
     /// has none.
     pub bots: crate::bots::Bots,
+    /// `#813`: the terminal the header's `>_` button opens, and the lock that says only one tab
+    /// may hold it.
+    pub terminal: TerminalSlot,
 }
 
 impl AppState {
@@ -735,6 +829,7 @@ impl AppState {
             ticking: Mutex::default(),
             update: None,
             bots: crate::bots::Bots::empty(),
+            terminal: TerminalSlot::disabled(),
         }
     }
 
@@ -748,6 +843,21 @@ impl AppState {
         env: eclipse_core::config::EnvFn,
     ) -> Self {
         self.bots = crate::bots::Bots::build(cfg, env);
+        self
+    }
+
+    /// `#813`: the terminal this process would serve, from `[web] terminal` and the workspace
+    /// root the agent already writes into.
+    ///
+    /// Read once, at startup, like every other `[web]` key: the setting says a mode is on, so the
+    /// process that was started with it is the one that serves it. Flipping it is a restart, which
+    /// is what the settings page tells the reader.
+    pub fn with_terminal(
+        mut self,
+        cfg: &eclipse_core::config::Config,
+        env: eclipse_core::config::EnvFn,
+    ) -> Self {
+        self.terminal = TerminalSlot::new(cfg.web.terminal, cfg.workspace_root(env));
         self
     }
 
@@ -9062,6 +9172,49 @@ mod tests {
             !page.contains("{{"),
             "a placeholder was left unfilled, and would render literally"
         );
+    }
+
+    /// `#813`: the slot reports what the config said, and off is the default.
+    ///
+    /// The point of the flag is that a pane nobody can see is not merely hidden: with it off the
+    /// header draws no button and the socket answers `4404`, so there is no shell to reach at all.
+    #[tokio::test]
+    async fn the_terminal_slot_reports_off_when_the_config_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |cfg: &eclipse_core::config::Config| {
+            let store = SessionStore::new(dir.path().join("sessions"));
+            AppState::new(
+                None,
+                store,
+                "m".into(),
+                None,
+                "token".into(),
+                Duration::from_secs(60),
+            )
+            .with_terminal(cfg, &eclipse_core::config::process_env)
+        };
+
+        let cfg = eclipse_core::config::Config::default();
+        assert!(!cfg.web.terminal, "the shipped default is off");
+        let st = build(&cfg);
+        assert!(!st.terminal.enabled, "and the slot says so");
+        assert!(
+            !st.terminal.claimed(),
+            "nothing was spawned for a pane that is off"
+        );
+        assert_eq!(st.terminal.pid(), None);
+
+        let mut asked = eclipse_core::config::Config::default();
+        asked.web.terminal = true;
+        asked.tools.workspace_root = Some(dir.path().to_path_buf());
+        let st = build(&asked);
+        assert!(st.terminal.enabled, "the file asked for it");
+        assert_eq!(
+            st.terminal.cwd(),
+            dir.path(),
+            "in the workspace the agent uses"
+        );
+        assert!(!st.terminal.claimed(), "enabled is not running");
     }
 
     /// `#813`: the terminal's renderer is served, and served without a login.
