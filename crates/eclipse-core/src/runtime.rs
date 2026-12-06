@@ -552,6 +552,8 @@ pub fn registry_for(
         env,
         problems,
         Arc::default(),
+        // A listing runs nothing, so no child is ever resolved against a pin.
+        Arc::default(),
         LoopHooks::default(),
         None,
     )
@@ -568,6 +570,7 @@ fn registry_sharing_model(
     env: EnvFn,
     problems: &mut Vec<String>,
     model: Arc<Mutex<Option<String>>>,
+    route_override: Arc<Mutex<Option<String>>>,
     hooks: LoopHooks,
     skills: Option<Vec<String>>,
 ) -> ToolRegistry {
@@ -642,6 +645,7 @@ fn registry_sharing_model(
                     selected.unwrap_or_else(|| crate::config::DEFAULT_ROUTE.to_string()),
                     pinned,
                     model,
+                    Arc::clone(&route_override),
                 )),
                 Arc::clone(&child_tools),
                 store.clone(),
@@ -949,6 +953,13 @@ impl Agent {
     /// are committed in the order the model emitted the calls either way.
     pub fn with_tool_concurrency(mut self, n: usize) -> Self {
         self.tool_concurrency = n.max(1);
+        self
+    }
+
+    /// Share the cell a `/route` writes, so the child tools resolve against the pin in force
+    /// (`#1001`). `Agent::new` starts with its own, which nothing else reads.
+    pub fn with_route_override(mut self, route_override: Arc<Mutex<Option<String>>>) -> Self {
+        self.route_override = route_override;
         self
     }
 
@@ -2157,6 +2168,9 @@ impl Agent {
         let workspace = cfg.workspace_root(env);
         let mut problems = std::mem::take(&mut loaded.problems);
         let model_cell: Arc<Mutex<Option<String>>> = Arc::default();
+        // The same cell `set_route_override` writes, so a child resolves against the pin in force
+        // rather than the one the process started with (`#1001`).
+        let route_cell: Arc<Mutex<Option<String>>> = Arc::default();
         // The store comes before the hooks: `recall-sessions` reads the archive, and the hook
         // built here is the one the agent and every subagent run with.
         let store = SessionStore::new(cfg.sessions_dir(env)?);
@@ -2168,6 +2182,7 @@ impl Agent {
             env,
             &mut problems,
             Arc::clone(&model_cell),
+            Arc::clone(&route_cell),
             loop_hooks.clone(),
             skills.clone(),
         );
@@ -2317,6 +2332,9 @@ impl Agent {
             cfg.state_dir(env).ok(),
         )
         .with_sight(cfg.vision.clone(), sight);
+        // `#1001`: the child tools read the cell the agent writes, so a `/route` set at runtime
+        // reaches every subagent and flare — and a pin bounds them the way `--route` does.
+        let agent = agent.with_route_override(Arc::clone(&route_cell));
         // `#799`: each role's provider, when the config named one. An unset key leaves the field
         // `None`, and the accessors then answer with `aux` — the behaviour every existing file has.
         let agent = match aux {
