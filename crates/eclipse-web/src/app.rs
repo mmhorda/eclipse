@@ -4563,6 +4563,9 @@ async fn add_mcp(State(st): State<Shared>, Json(body): Json<McpEntry>) -> Respon
         cwd: Default::default(),
         url: body.url.filter(|u| !u.trim().is_empty()),
         token_env: body.token_env.filter(|t| !t.trim().is_empty()),
+        // `#803`: the web form adds a static entry; the OAuth flow is a terminal verb
+        // (`eclipse mcp auth`) and never a form field.
+        auth: eclipse_core::mcp::AuthMode::Static,
         timeout_secs: body.timeout_secs,
         policy,
         policies: Default::default(),
