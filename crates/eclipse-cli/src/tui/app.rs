@@ -272,6 +272,47 @@ pub enum Action {
     PickProvider(String),
 }
 
+/// Which surface owns the keyboard, most-owning first (`#1008`).
+///
+/// The routing in `tui::act` is a chain of `if`s, and the order *is* the precedence: a question
+/// outranks an approval, which outranks the session list, which outranks the command menu. This
+/// makes that order a value — one the routing reads and a test can enumerate, so the two cannot
+/// drift apart. The audit found three separate routing bugs (#994, #995, #996) on this chain, each
+/// of them a combination nobody had written down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    /// The question panel, with its free-text row and its jump digits.
+    Question,
+    /// An approval card: answers, movement, and the grace window for keys already being typed.
+    Approval,
+    /// The session, model or task list.
+    Picker,
+    /// The `/` command menu.
+    Menu,
+    /// The composer, with a run in flight: Enter steers and escape cancels.
+    Running,
+    /// The composer, idle.
+    Line,
+}
+
+impl App {
+    pub fn overlay(&self) -> Overlay {
+        if self.asking.is_some() {
+            Overlay::Question
+        } else if self.approval.is_some() {
+            Overlay::Approval
+        } else if self.picker.is_some() {
+            Overlay::Picker
+        } else if self.menu.is_some() {
+            Overlay::Menu
+        } else if self.running {
+            Overlay::Running
+        } else {
+            Overlay::Line
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct History {
     entries: Vec<String>,
