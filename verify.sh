@@ -21,6 +21,11 @@ step() {
 
 # rustfmt and clippy are the two steps whose absence is invisible until review, so they are
 # first: failing the style gate after a four-minute test run wastes the four minutes.
+# The cheapest check first: a message that tells a person to run a command this build does not
+# have is a sentence they cannot follow, and a grep is all it takes to catch one (#992, #1008).
+step "printed command names"
+sh scripts/check-command-words.sh
+
 step "format"
 cargo fmt --all -- --check
 
