@@ -1004,3 +1004,33 @@ fn a_route_that_is_not_in_the_chain_is_refused_with_the_ones_that_are() {
         Some("fast")
     );
 }
+
+/// `#920`: a route declared beside `fallback` is not a hop in the chain, but it is still a route
+/// the picker must offer and `/route` must reach — read from the declared list, not the chain.
+#[test]
+fn an_off_chain_route_is_listed_and_can_be_pinned() {
+    let base = dead();
+    // A distinct endpoint from the chain's, so `providers` keeps it its own row rather than a lane.
+    let other = "http://192.0.2.1/v1";
+    let toml = format!(
+        "[provider]\nbase_url = \"{base}\"\nmodel = \"main\"\nfallback = [\"default\"]\n{}",
+        route("ovms", other)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    assert_eq!(agent.route_infos().len(), 1, "the chain is one hop");
+    assert_eq!(
+        agent.route_infos_all().len(),
+        2,
+        "the picker sees the declared route too"
+    );
+    let names: Vec<String> = agent.providers_all().into_iter().map(|p| p.name).collect();
+    assert!(
+        names.contains(&"ovms".to_string()),
+        "the picker offers the off-chain route: {names:?}"
+    );
+    agent
+        .set_route(Some("ovms"))
+        .expect("an off-chain route can be pinned");
+    assert_eq!(agent.pinned_route().as_deref(), Some("ovms"));
+}
