@@ -539,9 +539,18 @@ impl Checkpoints {
             "ref": format!("refs/eclipse/{hash}"),
             "updated_at": now_secs(),
         });
-        if let Ok(text) = serde_json::to_string(&document) {
-            let _ = fs::write(&path, text);
+        let Ok(text) = serde_json::to_string(&document) else {
+            return;
+        };
+        // The rename is the only mutation of the final path, so a run killed mid-write leaves the
+        // old record or the new one and never half of both (#973). A truncated record parses as
+        // nothing, and every reader — `status`, retention, the size cap — skipped it in silence.
+        let tmp = unique_temp(parent, "project");
+        let _guard = TempPath(tmp.clone());
+        if fs::write(&tmp, text).is_err() {
+            return;
         }
+        let _ = fs::rename(&tmp, &path);
     }
 
     // ------------------------------------------------------------------
@@ -1245,7 +1254,9 @@ impl Checkpoints {
 
     /// Delete temp files under `indexes/` and `ledgers/` older than `max_age` seconds.
     fn sweep_temps(&self, base: &Path, max_age: u64) {
-        for dir in ["indexes", "ledgers"] {
+        // `projects` too: the record is written through a temp file as well, and a killed writer
+        // leaves one behind (#973).
+        for dir in ["indexes", "ledgers", "projects"] {
             let Ok(entries) = fs::read_dir(base.join(dir)) else {
                 continue;
             };
@@ -2677,6 +2688,49 @@ mod tests {
         assert!(
             !in_store(&cp.store(), &work.0, &blob_of(&secret)),
             "a concurrent first init must not stage the secret"
+        );
+    }
+
+    /// A project record is replaced by a rename, never written in place: a run killed mid-write
+    /// leaves the old record or the new one, and a record a person made read-only is still
+    /// replaceable — which only a rename can do (#973).
+    #[cfg(unix)]
+    #[test]
+    fn a_project_record_is_replaced_not_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let (work, cp) = store_for("project-record");
+        let hash = project_hash(&work.0);
+        let path = cp.store().join("projects").join(format!("{hash}.json"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A complete record from an older run, and a file a plain `fs::write` cannot truncate.
+        let old = json!({
+            "workdir": work.0.to_string_lossy(),
+            "ref": format!("refs/eclipse/{hash}"),
+            "updated_at": 7,
+        });
+        fs::write(&path, old.to_string()).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&path, perms).unwrap();
+
+        cp.record_project(&work.0, &hash);
+
+        let text = fs::read_to_string(&path).expect("a record");
+        let value: Value = serde_json::from_str(&text).expect("a record that parses");
+        assert_ne!(
+            value.get("updated_at").and_then(Value::as_i64),
+            Some(7),
+            "the new record must land over a read-only one: {text}"
+        );
+        assert_eq!(cp.projects().len(), 1, "and stay readable");
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a rename leaves no temp file behind: {leftovers:?}"
         );
     }
 }
