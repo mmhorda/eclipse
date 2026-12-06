@@ -5355,42 +5355,58 @@ the top of this file).
   it needs). What the model receives is your words, then one block per item — `--- attached file:
   trace.txt (27 chars) ---`, the text, `--- end of trace.txt ---` — so it can tell the file from
   your sentence, and a `path` or `link` block carries the reference and says which tool owns it.
-- **Settings is a window now.** The button opens a dialog over the page: sections down the left
-  (`agent`, `cli`, `tools`, `provider`, `web`, …), one row per key on the right, and a filter that
-  matches the key *and* what it does — you usually remember the sentence, not the name. Each row
-  shows what the key is set to, what this build defaults to, and whether it is already at that
-  default, and each is editable in the shape it takes: a boolean is a **switch** with the state
-  written beside it, a number is a number field, `cli.approval` and every tool's policy are a select
-  over the values the config actually accepts, a list is one item per line. Three shapes, three
-  silhouettes — you can tell a switch from a knob from an enumeration without reading the key.
+- **Settings is a window now.** The button opens a dialog over the page: **PROVIDERS** (`providers &
+  routes`) at the top of the rail, **SETTINGS** ordered by the server's `section_order` (`provider`,
+  `agent`, `tools`, …, with `all` last), and **CONTEXT FILES** below. The header shows the active
+  profile and config file path, a search box (`/` focuses it) that matches key, description, and
+  non-secret value across every section while updating the rail's counts, and a **`changed only`**
+  filter that hides keys at their default. Each row shows what the key is set to, what this build
+  defaults to, and whether it is already at that default, in the shape it takes: a plain boolean is
+  a **switch**, an optional boolean (`provider.vision`, `provider.parallel_tool_calls`, `cli.color`,
+  `cli.markdown`) is a three-state **`inherit | on | off`** control, a number is a number field
+  (unless it also accepts words like `unlimited`, in which case it is a text box whose placeholder
+  is the default), `cli.approval` and every tool's policy are a select over the values the config
+  accepts, and a list is one item per line. Unset keys leave the box empty with `(not set)` as a
+  placeholder rather than text that could be saved back.
 - **The window is one size, and it stays that size.** It opens at `min(1040px, 94vw)` by
   `min(760px, 84vh)` and only the rows pane scrolls inside it, with the scrollbar's width reserved.
-  That is deliberate: a dialog that grew for `all` and shrank for a section with six rows read as a
-  page reload every time a section was picked, and a window that moves cannot be said to have a
-  shape. Each section's heading carries one line saying what the section is *for* — the page's own
-  words about its own layout, not about a key, which is why it is the one sentence in there the
-  server does not send. Everything else in a row comes from the catalogue. A key that is a secret is never shown — the box is empty and
-  leaving it alone keeps what is set. **reset** puts a key back to its default by commenting the
-  line out (the same thing `eclipse config unset` does), and every write is read back from the file
-  before the row redraws, so a value the parser took differently than you meant shows that way. A
-  `[web]` key says it needs a dashboard restart rather than "the next run", in the alert colour,
-  because that is the one people get wrong.
+  Every section heading's sentence (`about_group`), section order (`section_order`), label, choice
+  list, and restart wording arrives from the server — the page names no config key and no legal
+  value. A key that is a secret is never shown — the box is empty and leaving it alone keeps what is
+  set. **reset** puts a key back to its default by commenting the line out (the same thing `eclipse
+  config unset` does), and every write is read back from the file before the row redraws, so a value
+  the parser took differently than you meant shows that way. The header states once that writes
+  apply to the next message while marked keys need the process restarted, and any key whose server
+  `applies` field is not `next run` carries a warning pill with the server's own wording.
 
 ### Configuring a provider from the dashboard
 
-Open **Settings** from the header and switch to the **Providers / Routes** view (backed by
-`/api/routes`) to inspect or edit `[provider]`, add or edit `[[provider.route]]` entries, and
-assign routing roles (`fallback`, `aux`, `approver`, `title`, `judge`, `delegate`, `vision.route`,
-`audio.transcribe`, `audio.speak`, `flares.routes`) without editing `config.toml` by hand.
+Open **Settings** from the sidebar and select **`providers & routes`** under **PROVIDERS** (selected
+automatically when more than one route is declared or nothing is configured; on a fresh unconfigured
+install, the main area also offers a **`configure a provider`** button that opens this view with the
+add form ready and its preset picker focused). Everything in the view is backed by `/api/routes`:
 
-- **Test** (`POST /api/routes/test`) probes a draft or saved endpoint with `GET <base_url>/models`
-  (5 s timeout) using the same key resolution a run uses (process environment, then `.env`, then any
-  key in the form) and reports whether it answered, its latency, where the key resolved from, and
-  the models it listed — never echoing the key.
-- **Deleting a route a role names** is refused with the list of keys that reference it
-  (`referenced_by`). Confirming the detach (`?detach=true`) removes the route from those role keys
-  and deletes its `[[provider.route]]` block in one proved edit so the file still loads. Under a
-  profile overlay, a route declared only in the base file cannot be deleted from the overlay.
+- **Route cards** show each declared route's name (and `[provider]` label in parentheses when set),
+  wire profile, key source (`env`, `.env`, `literal`, or `unset` — never the key), base URL, model,
+  position in the fallback chain (or a warning when it is not in the chain), and the roles it fills.
+- **Add / edit form** (`+ add provider` or `edit`): on add, a preset selector prefills only the
+  fields it knows without inventing a base URL; on edit, `name` is read-only. A collapsed
+  write-only literal key field keeps secrets out of sight, and an **advanced** fold shows server
+  defaults as placeholders so nothing you did not type is written.
+- **Test connection** (`POST /api/routes/test`) probes a draft or saved endpoint with
+  `GET <base_url>/models` (5 s timeout) before anything is saved, using the same key resolution a
+  run uses (process environment, then `.env`, then any key in the form), and either lists the
+  returned models as clickable buttons that fill `model` or reports the server's error — never
+  echoing the key.
+- **Inline delete confirmation** asks in the page (never `confirm()`). Deleting a route that a role
+  names returns 409 with `referenced_by`; the card lists those keys and offers **`detach & delete`**
+  (`?detach=true`) to remove the route from those role keys and delete its `[[provider.route]]`
+  block in one proved edit. Under a profile overlay, a route declared only in the base file cannot
+  be deleted from the overlay.
+- **Roles & chain card** at the bottom of the view renders the server's ordered role list (the
+  fallback chain and flare routes as ordered lists with up/down/remove and add controls; single-route
+  roles as selects showing the effective resolved route when unset) and saves once via
+  `PUT /api/routes/roles`.
 - **When a change takes effect:** a provider, route, or `NextRun` setting write rebuilds the live
   agent immediately, so it applies to the next message (while an in-flight turn finishes on the
   agent it started with), whereas `[web]` and `[gateway]` keys still require restarting the

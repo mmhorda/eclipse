@@ -3236,6 +3236,7 @@ async fn list_settings(State(st): State<Shared>) -> Response {
             Json(json!({
                 "profile": cfg.profile_name(),
                 "path": path,
+                "configured": st.agent().is_some(),
                 "section_order": section_order,
                 "settings": settings.iter().map(setting_json).collect::<Vec<_>>(),
             }))
@@ -5590,15 +5591,20 @@ fn route_roles_for(
     roles
 }
 
-fn route_in_chain(
+fn route_chain_position(
     cfg: &eclipse_core::config::Config,
     route: &eclipse_core::config::NamedRoute,
-) -> bool {
+) -> Option<usize> {
     if let Some(list) = cfg.provider.fallback.as_deref().filter(|l| !l.is_empty()) {
-        list.iter().any(|hop| route_matches_slot(hop, route))
+        list.iter()
+            .position(|hop| route_matches_slot(hop, route))
+            .map(|i| i + 1)
+    } else if route.name == eclipse_core::config::DEFAULT_ROUTE
+        && (provider_declares_connection(&cfg.provider) || cfg.provider.route.is_empty())
+    {
+        Some(1)
     } else {
-        route.name == eclipse_core::config::DEFAULT_ROUTE
-            && (provider_declares_connection(&cfg.provider) || cfg.provider.route.is_empty())
+        None
     }
 }
 
@@ -5609,6 +5615,8 @@ fn route_row(
     overlay: Option<&RawRouteFacts>,
 ) -> serde_json::Value {
     let is_default = route.name == eclipse_core::config::DEFAULT_ROUTE;
+    let defined_in = route_defined_in(&route.name, base, overlay);
+    let deletable = !is_default && !(overlay.is_some() && defined_in == "base");
     let api_key_literal = route_has_literal_key(cfg, &route.name, base, overlay);
     let api_key_status = route_key_status(
         is_default,
@@ -5621,9 +5629,12 @@ fn route_row(
     } else {
         None
     };
+    let chain_position = route_chain_position(cfg, route);
     json!({
         "name": route.name,
         "label": label,
+        "is_default": is_default,
+        "deletable": deletable,
         "base_url": redact_url_userinfo(&route.config.base_url),
         "model": route.config.model,
         "profile": route.config.profile,
@@ -5639,9 +5650,10 @@ fn route_row(
         "context_budget_tokens": route.config.context_budget_tokens,
         "max_parallel": route.max_parallel,
         "group": route.group,
-        "in_chain": route_in_chain(cfg, route),
+        "in_chain": chain_position.is_some(),
+        "chain_position": chain_position,
         "roles": route_roles_for(cfg, route),
-        "defined_in": route_defined_in(&route.name, base, overlay),
+        "defined_in": defined_in,
     })
 }
 
@@ -5688,6 +5700,88 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
         .routes
         .clone()
         .unwrap_or_else(|| cfg.declared_routes().into_iter().map(|r| r.name).collect());
+    let items = json!([
+        {
+            "key": "fallback",
+            "label": "fallback chain",
+            "about": eclipse_core::config::about("provider.fallback"),
+            "value": cfg.provider.fallback,
+            "effective": eff_fallback,
+            "kind": "many",
+        },
+        {
+            "key": "aux",
+            "label": "housekeeping",
+            "about": eclipse_core::config::about("provider.aux"),
+            "value": cfg.provider.aux,
+            "effective": eff_aux,
+            "kind": "one",
+        },
+        {
+            "key": "approver",
+            "label": "approval verdicts",
+            "about": eclipse_core::config::about("provider.approver"),
+            "value": cfg.provider.approver,
+            "effective": eff_approver,
+            "kind": "one",
+        },
+        {
+            "key": "title",
+            "label": "session titles",
+            "about": eclipse_core::config::about("provider.title"),
+            "value": cfg.provider.title,
+            "effective": eff_title,
+            "kind": "one",
+        },
+        {
+            "key": "judge",
+            "label": "judgements",
+            "about": eclipse_core::config::about("provider.judge"),
+            "value": cfg.provider.judge,
+            "effective": eff_judge,
+            "kind": "one",
+        },
+        {
+            "key": "delegate",
+            "label": "delegated children",
+            "about": eclipse_core::config::about("provider.delegate"),
+            "value": cfg.provider.delegate,
+            "effective": eff_delegate,
+            "kind": "one",
+        },
+        {
+            "key": "vision.route",
+            "label": "vision",
+            "about": eclipse_core::config::about("vision.route"),
+            "value": vision_route,
+            "effective": vision_route,
+            "kind": "one",
+        },
+        {
+            "key": "audio.transcribe",
+            "label": "speech-to-text",
+            "about": eclipse_core::config::about("audio.transcribe"),
+            "value": audio_transcribe,
+            "effective": audio_transcribe,
+            "kind": "one",
+        },
+        {
+            "key": "audio.speak",
+            "label": "text-to-speech",
+            "about": eclipse_core::config::about("audio.speak"),
+            "value": audio_speak,
+            "effective": audio_speak,
+            "kind": "one",
+        },
+        {
+            "key": "flares.routes",
+            "label": "flare routes",
+            "about": eclipse_core::config::about("flares.routes"),
+            "value": cfg.flares.routes,
+            "effective": eff_flares,
+            "kind": "many",
+        },
+    ]);
     json!({
         "fallback": cfg.provider.fallback,
         "aux": cfg.provider.aux,
@@ -5711,6 +5805,61 @@ fn roles_json(cfg: &eclipse_core::config::Config) -> serde_json::Value {
             "audio.speak": audio_speak,
             "flares.routes": eff_flares,
         },
+        "items": items,
+    })
+}
+
+/// Server-owned presets for adding a route, so the page names no wire profile or endpoint of its
+/// own. Each preset prefills only what it actually knows and never invents a base URL.
+fn route_presets() -> serde_json::Value {
+    json!([
+        {
+            "id": "local",
+            "label": "a local server",
+            "profile": "custom",
+            "base_url": serde_json::Value::Null,
+            "api_key_env": serde_json::Value::Null,
+        },
+        {
+            "id": "ollama",
+            "label": "Ollama on this machine",
+            "profile": "openai",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "api_key_env": serde_json::Value::Null,
+        },
+        {
+            "id": "ollama-cloud",
+            "label": "Ollama Cloud",
+            "profile": "ollama-cloud",
+            "base_url": "https://ollama.com/v1",
+            "api_key_env": "OLLAMA_API_KEY",
+        },
+        {
+            "id": "openai",
+            "label": "an OpenAI-compatible API",
+            "profile": "openai",
+            "base_url": serde_json::Value::Null,
+            "api_key_env": serde_json::Value::Null,
+        },
+        {
+            "id": "custom",
+            "label": "custom",
+            "profile": serde_json::Value::Null,
+            "base_url": serde_json::Value::Null,
+            "api_key_env": serde_json::Value::Null,
+        },
+    ])
+}
+
+/// Server-owned defaults for a route's optional advanced fields, shown as placeholders rather than
+/// written unless the person types a value.
+fn route_defaults() -> serde_json::Value {
+    let d = eclipse_core::config::ProviderConfig::default();
+    json!({
+        "timeout_secs": d.timeout_secs,
+        "stream": d.stream,
+        "reasoning_effort": eclipse_core::reasoning::SHIPPED_DEFAULT,
+        "context_budget_tokens": d.context_budget_tokens,
     })
 }
 
@@ -5924,6 +6073,8 @@ async fn list_routes(State(st): State<Shared>) -> Response {
         "routes": routes,
         "roles": roles_json(&cfg),
         "wire_profiles": wire_profiles_list(&st),
+        "presets": route_presets(),
+        "defaults": route_defaults(),
     }))
     .into_response()
 }
@@ -6126,6 +6277,7 @@ async fn add_route(State(st): State<Shared>, Json(body): Json<RouteWrite>) -> Re
         Json(json!({
             "route": row,
             "roles": roles_json(&done.cfg),
+            "configured": st.agent().is_some(),
             "applies": eclipse_core::config::Applies::NextRun.as_str(),
             "reload_error": reload_error,
         })),
@@ -6361,6 +6513,7 @@ async fn update_route(
     Json(json!({
         "route": row,
         "roles": roles_json(&done.cfg),
+        "configured": st.agent().is_some(),
         "applies": eclipse_core::config::Applies::NextRun.as_str(),
         "reload_error": reload_error,
     }))
@@ -6465,6 +6618,7 @@ async fn remove_route(
         "removed": true,
         "detached": done.extra,
         "roles": roles_json(&done.cfg),
+        "configured": st.agent().is_some(),
         "applies": eclipse_core::config::Applies::NextRun.as_str(),
         "reload_error": reload_error,
     }))
@@ -6564,6 +6718,7 @@ async fn update_route_roles(State(st): State<Shared>, Json(body): Json<RolesWrit
     let reload_error = reload_runtime(&st, done.cfg.clone()).await.err();
     Json(json!({
         "roles": roles_json(&done.cfg),
+        "configured": st.agent().is_some(),
         "applies": eclipse_core::config::Applies::NextRun.as_str(),
         "reload_error": reload_error,
     }))
@@ -9532,10 +9687,10 @@ mod tests {
         // nothing needs no proof, and the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            14,
+            17,
             "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
-             session writes, the bot writes, the flare cancel, the question answer and the \
-             task kill"
+             session writes, the bot writes, the flare cancel, the question answer, the task \
+             kill, and the three route writes (add, edit, test)"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -11428,7 +11583,7 @@ mod tests {
         // `#390`: a `/command` line belongs to the run that carried it. Every event that could use
         // it has been handled by the time `finally` runs, so it is cleared there whatever happened.
         let end = html
-            .split("} finally {")
+            .split("if (reader) { try { await reader.cancel(); }")
             .nth(1)
             .and_then(|rest| rest.split("busy = false;").next())
             .expect("the finally block");
@@ -15303,14 +15458,174 @@ mod tests {
             INDEX_HTML.contains(".srow .switch[aria-checked=\"true\"] .track"),
             "and the switch has a drawn on-state"
         );
-        // Sections say what they are for. The map is the page's own words about its own layout, so
-        // a section the catalogue adds later simply gets none — it is not a key, and the loop above
-        // still forbids those.
-        assert!(INDEX_HTML.contains("SET_SECTION_ABOUT"));
-        for section in ["agent", "provider", "web", "tools"] {
+        // Section prose and section order arrive from the server (`about_group`, `section_order`);
+        // the old hardcoded `SET_SECTION_ABOUT` table is gone.
+        assert!(
+            !INDEX_HTML.contains("SET_SECTION_ABOUT"),
+            "section prose comes from the server, not a second map in the page"
+        );
+        assert!(
+            INDEX_HTML.contains("row.about_group"),
+            "each section renders the server's `about_group` sentence"
+        );
+        assert!(
+            INDEX_HTML.contains("section_order"),
+            "the rail orders sections from the server's `section_order`"
+        );
+    }
+
+    #[test]
+    fn the_providers_view_draws_its_cards_from_the_route_surface() {
+        assert!(
+            INDEX_HTML.contains("fetch('/api/routes')"),
+            "the providers view asks `/api/routes`"
+        );
+        assert!(
+            INDEX_HTML.contains("for (const route of routes)"),
+            "the view iterates the server's route list"
+        );
+        assert!(
+            INDEX_HTML.contains("buildRouteCard(route, roleLabelByKey)"),
+            "one card is built per route from the answer"
+        );
+        assert!(
+            INDEX_HTML.contains("route.api_key_status"),
+            "key status comes from the server, never the key"
+        );
+        assert!(
+            INDEX_HTML.contains("route.in_chain"),
+            "each card reports whether the route is in the fallback chain"
+        );
+        assert!(
+            INDEX_HTML.contains("route.deletable")
+                && INDEX_HTML.contains("referenced_by")
+                && INDEX_HTML.contains("?detach=true"),
+            "delete confirmation lives in the page and handles 409 referenced_by with detach"
+        );
+        for literal in [
+            "'openai'",
+            "\"openai\"",
+            "'custom'",
+            "\"custom\"",
+            "ollama-cloud",
+            "llamacpp",
+            "'fallback'",
+            "\"fallback\"",
+            "'aux'",
+            "\"aux\"",
+            "approver",
+            "'delegate'",
+            "\"delegate\"",
+            "vision.route",
+            "audio.transcribe",
+            "audio.speak",
+            "flares.routes",
+            "'cloud'",
+            "'mmnuc'",
+        ] {
             assert!(
-                INDEX_HTML.contains(&format!("    {section}: '")),
-                "the {section} section has a sentence"
+                !INDEX_HTML.contains(literal),
+                "the page spells {literal} — routes, profiles and roles come from `/api/routes`"
+            );
+        }
+    }
+
+    #[test]
+    fn the_provider_form_tests_before_it_saves() {
+        assert!(
+            INDEX_HTML.contains("post('/api/routes/test', body)"),
+            "the test button probes `/api/routes/test` with the form's current values"
+        );
+        assert!(
+            INDEX_HTML.contains("testBtn.disabled = true"),
+            "the test button disables itself while the probe runs"
+        );
+        assert!(
+            INDEX_HTML.contains("post('/api/routes', body)"),
+            "adding a provider posts to `/api/routes`"
+        );
+        assert!(
+            INDEX_HTML
+                .contains("write('PUT', '/api/routes/' + encodeURIComponent(editing.name), body)"),
+            "editing a provider puts to `/api/routes/:name`"
+        );
+        assert!(
+            INDEX_HTML.contains("fName.readOnly = true"),
+            "name is read-only on edit because the server refuses renames"
+        );
+        assert!(
+            INDEX_HTML.contains("configure a provider")
+                && INDEX_HTML.contains("openSettings({ view: 'routes', openAdd: true })"),
+            "first run offers a button that opens the add-provider form"
+        );
+    }
+
+    #[test]
+    fn a_role_names_the_route_it_fills_without_the_page_knowing_which_role_it_is() {
+        assert!(
+            INDEX_HTML.contains("routeData.roles.items"),
+            "roles come from the server's ordered array"
+        );
+        assert!(
+            INDEX_HTML.contains("for (const role of roleItems)"),
+            "the roles card iterates the server's array"
+        );
+        assert!(
+            INDEX_HTML.contains("role.kind === 'many'"),
+            "multi-route vs single-route controls are chosen from `role.kind`"
+        );
+        assert!(
+            INDEX_HTML.contains("body[role.key]"),
+            "saving builds the payload from each item's server key"
+        );
+        assert!(
+            INDEX_HTML.contains("write('PUT', '/api/routes/roles', body)"),
+            "saving roles posts once to `PUT /api/routes/roles`"
+        );
+    }
+
+    #[test]
+    fn an_unset_setting_is_a_placeholder_not_a_value() {
+        assert!(
+            INDEX_HTML.contains("input.placeholder = '(not set)'"),
+            "an absent value goes into `placeholder`"
+        );
+        assert!(
+            INDEX_HTML.contains("input.value = '';"),
+            "an absent value leaves the input's `value` empty"
+        );
+        assert!(
+            !INDEX_HTML.contains("input.value = '(not set)'"),
+            "`(not set)` is never written into `value`"
+        );
+        assert!(
+            INDEX_HTML.contains("row.kind === 'bool' && row.optional"),
+            "optional booleans render as three-state controls"
+        );
+        assert!(
+            INDEX_HTML.contains("Array.isArray(row.words) && row.words.length > 0"),
+            "rows with non-numeric `words` render as text boxes instead of number inputs"
+        );
+    }
+
+    #[test]
+    fn the_restart_pill_reads_the_servers_word() {
+        assert!(
+            INDEX_HTML.contains("row.applies && row.applies !== 'next run'"),
+            "the pill compares `row.applies` rather than a hardcoded English restart phrase"
+        );
+        assert!(
+            INDEX_HTML.contains("when.textContent = row.applies"),
+            "the pill renders the server's own words"
+        );
+        for stale in [
+            "restart the dashboard",
+            "needs a dashboard restart",
+            "restart the background process",
+        ] {
+            assert!(
+                !INDEX_HTML.contains(stale),
+                "the page spells {stale:?} — the restart pill reads `row.applies` from the server"
             );
         }
     }
@@ -18746,26 +19061,59 @@ model = \"gemma-small\"
             json!("unset"),
             "a literal key is set, so the status cannot say there is none: {body}"
         );
+        assert_eq!(row("default")["is_default"], json!(true));
+        assert_eq!(row("default")["deletable"], json!(false));
         assert_eq!(row("default")["in_chain"], json!(true));
+        assert_eq!(row("default")["chain_position"], json!(1));
         assert!(row("default")["roles"]
             .as_array()
             .unwrap()
             .contains(&json!("fallback#1")));
 
         assert_eq!(row("local")["label"], serde_json::Value::Null);
+        assert_eq!(row("local")["is_default"], json!(false));
+        assert_eq!(row("local")["deletable"], json!(true));
         assert_eq!(row("local")["api_key_literal"], json!(true));
         assert_eq!(row("local")["api_key_status"], json!("literal"));
         assert_eq!(row("local")["in_chain"], json!(true));
+        assert_eq!(row("local")["chain_position"], json!(2));
         assert!(row("local")["roles"]
             .as_array()
             .unwrap()
             .contains(&json!("fallback#2")));
 
         assert_eq!(row("fast")["in_chain"], json!(false));
+        assert_eq!(row("fast")["chain_position"], serde_json::Value::Null);
         assert!(row("fast")["roles"]
             .as_array()
             .unwrap()
             .contains(&json!("aux")));
+
+        let role_items = parsed["roles"]["items"]
+            .as_array()
+            .expect("roles.items array");
+        assert_eq!(role_items.len(), 10, "{body}");
+        assert_eq!(role_items[0]["key"], json!("fallback"));
+        assert_eq!(role_items[0]["kind"], json!("many"));
+        assert_eq!(role_items[1]["key"], json!("aux"));
+        assert_eq!(role_items[1]["kind"], json!("one"));
+        assert_eq!(role_items[1]["value"], json!("fast"));
+        assert_eq!(role_items[1]["effective"], json!("fast"));
+        assert!(
+            role_items
+                .iter()
+                .all(|item| item["label"].is_string() && item["about"].is_string()),
+            "every role item carries server label and about: {body}"
+        );
+
+        let presets = parsed["presets"].as_array().expect("presets array");
+        assert_eq!(presets.len(), 5, "{body}");
+        let local_preset = presets
+            .iter()
+            .find(|p| p["id"] == json!("local"))
+            .expect("local preset");
+        assert_eq!(local_preset["base_url"], serde_json::Value::Null);
+        assert!(parsed["defaults"]["timeout_secs"].is_number(), "{body}");
 
         let profiles = parsed["wire_profiles"]
             .as_array()
@@ -19217,6 +19565,7 @@ model = \"small\"
         .expect("json");
 
         assert!(body["path"].is_string(), "path present: {body}");
+        assert_eq!(body["configured"], json!(true), "configured flag: {body}");
         let order = body["section_order"]
             .as_array()
             .expect("section_order array");
