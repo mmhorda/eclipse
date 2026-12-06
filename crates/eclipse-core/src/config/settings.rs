@@ -768,6 +768,7 @@ pub fn about(path: &str) -> &'static str {
         ("web.port", "The port the dashboard listens on"),
         ("web.reasoning_display", "How reasoning is drawn in the page: `folded` (default), `full` or `hidden`"),
         ("web.session_ttl_hours", "How long a browser stays signed in"),
+        ("web.terminal", "Whether the dashboard draws a terminal pane: the reader's own shell in the workspace, off unless asked for"),
     ];
     ABOUT
         .iter()
