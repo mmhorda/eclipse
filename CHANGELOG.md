@@ -14,6 +14,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   named — `approver`, `judge`, `title`, `aux`, `delegate`, a vision route, an audio lane — was
   never offered in `/model` or the dashboard, although `/route <name>` worked (#958).
 
+### Memory
+
+- `[memory] backend = "hindsight"` puts an external memory bank behind the `memory` tool: `recall`
+  and `reflect` search it, `add` retains to it, and `MEMORY.md` stays the identity layer on disk and
+  in every prompt (#802). Off by default; `bank_allow_cloud = false` refuses a bank that is not on
+  this machine or this LAN, and every retain is redacted before it leaves the box.
+- `bank_retain = "settled"` hands each finished run's own prompt and answer to the bank once. A
+  failed retain is a `doctor` row and a problems line, never a failed run. `CONFIG_VERSION` 10.
+
 ## [0.22.1] — 2026-12-06
 
 Twenty-four defects found by the project-wide audit, and nothing else: no feature moves here. Each

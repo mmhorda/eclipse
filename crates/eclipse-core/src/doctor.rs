@@ -179,6 +179,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_skills(cfg, env, &mut found);
     check_tool_schemas(cfg, env, &loaded, &mut found);
     check_vision(cfg, env, &mut found);
+    check_memory(cfg, env, &mut found);
     check_provider_keys(cfg, env, &mut found);
     check_profile_drift(cfg, env, &mut found);
     check_route_reach(cfg, &mut found);
@@ -189,6 +190,103 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_dashboard_auth(cfg, env, &mut found);
     check_config_version(cfg, env, &mut found);
     found
+}
+
+/// The external memory bank, when `[memory] backend = "hindsight"` names one (`#802`).
+///
+/// Two questions, because they fail differently. `/health/ready` says whether the server is up at
+/// all; `GET /v1/default/banks/<bank>/stats` says whether *that bank* exists, and its 404 is the one
+/// answer that names the bank rather than the host. Both are one status line over a `TcpStream`
+/// with a short bound — a doctor that hung on a dead bank would be worse than no row — and an
+/// `https` URL is answered by the connect alone, because a hand-written TLS handshake for a status
+/// code is not worth the code.
+///
+/// The second row is the last retain: a run records what the bank said in
+/// `state/memory-retain.json`, and a failure there is a fact about the last run that only this file
+/// remembers. It is a `Note` and not a `Warn` when the bank was merely unreachable — the run
+/// answered, and the row above already says the server is down.
+fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    if cfg.memory.backend != crate::config::MemoryBackend::File {
+        let bank = &cfg.memory;
+        let url = bank.bank_url.trim().trim_end_matches('/').to_string();
+        let timeout = std::time::Duration::from_millis(1_500);
+        match crate::memory_bank::probe(&url, "/health/ready", timeout) {
+            Ok(200) => match crate::memory_bank::probe(
+                &url,
+                &format!("/v1/default/banks/{}/stats", bank.bank.trim()),
+                timeout,
+            ) {
+                Ok(200) => found.push(Finding::ok(
+                    "memory",
+                    format!(
+                        "bank `{}` at {url} answers, and holds what it holds",
+                        bank.bank.trim()
+                    ),
+                )),
+                Ok(404) => found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "memory",
+                        format!(
+                            "memory bank `{}` does not exist on {url}: recall and retain will fail \
+                             until it is created",
+                            bank.bank.trim()
+                        ),
+                    )
+                    .fix(format!(
+                        "create it with `curl -X PUT {url}/v1/default/banks/{}` (an empty body is \
+                         enough), or point memory.bank at a bank that exists",
+                        bank.bank.trim()
+                    )),
+                ),
+                Ok(status) => found.push(Finding::new(
+                    Level::Warn,
+                    "memory",
+                    format!(
+                        "{url} answers, but asked about bank `{}` it answered HTTP {status}",
+                        bank.bank.trim()
+                    ),
+                )),
+                Err(error) => found.push(Finding::new(
+                    Level::Warn,
+                    "memory",
+                    format!("{url} answered /health/ready but not the bank: {error}"),
+                )),
+            },
+            // `0` is the `https` answer: something is listening, and the run is the authority on
+            // whether it serves.
+            Ok(0) => found.push(Finding::new(
+                Level::Note,
+                "memory",
+                format!("{url} accepts connections; an https bank is probed by the run, not here"),
+            )),
+            Ok(status) => found.push(Finding::new(
+                Level::Warn,
+                "memory",
+                format!(
+                    "memory bank at {url} answered /health/ready with HTTP {status}: it is up but \
+                     not ready, and a recall will fail"
+                ),
+            )),
+            Err(error) => found.push(Finding::new(
+                Level::Warn,
+                "memory",
+                format!(
+                    "memory bank at {url} did not answer: {error}. Recall and retain will fail \
+                     until it is back — no run fails because of it"
+                ),
+            )),
+        }
+        if bank.bank_retain == crate::config::RetainWhen::Settled {
+            if let Ok(state) = cfg.state_dir(env) {
+                if let Some(report) = crate::memory_bank::RetainReport::read(&state) {
+                    if !report.ok {
+                        found.push(Finding::new(Level::Note, "memory", report.line()));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `[[mcp]]` entries that authenticate with OAuth (`#803`): the token file's state, read from

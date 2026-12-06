@@ -33,6 +33,7 @@ pub mod mcp;
 pub mod mcp_oauth;
 pub mod md;
 pub mod memory;
+pub mod memory_bank;
 pub mod message;
 pub mod migrate;
 pub mod naming;
