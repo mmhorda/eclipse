@@ -183,10 +183,16 @@ struct Commit {
 /// What a restore did, in the words a terminal prints.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Restored {
-    /// Files put back.
+    /// Files put back from the snapshot.
     pub restored: Vec<String>,
+    /// Files the rollback deleted. Only `--all` deletes: a safe rollback never does, because a
+    /// deletion is the one outcome with nothing on disk to undo it.
+    pub removed: Vec<String>,
     /// Files left alone because the agent did not write them last (or they were edited since).
     pub skipped: Vec<String>,
+    /// The project had no record of what the agent wrote — a session that only used `shell`, or a
+    /// ledger a crash truncated — so a hand edit is indistinguishable from the agent's.
+    pub unknown_provenance: bool,
 }
 
 /// A shadow-git store of working directories, and the ledger of what the agent wrote into them.
@@ -345,7 +351,7 @@ impl Checkpoints {
         // about to write: they are unreachable until `update-ref` lands below. Shared, so two
         // projects still snapshot in parallel (#971).
         let store_lock = StoreLock::acquire(&self.base, LockMode::Shared)?;
-        let tip = self.rev(&refname);
+        let tip = self.rev(&refname)?;
 
         // A throwaway index per snapshot: seeding a long-lived one from the ref drifts as soon
         // as an exclusion changes, and a stale index stages nothing while reporting success.
@@ -454,7 +460,10 @@ impl Checkpoints {
         drop(lock);
         // The per-project cap is cheap (one log call) and is what keeps a long session's store
         // linear; the store-wide sweep costs a `du` and a possible `gc`, so it is throttled.
-        self.prune_project(dir);
+        // A per-project cap that cannot be enforced is a warning, not the edit's failure.
+        if let Err(why) = self.prune_project(dir) {
+            tracing::warn!(why, "checkpoint store prune failed");
+        }
         self.maybe_sweep();
         Ok(())
     }
@@ -616,7 +625,9 @@ impl Checkpoints {
             };
             let dir = PathBuf::from(dir);
             if !dir.is_dir() {
-                let _ = fs::remove_file(entry.path());
+                // A record is not deleted by a reader — `status` reaches this, and a directory that
+                // is merely unmounted would lose its history for good (#992). `prune` ages the
+                // orphan out, ref and record together.
                 continue;
             }
             let count = self.list_dir(&dir).len();
@@ -689,15 +700,43 @@ impl Checkpoints {
 
     /// Put a snapshot back.
     ///
-    /// Safe mode (the default) rewrites only files whose current content still matches the
-    /// sha256 the agent recorded when it wrote them — anything a person edited afterwards is
-    /// skipped and named. `all` restores the tree as it was, hand-edits included.
+    /// Safe mode (the default) rewrites a file only when the snapshot holds it and its current
+    /// content still matches the sha256 the agent recorded — anything a person edited afterwards is
+    /// skipped and named. A file the snapshot never held is **never deleted** without `all`; that
+    /// path used to run in safe mode too, which is how a rollback came to delete work the person
+    /// made themselves (#988).
+    ///
+    /// Before anything changes, the current tree is snapshotted (`before rollback`), so a rollback
+    /// is itself reversible. `dry_run` reports what would happen and touches nothing.
     pub fn restore(
         &self,
         workdir: &Path,
         rev: &str,
         file: Option<&str>,
         all: bool,
+    ) -> Result<Restored, String> {
+        self.restore_with(workdir, rev, file, all, false)
+    }
+
+    /// What [`restore`](Self::restore) would do, without doing it.
+    pub fn restore_plan(
+        &self,
+        workdir: &Path,
+        rev: &str,
+        file: Option<&str>,
+        all: bool,
+    ) -> Result<Restored, String> {
+        self.restore_with(workdir, rev, file, all, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_with(
+        &self,
+        workdir: &Path,
+        rev: &str,
+        file: Option<&str>,
+        all: bool,
+        dry_run: bool,
     ) -> Result<Restored, String> {
         let dir = fs::canonicalize(workdir).map_err(|e| e.to_string())?;
         let commit = self.resolve(&dir, rev)?;
@@ -711,15 +750,25 @@ impl Checkpoints {
         let index = unique_temp(&dirs, &format!("{hash}-restore"));
         let _index = TempPath(index.clone());
 
+        // What the snapshot holds, decided before staging so the oversize exclusion can tell a
+        // new blob from a file a rollback has to put back.
+        git_ok(&store, &dir, Some(&index), &["read-tree", commit.as_str()])?;
+        let in_snapshot = self.paths_in(&store, &dir, &commit)?;
         // Stage the current tree into a throwaway index seeded from the snapshot: the name-only
         // diff against the commit is then exactly "what changed since", new files included.
         let changed = (|| -> Result<Vec<String>, String> {
-            git_ok(&store, &dir, Some(&index), &["read-tree", commit.as_str()])?;
             // The same exclusions `take` decides before git reads anything, and for the same
             // reason: `git add` writes every file into the object store, so an untracked artefact
             // over the cap would be hashed into a store the cap exists to keep it out of (#974).
-            let oversize = if self.max_file_size_mb > 0 {
+            // Excluding an oversize path is about keeping a *new* blob out of the store. A path the
+            // snapshot already holds is a file a rollback must put back, so the cap does not apply
+            // to it — skipping it here made `restore` do nothing and then say nothing differed
+            // (#991).
+            let oversize: Vec<String> = if self.max_file_size_mb > 0 {
                 self.oversize_paths(&store, &dir, &index)?
+                    .into_iter()
+                    .filter(|p| !in_snapshot.contains(p))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -746,16 +795,16 @@ impl Checkpoints {
         })();
         let changed = changed?;
 
-        // What the snapshot actually holds. `git checkout` aborts the whole restore when one path
-        // in its pathspec is absent from the commit, and a file the agent created after the
-        // snapshot is exactly that (#929).
-        let in_snapshot = self.paths_in(&store, &dir, &commit)?;
-
         let ledger = self.load_ledger(&dir);
-        // No ledger means nothing was ever recorded as the agent's, so the question safe mode
-        // asks has no answer: restore the tree rather than skip every file in it.
+        // An empty ledger means nothing was ever recorded as the agent's — a session that only used
+        // `shell`, or a ledger a crash truncated. Putting back a file the snapshot holds is still
+        // what a rollback means, but a *deletion* on that basis would be a guess about provenance
+        // with nothing to undo it, so a deletion needs `--all`.
         let nothing_recorded = ledger.is_empty();
-        let mut report = Restored::default();
+        let mut report = Restored {
+            unknown_provenance: nothing_recorded,
+            ..Restored::default()
+        };
         let mut put_back: Vec<String> = Vec::new();
         let mut remove: Vec<String> = Vec::new();
         for rel in changed {
@@ -779,18 +828,44 @@ impl Checkpoints {
                 (Some(_), None) => true,
                 _ => false,
             };
-            if !(all || nothing_recorded || untouched) {
+            let held = in_snapshot.contains(&rel);
+            // A file the snapshot holds is what a rollback is for. One it does not hold is a
+            // deletion, and only `--all` may ask for that.
+            if !(all || untouched || (nothing_recorded && held)) {
                 report.skipped.push(rel);
                 continue;
             }
-            if in_snapshot.contains(&rel) {
+            if held {
                 put_back.push(rel.clone());
-            } else {
-                // Absent from the snapshot, so putting the tree back means the file goes away.
+                report.restored.push(rel);
+            } else if all {
                 remove.push(rel.clone());
+                report.removed.push(rel);
+            } else {
+                report.skipped.push(rel);
             }
-            report.restored.push(rel);
         }
+        report.restored.sort();
+        report.removed.sort();
+        if dry_run {
+            report.skipped.sort();
+            return Ok(report);
+        }
+        if put_back.is_empty() && remove.is_empty() {
+            report.skipped.sort();
+            return Ok(report);
+        }
+        // The tree as it is now, before anything is rewritten: a rollback that is regretted is
+        // undone by rolling back to this snapshot. `take` acquires the project lock this function
+        // holds, so it runs in the window where that lock is free.
+        drop(_lock);
+        if let Err(why) = self.take(&dir, "before rollback", now_secs()) {
+            return Err(format!(
+                "could not record a snapshot before rolling back, so nothing was changed: {why}"
+            ));
+        }
+        let _lock = ProjectLock::acquire(&self.base, &hash)?;
+
         // The same throwaway index, so a checkout cannot collide with a concurrent snapshot on the
         // store's own `index.lock` (#931).
         if !put_back.is_empty() {
@@ -948,51 +1023,144 @@ impl Checkpoints {
     // ------------------------------------------------------------------
 
     /// Drop snapshots past `max_snapshots`, past `retention_days`, or past the store's size cap.
-    /// Returns how many commits became unreachable.
-    pub fn prune(&self) -> usize {
+    ///
+    /// Returns how many commits became unreachable, and what could not be done. A failure is a
+    /// sentence for the caller — a bare zero is what let a failed prune print "the store is inside
+    /// its caps" (#1004).
+    pub fn prune(&self) -> (usize, Vec<String>) {
+        // A person asked for this one, so a store held for a few milliseconds by a snapshot is worth
+        // waiting for; the background sweep in `maybe_sweep` uses the no-wait form.
+        self.prune_with_wait(std::time::Duration::from_millis(500))
+    }
+
+    fn prune_with_wait(&self, wait: std::time::Duration) -> (usize, Vec<String>) {
         let store = self.store();
+        let mut problems: Vec<String> = Vec::new();
         if !store.join("HEAD").exists() {
-            return 0;
+            return (0, problems);
         }
         let mut dropped = 0;
         for (dir, _) in self.projects() {
-            dropped += self.prune_project_with(&dir, true);
+            match self.prune_project_with(&dir, true) {
+                Ok(n) => dropped += n,
+                Err(why) => problems.push(format!("{}: {why}", dir.display())),
+            }
+        }
+        // A project whose directory is gone is never enumerated by the passes above, so its ref
+        // holds objects nothing can reach or age out. `prune` is the one verb allowed to delete, so
+        // the orphan goes here (#992).
+        for (record, hash) in self.orphans() {
+            let refname = format!("refs/eclipse/{hash}");
+            match git(
+                &store,
+                &self.workspace,
+                None,
+                &["update-ref", "-d", &refname],
+            ) {
+                Ok(out) if out.status.success() => {
+                    dropped += 1;
+                    let _ = fs::remove_file(&record);
+                }
+                Ok(out) => problems.push(format!(
+                    "`git update-ref -d {refname}`: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+                Err(why) => problems.push(format!("`git update-ref -d {refname}`: {why}")),
+            }
         }
         if self.max_total_size_mb > 0 {
             let cap = self.max_total_size_mb.saturating_mul(1024 * 1024);
-            // Oldest-first across every project until the store fits. Each pass drops one and
-            // re-measures: the only honest way to know what git will reclaim.
+            // Oldest-first across every project until the store fits. `git` reclaims nothing until a
+            // `gc` runs, so each pass drops one, reclaims, and re-measures — re-measuring a store
+            // that cannot shrink walked every project down to one snapshot and still reported over
+            // cap (#990).
             let mut guard = 0;
             while self.size_bytes() > cap && guard < 10_000 {
                 guard += 1;
-                if !self.drop_oldest_anywhere() {
-                    break;
+                match self.drop_oldest_anywhere() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(why) => {
+                        problems.push(why);
+                        break;
+                    }
                 }
                 dropped += 1;
+                match self.gc_now(&store, wait) {
+                    Ok(true) => {}
+                    // Another sweep holds the store: stop rather than spin on an unchanged size.
+                    Ok(false) => break,
+                    Err(why) => {
+                        problems.push(why);
+                        break;
+                    }
+                }
             }
         }
         if dropped > 0 {
-            // `--prune=now` ignores age, and a snapshot in another project holds blobs on disk
-            // that no ref names until its `update-ref` lands: the per-project lock cannot see
-            // those, this one can (#971). Non-blocking on purpose — a slow snapshot must not
-            // wedge the sweep, and the next sweep asks again.
-            match StoreLock::acquire(&self.base, LockMode::TryExclusive) {
-                Ok(_store) => {
-                    if let Err(why) = git_ok(
-                        &store,
-                        &self.workspace,
-                        None,
-                        &["gc", "--prune=now", "--quiet"],
-                    ) {
-                        // The `let _ =` this replaces swallowed the one failure that explains why
-                        // the next snapshot's store looks confused.
-                        tracing::warn!(why, "checkpoint store gc failed");
-                    }
-                }
-                Err(why) => tracing::warn!(why, "checkpoint store gc skipped: store busy"),
+            if let Err(why) = self.gc_now(&store, wait) {
+                problems.push(why);
             }
         }
-        dropped
+        (dropped, problems)
+    }
+
+    /// `gc --prune=now` under the store's try-exclusive lock — the call that actually frees disk.
+    ///
+    /// `Ok(false)` means another sweep holds the lock; that is not a failure, and the next sweep
+    /// asks again.
+    fn gc_now(&self, store: &Path, wait: std::time::Duration) -> Result<bool, String> {
+        let deadline = std::time::Instant::now() + wait;
+        let _store = loop {
+            match StoreLock::acquire(&self.base, LockMode::TryExclusive) {
+                Ok(lock) => break lock,
+                // A snapshot in flight holds it shared. An explicit `prune` is worth a short wait:
+                // returning "nothing to prune" because a write 5 ms older was still landing is the
+                // silent zero this command exists to stop reporting (#1004).
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => return Ok(false),
+            }
+        };
+        git_ok(
+            store,
+            &self.workspace,
+            None,
+            &["gc", "--prune=now", "--quiet"],
+        )?;
+        Ok(true)
+    }
+
+    /// Project records whose directory is gone: the ref still names objects nothing else can.
+    fn orphans(&self) -> Vec<(PathBuf, String)> {
+        let Ok(entries) = fs::read_dir(self.store().join("projects")) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Some(workdir) = value.get("workdir").and_then(Value::as_str) else {
+                continue;
+            };
+            if PathBuf::from(workdir).is_dir() {
+                continue;
+            }
+            let Some(hash) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            out.push((path.clone(), hash.to_string()));
+        }
+        out
     }
 
     /// The sweep after a snapshot: at most once per `min_interval_hours`, in the background of
@@ -1016,17 +1184,17 @@ impl Checkpoints {
             }
             *last = Some(now);
         }
-        self.prune();
+        let _ = self.prune_with_wait(std::time::Duration::ZERO);
     }
 
     /// Keep at most `max_snapshots` for one project. `retention` also ages snapshots out, which
     /// only the throttled sweep asks for — a per-snapshot cap that dropped a two-hour-old
     /// snapshot because of a 0-day retention would be the wrong shape.
-    fn prune_project(&self, dir: &Path) -> usize {
+    fn prune_project(&self, dir: &Path) -> Result<usize, String> {
         self.prune_project_with(dir, false)
     }
 
-    fn prune_project_with(&self, dir: &Path, retention: bool) -> usize {
+    fn prune_project_with(&self, dir: &Path, retention: bool) -> Result<usize, String> {
         self.drop_down_to(dir, |commits| self.keep_count(commits, retention))
     }
 
@@ -1050,29 +1218,30 @@ impl Checkpoints {
     /// part of its hash, so a linear chain cannot drop its oldest entries in place; pointing the
     /// ref at an ancestor — what this used to do — *kept* the oldest and orphaned the newest,
     /// including the snapshot taken immediately before the sweep (#927).
-    fn drop_down_to(&self, dir: &Path, keep: impl Fn(&[Commit]) -> usize) -> usize {
+    fn drop_down_to(&self, dir: &Path, keep: impl Fn(&[Commit]) -> usize) -> Result<usize, String> {
         let store = self.store();
         let hash = project_hash(dir);
         let refname = format!("refs/eclipse/{hash}");
-        // The ref is read, rewritten and moved: one writer at a time (#931).
-        let Ok(_lock) = ProjectLock::acquire(&self.base, &hash) else {
-            return 0;
+        // The ref is read, rewritten and moved: one writer at a time (#931). Then the store, for
+        // the same reason `take` takes it: the rewritten commits are unreachable between
+        // `commit-tree` and `update-ref`, and a concurrent sweep's `gc --prune=now` would eat them
+        // (#993). Project then store is the order `take` uses, so the two cannot deadlock.
+        let _lock = ProjectLock::acquire(&self.base, &hash)?;
+        let _store_lock = StoreLock::acquire(&self.base, LockMode::Shared)?;
+        let Some(tip) = self.rev(&refname)? else {
+            return Ok(0);
         };
-        let Some(tip) = self.rev(&refname) else {
-            return 0;
-        };
-        let Ok(commits) = self.chain(&store, dir, &refname) else {
-            return 0;
-        };
+        let commits = self.chain(&store, dir, &refname)?;
         if commits.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let keep = keep(&commits).clamp(1, commits.len());
         if keep >= commits.len() {
-            return 0;
+            return Ok(0);
         }
+        // A failure here is a prune that did not happen; the caller reports it instead of turning
+        // it into "nothing to prune" (#1004).
         self.rewrite_chain(&store, dir, &refname, &commits, keep, &tip)
-            .unwrap_or(0)
     }
 
     /// One project's snapshots, newest first.
@@ -1170,16 +1339,16 @@ impl Checkpoints {
     /// The same primitive as the cap, so there is one place that knows how a chain is shortened.
     /// The newest snapshot always survives, because a store that dropped its own tip would make
     /// the last edit the one thing it could not recover.
-    fn drop_oldest_anywhere(&self) -> bool {
+    fn drop_oldest_anywhere(&self) -> Result<bool, String> {
         let fullest = self
             .projects()
             .into_iter()
             .filter(|(_, count)| *count > 1)
             .max_by_key(|(_, count)| *count);
         let Some((dir, _)) = fullest else {
-            return false;
+            return Ok(false);
         };
-        self.drop_down_to(&dir, |commits| commits.len().saturating_sub(1)) == 1
+        Ok(self.drop_down_to(&dir, |commits| commits.len().saturating_sub(1))? == 1)
     }
 
     // ------------------------------------------------------------------
@@ -1257,7 +1426,14 @@ impl Checkpoints {
     /// A store is initialised when the excludes that keep secrets out of it are on disk. `HEAD`
     /// alone is the half a concurrent `take` used to mistake for the whole (#972).
     fn ready(&self, store: &Path) -> bool {
-        store.join("HEAD").exists() && store.join("info").join("exclude").exists()
+        // Present is not enough: `info/exclude` is what keeps `.env` and build output out of the
+        // store, so a zero-byte one is a store that stages everything (#1004).
+        store.join("HEAD").exists()
+            && store
+                .join("info")
+                .join("exclude")
+                .metadata()
+                .is_ok_and(|meta| meta.len() > 0)
     }
 
     /// Delete temp files under `indexes/` and `ledgers/` older than `max_age` seconds.
@@ -1290,15 +1466,33 @@ impl Checkpoints {
         }
     }
 
-    fn rev(&self, refname: &str) -> Option<String> {
+    /// The commit a ref names, or `None` when the ref is genuinely absent.
+    ///
+    /// `rev-parse --verify -q` exits **1** for "no such ref" and 128 for a store it cannot read
+    /// (`EMFILE`, `ENOMEM`, a corrupt ref, a pack being rewritten). Folding both into `None` made
+    /// a failure look like a project with no history, and `take` then wrote a root commit over the
+    /// existing chain, which the next `gc` pruned (#989).
+    fn rev(&self, refname: &str) -> Result<Option<String>, String> {
+        let store = self.store();
         let out = git(
-            &self.store(),
+            &store,
             &self.workspace,
             None,
             &["rev-parse", "--verify", "-q", refname],
         )
-        .ok()?;
-        stdout(out)
+        .map_err(|e| format!("`git rev-parse --verify -q {refname}`: {e}"))?;
+        match out.status.code() {
+            Some(0) => {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                Ok((!text.is_empty()).then_some(text))
+            }
+            Some(1) => Ok(None),
+            _ => Err(format!(
+                "`git rev-parse --verify -q {refname}` in {}: {}",
+                store.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
     }
 }
 
@@ -2229,7 +2423,7 @@ mod tests {
         assert!(cp.capture_at(&work.0, "recent edit", now_secs()));
         assert_eq!(cp.list(&work.0).len(), 2);
 
-        assert_eq!(cp.prune(), 1, "the two-day-old snapshot aged out");
+        assert_eq!(cp.prune().0, 1, "the two-day-old snapshot aged out");
         let entries = cp.list(&work.0);
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].reason, "recent edit");
@@ -2256,8 +2450,110 @@ mod tests {
             "a file the snapshot never held is removed"
         );
         assert!(
-            report.restored.contains(&"created.md".to_string()),
-            "{report:?}"
+            report.removed.contains(&"created.md".to_string()),
+            "a deletion is reported as one, not as a restore: {report:?}"
+        );
+    }
+
+    /// `#988`: a safe rollback puts files back, it never deletes one. A file the snapshot never
+    /// held is either the person's own work or an artifact, and either way nothing on disk can
+    /// bring it back — so it takes `--all`, which says "make the tree exactly that snapshot".
+    #[test]
+    fn a_safe_rollback_never_deletes_a_file_the_snapshot_never_held() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("no-delete");
+        let notes = work.0.join("notes.md");
+        fs::write(&notes, "original\n").unwrap();
+        assert!(cp.capture_file(&notes, "before patch"));
+
+        // A shell-only session leaves no ledger, and the person makes a file of their own.
+        let mine = work.0.join("mine.md");
+        fs::write(&mine, "my own notes\n").unwrap();
+        fs::write(&notes, "the agent's rewrite\n").unwrap();
+
+        let plan = cp.restore_plan(&work.0, "1", None, false).expect("plan");
+        assert!(
+            plan.skipped.contains(&"mine.md".to_string()),
+            "a dry run names it as left alone: {plan:?}"
+        );
+
+        let report = cp.restore(&work.0, "1", None, false).expect("restore");
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert_eq!(
+            fs::read_to_string(&mine).unwrap(),
+            "my own notes\n",
+            "the person's own file survives a safe rollback"
+        );
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "original\n");
+
+        // `--all` is the caller asking for the tree as it was, deletions included. The pre-rollback
+        // snapshot above is now `1`, so the snapshot under test is `2`.
+        let report = cp.restore(&work.0, "2", None, true).expect("restore --all");
+        assert!(
+            !mine.exists(),
+            "--all deletes what the snapshot never held: {report:?}"
+        );
+        assert_eq!(report.removed, vec!["mine.md".to_string()]);
+    }
+
+    /// `#988`: a rollback is itself undoable — the tree it replaced is a snapshot before the first
+    /// file is touched, and it is the newest one.
+    #[test]
+    fn a_rollback_snapshots_the_tree_it_is_about_to_replace() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("undo");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "original\n").unwrap();
+        assert!(cp.capture_file(&file, "before edit"));
+
+        fs::write(&file, "the agent's edit\n").unwrap();
+        cp.record_agent_write(&file);
+        let before = cp.list(&work.0).len();
+
+        let report = cp.restore(&work.0, "1", None, false).expect("restore");
+        assert_eq!(report.restored, vec!["a.txt".to_string()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
+
+        let entries = cp.list(&work.0);
+        assert_eq!(
+            entries.len(),
+            before + 1,
+            "a pre-rollback snapshot: {entries:?}"
+        );
+        assert_eq!(entries[0].reason, "before rollback");
+
+        // Rolling back to it puts the edit the rollback undid back on disk.
+        cp.restore(&work.0, "1", None, true)
+            .expect("undo the rollback");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "the agent's edit\n");
+    }
+
+    /// `#991`: a file the snapshot holds but which is now over the cap is a change, not a
+    /// non-event: it is restored (or named), never silently left behind while the command says
+    /// nothing differed.
+    #[test]
+    fn a_restore_sees_an_oversize_file_the_snapshot_holds() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("oversize-restore");
+        let cp = Checkpoints::new(&cfg_with(10, 1, 0), work.0.join(".store"), work.0.clone());
+        let file = work.0.join("data.json");
+        fs::write(&file, "small\n").unwrap();
+        assert!(cp.capture_file(&file, "before edit"));
+
+        // Grown past the 1 MiB cap after the snapshot, so it is excluded from `git add`.
+        fs::write(&file, "x".repeat(2 * 1024 * 1024)).unwrap();
+
+        let report = cp.restore(&work.0, "1", None, false).expect("restore");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "small\n",
+            "the snapshot copy is what a rollback exists to put back: {report:?}"
         );
     }
 
@@ -2590,7 +2886,7 @@ mod tests {
 
         // Control: with nothing in flight the sweep's gc reclaims it, which is what makes the
         // assertion below mean something.
-        assert_eq!(one.prune(), 2);
+        assert_eq!(one.prune().0, 2);
         assert!(
             !in_store(&one.store(), &work.0, &first),
             "an unheld sweep does reclaim unreachable objects"
@@ -2607,7 +2903,11 @@ mod tests {
 
         // A snapshot in flight: it holds the store lock shared between `add` and `update-ref`.
         let held = StoreLock::acquire(&one.base, LockMode::Shared).expect("store lock");
-        assert_eq!(one.prune(), 2, "the sweep still drops what retention says");
+        assert_eq!(
+            one.prune().0,
+            2,
+            "the sweep still drops what retention says"
+        );
         assert!(
             in_store(&one.store(), &work.0, &second),
             "a gc must not run while a snapshot is writing objects"

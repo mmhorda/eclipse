@@ -192,7 +192,14 @@ fn list_dir(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
         }
         let kind = match entry.file_type() {
             Ok(t) if t.is_dir() => "dir",
-            Ok(t) if t.is_symlink() => "link",
+            // `#1006`: the page draws a directory it can open and a file it can read, and has no
+            // third row — a symlinked directory rendered as a file and refused to expand. Report
+            // what the link resolves to; a broken link keeps its own name.
+            Ok(t) if t.is_symlink() => match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => "dir",
+                Ok(_) => "file",
+                Err(_) => "link",
+            },
             _ => "file",
         };
         if entries.len() >= LIST_CAP {
