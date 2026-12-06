@@ -3104,10 +3104,10 @@ it holds the scripts directory every run writes into, so hiding it could never t
 A hidden *file* reads as empty rather than failing to open: it is bound over with a zero-byte file,
 so a program that expects one finds nothing instead of a permission error. That matters for a file
 your own tooling reads — `~/.eclipse/.env` is read by `eclipse` before it can run any subcommand, so
-hiding it makes every `eclipse <verb>` fail with `Permission denied`, including the ones an agent
-runs to look at itself. `eclipse doctor` names that entry when it is on the list, because the file
-is already kept out of a command's environment and hiding it costs the agent the only tool that
-could describe itself.
+hiding it means an agent-run `eclipse <verb>` starts without those values: harmless for `config
+check`, `context show` or `checkpoints`, and reported as a missing value by anything that needs one.
+`eclipse doctor` names that entry when it is on the list, so the trade is visible rather than a
+mystery about a subcommand that "cannot find" a key.
 
 Under `process` or `fs`, a deliberate `nohup server &` is stopped when the call returns; the tool
 result says so when the command looks like it backgrounds something. Set `shell_isolate = "off"`

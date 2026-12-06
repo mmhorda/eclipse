@@ -3338,8 +3338,8 @@ mitigated and not tested.
   on `open` instead of reading as `EOF` — so the device made a hidden file fail to open, which
   breaks the programs the hide exists to starve (`git` for `~/.git-credentials`, `eclipse` itself
   for its `.env`) rather than leaving them with nothing (#903). `doctor` warns when a hide covers a
-  file the binary reads at startup, because that one costs the agent the tool that would describe
-  itself.
+  file the binary reads at startup, because an agent-run `eclipse` then starts without those values
+  and reports a missing key rather than a hidden file.
 - **Per-call cgroups v2 (`cgroup.rs`, `#242`)**: probed once at startup inside `Sandbox::new`
   (checking `/sys/fs/cgroup/cgroup.controllers`, `/proc/self/cgroup`, writable `cgroup.procs` at
   the LCA, delegated `memory` and `pids`, and a temporary leaf with writable `memory.max`,
