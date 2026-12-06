@@ -1763,7 +1763,14 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // and a reopened session showed a broken-image box where its screenshot was). A `data:`
             // image cannot execute script, and `script-src` is untouched: still no remote host, so
             // a transcript that renders a URL cannot phone home.
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+            //
+            // `'self'` in `script-src` and `style-src` is `#813`: the terminal's renderer and its
+            // stylesheet are files of this origin (`/static/terminal/xterm.js` and friends), not
+            // inline code, and `'unsafe-inline'` alone blocked them. `'self'` is this page's own
+            // address and nothing else — no remote host was added, which is the point these
+            // directives still make.
+            "default-src 'none'; script-src 'self' 'unsafe-inline'; \
+             style-src 'self' 'unsafe-inline'; \
              img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; \
              frame-ancestors 'none'",
         ),
@@ -10347,7 +10354,10 @@ mod tests {
             "the mark, the icon and a message's picture are loadable: {csp}"
         );
         assert!(!csp.contains("img-src 'self' https:"), "{csp}");
-        assert!(csp.contains("script-src 'unsafe-inline';"), "{csp}");
+        // `#813` added `'self'` for the terminal's two vendored files; `'unsafe-inline'` is still
+        // there for the page's own script, and no remote host is named either way.
+        assert!(csp.contains("script-src 'self' 'unsafe-inline';"), "{csp}");
+        assert!(!csp.contains("https:"), "{csp}");
         assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
@@ -13119,6 +13129,76 @@ mod tests {
         );
     }
 
+    /// `#813`: the terminal is a drawer at the bottom of the chat column, behind a button beside the
+    /// folder's.
+    ///
+    /// Three things are the issue rather than decoration and each is asserted here: the button is
+    /// the row's last control and sits immediately after the workspace pane's; the pane is the chat
+    /// column's last child, so opening it *moves* the composer up instead of covering it; and closed
+    /// it is zero height, which is the layout the page had before this issue to the pixel.
+    #[test]
+    fn the_terminal_is_a_drawer_below_the_composer() {
+        let files = INDEX_HTML
+            .find("id=\"filesbtn\"")
+            .expect("the folder button");
+        let term = INDEX_HTML
+            .find("id=\"termbtn\"")
+            .expect("the terminal button");
+        assert!(term > files, "the terminal's button is after the folder's");
+        for (attr, why) in [
+            ("aria-controls=\"terminal\"", "it names the pane it opens"),
+            ("aria-expanded=\"false\"", "the first paint is closed"),
+            ("aria-label=\"the terminal\"", "a glyph needs a name"),
+        ] {
+            let button = &INDEX_HTML[term..INDEX_HTML.len().min(term + 400)];
+            assert!(
+                button.contains(attr),
+                "the terminal button has no {why}: {button:.200}"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("your shell in the workspace (Ctrl+Shift+`)"),
+            "the shortcut left the title"
+        );
+
+        // The pane is main's last child: after the composer, so it takes height from the transcript
+        // and the chat and composer move up rather than being covered.
+        let pane = INDEX_HTML
+            .find("id=\"terminal\"")
+            .expect("the terminal pane is on the page");
+        let form = INDEX_HTML.rfind("</form>").expect("the composer closes");
+        let main = INDEX_HTML.rfind("</main>").expect("main closes");
+        assert!(pane > form, "the pane is below the composer");
+        assert!(pane < main, "the pane is inside the chat column");
+
+        // Closed is nothing at all; open is half the column, and it slides.
+        assert!(
+            INDEX_HTML.contains("#terminal { flex:0 0 auto; height:0;"),
+            "a closed terminal must take no height, or the page is not the page it was"
+        );
+        assert!(
+            INDEX_HTML.contains("#terminal.open { height:50%; }"),
+            "the drawer is the chat column's half, not a window of its own"
+        );
+        assert!(
+            INDEX_HTML.contains("transition:height .18s ease"),
+            "it slides up rather than snapping"
+        );
+
+        // The renderer is vendored and deferred: the page's own script is inline and runs while the
+        // document parses, so `Terminal` may only be touched from a handler.
+        assert!(
+            INDEX_HTML.contains("<script defer src=\"/static/terminal/xterm.js\"></script>")
+                && INDEX_HTML
+                    .contains("<script defer src=\"/static/terminal/addon-fit.js\"></script>"),
+            "the renderer is not loaded the way the page needs it"
+        );
+        assert!(
+            INDEX_HTML.contains("href=\"/static/terminal/xterm.css\""),
+            "the emulator's own stylesheet is missing"
+        );
+    }
+
     /// `#1010`: the workspace toggle is the row's last control, and it is the rail toggle's shape.
     ///
     /// It sat between `effort` and the model, so a pane switch read as a third setting in a row of
@@ -13156,12 +13236,18 @@ mod tests {
             "the glyph does not take the button's colour"
         );
         assert!(
-            INDEX_HTML.contains("#filesbtn[aria-expanded=\"true\"] { color:var(--accent); }"),
+            INDEX_HTML
+                .contains("#filesbtn[aria-expanded=\"true\"], #termbtn[aria-expanded=\"true\"] {"),
+            "both pane toggles take the accent while their pane is open"
+        );
+        assert!(
+            INDEX_HTML.contains("{ color:var(--accent); }"),
             "the open pane is no longer the accent colour"
         );
-        // The two toggles are one control in two places: one rule, one height, one colour.
+        // The pane toggles are one control in three places — `#813` put the terminal's beside the
+        // folder's — so one rule, one height, one colour, and the same accent while open.
         assert!(
-            INDEX_HTML.contains("#railtoggle, #filesbtn {"),
+            INDEX_HTML.contains("#railtoggle, #filesbtn, #termbtn {"),
             "the pane toggles no longer share a rule, so they can drift apart"
         );
         // The menu belongs to the pill, not to the row's edge.
