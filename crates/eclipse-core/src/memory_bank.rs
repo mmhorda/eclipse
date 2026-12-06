@@ -170,11 +170,18 @@ impl Bank {
                 client.post(self.at("memories/recall")).json(&body),
             )
             .await?;
+        // `#978`: a 200 whose body lost `results` is not an empty bank. Reporting it as one
+        // told the model the archive held nothing when what happened was a shape this client
+        // could not read — the failure `reflect` below already refuses to make.
         let results = value
             .get("results")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                format!(
+                    "memory recall: the memory bank at {} answered without a `results` array",
+                    self.url
+                )
+            })?;
         Ok(results.iter().filter_map(fact_from).collect())
     }
 
@@ -261,11 +268,19 @@ impl Bank {
                 client.get(format!("{}?refresh=true", self.at("stats"))),
             )
             .await?;
+        // `#978`: `0 facts` is a claim about the bank, and a body without `total_nodes` has
+        // not made it. An operator reading `memory list` must not see zero for unreadable.
+        let facts = value
+            .get("total_nodes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                format!(
+                    "memory list: the memory bank at {} answered without `total_nodes` as a number",
+                    self.url
+                )
+            })?;
         Ok(Stats {
-            facts: value
-                .get("total_nodes")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            facts,
             last_write: value
                 .get("last_memory_write_at")
                 .or_else(|| value.get("last_consolidated_at"))
@@ -605,6 +620,42 @@ mod tests {
             .unwrap_err();
         let _ = server.await;
         assert!(err.contains("without `text`"), "{err}");
+    }
+
+    /// `#978`: a 200 whose body lost `results` — missing, null or not a list — is an error that
+    /// names the bank, not an empty bank. The old default told the model the archive held nothing.
+    #[tokio::test]
+    async fn a_recall_that_answers_without_a_results_array_is_an_error() {
+        for body in [
+            r#"{}"#,
+            r#"{"results":null}"#,
+            r#"{"results":{"text":"not a list"}}"#,
+            r#"{"results":"none"}"#,
+        ] {
+            let (url, server) = serve_once("200 OK", body).await;
+            let err = bank(&url, "memory-test").recall("x").await.unwrap_err();
+            let _ = server.await;
+            assert!(err.contains("without a `results` array"), "{body}: {err}");
+            assert!(err.contains(&url), "the bank is named: {body}: {err}");
+        }
+    }
+
+    /// `#978`: and the same for the count. `total_nodes` missing or not a number used to answer
+    /// `0 facts`, which an operator running `memory list` read as an empty bank.
+    #[tokio::test]
+    async fn a_listing_that_answers_without_total_nodes_is_an_error() {
+        for body in [
+            r#"{}"#,
+            r#"{"total_nodes":null}"#,
+            r#"{"total_nodes":"many"}"#,
+            r#"{"total_nodes":12.5}"#,
+        ] {
+            let (url, server) = serve_once("200 OK", body).await;
+            let err = bank(&url, "memory-test").stats().await.unwrap_err();
+            let _ = server.await;
+            assert!(err.contains("total_nodes"), "{body}: {err}");
+            assert!(err.contains(&url), "the bank is named: {body}: {err}");
+        }
     }
 
     #[test]
