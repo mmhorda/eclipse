@@ -715,7 +715,15 @@ impl Checkpoints {
         // diff against the commit is then exactly "what changed since", new files included.
         let changed = (|| -> Result<Vec<String>, String> {
             git_ok(&store, &dir, Some(&index), &["read-tree", commit.as_str()])?;
-            let add = self.add_args(&dir, &[]);
+            // The same exclusions `take` decides before git reads anything, and for the same
+            // reason: `git add` writes every file into the object store, so an untracked artefact
+            // over the cap would be hashed into a store the cap exists to keep it out of (#974).
+            let oversize = if self.max_file_size_mb > 0 {
+                self.oversize_paths(&store, &dir, &index)?
+            } else {
+                Vec::new()
+            };
+            let add = self.add_args(&dir, &oversize);
             let staged = git(&store, &dir, Some(&index), &add).map_err(|e| e.to_string())?;
             if !staged.status.success() {
                 return Err(String::from_utf8_lossy(&staged.stderr).trim().to_string());
@@ -2731,6 +2739,50 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "a rename leaves no temp file behind: {leftovers:?}"
+        );
+    }
+
+    /// `take` decides its exclusions before git reads anything; `restore` now does too, so a
+    /// rollback cannot hash an oversize untracked artefact into the store whose cap exists to keep
+    /// it out (#974).
+    #[test]
+    fn a_rollback_never_hashes_an_oversize_untracked_file() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("restore-oversize");
+        let cfg = CheckpointsConfig {
+            enabled: true,
+            max_snapshots: 20,
+            max_total_size_mb: 0,
+            max_file_size_mb: 1,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        let cp = Arc::new(Checkpoints::new(
+            &cfg,
+            work.0.join(".store"),
+            work.0.clone(),
+        ));
+        let small = work.0.join("notes.md");
+        fs::write(&small, "original\n").unwrap();
+        assert!(cp.capture_file(&small, "before patch"));
+
+        // An artefact the cap exists to keep out, untracked, so a staging restore sees a new file.
+        let big = work.0.join("model.bin");
+        fs::write(&big, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        let blob = blob_of(&big);
+
+        cp.restore(&work.0, "1", None, true).expect("rollback");
+
+        assert_eq!(fs::read_to_string(&small).unwrap(), "original\n");
+        assert!(
+            !in_store(&cp.store(), &work.0, &blob),
+            "a rollback must not hash an oversize file into the store"
+        );
+        assert!(
+            big.exists(),
+            "a file the snapshot never held is not a file a rollback removes"
         );
     }
 }
