@@ -320,6 +320,56 @@
      no maximum width here on purpose: a cap is the thing that made the page read as a document in
      a window, and a wide one is the only place a long answer is comfortable. */
   .msg { margin:0 0 14px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  /* `#812`: the file a call produced. A name, what the filesystem says about it, and two verbs —
+     preview and download. The row is the honest record (a path a tool was given and a result it
+     returned), so the card hangs off the row and not off the prose. */
+  details.tool .deliver { display:flex; align-items:center; gap:8px; margin:0; padding:2px 12px 8px;
+    font:11px ui-monospace, monospace; color:var(--dim); }
+  details.tool .deliver .name { color:var(--fg); overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap; }
+  details.tool .deliver .meta { color:var(--faint); }
+  details.tool .deliver .verb { background:transparent; border:1px solid var(--line);
+    border-radius:3px; padding:1px 6px; color:var(--dim); font:inherit; cursor:pointer; }
+  details.tool .deliver .verb:hover { color:var(--accent); border-color:var(--accent); }
+  details.tool .deliver a.verb { text-decoration:none; }
+  details.tool .preview { margin:0; padding:0 12px 8px; }
+  details.tool .preview pre { margin:0; max-height:320px; overflow:auto; padding:6px 8px;
+    border:1px solid var(--line); border-radius:4px; background:color-mix(in srgb, var(--panel) 70%, transparent);
+    font:11px/1.55 ui-monospace, monospace; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--fg); }
+  details.tool .preview .note { color:var(--dim); font:11px ui-monospace, monospace; }
+  /* `#901`: an answer the server parsed is drawn, not printed. `.md` turns the bubble into a
+     column of rows so a fenced block can be a framed block; the pre-wrap rule above stays for
+     any bubble with no spans, because a surface that cannot draw one must still show the text. */
+  .msg.md { white-space: normal; }
+  .msg.md .md-line { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 1.5em; }
+  .msg.md .md-strong { font-weight: 600; }
+  .msg.md .md-em { font-style: italic; }
+  .msg.md .md-code-inline { font-family: ui-monospace, monospace; font-size: 12px;
+    color: var(--warn); background: color-mix(in srgb, var(--panel) 80%, transparent);
+    padding: 0 3px; border-radius: 3px; }
+  .msg.md .md-link { color: var(--user); text-decoration: underline; }
+  .msg.md .md-bullet { color: var(--user); }
+  .msg.md .md-dim { color: var(--dim); }
+  .msg.md .md-h1 { font-size: 17px; font-weight: 600; color: var(--accent); }
+  .msg.md .md-h2 { font-size: 15.5px; font-weight: 600; color: var(--accent); }
+  .msg.md .md-h3, .msg.md .md-h4 { font-weight: 600; color: var(--fg); }
+  .md-code { margin: 8px 0 10px; border: 1px solid var(--line); border-radius: 5px;
+    overflow: hidden; background: color-mix(in srgb, var(--panel) 70%, transparent); }
+  .md-code .head { display: flex; align-items: center; gap: 10px; padding: 2px 8px;
+    font: 10.5px ui-monospace, monospace; letter-spacing: .06em; color: var(--dim);
+    border-bottom: 1px solid var(--line); }
+  .md-code .head .copy { margin-left: auto; background: transparent; border: 0; padding: 2px 4px;
+    color: var(--dim); font: inherit; cursor: pointer; }
+  .md-code .head .copy:hover { color: var(--accent); }
+  .md-code pre, .md-code-orphan { margin: 0; padding: 6px 10px;
+    font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre;
+    overflow-x: auto; color: var(--fg); }
+  .md-k-keyword { color: var(--k-keyword); }
+  .md-k-string  { color: var(--k-string); }
+  .md-k-comment { color: var(--k-comment); }
+  .md-k-number  { color: var(--k-number); }
+  .md-k-func    { color: var(--k-func); }
+  .md-k-type    { color: var(--k-type); }
   /* Only the person's turn is a block. The model's answer, its reasoning and its tool rows are the
      page talking, printed the way the terminal prints them — one bubble per turn down the page was
      a wall of panels that made the conversation look like a form. */
@@ -1279,9 +1329,192 @@
     }
   }
 
+  // `#812`: the file a call produced, drawn from the path the server put beside the result. The
+  // card answers "was this written" from the tool row rather than from a sentence in the answer,
+  // and both verbs go through the read-only fs routes — the page never names a path of its own.
+  function applyFile(row, file) {
+    if (!row || !file || row.querySelector('.deliver')) return;
+    const box = document.createElement('div');
+    box.className = 'deliver';
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = file;
+    const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '.';
+    const base = file.slice(file.lastIndexOf('/') + 1);
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    box.appendChild(name);
+    box.appendChild(meta);
+
+    // The size and the kind come from the filesystem, once — a card that guessed from the arguments
+    // would be describing the request, not the file.
+    fetch('/api/fs/list?path=' + encodeURIComponent(dir), { credentials: 'same-origin' })
+      .then(r => r.ok ? r.json() : null)
+      .then(listed => {
+        const entry = listed && (listed.entries || []).find(e => e.name === base);
+        if (entry) meta.textContent = entry.size + ' B · ' + entry.kind;
+      })
+      .catch(() => {});
+
+    const view = document.createElement('button');
+    view.type = 'button';
+    view.className = 'verb';
+    view.textContent = 'preview';
+    view.setAttribute('aria-label', 'preview ' + file);
+    const sheet = document.createElement('div');
+    sheet.className = 'preview';
+    sheet.hidden = true;
+    view.addEventListener('click', () => {
+      if (!sheet.hidden) { sheet.hidden = true; return; }
+      sheet.hidden = false;
+      if (sheet.dataset.loaded) return;
+      sheet.textContent = '';
+      fetch('/api/fs/read-text?path=' + encodeURIComponent(file), { credentials: 'same-origin' })
+        .then(async r => {
+          const body = await r.json().catch(() => null);
+          const note = document.createElement('div');
+          note.className = 'note';
+          if (!r.ok) note.textContent = (body && body.error) || ('could not read it (' + r.status + ')');
+          else if (body.binary) note.textContent = body.bytes + ' bytes · binary — download it to look';
+          else {
+            const pre = document.createElement('pre');
+            pre.textContent = body.text;
+            sheet.appendChild(pre);
+            note.textContent = body.bytes + ' bytes';
+          }
+          sheet.appendChild(note);
+          sheet.dataset.loaded = '1';
+        })
+        .catch(() => {
+          const note = document.createElement('div');
+          note.className = 'note';
+          note.textContent = 'the dashboard did not answer';
+          sheet.appendChild(note);
+          sheet.dataset.loaded = '1';
+        });
+    });
+
+    const get = document.createElement('a');
+    get.className = 'verb';
+    get.textContent = 'download';
+    get.href = '/api/fs/download?path=' + encodeURIComponent(file);
+    get.setAttribute('download', base);
+
+    box.appendChild(view);
+    box.appendChild(get);
+    row.appendChild(box);
+    row.appendChild(sheet);
+  }
+
   // The result names the call it answers, so it goes on *that* row. Two `read_file` calls in one
   // turn used to pair by "the newest row with this name still running", which is the wrong row —
   // and replay pairs by id, so the same transcript changed shape after a reload.
+  // `#901`: a reply is markdown, and the parse lives in Rust — a rule this page invented would be
+  // a rule no test in the repository can check, which is the boundary `#656` set for diffs. The page
+  // only chooses colour and the frame; every colour below is a palette custom property.
+  const MD_CLASS = {
+    strong: 'md-strong', em: 'md-em', code: 'md-code-inline', link: 'md-link',
+    image: 'md-dim', bullet: 'md-bullet', bar: 'md-dim',
+    keyword: 'md-k-keyword', str: 'md-k-string', comment: 'md-k-comment',
+    number: 'md-k-number', func: 'md-k-func', type: 'md-k-type'
+  };
+
+  // One bubble's drawing state, kept on the element: a fence opens on one line and closes ten
+  // lines later, and a streaming answer hands its lines over one at a time.
+  function mdState(el) {
+    if (!el._md) el._md = { pre: null };
+    return el._md;
+  }
+
+  // `serde` writes an enum either as a bare name or as `{name: value}`; both are read here.
+  function mdKind(kind) {
+    if (typeof kind === 'string') return [kind, null];
+    const name = Object.keys(kind)[0];
+    return [name, kind[name]];
+  }
+
+  function mdSpan(span) {
+    if (!span.kind || span.kind === 'plain') return document.createTextNode(span.text);
+    const out = document.createElement('span');
+    out.className = MD_CLASS[span.kind] || '';
+    out.textContent = span.text;
+    return out;
+  }
+
+  function mdLine(el, line) {
+    const st = mdState(el);
+    const parts = mdKind(line.kind);
+    const name = parts[0], value = parts[1];
+    if (name === 'fence') {
+      const box = document.createElement('div');
+      box.className = 'md-code';
+      const head = document.createElement('div');
+      head.className = 'head';
+      const lang = document.createElement('span');
+      lang.className = 'lang';
+      // The language the model named, or nothing: an unnamed fence is unnamed, never "plain".
+      lang.textContent = (value && value.info) || '';
+      head.appendChild(lang);
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'copy';
+      copy.textContent = 'copy';
+      copy.setAttribute('aria-label', (lang.textContent || 'code') + ' block: copy');
+      copy.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(st.pre ? st.pre.textContent.replace(/\n$/, '') : '');
+          copy.textContent = 'copied';
+        } catch (e) {
+          copy.textContent = 'no clipboard';
+        }
+        setTimeout(() => { copy.textContent = 'copy'; }, 1200);
+      });
+      head.appendChild(copy);
+      const pre = document.createElement('pre');
+      box.appendChild(head);
+      box.appendChild(pre);
+      el.appendChild(box);
+      st.pre = pre;
+      return;
+    }
+    if (name === 'code') {
+      // A fence that opened before this transcript began: draw its lines rather than drop them.
+      if (!st.pre) {
+        const pre = document.createElement('pre');
+        pre.className = 'md-code-orphan';
+        el.appendChild(pre);
+        st.pre = pre;
+      }
+      for (const span of line.spans) st.pre.appendChild(mdSpan(span));
+      st.pre.appendChild(document.createTextNode('\n'));
+      return;
+    }
+    if (name === 'fence_end') { st.pre = null; return; }
+    const row = document.createElement('div');
+    row.className = 'md-line';
+    if (name === 'heading') row.classList.add('md-h' + (value || 1));
+    for (const span of line.spans) row.appendChild(mdSpan(span));
+    el.appendChild(row);
+  }
+
+  // Paint parsed lines into a bubble, switching it to drawn mode on the first one.
+  function mdPaint(el, lines) {
+    if (!el.classList.contains('md')) {
+      el.textContent = '';
+      el.classList.add('md');
+    }
+    for (const line of lines) mdLine(el, line);
+    follow();
+  }
+
+  // One stored turn's answer, drawn by the painter the live one uses.
+  function replyBubble(m) {
+    const box = add(m.role, '');
+    if (m.md) mdPaint(box, m.md);
+    else box.textContent = m.content || '';
+    return box;
+  }
+
   function callRow(id, name) {
     if (id) {
       const exact = Array.from(log.querySelectorAll('details.tool')).find(el => el.dataset.call === id);
@@ -1812,6 +2045,7 @@
         // `#656`: an edit's rows come with the call's own record, so replay draws them before the
         // tool message is reached and the result below does not have to re-read the text.
         if (info.change) applyChange(row, info.change);
+        if (info.file) applyFile(row, info.file);
         byCall.set(c.id, row);
       });
       if (m.role === 'tool') {
@@ -1823,7 +2057,8 @@
       // explain what was sent — and the model's answer is about something the reader can see.
       const pictures = m.images || [];
       if (pictures.length) {
-        const box = m.role === 'user' ? userMessage(m.content || '') : add(m.role, m.content || '');
+        const box = m.role === 'user' ? userMessage(m.content || '')
+          : (m.role === 'assistant' ? replyBubble(m) : add(m.role, m.content || ''));
         for (const picture of pictures) {
           const img = document.createElement('img');
           img.className = 'sent';
@@ -1835,6 +2070,7 @@
         }
       } else if (m.content) {
         if (m.role === 'user') userMessage(m.content);
+        else if (m.role === 'assistant') replyBubble(m);
         else add(m.role, m.content);
       }
     }
@@ -3033,8 +3269,17 @@
       case 'delta':
         thinking = null; composing = null;
         if (!live) live = add('assistant', '');
+        // `#901`: once the server has handed over spans, the answer is drawn from them and the
+        // raw text is not appended as well. The partial line waits for its newline, exactly as it
+        // does in the terminal — half of `**bold**` is not a bold span.
+        if (live.classList.contains('md')) { follow(); break; }
         live.textContent += data.text;
         follow();
+        break;
+      case 'md':
+        thinking = null; composing = null;
+        if (!live) live = add('assistant', '');
+        mdPaint(live, data.lines || []);
         break;
       case 'tool_call_delta':
         // Arguments arriving for a call that is still being composed. What arrives is JSON for a
@@ -3091,13 +3336,25 @@
         // `#656`: an edit arrives with its parsed rows; everything else is still its output.
         if (data.change) applyChange(row, data.change);
         else attachOutput(row, data.output);
+        if (data.file) applyFile(row, data.file);
         follow();
         break;
       }
       case 'message':
-        // The final text is authoritative; it replaces whatever was streamed.
+        // The final text is authoritative; it replaces whatever was streamed. The parse comes with
+        // it, so the answer on screen is the answer a reload would draw (`#901`).
         thinking = null; composing = null;
-        if (live) { live.textContent = data.text; live = null; } else add('assistant', data.text);
+        {
+          const box = live || add('assistant', '');
+          live = null;
+          if (data.md) {
+            box.classList.remove('md');
+            box._md = null;
+            mdPaint(box, data.md);
+          } else {
+            box.textContent = data.text;
+          }
+        }
         break;
       case 'notice':
         // A line the server answered instead of the model (`#254`): a command's result, or the

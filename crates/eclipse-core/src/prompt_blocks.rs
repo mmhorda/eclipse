@@ -38,9 +38,13 @@ pub const OFF: &str = "off";
 /// paid for once per session — and a prefix that changes between sessions is a prefix no cache helps.
 pub const MAX_CHARS: usize = 4_000;
 
-/// The two blocks every model gets: they cost a few dozen tokens and they are the ones that transfer.
+/// The blocks every model gets: they cost a few hundred tokens and they are the ones that transfer.
+/// An agent that does not check, does not finish and does not batch is not a different model, it is
+/// a worse one — and a model whose name matches no vendor is exactly the one nobody wrote a block
+/// for, so the rules that hold for every reader have to be the ones it is left with (#904).
 const UNIVERSAL_TASK: &str = "task-completion";
 const UNIVERSAL_BATCH: &str = "parallel-tool-calls";
+const UNIVERSAL_ENFORCE: &str = "tool-use-enforcement";
 
 /// The library, in the order the blocks appear in the prompt.
 pub const BLOCKS: &[Block] = &[
@@ -61,14 +65,16 @@ together, while every extra turn resends the whole conversation. Read two files 
 commands one at a time only when a later call needs an earlier result.",
     },
     Block {
-        name: "tool-use-enforcement",
-        families: &[
-            "gpt", "codex", "gemini", "gemma", "grok", "glm", "qwen", "deepseek", "muse",
-        ],
-        body: "Facts about this machine, this repository or this conversation come from a tool, not \
-from memory: counts, arithmetic, dates, file contents, whether a port is open, what a command \
-prints. Do not state a number you did not compute with a tool, and do not describe what a file says \
-without reading it. When the user asks for a change, the tool call is the answer.",
+        name: UNIVERSAL_ENFORCE,
+        families: &[],
+        body: "Facts about this machine, this repository, this conversation — and yourself — come \
+from a tool, not from memory: counts, arithmetic, dates, file contents, whether a port is open, \
+what a command prints, and whether the command, flag or config key you are about to describe exists \
+at all. Do not state a number you did not compute with a tool, do not describe what a file says \
+without reading it, and do not propose a feature, or answer whether one exists, before running the \
+help output that settles it. When the user asks for a change, the tool call is the answer. When the \
+check is one call away, make it: a lookup you can do yourself is not a question for the user, and \
+\"I haven't checked\" is not an answer.",
     },
     Block {
         name: "execution-guidance",
@@ -286,8 +292,12 @@ mod tests {
         );
         assert_eq!(
             auto.names_for("inkling-2-mini"),
-            vec!["task-completion", "parallel-tool-calls"],
-            "a family nothing claims gets only what every model gets"
+            vec![
+                "task-completion",
+                "parallel-tool-calls",
+                "tool-use-enforcement"
+            ],
+            "a family nothing claims still gets the rules that hold for every reader (#904)"
         );
         assert_eq!(
             auto.names_for("DeepSeek-V4.1-Flash"),
@@ -296,20 +306,48 @@ mod tests {
         );
     }
 
-    /// The gate must be able to fail: an unknown name gets neither family block, in either
-    /// direction.
+    /// The gate must be able to fail: an unknown name gets neither *family* block, in either
+    /// direction — while the enforcement block, which is written for every reader, still arrives.
     #[test]
     fn a_family_block_is_not_sent_to_a_model_it_was_not_written_for() {
         let auto = Choice::Auto;
-        for family in [
-            "tool-use-enforcement",
-            "execution-guidance",
-            "google-operational",
-        ] {
+        for family in ["execution-guidance", "google-operational"] {
             assert!(!auto.names_for("llama-3-70b").contains(&family), "{family}");
         }
         assert!(!auto.names_for("gemma-4").contains(&"execution-guidance"));
         assert!(!auto.names_for("gpt-5").contains(&"google-operational"));
+        assert!(
+            auto.names_for("llama-3-70b")
+                .contains(&"tool-use-enforcement"),
+            "an ungated rule reaches a model no family names"
+        );
+    }
+
+    /// #904: asked about itself, an agent has to look. The two sentences that were missing are the
+    /// fourth target and the anti-hedge clause, and this is the test that keeps them in the prompt.
+    #[test]
+    fn the_enforcement_block_names_the_agent_itself_and_forbids_a_hedged_lookup() {
+        let body = text(&["tool-use-enforcement"]);
+        assert!(
+            body.contains("and yourself"),
+            "the agent's own surface is a thing to look up: {body}"
+        );
+        assert!(
+            body.contains(
+                "whether the command, flag or config key you are about to describe exists"
+            ),
+            "a capability claim is a fact, not a memory: {body}"
+        );
+        assert!(
+            body.contains(
+                "do not propose a feature, or answer whether one exists, before running the"
+            ),
+            "the proposal is what the failure looked like: {body}"
+        );
+        assert!(
+            body.contains("a lookup you can do yourself is not a question for the user"),
+            "the hedge is the other half: {body}"
+        );
     }
 
     /// A block is never sent twice, and no name is claimed by two blocks.
@@ -347,11 +385,11 @@ mod tests {
             "{}",
             whole.chars().count()
         );
-        // The unversals are the part every session pays for; they must stay cheap.
-        let universal = text(&[UNIVERSAL_TASK, UNIVERSAL_BATCH]);
+        // The ungated set is the part every session pays for; it must stay cheap.
+        let universal = text(&[UNIVERSAL_TASK, UNIVERSAL_BATCH, UNIVERSAL_ENFORCE]);
         assert!(
-            universal.chars().count() <= 900,
-            "the universal pair is {} chars",
+            universal.chars().count() <= 1_600,
+            "the universal three are {} chars",
             universal.chars().count()
         );
     }

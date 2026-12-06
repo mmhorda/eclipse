@@ -8,6 +8,7 @@
 pub mod app;
 pub mod bots;
 pub mod calls;
+pub mod fs;
 pub mod loops_gateway;
 pub mod startup;
 pub mod verb;

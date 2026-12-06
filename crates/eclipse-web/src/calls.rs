@@ -157,6 +157,32 @@ pub fn statement(name: &str, arguments: &str) -> String {
 ///
 /// The rows are parsed once in core and travel beside the output, so the page draws what Rust
 /// decided instead of re-reading the text — live and replay then cannot disagree about a diff.
+/// The file a call hands the reader (`#812`): the workspace-relative path a row may offer to open.
+///
+/// Two tools write one path and say it: `write_file` and `patch`. `read_file` is not a delivery —
+/// reading a file does not produce one — and `script` names a script in the scripts directory, not
+/// a file it wrote, so it is not one either. The page draws a control from this field or draws
+/// nothing: it never parses arguments itself, which is the rule `statement` established and
+/// `docs/TECHNICAL.md` records — a rule in the page is a rule no test here can check.
+///
+/// Whether the file is still *reachable* is answered at the click, not here: a row is replayed from
+/// the store long after the run, and the file may have moved. This says only that the call made a
+/// deliverable.
+pub fn deliverable(name: &str, arguments: &str) -> Option<String> {
+    if !matches!(name, "write_file" | "patch") {
+        return None;
+    }
+    let Value::Object(args) = serde_json::from_str::<Value>(arguments).ok()? else {
+        return None;
+    };
+    let path = text(&args, "path")?.trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
 /// `label` is the count the row carries, built here rather than formatted in JavaScript.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Change {
@@ -232,6 +258,32 @@ fn cut(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#812`: only the two tools that write one path hand a file over, and only when the path is
+    /// a path. `read_file` reads, `script` runs a script from the scripts directory, and neither
+    /// produced the file the reader is being offered.
+    #[test]
+    fn only_a_written_path_is_a_deliverable() {
+        assert_eq!(
+            deliverable("write_file", r#"{"path":"a.md","content":"x"}"#).as_deref(),
+            Some("a.md")
+        );
+        assert_eq!(
+            deliverable("patch", r#"{"path":" src/x.rs "}"#).as_deref(),
+            Some("src/x.rs"),
+            "a path is not a sentence: surrounding space is not part of it"
+        );
+        for (name, args) in [
+            ("read_file", r#"{"path":"a.md"}"#),
+            ("shell", r#"{"command":"ls"}"#),
+            ("script", r#"{"name":"backup.sh"}"#),
+            ("write_file", r#"{"content":"x"}"#),
+            ("write_file", r#"{"path":"  "}"#),
+            ("write_file", "not json"),
+        ] {
+            assert_eq!(deliverable(name, args), None, "{name} {args}");
+        }
+    }
 
     fn at(name: &str, arguments: &str) -> String {
         statement(name, arguments)

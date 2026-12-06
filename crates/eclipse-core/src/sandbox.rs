@@ -17,8 +17,9 @@
 //!   double-forks and is reparented to init) without a cgroup, and it costs one `clone`.
 //! - `fs` — the same namespace plus a read-only filesystem: `/` read-only, a fresh `/tmp`, the
 //!   workspace and the scripts directory writable, `shell_isolate_hide` paths replaced by an
-//!   empty directory (a file — `.netrc`, `.git-credentials`, a `.env` — bound over with
-//!   `/dev/null`, because a file cannot be emptied), and the network optional. A build that
+//!   empty directory — or, for a file (`.netrc`, `.git-credentials`, a `.env`), bound over with a
+//!   zero-byte file, because a file cannot be emptied and a hidden file has to *read* as empty
+//!   rather than fail to open (#903) — and the network optional. A build that
 //!   writes outside the workspace
 //!   (cargo into `~/.cargo`, pip into `~/.cache`) needs that path in `shell_isolate_writable`;
 //!   that is a real cost, and the reason this mode is not the default.
@@ -485,16 +486,28 @@ impl Sandbox {
                 // tmpfs put over its child. The hide list wins even inside the workspace, which
                 // is exactly the case a careless `shell_isolate_hide` produces.
                 //
-                // A directory is emptied; a file cannot be, so the device that reads as nothing
-                // is bound over it. `~/.netrc`, `~/.git-credentials`, `~/.npmrc` and a `.env` are
-                // files — they are precisely what this key exists for, and the `--tmpfs`-only
-                // version hid none of them and said nothing (#552).
+                // A directory is emptied; a file cannot be, so a zero-byte file is bound over it
+                // (#903). It used to be `/dev/null`, on the strength of "the device that reads as
+                // nothing" — which it is not: `--ro-bind` remounts with `nodev`, and an open of a
+                // character device from a `nodev` mount fails with `EACCES` instead of returning
+                // EOF. So a hidden file did not look empty, it looked like a permissions problem,
+                // and the programs the hide exists to starve — `git` for `~/.git-credentials`,
+                // `eclipse` itself for its `.env` — died instead of seeing nothing.
+                let blank = empty_placeholder().map(Path::to_path_buf);
                 for (_, resolved) in self.applied_hides() {
                     if resolved.is_dir() {
                         a.push("--tmpfs".into());
                     } else {
                         a.push("--ro-bind".into());
-                        a.push("/dev/null".into());
+                        // No placeholder means no writable temp directory to make one in. The
+                        // device is still *a* hide — unreadable is at least withheld — so the
+                        // fallback keeps the secret and only the diagnostic is worse.
+                        a.push(
+                            blank
+                                .as_ref()
+                                .map(|p| p.as_os_str().to_owned())
+                                .unwrap_or_else(|| OsString::from("/dev/null")),
+                        );
                     }
                     a.push(resolved.into_os_string());
                 }
@@ -616,6 +629,66 @@ fn expand(path: &Path, home: Option<&Path>) -> PathBuf {
 
 fn need_bwrap(mode: ShellIsolate) -> bool {
     mode != ShellIsolate::Off
+}
+
+/// The zero-byte file bound over a hidden *file*, made once per process and kept for as long as
+/// the process lives — it has to exist, unchanged and unreaped, while a child reads it (#903).
+///
+/// A directory hide is a `tmpfs`, which is empty because it is new. A file cannot be emptied, so
+/// something empty is bound over it, and it has to be an ordinary file: an open of the `/dev/null`
+/// this used to bind fails on the read-only mount bubblewrap remounts (`ro,nosuid,nodev`), because
+/// a character device on a `nodev` mount answers `EACCES` — not `EOF`. A program that needed the
+/// hidden file then crashed on a permission error instead of seeing nothing, which is the opposite
+/// of hiding it.
+///
+/// The file lives in a directory of its own with an unguessable name, because `/tmp` is
+/// world-writable: a predictable path could be occupied first, and a bind of somebody else's file
+/// (or a symlink to a real secret) over a hidden path would be worse than the leak it prevents.
+///
+/// It also cannot live under `/tmp` at all: `fs` mode replaces `/tmp` with an empty tmpfs before
+/// the hides are bound, so a source there would be gone by the time bubblewrap resolved it. The
+/// candidates are the runtime dir and `/var/tmp`, and `None` if neither can hold it.
+///
+/// `None` means the caller falls back to the device, which is a worse diagnostic but still
+/// withholds the bytes.
+fn empty_placeholder() -> Option<&'static Path> {
+    static BLANK: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BLANK
+        .get_or_init(|| {
+            let bases = [
+                std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+                Some(PathBuf::from("/var/tmp")),
+            ];
+            bases.into_iter().flatten().find_map(|base| blank_in(&base))
+        })
+        .as_ref()
+        .map(PathBuf::as_path)
+}
+
+/// A zero-byte file in `base`, in a private directory of its own, or `None` when `base` cannot
+/// hold one.
+fn blank_in(base: &Path) -> Option<PathBuf> {
+    if base.starts_with("/tmp") {
+        return None;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("eclipse-hide-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    let path = dir.join("empty");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    Some(path)
 }
 
 /// `bwrap` from `PATH`, executable and not a directory.
@@ -848,17 +921,29 @@ mod tests {
         let a = strings(&plan.args);
         let netrc_at = std::fs::canonicalize(&netrc).unwrap().display().to_string();
         let ssh_at = std::fs::canonicalize(&ssh).unwrap().display().to_string();
-        // A directory is emptied; a file cannot be, so the device that reads as nothing goes over
-        // it — which is what `~/.netrc`, `~/.git-credentials` and a `.env` need.
+        // A directory is emptied; a file cannot be, so an empty *file* goes over it. A device
+        // would be cheaper and wrong: bubblewrap remounts this bind `ro,nosuid,nodev`, and opening
+        // a device node there fails with `EACCES` rather than reading as nothing (#903).
         assert!(
             a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh_at),
             "{a:?}"
         );
-        assert!(
-            a.windows(3)
-                .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == netrc_at),
-            "{a:?}"
+        let source = a
+            .windows(3)
+            .find(|w| w[0] == "--ro-bind" && w[2] == netrc_at)
+            .map(|w| PathBuf::from(&w[1]))
+            .unwrap_or_else(|| panic!("no bind over the hidden file: {a:?}"));
+        assert_ne!(
+            source,
+            PathBuf::from("/dev/null"),
+            "a device on a `nodev` mount does not read as empty: {a:?}"
         );
+        let meta = std::fs::metadata(&source).expect("the placeholder exists");
+        assert!(
+            meta.is_file(),
+            "the placeholder is an ordinary file: {source:?}"
+        );
+        assert_eq!(meta.len(), 0, "the placeholder is empty: {source:?}");
         assert!(
             !a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == netrc_at),
             "a file cannot be tmpfs'd: {a:?}"
@@ -867,6 +952,46 @@ mod tests {
         assert!(
             !a.iter().any(|w| w.contains(".eclipse-never-exists")),
             "{a:?}"
+        );
+    }
+
+    /// `#903`: a hidden file is *emptied*, not made unopenable. The regression is one `cat`: the
+    /// `/dev/null` this used to bind answers `EACCES` on the read-only `nodev` mount bubblewrap
+    /// makes of it, so a program that needed the file — `git` for `~/.git-credentials`, `eclipse`
+    /// itself for its `.env` — died on a permission error instead of seeing nothing.
+    #[test]
+    fn a_hidden_file_reads_as_empty_instead_of_failing_to_open() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let secret = home.path().join(".env");
+        std::fs::write(&secret, "ECLIPSE_API_KEY=\n").unwrap();
+        let sb = hidden(ShellIsolate::Fs, &workspace, vec![secret.clone()]);
+        if sb.bwrap.is_none() {
+            // `fs` refuses without bubblewrap, and this test is about what the mount does.
+            return;
+        }
+        let at = std::fs::canonicalize(&secret)
+            .unwrap()
+            .display()
+            .to_string();
+        let plan = sb
+            .plan(OsStr::new("cat"), &[OsString::from(&at)], &workspace)
+            .unwrap();
+        let out = std::process::Command::new(&plan.program)
+            .args(&plan.args)
+            .output()
+            .expect("bubblewrap runs");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "cat of a hidden file failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "a hidden file reads as nothing, not as its bytes: {}",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 

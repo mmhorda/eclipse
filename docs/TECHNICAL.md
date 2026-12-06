@@ -74,7 +74,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `allow` by default because it writes the agent's own file. |
 | `tools_delegate` | The `delegate` tool: a child `Agent` on a named route, its `ChildLedger` (the per-run cap), `ConfigRoutes` (the production route lookup), `ChildApprover`, `flare_registry` / `flare_write_registry`, and `describe_children` for the readout. |
-| `flares` | `#171`: `FlareTool`, the per-group/per-route slot scheduler (`slots`, `RouteSlot`), the allowlists (`READ_TOOLS`, `WRITE_TOOLS`), `NoChildApprovals` (keeps child flares off the lead's approval gate), `CloseOnDrop` ledger guard, and the write-capable worktree orchestration + merge reporting. |
+| `flares` | `#171`: `FlareTool`, the per-group/per-route slot scheduler (`slots`, `RouteSlot`, and `pool` — the `#800` narrowing of the slot table by `[flares] routes` and a pin), the allowlists (`READ_TOOLS`, `WRITE_TOOLS`), `NoChildApprovals` (keeps child flares off the lead's approval gate), `CloseOnDrop` ledger guard, and the write-capable worktree orchestration + merge reporting. |
 | `worktree` | `#171` slice 3: `WorktreeRun`, `FlareWorktree`, `FlareChanges`, `MergeSummary`, `FileCollision` and `WorktreeError`. Creates one git worktree + branch per flare against an explicit repo path, detects cross-flare file collisions, merges disjoint branches back in one `--no-ff` git merge operation, and cleans up on finish or `Drop`. |
 | `tools_script` | The `script` tool: `list` (no approval) and run-by-name over `<config dir>/scripts/`, with the refusal table, the process environment and `run_to_completion` shared with `shell`. The description is built once, when the registry is, from the names it could see. |
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
@@ -96,6 +96,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `auth` | The dashboard's human door: `Stored` (a `pbkdf2-sha256$<iterations>$<salt>$<digest>` hash that carries its own parameters), `hash_password` / `verify_password`, `Credentials::{Password, Token}` with `resolve` / `check` / `mode`, and `write_env_vars` (in-place edit of `.env`, `0600`). `ring::pbkdf2` at 600,000 rounds, `getrandom` salt, hex-encoded. See *The dashboard's sign-in*. |
 | `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`, `Stopped`) and `Result` alias (`thiserror`), plus the provider failure taxonomy: `ProviderFailure`, its `kind()` / `is_retryable()` / `status()` / `body()` / `request_id()` and `HttpFailure` with the body, request id, `Retry-After` and a hint worth acting on. |
 | `diff` | `#656`: one parse of a unified diff into rows (`parse`), the pair of counts (`change`), the words a row carries (`label`, `+A −B`), the rows a tool result should be drawn as (`of_tool`), and a surface-sized `preview`. Three renderers consume it and none re-reads the text: the TUI's tool block, the REPL's stderr printer, and the dashboard's `calls::change`. |
+| `md` | The parse of an assistant reply (`#901`): one `Line` per source line, each a `LineKind` (`body`, `heading`, `fence`, `code`, `fence_end`) and a list of spans (`plain`, `strong`, `em`, `code`, `link`, `image`, `bullet`, `bar`, and the token kinds `keyword`, `str`, `comment`, `number`, `func`, `type`). Line-oriented because a reply streams: `parse_range` slices a character range but always parses from the top, so a chunk that begins inside a fence is still code. Token colour comes from a small table per language, never a grammar, and an unknown language is one colour. |
 
 ### `eclipse-cli` modules
 
@@ -107,7 +108,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
 | `loops_cli` | `/loop` in the terminal (`#173`): one `due` look per REPL turn, `last_reply` for the `--until` check, and the re-export of `loops::manage` so the plain REPL and the interface answer a `/loop` line in the same words. The interface's timer is `UiEvent::Tick`, not this module. |
 | `repl` | Line reader: `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
-| `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
+| `markdown` | The ANSI painter over `eclipse_core::md` (only used when stdout is a colour TTY): an SGR code per span kind, and the `┌`/`│`/`└` frame a fenced block is drawn in. It decides nothing about what a line *is* — that is `md`'s job, so the interface and the dashboard cannot disagree with it. |
 | `upgrade` | `eclipse upgrade [--check\|--dry-run]`: `locate` (marker → checkout), the refusals, the git steps through a `Runner` (so tests record the commands) and the exit verdicts. |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
 | `web_cmd` | `eclipse web passwd`: reads the password with echo off through `libc::termios` (an `EchoOff` guard restores the terminal even on an early return) or from stdin when there is no TTY, hashes it through `core::auth`, and writes `ECLIPSE_WEB_USER` / `ECLIPSE_WEB_PASSWORD_HASH` into `.env`. Prints the file and the two variable names, never a secret. |
@@ -3328,10 +3329,17 @@ mitigated and not tested.
   no cgroup), `process` (the default — a private PID namespace plus a per-call cgroup v2,
   filesystem unchanged) or `fs` (the same namespace and cgroup plus `/` read-only, a fresh `/tmp`,
   the workspace and scripts directory writable, `shell_isolate_hide` emptied — or, for a file,
-  bound over with `/dev/null` — and the network optional — bubblewrap, refused if it is missing).
+  bound over with a zero-byte file — and the network optional — bubblewrap, refused if it is
+  missing).
   Hides are resolved before they are compared with the workspace, so a symlinked home cannot make
   a hide erase it, and a hide that cannot be applied is reported rather than dropped in silence
-  (#552).
+  (#552). A hidden *file* is bound over with an empty file rather than `/dev/null`: bubblewrap
+  remounts that bind `ro,nosuid,nodev`, and a character device on a `nodev` mount answers `EACCES`
+  on `open` instead of reading as `EOF` — so the device made a hidden file fail to open, which
+  breaks the programs the hide exists to starve (`git` for `~/.git-credentials`, `eclipse` itself
+  for its `.env`) rather than leaving them with nothing (#903). `doctor` warns when a hide covers a
+  file the binary reads at startup, because that one costs the agent the tool that would describe
+  itself.
 - **Per-call cgroups v2 (`cgroup.rs`, `#242`)**: probed once at startup inside `Sandbox::new`
   (checking `/sys/fs/cgroup/cgroup.controllers`, `/proc/self/cgroup`, writable `cgroup.procs` at
   the LCA, delegated `memory` and `pids`, and a temporary leaf with writable `memory.max`,
@@ -3886,7 +3894,12 @@ asked for it. `Choice::{Auto, Off, List}` is the whole surface, one key rather t
 block: the question worth answering is "what is my model being told", and a list of booleans answers
 it badly. The gate is a case-insensitive substring of the model name because that is all a request
 knows before it is asked anything — safe here and not in `#245`, where the subject was a *host* and
-`contains("ollama")` matched `ollama.com`; a model name is not a URL. Resolution happens once, in
+`contains("ollama")` matched `ollama.com`; a model name is not a URL. Three blocks carry an empty
+gate — `task-completion`, `parallel-tool-calls` and `tool-use-enforcement` — because they are rules
+about being an agent rather than about being a particular model, and a name no family matches is
+exactly the model nobody wrote a gate for (#904); the enforcement block's own scope names the agent
+itself next to the machine and the repository, and forbids handing back a lookup it could perform.
+Resolution happens once, in
 `context_files::Context::with_guidance`, from `[provider] model`; `assemble` puts the text straight
 after the configured sentence and before the `AGENT.md` layers, so `off` leaves exactly the prompt
 plus the files. The whole library is held under `MAX_CHARS` (4000) by a test because it rides in the
@@ -4015,6 +4028,10 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/sessions/:id/plan` | login | `#657`: `{revision, summary, done, total, counts, items:[{id, label, content, status, parent, current}]}`, or `null` for a session with no plan. `plan_json` is the one function that builds it, and the live `tool_result` event carries the same object under `plan` — which is what makes a reloaded panel equal the one a run painted |
 | `GET /api/sessions/:id/activity` | login | `#723`: the whole panel — `{counts:{plan, plan_total, background, queued, delegates}, sections:[{kind, header, news, rows:[{cells, text, session, bad}]}]}`. Built by `eclipse_core::panel`, the same functions the terminal's region draws from; the queued rows come from the live run's own `Steer` queue, so they disappear when it is drained. An empty session is `sections: []`, not an error |
 | `GET /api/sessions/:id/children` | login | `#723`: the children one chat run delegated, from `Store::children` — `{children:[{route, session_id, prompt_tokens, completion_tokens, iterations, failed}]}`. A session that delegated nothing is an empty list |
+| `GET /api/fs/list?path=.` | login | `#810`: one directory level of the workspace — `{path, entries:[{name, kind, size}], more, truncated}`, `kind` one of `dir`/`file`/`link`, directories first then names, capped at 500 with `more` counting what was left out. `.env` and its variants are absent, and so is every path under `[tools] shell_isolate_hide` |
+| `GET /api/fs/read-text?path=…` | login | a bounded preview: `{path, binary, bytes, text}`. Binary is answered as `binary: true` with no `text`, never as mojibake or a 500; a file over 256 KiB is refused naming its size |
+| `GET /api/fs/download?path=…` | login | the bytes as `Content-Disposition: attachment` with both `filename` (ASCII, punctuation neutralised) and `filename*=UTF-8''…` (RFC 5987), `text/plain; charset=utf-8` only for a known text extension and `application/octet-stream` otherwise, plus `X-Content-Type-Options: nosniff`. Over 64 MiB is refused naming the size |
+| (all three) | — | every path resolves through `eclipse_core::tools::confine` — the function `read_file`, `write_file` and `patch` already use — so `..`, an absolute path outside the root, and a symlink that leaves it are one refusal shape: **400** with the sentence. Hidden roots are compared after resolution, so a symlink pointing at `~/.ssh` is refused like the path itself |
 | `GET /api/boot?session=<id>` | login | the boot order for the page (`#643`): `session_id` (a stored id, or `null` when the store is empty and a blank page would open) and `stale` — a URL id that no longer resolves opens the newest row and says so, so the page can say it once instead of opening a blank pane at a session the reader cannot see. A URL id that resolves is returned as-is (even an archived one — a bookmark is not a filter); an empty value is the blank one, not a stale one; an absent `session` is the newest. The order is the store's own (`store.list()`, pinned-first), the same order the sidebar draws |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
 | `GET /api/providers` | login | `{providers: [{name, base_url, lanes, reachable}], current}` — `Agent::providers()`, i.e. `router::providers()` over `route_infos()`: one row per distinct `base_url`, named for the route a person wrote down (`default` when it is there), with every route on that address under `lanes`; `current` is `Agent::pinned_route()`, or the first route while nothing is pinned — the lane the next turn starts on, never a model name two lanes could serve; `reachable` is a 400 ms TCP connect, `false` for no route at all; the dashboard's provider step renders exactly this and its pick posts `{model, route}` to `POST /api/model` (#718) |
@@ -4240,6 +4257,15 @@ the dashboard used to print in full are folds now, and neither touches what is s
   call that could not be parsed is shown as it came, cut.
 - `tool_call_delta` no longer streams argument bytes into a bubble: the row says it is working a
   call out and is then replaced by the real one.
+- **A written file is a card (`#812`).** `calls::deliverable(name, arguments)` is the one rule
+  that decides what a call row may hand over: `write_file` and `patch` answer the `path` they
+  wrote, and `read_file`, `shell` and `script` answer nothing — reading a file is not producing
+  one, and `script` names a script in the scripts directory rather than a file it produced. The
+  path travels as `file` beside the result, and in `GET /api/sessions/:id` beside the stored call,
+  and only when the outcome is `ok`: a row that refused offers nothing. The card fetches
+  `/api/fs/list` once for the size and kind and `/api/fs/read-text` at the click, so reachability is
+  answered by the route rather than promised at render, and both verbs go through the `#810`
+  routes — the page never names a path of its own.
 - **A result is not a block.** A stored `tool` message is the answer to the call above it, so the
   page attaches its text to that call's row (`tool_call_id` → the row) instead of printing it, and
   a turn with three calls is three lines. The row carries the terminal's mark — `⏺` running, `✓`

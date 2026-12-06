@@ -1,0 +1,1003 @@
+//! `#901`: one parse of an assistant reply, in core, for three surfaces to draw.
+//!
+//! A reply is markdown, and three surfaces draw it: the CLI's stderr/stdout printer, the
+//! full-screen interface, and the dashboard. Two of them had no parser at all, and the one that
+//! did — `eclipse_cli::markdown` — emitted ANSI directly, so its rules could not be reused and
+//! could not be checked anywhere but the terminal.
+//!
+//! This module answers *what a line is*, never *what it looks like*. It returns blocks and spans,
+//! the same shape `diff::Row` already has, and each surface chooses colour, a frame and a width
+//! from that. A rule that lives in a page is a rule no test in this repository can check; a rule
+//! that lives here is checked once and obeyed by all three.
+//!
+//! Two rules are worth stating because they are the ones a renderer gets wrong:
+//!
+//! * **A fenced block is literal.** Inside a fence, `**1**` is four characters of code, not bold
+//!   text. The fence's own state is carried by [`Parser`] between lines, so a block that opens on
+//!   one line and closes ten lines later is one block.
+//! * **A wrong highlight is worse than none.** Token colour comes from a small table per language,
+//!   not a grammar: an unknown language — and anything the table does not recognise — is drawn in
+//!   one colour. A reader cannot tell a keyword from a lie, so we never guess.
+//!
+//! The parse is line-oriented on purpose. A reply streams: the printer holds back an incomplete
+//! line until its newline arrives, and the interface hands finished lines over to the scrollback
+//! as they are done. A parser that needed the whole text would draw a different transcript while
+//! a run was live than after a reload.
+
+use serde::{Deserialize, Serialize};
+
+/// A language a fenced block can be coloured in.
+///
+/// The set is what this agent actually writes, not a catalogue. Everything else is [`Lang::Other`]
+/// and is drawn in one colour, with the name the model gave it still shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lang {
+    Rust,
+    Python,
+    Bash,
+    Json,
+    Toml,
+    Js,
+    Other,
+}
+
+impl Lang {
+    /// The language of a fence's info string (` ```rust `, ` ```py title=x `).
+    pub fn of(info: &str) -> Lang {
+        let first = info
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match first.as_str() {
+            "rust" | "rs" => Lang::Rust,
+            "python" | "py" | "python3" => Lang::Python,
+            "bash" | "sh" | "shell" | "zsh" | "console" => Lang::Bash,
+            "json" | "jsonc" | "json5" => Lang::Json,
+            "toml" => Lang::Toml,
+            "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx" | "mjs" | "node" => Lang::Js,
+            _ => Lang::Other,
+        }
+    }
+}
+
+/// What a span of a line is: prose emphasis, or a kind of code token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Text drawn as written.
+    Plain,
+    Strong,
+    Em,
+    /// An inline `` `code` `` span, and — inside a fence — nothing: fenced text is [`Kind::Plain`]
+    /// until a token table claims part of it.
+    Code,
+    Link,
+    /// The `[image: alt]` a picture's markdown collapses to.
+    Image,
+    /// A list's bullet.
+    Bullet,
+    /// A block quote's bar.
+    Bar,
+    Keyword,
+    Str,
+    Comment,
+    Number,
+    Func,
+    Type,
+}
+
+/// One run of a line and what it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub text: String,
+    pub kind: Kind,
+}
+
+impl Span {
+    fn new(text: impl Into<String>, kind: Kind) -> Span {
+        Span {
+            text: text.into(),
+            kind,
+        }
+    }
+}
+
+/// What a whole line is, before any colour is chosen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineKind {
+    /// Prose: paragraphs, list items and quotes alike. The spans carry the decoration.
+    Body,
+    /// A `#`..`####` header, with its level. Five or more `#` stay [`LineKind::Body`].
+    Heading(u8),
+    /// The opening line of a fence: a frame's top, carrying the language when one was named.
+    Fence { lang: Lang, info: String },
+    /// A line inside a fence, tokenised when the language is known.
+    Code,
+    /// The closing line of a fence: a frame's bottom.
+    FenceEnd,
+}
+
+/// One line of a parsed reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line {
+    pub kind: LineKind,
+    pub spans: Vec<Span>,
+}
+
+impl Line {
+    fn new(kind: LineKind, spans: Vec<Span>) -> Line {
+        Line { kind, spans }
+    }
+
+    /// The line's text with every marker removed — what a reader would see on a surface that
+    /// draws no colour at all.
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+}
+
+/// Fence state carried between lines. Create one per reply and feed it every line in order.
+#[derive(Debug, Clone, Default)]
+pub struct Parser {
+    /// Inside a fenced block opened with this character, this many times, in this language.
+    fence: Option<(char, usize, Lang, String)>,
+}
+
+impl Parser {
+    /// Forget any open fence. Call between replies.
+    pub fn reset(&mut self) {
+        self.fence = None;
+    }
+
+    /// Whether a fence is still open — the state a surface needs when it stops mid-block.
+    pub fn in_fence(&self) -> bool {
+        self.fence.is_some()
+    }
+
+    /// Parse one line (without its newline).
+    pub fn line(&mut self, line: &str) -> Line {
+        let trimmed = line.trim_start();
+        if let Some((ch, len, lang, _)) = self.fence.clone() {
+            let run = trimmed.chars().take_while(|&c| c == ch).count();
+            if run >= len && trimmed[run * ch.len_utf8()..].trim().is_empty() {
+                self.fence = None;
+                return Line::new(LineKind::FenceEnd, Vec::new());
+            }
+            if line.is_empty() {
+                return Line::new(LineKind::Code, Vec::new());
+            }
+            return Line::new(LineKind::Code, code_spans(lang, line));
+        }
+        if let Some((ch, len, info)) = fence_open(trimmed) {
+            let lang = Lang::of(&info);
+            self.fence = Some((ch, len, lang, info.clone()));
+            return Line::new(LineKind::Fence { lang, info }, Vec::new());
+        }
+        if let Some((level, text)) = header(line) {
+            // A heading's own markers are still markers: `## **bold**` is a bold heading, not a
+            // heading with two asterisks in it.
+            return Line::new(LineKind::Heading(level), inline(text));
+        }
+        if trimmed.starts_with('>') {
+            let mut depth = 0u8;
+            let mut body = trimmed;
+            while let Some(rest) = body.strip_prefix('>') {
+                depth = depth.saturating_add(1);
+                body = rest.strip_prefix(' ').unwrap_or(rest);
+            }
+            let mut spans = vec![Span::new("│ ".repeat(depth as usize), Kind::Bar)];
+            spans.extend(inline(body));
+            return Line::new(LineKind::Body, spans);
+        }
+        let indent = &line[..line.len() - trimmed.len()];
+        if let Some(item) = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|m| trimmed.strip_prefix(m))
+        {
+            let mut spans = Vec::new();
+            if !indent.is_empty() {
+                spans.push(Span::new(indent, Kind::Plain));
+            }
+            spans.push(Span::new("•", Kind::Bullet));
+            spans.push(Span::new(" ", Kind::Plain));
+            spans.extend(inline(item));
+            return Line::new(LineKind::Body, spans);
+        }
+        Line::new(LineKind::Body, inline(line))
+    }
+}
+
+/// Parse a whole reply, one entry per line, no trailing newline added.
+pub fn parse(text: &str) -> Vec<Line> {
+    let mut parser = Parser::default();
+    text.split('\n').map(|l| parser.line(l)).collect()
+}
+
+/// The lines of `text` that start at or after `from` characters and before `to`.
+///
+/// The interface hands a growing answer to the scrollback in character ranges (`#837`), and a
+/// fence that opened before the range still has to be drawn as a fence: the parse always starts at
+/// the beginning of the reply and only the *reporting* is sliced.
+pub fn parse_range(text: &str, from: usize, to: usize) -> Vec<Line> {
+    let mut parser = Parser::default();
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for line in text.split('\n') {
+        let parsed = parser.line(line);
+        if at >= from && at < to {
+            out.push(parsed);
+        }
+        at += line.chars().count() + 1; // the newline that ended it
+    }
+    out
+}
+
+fn fence_open(trimmed: &str) -> Option<(char, usize, String)> {
+    let ch = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = trimmed.chars().take_while(|&c| c == ch).count();
+    let info = &trimmed[len..];
+    // "```code```" on one line is inline code, not a fence.
+    if len < 3 || (ch == '`' && info.contains('`')) {
+        return None;
+    }
+    let first = info.split_whitespace().next().unwrap_or("");
+    Some((ch, len, first.to_string()))
+}
+
+fn header(line: &str) -> Option<(u8, &str)> {
+    let t = line.trim_start();
+    if line.len() - t.len() > 3 {
+        return None;
+    }
+    let level = t.chars().take_while(|&c| c == '#').count();
+    if !(1..=4).contains(&level) {
+        return None;
+    }
+    let text = t[level..].strip_prefix(' ')?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some((level as u8, text))
+}
+
+/// Position of the first run of exactly `n` backticks at or after `from`.
+fn find_backtick_run(chars: &[char], from: usize, n: usize) -> Option<usize> {
+    let mut i = from;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let start = i;
+            while i < chars.len() && chars[i] == '`' {
+                i += 1;
+            }
+            if i - start == n {
+                return Some(start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// `[text](url)` starting at `chars[i] == '['`: returns (text, url, index after `)`).
+fn parse_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
+    let mut depth = 0usize;
+    let mut close = None;
+    for (j, &c) in chars.iter().enumerate().skip(i) {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(j);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    if chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut end = None;
+    for (j, &c) in chars.iter().enumerate().skip(close + 1) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(j);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = end?;
+    let url: String = chars[close + 2..end].iter().collect();
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((chars[i + 1..close].iter().collect(), url, end + 1))
+}
+
+/// The inline spans of one line of prose.
+///
+/// `strong` and `em` are carried on the nested spans, not on a wrapper: a surface that draws
+/// bold-inside-italic chooses how to combine them, and a line-oriented renderer never has to
+/// reopen a style.
+fn inline(s: &str) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    inline_into(s, &mut out);
+    merge(out)
+}
+
+fn inline_into(s: &str, out: &mut Vec<Span>) {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut plain = String::new();
+    macro_rules! flush {
+        () => {
+            if !plain.is_empty() {
+                out.push(Span::new(std::mem::take(&mut plain), Kind::Plain));
+            }
+        };
+    }
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '`' => {
+                let n = chars[i..].iter().take_while(|&&c| c == '`').count();
+                if let Some(end) = find_backtick_run(&chars, i + n, n) {
+                    let code: String = chars[i + n..end].iter().collect();
+                    flush!();
+                    out.push(Span::new(code.trim_matches(' '), Kind::Code));
+                    i = end + n;
+                    continue;
+                }
+                plain.push_str(&"`".repeat(n));
+                i += n;
+                continue;
+            }
+            '*' if chars.get(i + 1) == Some(&'*') => {
+                let start = i + 2;
+                let closing = (start + 1..chars.len().saturating_sub(1)).find(|&j| {
+                    chars[j] == '*' && chars[j + 1] == '*' && !chars[j - 1].is_whitespace()
+                });
+                if let Some(j) = closing.filter(|_| {
+                    chars
+                        .get(start)
+                        .is_some_and(|c| !c.is_whitespace() && *c != '*')
+                }) {
+                    flush!();
+                    let inner: String = chars[start..j].iter().collect();
+                    let at = out.len();
+                    inline_into(&inner, out);
+                    for span in &mut out[at..] {
+                        if span.kind == Kind::Plain {
+                            span.kind = Kind::Strong;
+                        }
+                    }
+                    i = j + 2;
+                    continue;
+                }
+            }
+            '*' => {
+                let start = i + 1;
+                let closing = (start + 1..chars.len()).find(|&j| {
+                    chars[j] == '*'
+                        && chars.get(j + 1) != Some(&'*')
+                        && chars[j - 1] != '*'
+                        && !chars[j - 1].is_whitespace()
+                });
+                if let Some(j) = closing.filter(|_| {
+                    chars
+                        .get(start)
+                        .is_some_and(|c| !c.is_whitespace() && *c != '*')
+                }) {
+                    flush!();
+                    let inner: String = chars[start..j].iter().collect();
+                    let at = out.len();
+                    inline_into(&inner, out);
+                    for span in &mut out[at..] {
+                        if span.kind == Kind::Plain {
+                            span.kind = Kind::Em;
+                        }
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            '[' | '!' => {
+                let is_image = c == '!';
+                let open = if is_image { i + 1 } else { i };
+                if chars.get(open) == Some(&'[') {
+                    if let Some((text, url, next)) = parse_link(&chars, open) {
+                        flush!();
+                        if is_image {
+                            out.push(Span::new(format!("[image: {text}]"), Kind::Image));
+                        } else {
+                            out.push(Span::new(text, Kind::Link));
+                        }
+                        out.push(Span::new(format!(" ({url})"), Kind::Plain));
+                        i = next;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        plain.push(c);
+        i += 1;
+    }
+    flush!();
+}
+
+/// Join adjacent spans of the same kind, and drop the empty ones: a line of prose is one span,
+/// not one span per character, and a surface draws a run per span.
+fn merge(spans: Vec<Span>) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.kind == span.kind => last.text.push_str(&span.text),
+            _ => out.push(span),
+        }
+    }
+    out
+}
+
+/// The token table for a language, or `None` when we have none.
+///
+/// `func_after` is the word that introduces a name (`fn`, `def`, `function`), `capitals` says an
+/// identifier starting uppercase is a type, and `values` says `$name` is a value (the shell).
+struct Spec {
+    keywords: &'static [&'static str],
+    comments: &'static [&'static str],
+    quotes: &'static [char],
+    func_after: &'static [&'static str],
+    capitals: bool,
+    values: bool,
+}
+
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "box", "break", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
+    "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
+    "type", "unsafe", "use", "where", "while", "yield",
+];
+
+const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+const BASH_KEYWORDS: &[&str] = &[
+    "case", "do", "done", "elif", "else", "esac", "fi", "for", "function", "if", "in", "local",
+    "read", "return", "then", "until", "while", "export", "declare", "exit", "cd", "set", "echo",
+    "printf", "test", "source", "sudo", "then",
+];
+
+const JSON_KEYWORDS: &[&str] = &["true", "false", "null"];
+
+const TOML_KEYWORDS: &[&str] = &["true", "false"];
+
+const JS_KEYWORDS: &[&str] = &[
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "of",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "while",
+    "yield",
+];
+
+fn spec(lang: Lang) -> Option<Spec> {
+    let s = match lang {
+        Lang::Rust => Spec {
+            keywords: RUST_KEYWORDS,
+            comments: &["//"],
+            quotes: &['"'],
+            func_after: &["fn"],
+            capitals: true,
+            values: false,
+        },
+        Lang::Python => Spec {
+            keywords: PYTHON_KEYWORDS,
+            comments: &["#"],
+            quotes: &['"', '\''],
+            func_after: &["def", "class"],
+            capitals: true,
+            values: false,
+        },
+        Lang::Bash => Spec {
+            keywords: BASH_KEYWORDS,
+            comments: &["#"],
+            quotes: &['"', '\''],
+            func_after: &["function"],
+            capitals: false,
+            values: true,
+        },
+        Lang::Json => Spec {
+            keywords: JSON_KEYWORDS,
+            comments: &[],
+            quotes: &['"'],
+            func_after: &[],
+            capitals: false,
+            values: false,
+        },
+        Lang::Toml => Spec {
+            keywords: TOML_KEYWORDS,
+            comments: &["#"],
+            quotes: &['"', '\''],
+            func_after: &[],
+            capitals: false,
+            values: false,
+        },
+        Lang::Js => Spec {
+            keywords: JS_KEYWORDS,
+            comments: &["//", "/*"],
+            quotes: &['"', '\'', '`'],
+            func_after: &["function"],
+            capitals: true,
+            values: false,
+        },
+        Lang::Other => return None,
+    };
+    Some(s)
+}
+
+/// The spans of one line inside a fence.
+fn code_spans(lang: Lang, line: &str) -> Vec<Span> {
+    let Some(spec) = spec(lang) else {
+        return vec![Span::new(line, Kind::Plain)];
+    };
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<Span> = Vec::new();
+    let mut i = 0;
+    // The last word read, so `fn name` can colour the name as a function.
+    let mut after: Option<String> = None;
+    let push = |text: String, kind: Kind, out: &mut Vec<Span>| {
+        if text.is_empty() {
+            return;
+        }
+        match out.last_mut() {
+            Some(last) if last.kind == kind => last.text.push_str(&text),
+            _ => out.push(Span::new(text, kind)),
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        // A comment runs to the end of the line; there is no block state to carry.
+        if spec.comments.iter().any(|m| starts_with(&chars[i..], m)) {
+            let rest: String = chars[i..].iter().collect();
+            push(rest, Kind::Comment, &mut out);
+            break;
+        }
+        if spec.quotes.contains(&c) {
+            let mut j = i + 1;
+            while j < chars.len() {
+                if chars[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == c {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            let j = j.min(chars.len());
+            let text: String = chars[i..j].iter().collect();
+            push(text, Kind::Str, &mut out);
+            after = None;
+            i = j;
+            continue;
+        }
+        // A shell's `$name` / `${...}` is a value, and colouring it as one is the difference
+        // between reading a script and scanning it.
+        if spec.values && c == '$' {
+            let mut j = i + 1;
+            if chars.get(j) == Some(&'{') {
+                while j < chars.len() && chars[j] != '}' {
+                    j += 1;
+                }
+                j = (j + 1).min(chars.len());
+            } else {
+                while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+            }
+            let text: String = chars[i..j].iter().collect();
+            push(text, Kind::Str, &mut out);
+            after = None;
+            i = j;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].is_alphanumeric() || chars[j] == '_' || chars[j] == '.')
+            {
+                j += 1;
+            }
+            let text: String = chars[i..j].iter().collect();
+            push(text, Kind::Number, &mut out);
+            after = None;
+            i = j;
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' {
+            let mut j = i;
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            let word: String = chars[i..j].iter().collect();
+            let kind = if after
+                .as_deref()
+                .is_some_and(|w| spec.func_after.contains(&w))
+            {
+                Kind::Func
+            } else if spec.keywords.contains(&word.as_str()) {
+                Kind::Keyword
+            } else if spec.capitals && word.starts_with(|c: char| c.is_uppercase()) {
+                Kind::Type
+            } else {
+                Kind::Plain
+            };
+            push(word.clone(), kind, &mut out);
+            after = Some(word);
+            i = j;
+            continue;
+        }
+        // Whitespace and punctuation: kept, and drawn as written.
+        if c.is_whitespace() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let text: String = chars[i..j].iter().collect();
+            push(text, Kind::Plain, &mut out);
+            i = j;
+            continue;
+        }
+        push(c.to_string(), Kind::Plain, &mut out);
+        after = None;
+        i += 1;
+    }
+    out
+}
+
+fn starts_with(chars: &[char], mark: &str) -> bool {
+    let mut i = 0;
+    for m in mark.chars() {
+        match chars.get(i) {
+            Some(&c) if c == m => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_of(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| l.text()).collect()
+    }
+
+    fn kinds(lines: &[Line]) -> Vec<Vec<Kind>> {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.kind).collect())
+            .collect()
+    }
+
+    #[test]
+    fn headers_one_to_four_are_headers_and_five_is_prose() {
+        for level in 1..=4u8 {
+            let line = Parser::default().line(&format!("{} Title", "#".repeat(level as usize)));
+            assert_eq!(line.kind, LineKind::Heading(level));
+            assert_eq!(line.text(), "Title");
+        }
+        assert_eq!(Parser::default().line("##### small").kind, LineKind::Body);
+        assert_eq!(
+            Parser::default().line("    # indented code").kind,
+            LineKind::Body
+        );
+    }
+
+    #[test]
+    fn inline_emphasis_and_code_become_spans() {
+        let line = Parser::default().line("a **b** c");
+        assert_eq!(line.text(), "a b c");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Strong && s.text == "b"));
+
+        let line = Parser::default().line("a *b* c");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Em && s.text == "b"));
+
+        let line = Parser::default().line("a `b*c*` d");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Code && s.text == "b*c*"));
+        assert_eq!(line.text(), "a b*c* d");
+    }
+
+    #[test]
+    fn nested_emphasis_is_one_span_with_both_kinds_available() {
+        // `**bold *both* bold**`: the inner words are emphasis, the outer ones strong. A surface
+        // that draws only one of them still draws readable text, which is why the kinds are on
+        // the spans and not on a wrapper.
+        let line = Parser::default().line("**bold *both* bold**");
+        assert_eq!(line.text(), "bold both bold");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Strong && s.text.contains("bold")));
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Em && s.text == "both"));
+    }
+
+    #[test]
+    fn unbalanced_or_spaced_markers_stay_literal() {
+        for s in [
+            "2 * 3 * 4",
+            "**not closed",
+            "a * b",
+            "snake_case_name",
+            "`open",
+        ] {
+            assert_eq!(Parser::default().line(s).text(), s, "{s}");
+        }
+    }
+
+    #[test]
+    fn lists_get_a_bullet_span_and_keep_their_indent() {
+        for marker in ["-", "*", "+"] {
+            let line = Parser::default().line(&format!("  {marker} item **x**"));
+            assert_eq!(line.text(), "  • item x");
+            assert_eq!(line.spans[0].text, "  ");
+            assert_eq!(line.spans[1].kind, Kind::Bullet);
+        }
+        assert_eq!(Parser::default().line("-notalist").text(), "-notalist");
+    }
+
+    #[test]
+    fn blockquotes_get_a_bar_span_per_level() {
+        let line = Parser::default().line(">> deep");
+        assert_eq!(line.text(), "│ │ deep");
+        assert_eq!(line.spans[0].kind, Kind::Bar);
+    }
+
+    #[test]
+    fn links_and_pictures_keep_their_url_and_say_what_they_are() {
+        let line = Parser::default().line("see [the docs](https://example.com/a_b) now");
+        assert_eq!(line.text(), "see the docs (https://example.com/a_b) now");
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Link && s.text == "the docs"));
+
+        let line = Parser::default().line("![logo](http://x/y.png)");
+        assert_eq!(line.text(), "[image: logo] (http://x/y.png)");
+        assert!(line.spans.iter().any(|s| s.kind == Kind::Image));
+
+        assert_eq!(Parser::default().line("[no url]").text(), "[no url]");
+        assert_eq!(Parser::default().line("[a](b c)").text(), "[a](b c)");
+    }
+
+    #[test]
+    fn a_fence_carries_its_language_and_closes_on_its_own_run() {
+        let mut p = Parser::default();
+        let open = p.line("```rust");
+        assert_eq!(
+            open.kind,
+            LineKind::Fence {
+                lang: Lang::Rust,
+                info: "rust".into()
+            }
+        );
+        assert!(p.in_fence());
+        assert_eq!(p.line("let x = 1;").kind, LineKind::Code);
+        assert_eq!(p.line("```").kind, LineKind::FenceEnd);
+        assert!(!p.in_fence());
+
+        // A shorter run does not close a longer fence; four backticks close four.
+        let mut p = Parser::default();
+        p.line("````");
+        assert_eq!(p.line("```").kind, LineKind::Code);
+        assert_eq!(p.line("````").kind, LineKind::FenceEnd);
+    }
+
+    #[test]
+    fn code_inside_a_fence_is_literal_text() {
+        let lines = parse("```rust\nlet x = **1**;\n\n# not a header\n```\n**after**");
+        assert_eq!(
+            lines[0].kind,
+            LineKind::Fence {
+                lang: Lang::Rust,
+                info: "rust".into()
+            }
+        );
+        assert_eq!(lines[1].text(), "let x = **1**;");
+        assert_eq!(lines[2].text(), "");
+        assert_eq!(lines[3].text(), "# not a header");
+        assert_eq!(lines[4].kind, LineKind::FenceEnd);
+        assert!(lines[5].spans.iter().any(|s| s.kind == Kind::Strong));
+    }
+
+    #[test]
+    fn tokens_are_classified_in_a_known_language() {
+        let lines = parse("```rust\nfn main() {\n    let name = \"x\"; // say hi\n}\n```");
+        let code = &lines[1];
+        assert_eq!(code.kind, LineKind::Code);
+        assert!(code
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Keyword && s.text == "fn"));
+        assert!(code
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Func && s.text == "main"));
+
+        let line = &lines[2];
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Keyword && s.text == "let"));
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Str && s.text == "\"x\""));
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Comment && s.text == "// say hi"));
+        // What is drawn is what the model wrote: the token split changes colour, never text.
+        assert_eq!(line.text(), "    let name = \"x\"; // say hi");
+    }
+
+    #[test]
+    fn python_bash_json_and_toml_are_coloured_and_an_unknown_language_is_not() {
+        let py = parse("```python\ndef go(n):\n    return n + 1  # note\n```");
+        assert!(py[1]
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Func && s.text == "go"));
+        assert!(py[2]
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Comment && s.text == "# note"));
+
+        let sh = parse("```bash\nif [ -f \"$HOME/x\" ]; then echo 1; fi\n```");
+        assert!(sh[1]
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Keyword && s.text == "if"));
+        assert!(sh[1]
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Str && s.text == "\"$HOME/x\""));
+
+        let js = parse("```json\n{\"a\": 2, \"b\": null}\n```");
+        assert!(js[1].spans.iter().any(|s| s.kind == Kind::Str));
+        assert!(js[1]
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Number && s.text == "2"));
+        assert!(js[1]
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Keyword && s.text == "null"));
+
+        let toml = parse("```toml\n[a]\nk = 1 # why\n```");
+        assert!(toml[2]
+            .spans
+            .iter()
+            .any(|s| s.kind == Kind::Number && s.text == "1"));
+        assert!(toml[2].spans.iter().any(|s| s.kind == Kind::Comment));
+
+        let other = parse("```haskell\nmain = putStrLn \"x\"\n```");
+        assert_eq!(
+            other[0].kind,
+            LineKind::Fence {
+                lang: Lang::Other,
+                info: "haskell".into()
+            }
+        );
+        assert_eq!(other[1].spans.len(), 1, "one colour, no guesses");
+        assert_eq!(other[1].spans[0].kind, Kind::Plain);
+    }
+
+    #[test]
+    fn a_range_still_knows_it_is_inside_a_fence() {
+        // The interface hands a growing answer over in chunks; a chunk that begins mid-fence must
+        // still be drawn as code, so the parse starts at the top of the reply.
+        let text = "before\n```rust\nlet a = 1;\nlet b = 2;\n```\nafter";
+        let from = "before\n```rust\n".len();
+        let lines = parse_range(text, from, text.len());
+        assert_eq!(lines[0].text(), "let a = 1;");
+        assert_eq!(lines[0].kind, LineKind::Code);
+        assert!(lines[0].spans.iter().any(|s| s.kind == Kind::Number));
+        assert_eq!(lines[2].kind, LineKind::FenceEnd);
+    }
+
+    #[test]
+    fn tables_and_strikethrough_pass_through_untouched() {
+        let lines = parse("| a | b |\n|---|---|\n~~gone~~");
+        assert_eq!(text_of(&lines), vec!["| a | b |", "|---|---|", "~~gone~~"]);
+    }
+
+    #[test]
+    fn multibyte_text_does_not_panic_or_split() {
+        let line = Parser::default().line("## Ünïcode **日本語**");
+        assert_eq!(line.kind, LineKind::Heading(2));
+        assert_eq!(line.text(), "Ünïcode 日本語");
+
+        let line = Parser::default().line("日本語 *éé* — [é](http://é)");
+        assert_eq!(line.text(), "日本語 éé — é (http://é)");
+
+        let lines = parse("```é\n日本\n```");
+        assert_eq!(lines[1].text(), "日本");
+        assert_eq!(lines[1].kind, LineKind::Code);
+    }
+
+    #[test]
+    fn a_line_is_merged_into_runs_not_characters() {
+        let line = Parser::default().line("plain words with no markers at all");
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(kinds(&[line])[0], vec![Kind::Plain]);
+    }
+}

@@ -13,6 +13,7 @@ use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::commands::{Front, Parsed};
 use eclipse_core::contextbar::Reading;
+use eclipse_core::md;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::session::{FlareJobRow, FlareRunRow};
 use eclipse_core::tools::Approver;
@@ -963,6 +964,11 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // route, session, tokens and whether it failed, read from the store the `delegate` call
         // wrote, so a reopened session lists them too.
         .route("/api/sessions/:id/children", get(get_children))
+        // `#810`: the workspace the agent writes into, read-only. Writes are not here: a page that
+        // writes is a different promise than a page that reads.
+        .route("/api/fs/list", get(crate::fs::list))
+        .route("/api/fs/read-text", get(crate::fs::read_text))
+        .route("/api/fs/download", get(crate::fs::download))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -1635,7 +1641,9 @@ fn palette_css() -> String {
         ":root {{ color-scheme: dark; \
          --bg:{}; --panel:{}; --line:{}; --hover:{}; \
          --fg:{}; --dim:{}; --faint:{}; --rule:{}; \
-         --accent:{}; --user:{}; --ok:{}; --warn:{}; --bad:{}; --ink:{}; }}",
+         --accent:{}; --user:{}; --ok:{}; --warn:{}; --bad:{}; --ink:{}; \
+         --k-keyword:{}; --k-string:{}; --k-comment:{}; --k-number:{}; --k-func:{}; \
+         --k-type:{}; }}",
         rgb(p::BG),
         rgb(p::PANEL),
         rgb(p::LINE),
@@ -1653,6 +1661,12 @@ fn palette_css() -> String {
         rgb(p::WARN),
         rgb(p::BAD),
         rgb(p::INK),
+        rgb(p::CODE_KEYWORD),
+        rgb(p::CODE_STRING),
+        rgb(p::CODE_COMMENT),
+        rgb(p::CODE_NUMBER),
+        rgb(p::CODE_FUNC),
+        rgb(p::CODE_TYPE),
     )
 }
 
@@ -3404,6 +3418,15 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                 .iter()
                 .filter_map(|m| {
                     let mut v = serde_json::to_value(m).ok()?;
+                    // `#901`: the reply's parse travels with the stored message, so a reloaded
+                    // transcript is drawn by the same rule as the live one — a fence in a stored
+                    // answer is a fence, not a row of backticks.
+                    if m.role == eclipse_core::message::Role::Assistant {
+                        if let Some(text) = m.content.as_deref() {
+                            v["md"] = serde_json::to_value(md::parse(text))
+                                .unwrap_or(serde_json::Value::Null);
+                        }
+                    }
                     let calls: Vec<serde_json::Value> = m
                         .tool_calls
                         .iter()
@@ -3423,6 +3446,16 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                                 if let Some(change) = calls::change(&c.function.name, text) {
                                     row["change"] = serde_json::to_value(change)
                                         .unwrap_or(serde_json::Value::Null);
+                                }
+                                // `#812`: the same rule the live result applies — the file a call
+                                // produced, only when the call worked, so a reloaded row offers
+                                // exactly what the run did.
+                                if state == calls::Outcome::Ok {
+                                    if let Some(file) =
+                                        calls::deliverable(&c.function.name, &c.function.arguments)
+                                    {
+                                        row["file"] = serde_json::Value::String(file);
+                                    }
                                 }
                             }
                             row
@@ -5289,8 +5322,9 @@ fn notice_stream(answer: Answer) -> EventStream {
     Sse::new(stream::iter(events).boxed())
 }
 
-/// Streams agent progress as server-sent events: `session`, then `delta` (assistant text
-/// as it is generated, when the provider streams), `tool_call` / `tool_result` as they
+/// Streams agent progress as server-sent events: `session`, then `md` (the assistant's text
+/// and the lines parsed from it, as it is generated, when the provider streams),
+/// `tool_call` / `tool_result` as they
 /// happen, then `message` (the complete text, always sent) or `error`, then `done`.
 /// A tool whose policy is "ask" first sends `approval_request` `{id, tool, summary,
 /// timeout_secs}`; the UI answers via `POST /api/approvals/:id`, and `approval_resolved`
@@ -5515,10 +5549,21 @@ async fn chat(
     // All of it rides in the stream's own state rather than in the closure's captures: `unfold`
     // hands its state back to itself, so the reading costs no clone per event and the body below
     // keeps the indentation it had.
-    let state = (rx, rail, report, plan_store, plan_session, hangup);
+    let state = (
+        rx,
+        rail,
+        report,
+        plan_store,
+        plan_session,
+        hangup,
+        MdTurn::default(),
+        // `#812`: the file each call produced, by call id. The result event carries no arguments,
+        // so the path is remembered when the call arrives and answered with when the result does.
+        std::collections::HashMap::<String, String>::new(),
+    );
     let rest = stream::unfold(
         state,
-        |(mut rx, rail, report, plan_store, plan_session, hangup)| async move {
+        |(mut rx, rail, report, plan_store, plan_session, hangup, mut turn, mut files)| async move {
             let item = rx.recv().await?;
             let ev = match item {
                 Out::Event(AgentEvent::ToolCall {
@@ -5529,6 +5574,9 @@ async fn chat(
                     // The row the page draws is one line, and the line is decided here so it can be
                     // tested; `arguments` still travels whole for the toggle.
                     let summary = calls::statement(&name, &arguments);
+                    if let Some(path) = calls::deliverable(&name, &arguments) {
+                        files.insert(call_id.clone(), path);
+                    }
                     sse(
                         "tool_call",
                         json!({
@@ -5569,6 +5617,14 @@ async fn chat(
                         // `#656`: the parse, so the live row and the reloaded row draw the same
                         // rows. `null` for a result that is not an edit.
                         "change": calls::change(&name, &output),
+                        // `#812`: the file this call produced, when it produced one and the call
+                        // worked. A failed write offers nothing: "here is your file" over a
+                        // refusal is a lie told with confidence.
+                        "file": if is_error {
+                            None
+                        } else {
+                            files.get(&call_id).cloned()
+                        },
                         "output": output,
                         "is_error": is_error,
                     });
@@ -5579,14 +5635,22 @@ async fn chat(
                     }
                     sse("tool_result", body)
                 }
-                Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
+                // `#901`: the rendered lines ride beside the raw text. A page that can draw them
+                // does; one that cannot still has the reply. Both come from the same parse, so the
+                // streamed transcript and the replayed one are the same transcript.
+                Out::Event(AgentEvent::Delta(text)) => {
+                    let lines = turn.delta(&text);
+                    sse("md", json!({ "text": text, "lines": lines }))
+                }
                 Out::Event(AgentEvent::ReasoningDelta(text)) => {
                     sse("reasoning", json!({"text": text}))
                 }
                 Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
                     sse("tool_call_delta", json!({"index": index, "json": json}))
                 }
-                Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
+                Out::Event(AgentEvent::Message(text)) => {
+                    sse("message", json!({ "text": text, "md": md::parse(&text) }))
+                }
                 Out::Event(AgentEvent::TurnStats {
                     usage,
                     context_tokens,
@@ -5702,11 +5766,44 @@ async fn chat(
             };
             Some((
                 Ok::<_, Infallible>(ev),
-                (rx, rail, report, plan_store, plan_session, hangup),
+                (
+                    rx,
+                    rail,
+                    report,
+                    plan_store,
+                    plan_session,
+                    hangup,
+                    turn,
+                    files,
+                ),
             ))
         },
     );
     Ok(Sse::new(first.chain(rest).boxed()).keep_alive(KeepAlive::default()))
+}
+
+/// One reply's markdown, as it streams (`#901`).
+///
+/// The parse is line-oriented in core, so a completed line can be handed over the moment its
+/// newline arrives — the same rule the CLI printer follows. The partial line is held back: half of
+/// `**bold**` is not a bold span, and a page that guessed would repaint the line when it closed.
+#[derive(Default)]
+struct MdTurn {
+    parser: md::Parser,
+    pending: String,
+}
+
+impl MdTurn {
+    /// The lines completed by this chunk, parsed in order so a fence's state carries.
+    fn delta(&mut self, text: &str) -> Vec<md::Line> {
+        self.pending.push_str(text);
+        let mut out = Vec::new();
+        while let Some(nl) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=nl).collect();
+            out.push(self.parser.line(line.trim_end_matches('\n')));
+        }
+        out
+    }
 }
 
 /// `#851`: cancels the run when the response body is dropped.
@@ -6137,10 +6234,61 @@ mod tests {
             "and the verdict, so the row's mark is right on replay and not only live"
         );
         assert_eq!(
+            body[1]["calls"][0]["file"], "crates/x/src/session.rs",
+            "`#812`: and the file it produced, so a reloaded row offers the same card the run did"
+        );
+        assert_eq!(
             body[1]["tool_calls"][0]["function"]["arguments"], arguments,
             "and the arguments are exactly what the store holds, for the toggle"
         );
         assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
+    }
+
+    /// `#812`: a write that did not work offers nothing. "Here is your file" over a refusal is a
+    /// lie told with confidence, and a replayed row must not tell it either.
+    #[tokio::test]
+    async fn a_failed_write_offers_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("write it")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"crates/x/src/session.rs","content":"abc"}"#
+                                .into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::tool_result("c1", "refused: outside the workspace"),
+            )
+            .unwrap();
+        store.set_tool_outcome(&id, "c1", true).unwrap();
+
+        let r = router(st)
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(body[1]["calls"][0]["state"], "failed");
+        assert!(
+            body[1]["calls"][0].get("file").is_none(),
+            "the row offers no card for a write that did not land: {}",
+            body[1]["calls"][0]
+        );
     }
 
     /// `#657`: a reloaded session's panel equals the live run's, because both are one function —
@@ -7515,6 +7663,198 @@ mod tests {
         const AT: &str = "name=\"csrf\" content=\"";
         let start = page.find(AT).expect("the page carries a csrf token") + AT.len();
         page[start..].split('"').next().unwrap_or("").to_string()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#810`: the workspace, read-only — three routes and the four ways out of the tree
+    // ---------------------------------------------------------------------------------------
+
+    /// A workspace on disk, a config that names it, and a dashboard that serves it.
+    fn fs_state(dir: &std::path::Path, workspace: &std::path::Path) -> Shared {
+        let cfg_dir = dir.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[tools]\nworkspace_root = {ws:?}\nshell_isolate_hide = [{secret:?}]\n",
+                ws = workspace,
+                secret = workspace.join("secret"),
+            ),
+        )
+        .unwrap();
+        state_with(dir, true, Some(cfg))
+    }
+
+    async fn get_raw(st: Shared, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let r = router(st)
+            .oneshot(get_req(uri, "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let status = r.status();
+        let headers = r.headers().clone();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn the_file_routes_list_a_workspace_and_refuse_every_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::create_dir_all(ws.join("secret")).unwrap();
+        std::fs::write(ws.join("a.txt"), "alpha").unwrap();
+        std::fs::write(ws.join("sub").join("b.txt"), "beta").unwrap();
+        std::fs::write(ws.join(".env"), "TOKEN=secret").unwrap();
+        std::fs::write(ws.join("secret").join("key.txt"), "nope").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", ws.join("out")).unwrap();
+        let st = fs_state(dir.path(), &ws);
+
+        let (status, _, body) = get_raw(Arc::clone(&st), "/api/fs/list?path=.").await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let listed = String::from_utf8_lossy(&body);
+        assert!(
+            listed.contains("a.txt") && listed.contains("sub"),
+            "{listed}"
+        );
+        assert!(!listed.contains(".env"), "a secret is not listed: {listed}");
+        assert!(
+            !listed.contains("secret"),
+            "a hidden path is not listed: {listed}"
+        );
+
+        // Four escapes, one per rule: above the root, outside it, through a symlink, and into the
+        // hide list. Each is a sentence, never a 500.
+        for uri in [
+            "/api/fs/list?path=..",
+            "/api/fs/list?path=%2Fetc",
+            "/api/fs/list?path=out",
+            "/api/fs/list?path=secret",
+        ] {
+            let (status, _, body) = get_raw(Arc::clone(&st), uri).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        for uri in [
+            "/api/fs/read-text?path=.env",
+            "/api/fs/download?path=secret%2Fkey.txt",
+        ] {
+            let (status, _, _) = get_raw(Arc::clone(&st), uri).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binary_preview_says_binary_and_a_text_one_answers_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("notes.md"), "# hi\nthere").unwrap();
+        std::fs::write(ws.join("blob.bin"), [0u8, 159, 146, 150]).unwrap();
+        let st = fs_state(dir.path(), &ws);
+
+        let (status, _, body) = get_raw(Arc::clone(&st), "/api/fs/read-text?path=notes.md").await;
+        assert_eq!(status, StatusCode::OK);
+        let seen = String::from_utf8_lossy(&body);
+        assert!(
+            seen.contains("\"binary\":false") && seen.contains("# hi"),
+            "{seen}"
+        );
+
+        let (status, _, body) = get_raw(st, "/api/fs/read-text?path=blob.bin").await;
+        assert_eq!(status, StatusCode::OK, "a binary is an answer, not a 500");
+        let seen = String::from_utf8_lossy(&body);
+        assert!(seen.contains("\"binary\":true"), "{seen}");
+        assert!(!seen.contains("text"), "and it carries no mojibake: {seen}");
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_preview_cap_is_refused_naming_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("big.txt"), vec![b'x'; 300 * 1024]).unwrap();
+        let st = fs_state(dir.path(), &ws);
+
+        let (status, _, body) = get_raw(st, "/api/fs/read-text?path=big.txt").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let seen = String::from_utf8_lossy(&body);
+        assert!(
+            seen.contains("307200") && seen.contains("at most"),
+            "{seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_carries_the_bytes_and_a_name_a_browser_can_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        // A supported name, not a 500: a space, a quote, two accents.
+        std::fs::write(ws.join("résumé 2 \"final\".txt"), "here it is").unwrap();
+        let st = fs_state(dir.path(), &ws);
+
+        let (status, headers, body) = get_raw(
+            Arc::clone(&st),
+            "/api/fs/download?path=r%C3%A9sum%C3%A9%202%20%22final%22.txt",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(body, b"here it is", "the exact bytes on disk");
+        let disp = headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(disp.starts_with("attachment;"), "{disp}");
+        assert!(
+            disp.contains("filename*=UTF-8''r%C3%A9sum%C3%A9%202%20%22final%22.txt"),
+            "{disp}"
+        );
+        assert_eq!(
+            headers.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // A name with a newline in it cannot split the response.
+        std::fs::write(ws.join("a\nb.txt"), "x").unwrap();
+        let (status, headers, _) = get_raw(st, "/api/fs/download?path=a%0Ab.txt").await;
+        assert_eq!(status, StatusCode::OK);
+        let disp = headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(!disp.contains('\n') && !disp.contains('\r'), "{disp:?}");
+    }
+
+    #[tokio::test]
+    async fn the_file_routes_need_the_pages_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let st = fs_state(dir.path(), &ws);
+        let r = router(st)
+            .oneshot(
+                HttpRequest::get("/api/fs/list?path=.")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 
     fn get_req(uri: &str, host: &str) -> HttpRequest<Body> {
@@ -9547,10 +9887,17 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("missing {needle} in {body}"))
         };
-        assert_eq!(body.matches("event: delta").count(), 2);
-        assert!(at("data: {\"text\":\"tok\"}") < at("data: {\"text\":\"ens\"}"));
-        assert!(at("event: delta") < at("event: message"));
-        assert!(body.contains("data: {\"text\":\"tokens\"}"));
+        // `#901`: the streaming event carries the raw text *and* the lines parsed from it, one
+        // event per chunk as before — the page draws the lines and ignores the text.
+        assert_eq!(body.matches("event: md").count(), 2);
+        assert!(at("\"text\":\"tok\"") < at("\"text\":\"ens\""));
+        assert!(at("event: md") < at("event: message"));
+        // The final message is authoritative and carries the whole reply's parse.
+        assert!(body.contains("\"text\":\"tokens\""));
+        assert!(
+            body.contains("\"md\":[{\"kind\":\"body\""),
+            "the reply's parse travels with it: {body}"
+        );
     }
 
     /// The footer bar reads exactly one event. It has to carry the numbers the terminal line

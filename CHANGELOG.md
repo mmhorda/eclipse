@@ -6,6 +6,72 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.21.0] — 2026-12-06
+
+The browser becomes a place where the work can actually be read: the page can open what the agent
+wrote, and the row that wrote it hands it over. Also in this release: a fan-out may only use the
+routes it was given rather than every route declared, one markdown parse behind all three surfaces,
+and two fixes from the same day — a hidden file is now emptied rather than made unopenable, and the
+standing prompt block that sends an agent looking now names the agent itself.
+
+### Added
+
+- **The page can read what the agent wrote** (`#810`). A turn that saved a report handed the reader
+  a path and no way to open it. Three read-only routes now serve the workspace: list one directory,
+  preview a bounded text file, download the bytes as an attachment. Every path goes through the
+  confinement the file tools already use, and the `.env` and `shell_isolate_hide` refusals are the
+  sandbox's own rules. Nothing writes, and the attachments store stays out of reach.
+- **A written file is a card on its call row** (`#812`). The row named the file and handed it to
+  nobody. One rule decides what a row may offer — `write_file` and `patch`, never `read_file`,
+  `shell` or `script` — the path travels beside the result only when the outcome is ok, and the row
+  draws a card with the name, the size and kind, a preview read in place and a download through the
+  new routes.
+- **`[flares] routes` is the pool a fan-out may use** (`#800`). Every declared route was a flare
+  lane, so a cloud route kept for failover was handed to a fan-out the moment it existed, with no
+  list to narrow. The list is an ordered set of lanes, refused at load when it is empty, names a
+  route that does not exist, or names one twice. A job may only name a route in the pool, and
+  `--route` still wins. Unset keeps every declared route, so no existing file changes behaviour.
+
+### Changed
+
+- **One markdown parse, three painters** (`#901`). The browser printed the backticks, the interface
+  printed them too, and only the terminal had a renderer — a fence there was one flat colour. The
+  parse lives in the core now, line-oriented and returning lines and spans; the ANSI printer, the
+  ratatui interface and the dashboard all choose colour from it, a fence is framed with its
+  language, and the web side travels with each reply so a transcript cannot differ between a live
+  turn and a replayed one.
+
+### Fixed
+
+- **A hidden file is emptied, not made unopenable** (`#903`). `shell_isolate_hide` bound `/dev/null`
+  over a hidden file, and bubblewrap remounts that bind `ro,nosuid,nodev` — a character device on a
+  `nodev` mount answers `EACCES` on `open` instead of reading as empty. So a hidden file did not
+  look empty, it looked like a permission problem, and the program that needed it died: `git` on a
+  hidden `~/.git-credentials`, and `eclipse` itself on `~/.eclipse/.env`, which config load reads
+  before any subcommand runs — from inside the agent's own shell every `eclipse <verb>` failed with
+  `Permission denied` while `--help` still worked. A zero-byte regular file is now bound instead,
+  which reads as `EOF` for every reader. `doctor` names a hide that covers a file the binary loads at
+  startup, because that one costs the agent the only tool that could describe itself.
+- **The standing enforcement block names the agent itself** (`#904`). It scoped facts to "this
+  machine, this repository or this conversation", and every example in it was about the world outside
+  the agent. Asked whether its own CLI had a command, a model with the block in force read the
+  question as self-knowledge, offered to look later, and wrote the specification for a feature that
+  had shipped two releases earlier. The block now names the agent's own surface beside the machine
+  and the repository, makes a capability claim a fact to check before it is stated, and says that a
+  lookup one call away is not a question for the user. It also lost its family gate:
+  `task-completion`, `parallel-tool-calls` and `tool-use-enforcement` reach every model, because they
+  are rules about being an agent rather than about being a particular model — a name no family
+  matched used to get the two cheapest blocks and nothing else.
+
+### Testing
+
+- **`the_manual_is_written_by_the_binary_that_was_just_installed` takes the serial lock, retries the
+  exec, and names what failed** (`#906`). It failed about once in a full-suite run and reported a
+  bare `NotFound`: it creates two directories during the window another test's umask can make them
+  unusable, and it writes a `/bin/sh` stub and executes it immediately, which a sibling test's fork
+  can turn into `ETXTBSY` once. Both are closed in the harness — `refresh_manual` still says "could
+  not run" when it cannot run — and the failure now prints the product's own output.
+
 ## [0.20.0] — 2026-12-05
 
 The net under every edit. `write_file` and `patch` replaced a file's bytes and kept nothing, and
@@ -29,22 +95,6 @@ configuration with no way back. The runtime now snapshots the project a mutating
   wrote them unless `--all` says it meant the tree as it was. `[checkpoints]` is on by default.
   The `/rollback` slash command for the full-screen interface and the dashboard is not in this
   release.
-
-### Added
-
-- **A checkpoint before every edit, and `eclipse checkpoints` to undo it** (`#897`). `write_file`
-  and `patch` replaced a file's bytes with nothing kept, and `config.toml` is not in git — one
-  misread `read_file` window could destroy a live configuration with no way back. The runtime now
-  snapshots the project a mutating call touches, into a shadow git store under
-  `state/checkpoints/store` that never reads or writes the project's own `.git`. The model is never
-  told it exists and is given no tool for it: a call refused at the approval prompt takes no
-  snapshot, `shell` snapshots only when `risk::danger` names the command destructive, and reads
-  never do. One snapshot per project per model round, none at all when nothing changed, with
-  build output, dependency trees, VCS metadata, media, logs and `.env*` excluded. `eclipse
-  checkpoints list | diff | rollback | prune` restores a snapshot; rollback keeps files edited by
-  hand after the agent wrote them unless `--all` says otherwise. New `[checkpoints]` section
-  (`CONFIG_VERSION` 6 → 7), on by default. The `/rollback` slash command for the TUI and the
-  dashboard is not in this change.
 
 ## [0.19.6] — 2026-12-05
 

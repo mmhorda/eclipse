@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 7;
+pub const CONFIG_VERSION: u32 = 8;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1750,6 +1750,14 @@ pub struct FlaresConfig {
     pub total_iterations: usize,
     /// Optional spend cap for the whole run, in tokens. Unset: no cap beyond iterations.
     pub total_tokens: Option<u64>,
+    /// The routes a fan-out may use (`#800`), in the operator's order. Unset: every declared
+    /// route, which is what a config written before this key means.
+    ///
+    /// This is what keeps a lane declared for something else — `fallback`, a cloud route kept for
+    /// an outage — out of a fan-out. It says *may*: two routes behind one llama-swap still need a
+    /// shared `group`, and `max_parallel` still decides how many at once. Empty is refused: a run
+    /// with no lane is a typo, not a policy.
+    pub routes: Option<Vec<String>>,
 }
 
 impl Default for FlaresConfig {
@@ -1760,6 +1768,7 @@ impl Default for FlaresConfig {
             max_iterations: 6,
             total_iterations: 24,
             total_tokens: None,
+            routes: None,
         }
     }
 }
@@ -2418,6 +2427,36 @@ impl Config {
                     "route `{name}` has no model; a route is a complete provider \
                      configuration and does not inherit from [provider]"
                 )));
+            }
+        }
+        if let Some(routes) = &self.flares.routes {
+            if routes.is_empty() {
+                return Err(Error::Config(
+                    "flares.routes is empty; name the routes a fan-out may use, or remove the \
+                     key to let it use every declared route"
+                        .into(),
+                ));
+            }
+            let declared = self.declared_routes();
+            let mut seen: Vec<&str> = Vec::new();
+            for name in routes {
+                if !declared.iter().any(|r| r.name == *name) {
+                    return Err(Error::Config(format!(
+                        "flares.routes names `{name}`, which is not a declared route. Declared: {}",
+                        declared
+                            .iter()
+                            .map(|r| r.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+                if seen.contains(&name.as_str()) {
+                    return Err(Error::Config(format!(
+                        "flares.routes lists `{name}` twice; it is a set of lanes, and naming one \
+                         twice says nothing"
+                    )));
+                }
+                seen.push(name);
             }
         }
         if let Some(fallback) = &p.fallback {
@@ -6438,6 +6477,33 @@ timeout_secs = 30
             .and_then(|_| c.chain().map(|_| ()))
             .unwrap_err()
             .to_string()
+    }
+
+    /// `#800`: a fan-out's pool is a set of lanes, so an empty list is a typo and a name is either
+    /// declared or refused by name — the same treatment `fallback` gets.
+    #[test]
+    fn a_flare_pool_must_name_routes_that_exist_and_may_not_be_empty() {
+        let e = refusal("[flares]\nroutes = []\n");
+        assert!(e.contains("flares.routes is empty"), "{e}");
+
+        let declared = "[[provider.route]]\nname = \"local\"\nbase_url=\"u\"\nmodel=\"m\"\n";
+        let e = refusal(&format!("{declared}[flares]\nroutes = [\"cloud\"]\n"));
+        assert!(
+            e.contains("`cloud`") && e.contains("not a declared route") && e.contains("local"),
+            "{e}"
+        );
+
+        let e = refusal(&format!(
+            "{declared}[flares]\nroutes = [\"local\", \"local\"]\n"
+        ));
+        assert!(e.contains("twice"), "{e}");
+
+        // A pool that names declared routes is accepted, in the order it was written.
+        let c = parse(&format!("{declared}[flares]\nroutes = [\"local\"]\n"));
+        assert_eq!(c.flares.routes.as_deref(), Some(&["local".to_string()][..]));
+        // Unset means every declared route: no existing file changes behaviour.
+        let c = parse("");
+        assert!(c.flares.routes.is_none());
     }
 
     #[test]

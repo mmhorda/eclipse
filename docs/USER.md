@@ -1469,13 +1469,16 @@ prompt_blocks = "auto"     # the default
 # prompt_blocks = ["task-completion", "parallel-tool-calls"]
 ```
 
-`auto` takes every block whose gate matches `[provider] model`: `task-completion` and
-`parallel-tool-calls` for every model, then `tool-use-enforcement` and `execution-guidance` for the
-families they were written for (gpt/codex, qwen, deepseek, glm, grok, muse), and
-`google-operational` instead of `execution-guidance` for Gemini and Gemma. A model no block claims
-gets the first two and nothing else. A list takes exactly the names it holds, whatever the model; a
-name this build does not ship is a config error rather than a silent no-op. `off` sends neither —
-the prompt is then the sentence and the files, which is what it was before these blocks existed.
+`auto` takes every block whose gate matches `[provider] model`: `task-completion`,
+`parallel-tool-calls` and `tool-use-enforcement` for every model — the rules that hold for any
+reader, including "facts come from a tool, and one of those facts is what your own commands,
+flags and config keys actually are" — then `execution-guidance` for the families it was written
+for (gpt/codex, qwen, deepseek, glm, grok, muse), and `google-operational` instead of
+`execution-guidance` for Gemini and Gemma. A model no family claims still gets the three ungated
+blocks, so an unfamiliar name is never left without the instruction to look. A list takes exactly
+the names it holds, whatever the model; a name this build does not ship is a config error rather
+than a silent no-op. `off` sends none of them — the prompt is then the sentence and the files,
+which is what it was before these blocks existed.
 `eclipse config check` prints the line that answers "what is my model being told", by name.
 
 **The gate is read once, when the session starts.** `auto` is resolved against the model the config
@@ -1823,12 +1826,22 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   rendered as *approximate* ANSI markdown. If stdout is a pipe or file, or `NO_COLOR` is
   set, you get the raw markdown source with no escape codes at all. The renderer works
   line by line (a partial line is held back until its newline arrives) and supports:
-  `#`–`####` headings (five or more `#` stay plain), fenced code blocks (``` and `~~~`),
+  `#`–`####` headings (five or more `#` stay plain), fenced code blocks (``` and ~~~),
   bullets (`-`, `*`, `+`, shown as `•`), `>` block-quote bars, and inline
   `**bold**`, `*italic*`, `` `code` ``, `[text](url)` (shown as `text (url)`) and
-  images (shown as `[image: alt] (url)`). It does **not** handle tables, strikethrough,
+  images (shown as `[image: alt] (url)`).
+
+  A fenced block is framed and coloured: `┌ rust` above it, a `│` edge down the side, `└`
+  below, and keywords, strings, comments, numbers, function names and types in different
+  colours for `rust`, `python`, `bash`/`sh`, `json`, `toml` and `js`/`ts`. A block in any
+  other language is named and drawn in one colour — a guessed highlight is worse than none.
+  The interface (`eclipse` with no subcommand) and the dashboard draw the same parse, so a
+  fence looks like a fence in all three places.
+
+  It does **not** handle tables, strikethrough,
   horizontal rules, `_emphasis_`, nesting, reference-style links, raw HTML, or spans
-  that cross lines; numbered lists are passed through unchanged. Treat it as a
+  that cross lines; numbered lists are passed through unchanged. Inside a fence nothing is
+  markdown: `**x**` there is four characters of code. Treat it as a
   readability aid, not a faithful renderer.
 
 ### Asking for a shape: `--schema`
@@ -3047,7 +3060,7 @@ what the agent wrote is not a policy:
 |---|---|---|
 | `off` | a plain process: your files, your network, no cgroup limits, and anything it starts outlives the call | — |
 | `process` *(default)* | a private PID namespace (via `bwrap`), plus a per-call cgroup v2 with `memory.max` (`[tools] shell_memory_max_mb`, default `4096` MiB), `pids.max` (`[tools] shell_pids_max`, default `512`), and `cgroup.kill` on exit. The filesystem is unchanged, memory and process count are bounded, and nothing the command starts — even a double-forked daemon reparented to init — outlives the call | `bwrap` and a writable cgroup v2 hierarchy (`memory`, `pids`, `cgroup.kill`); without either, the command still runs and the result appends a sentence naming what was missing |
-| `fs` | the same PID namespace and per-call cgroup v2 limits, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied — a *file* among them (`~/.netrc`, a `.env`) bound over with `/dev/null`, since a file cannot be emptied — and the network optional | `bwrap` (it **refuses** to run without it); a writable cgroup v2 hierarchy for memory/pids ceilings and `cgroup.kill` (without it the command runs under `bwrap` with no resource limits and appends a sentence saying so) |
+| `fs` | the same PID namespace and per-call cgroup v2 limits, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied — a *file* among them (`~/.netrc`, a `.env`) bound over with a zero-byte file, since a file cannot be emptied and a hidden file has to read as empty rather than fail to open — and the network optional | `bwrap` (it **refuses** to run without it); a writable cgroup v2 hierarchy for memory/pids ceilings and `cgroup.kill` (without it the command runs under `bwrap` with no resource limits and appends a sentence saying so) |
 
 bubblewrap is a system package, not something Eclipse ships: `apt install bubblewrap` on
 Debian/Ubuntu, `dnf install bubblewrap` on Fedora, `pacman -S bubblewrap` on Arch. Cgroups v2 is
@@ -3087,6 +3100,14 @@ The default hide list is `~/.ssh`, `~/.gnupg`, `~/.aws` and `~/.hermes` — what
 command would look for first, and none of which a build needs. The state directory is not on it:
 it holds the scripts directory every run writes into, so hiding it could never take effect.
 `shell_isolate_hide = []` hides nothing.
+
+A hidden *file* reads as empty rather than failing to open: it is bound over with a zero-byte file,
+so a program that expects one finds nothing instead of a permission error. That matters for a file
+your own tooling reads — `~/.eclipse/.env` is read by `eclipse` before it can run any subcommand, so
+hiding it makes every `eclipse <verb>` fail with `Permission denied`, including the ones an agent
+runs to look at itself. `eclipse doctor` names that entry when it is on the list, because the file
+is already kept out of a command's environment and hiding it costs the agent the only tool that
+could describe itself.
 
 Under `process` or `fs`, a deliberate `nohup server &` is stopped when the call returns; the tool
 result says so when the command looks like it backgrounds something. Set `shell_isolate = "off"`
@@ -3536,6 +3557,7 @@ max_concurrent = 4     # global ceiling for one run
 max_iterations = 6     # per flare, when the job does not say
 total_iterations = 24  # the run's own budget, and not count x max_iterations
 # total_tokens = 400000
+# routes = ["local"]   # the lanes a fan-out may use, in order; unset = every declared route
 
 [[provider.route]]
 name = "local"
@@ -3544,6 +3566,30 @@ model = "qwen"
 max_parallel = 1       # how many flares this route holds at once
 group = "gpu0"         # routes that share a server share its bound
 ```
+
+**Which routes a fan-out may use.** By default every declared route is a flare lane, which means
+a route added for something else — a cloud lane kept for `fallback`, a route only `/model` should
+reach — is handed to a fan-out the moment it exists. `[flares] routes` narrows that to a list, in
+your order:
+
+```toml
+[flares]
+routes = ["local", "pc1"]
+```
+
+- A job may only name a route in the pool; one that names anything else is refused, and the
+  sentence lists the pool.
+- A job that names nothing runs on `[provider] delegate` when the pool holds that route, else on
+  the **first** entry. It is a rule, not a round-robin: the same prompt on the same run never
+  lands on a different model because a lane happened to be busy.
+- `routes = []` is refused at load (a fan-out with no lane is a typo, not a policy), and so is a
+  name that is not a declared route — as is naming one twice.
+- Unset means every declared route, so an existing config keeps its behaviour.
+- Under `--route NAME` the pool is that one route: a pin says where text may go, and a fan-out
+  preference does not widen it.
+
+This key says *may*; `max_parallel` and `group` say *how many at once*. Two routes behind one
+llama-swap still need a shared `group`, or the run believes it has two servers.
 
 Effective concurrency is `min(max_concurrent, the sum of the group bounds)`, where a route's bound
 is its `max_parallel` (unset: **1** for a local server, **4** for an OpenAI-compatible API). A
@@ -5088,8 +5134,26 @@ the top of this file).
 
 ### Using it
 
-- The page lists your sessions, lets you open one, and starts new chats. It shows plain
-  text (no markdown rendering).
+- **A written file arrives as a card, not a sentence.** When a turn calls `write_file` or
+  `patch` and the call worked, that row carries the file's name, its size and kind, a
+  **preview** (the first part of the text, read in place, or a line saying it is binary) and
+  a **download**. A call that failed or was refused offers nothing: "here is your file" over
+  a refusal would be a lie. Nothing is offered for `read_file` — reading a file is not
+  producing one — and the file is checked when you click, so a row replayed from a session
+  whose file has since moved says so instead of offering a dead link.
+- **The page can read what the agent wrote.** A file the agent saved into the workspace is
+  listed, previewed and downloaded from the dashboard — read-only, and confined to
+  `[tools] workspace_root` by the same rule the file tools obey, so `..`, an absolute path
+  outside the root, and a symlink that leaves it are refused. `.env` (and `.env.*`, `.envrc`)
+  is never listed or read, and neither is anything under `[tools] shell_isolate_hide`
+  (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A preview is capped at 256 KiB
+  and a download at 64 MiB; a binary file says so rather than showing you mojibake. The
+  attachments you sent are not reachable this way: they live outside the workspace.
+- The page lists your sessions, lets you open one, and starts new chats. An answer is drawn
+  as markdown, by the same parse the terminal uses: headings, bullets, quotes, bold and
+  italic, links, and fenced code blocks with the language in a header row, a **copy** button,
+  and token colours. A block in a language it does not know is named and drawn in one
+  colour. Replaying a stored session draws the same thing the run did.
 - **The composer speaks the terminal's commands.** Type `/help` and the server answers with this
   surface's own list; `/model`, `/reasoning`, `/settings`, `/set`, `/status`, `/cron`, `/compress`,
   `/archive`, `/id` and `/new` work the same way, parsed on the server against the same table the
