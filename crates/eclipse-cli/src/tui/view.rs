@@ -341,6 +341,20 @@ pub fn reply_close(width: usize) -> Vec<Line<'static>> {
 
 /// Indented, wrapped lines of a piece of answer text — no rule, no name, no cursor line: the head of
 /// the block already carried those (`#837`).
+/// The two cells of margin a reply is drawn inside, and what is left for the text.
+///
+/// `#948`: the margin is the frame's, so at a width that cannot hold it the margin goes rather
+/// than the content — two cells of indent in a one-cell pane is a row the terminal re-wraps
+/// however the bar was drawn. `#1005`: one writer applied that and two did not, so the same pane
+/// drew differently depending on which path the text arrived by.
+fn margin(width: usize) -> (&'static str, usize) {
+    if width > 2 {
+        ("  ", width - 2)
+    } else {
+        ("", width)
+    }
+}
+
 pub fn reply_fragment(text: &str, width: usize) -> Vec<Line<'static>> {
     // `#870`: `tail_chunk` cuts on `\n`, so every line-aligned piece ends with one, and `wrap`
     // reads the trailing newline as an extra empty paragraph — a blank line printed into
@@ -351,11 +365,7 @@ pub fn reply_fragment(text: &str, width: usize) -> Vec<Line<'static>> {
     if body.trim().is_empty() {
         return Vec::new();
     }
-    // The two cells of margin are the frame's; at a width that cannot hold them, the margin goes
-    // rather than the content. Two cells of indent in a one-cell pane is a row the terminal
-    // re-wraps however the bar is drawn (`#948`).
-    let indent = if width > 2 { "  " } else { "" };
-    let budget = width.saturating_sub(indent.chars().count());
+    let (indent, budget) = margin(width);
     reply_lines(body, 0, body.chars().count(), budget, indent)
 }
 
@@ -556,13 +566,8 @@ pub fn tail_chunk(
     } else {
         Vec::new()
     };
-    out.extend(reply_lines(
-        text,
-        from,
-        from + cut,
-        width.saturating_sub(2),
-        "  ",
-    ));
+    let (indent, budget) = margin(width);
+    out.extend(reply_lines(text, from, from + cut, budget, indent));
     Some((from + cut, out))
 }
 
@@ -716,7 +721,7 @@ fn build_lines_from(
 ) -> Vec<Line<'static>> {
     let start = start.min(blocks.len());
     let mut out: Vec<Line<'static>> = Vec::new();
-    let indent = "  ";
+    let (indent, budget) = margin(width);
     // True when the block just drawn already ended on a rule: two rules in a row is a seam that
     // reads as a mistake, and it is the one thing that gives a framed transcript away as assembled.
     // At a seam the block before the window supplies it, from its own shape rather than its lines.
@@ -783,7 +788,7 @@ fn build_lines_from(
                     text,
                     from,
                     text.chars().count(),
-                    width.saturating_sub(2),
+                    budget,
                     indent,
                 ));
                 if !done {
@@ -2708,6 +2713,23 @@ mod tests {
                 !(line.contains('█') && line.contains("workspace")),
                 "line {i} draws a fact over the art: {line:?}"
             );
+        }
+    }
+
+    /// `#948`/`#1005`: the two cells of margin are the frame's, so a pane too narrow to hold them
+    /// keeps its text instead — the same rule in every writer, not just the one that had it.
+    #[test]
+    fn a_pane_too_narrow_for_the_margin_keeps_its_text() {
+        for width in 1..=2 {
+            let lines = reply_fragment("abc def ghi", width);
+            assert!(!lines.is_empty(), "width {width}: something is drawn");
+            for line in &lines {
+                let drawn: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+                assert!(
+                    drawn <= width,
+                    "width {width}: drew {drawn} cells: {line:?}"
+                );
+            }
         }
     }
 
