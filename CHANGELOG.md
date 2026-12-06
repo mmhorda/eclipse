@@ -29,6 +29,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   named — `approver`, `judge`, `title`, `aux`, `delegate`, a vision route, an audio lane — was
   never offered in `/model` or the dashboard, although `/route <name>` worked (#958).
 
+### Dashboard
+
+- The session sidebar was a fixed 260 px column with no way to close it, which left a phone about
+  130 px of chat and put the composer under the address bar (#964). It now closes from a `☰` in the
+  stats row (`Ctrl+B`), remembers the choice, opens closed on a first visit under 720 px, and below
+  that breakpoint floats over the transcript instead of pushing it. `100dvh` keeps the composer
+  above a phone's chrome.
+
 ### Memory
 
 - `[memory] backend = "hindsight"` puts an external memory bank behind the `memory` tool: `recall`

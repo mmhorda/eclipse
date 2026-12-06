@@ -9128,8 +9128,10 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        // `#964`: the sidebar carries an id now, so the split is on the tag rather than the exact
+        // markup — a test that spelled the whole opening tag broke the day the aside got a name.
         let aside = html
-            .split("<aside>")
+            .split("<aside")
             .nth(1)
             .and_then(|rest| rest.split("</aside>").next())
             .expect("the sidebar");
@@ -10740,6 +10742,44 @@ mod tests {
         // Text paste is untouched: a sentence still lands at the caret and a big one is a chip.
         assert!(INDEX_HTML.contains("if (!text || fitsInline(text)) return;"));
         assert!(INDEX_HTML.contains("pastes.push({ chip, text });"));
+    }
+
+    /// `#964`: the session rail closes, and on a phone it is an overlay rather than a column. The
+    /// toggle lives in `main`'s row, because a control inside the thing it hides disappears with
+    /// it — the one bug this button cannot have.
+    #[test]
+    fn the_page_closes_the_session_rail_and_overlays_it_on_a_phone() {
+        for needle in [
+            "id=\"sessionsrail\"",
+            "aria-controls=\"sessionsrail\"",
+            "id=\"railtoggle\"",
+            "aside#sessionsrail[hidden] { display:none; }",
+            "@media (max-width: 719px)",
+            "height:100vh; height:100dvh",
+            "localStorage.setItem(RAIL_KEY",
+            "eclipse.sessionsrail",
+            "railBtn.focus()",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the rail has {needle}");
+        }
+        // The overlay, not a column, below the breakpoint.
+        let media = INDEX_HTML
+            .find("@media (max-width: 719px)")
+            .expect("a breakpoint");
+        assert!(
+            INDEX_HTML[media..].contains("aside#sessionsrail { position:fixed"),
+            "below the breakpoint the rail floats over the page"
+        );
+        // The toggle is served inside the main column: after `<main`, and on the stats row, and not
+        // somewhere inside the aside it hides.
+        let main_at = INDEX_HTML.find("<main").expect("a main column");
+        let row_at = INDEX_HTML.find("id=\"statsrow\"").expect("a stats row");
+        let btn_at = INDEX_HTML.find("id=\"railtoggle\"").expect("a toggle");
+        assert!(btn_at > main_at, "the toggle is not inside the aside");
+        assert!(btn_at > row_at, "the toggle sits on main's own row");
+        // Page state, not a route: closing a pane must not put a request on the wire.
+        assert!(!INDEX_HTML.contains("'/api/rail"));
+        assert!(!INDEX_HTML.contains("'/api/sidebar"));
     }
 
     #[test]
