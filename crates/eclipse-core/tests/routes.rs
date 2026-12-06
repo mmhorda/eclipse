@@ -1034,3 +1034,36 @@ fn an_off_chain_route_is_listed_and_can_be_pinned() {
         .expect("an off-chain route can be pinned");
     assert_eq!(agent.pinned_route().as_deref(), Some("ovms"));
 }
+
+/// `#958`: a route a role names is declared, so the picker offers it. `/model` and the dashboard
+/// draw every `[[provider.route]]` outside `fallback`; `approver` and `judge` are not exceptions —
+/// where a verdict goes is not a statement about where a person may send a turn.
+#[test]
+fn a_role_named_off_chain_route_is_listed_too() {
+    let base = dead();
+    // Its own endpoint, so the picker keeps it a row rather than a lane on the chain's server.
+    let other = "http://192.0.2.2/v1";
+    let toml = format!(
+        r#"
+[provider]
+base_url = "{base}"
+model = "main"
+fallback = ["default"]
+approver = "ovms"
+judge = "ovms"
+{declared}
+"#,
+        declared = route("ovms", other)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    let names: Vec<String> = agent.providers_all().into_iter().map(|p| p.name).collect();
+    assert!(
+        names.contains(&"ovms".to_string()),
+        "the picker offers a role-named route: {names:?}"
+    );
+    agent
+        .set_route(Some("ovms"))
+        .expect("a role-named route can be pinned");
+    assert_eq!(agent.pinned_route().as_deref(), Some("ovms"));
+}

@@ -804,6 +804,18 @@ status check:
 listed is a lane, not a second provider, and `/model`'s first step and `GET /api/providers` count
 endpoints instead of chain members (#718).
 
+**Two lists of off-chain routes, and the difference is the role filter (#958).**
+`Config::routes_outside_chain()` is `doctor`'s and `config check`'s: the routes `[provider] fallback`
+does not name *and* no role reaches. The second half is there because that sentence is advice about
+adding a hop to the chain, and a route a role already drives does not need it (`#875`).
+`Config::pickable_routes_outside_chain()` is the picker's: the same list minus the role filter,
+because where a verdict, a title or a vision request goes says nothing about whether a person may
+pin a turn there. `Agent::from_config_with_env` builds `off_chain` from the pickable list, so
+`route_infos_all` / `providers_all` — `/model`, the `/route` readout and `GET /api/providers` — offer
+every declared route while `doctor` keeps its quiet. A surface that wants "every route a pin can
+name" reads the pickable list; one that wants "a route nothing reaches" reads the other, and they
+are no longer the same question.
+
 **An id is an identity; a label is a spelling (#735).** `[provider]` is the route whose id is
 `DEFAULT_ROUTE` (`"default"`), because that string is what a chain, a pin and `/api/models?route=`
 already carry. `[provider] name` adds a second word for the same route, and it lives only in
