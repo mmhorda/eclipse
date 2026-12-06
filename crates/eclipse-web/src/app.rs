@@ -8694,6 +8694,32 @@ mod tests {
         );
     }
 
+    /// #916: the copy button owns its block. The handler used to read the message's shared
+    /// streaming state (`st.pre`), which `fence_end` nulls — so a finished fence copied the
+    /// empty string and still said "copied", and two fences in one message copied the last
+    /// block from both buttons. The page captures the `pre` it created, falls back when
+    /// `navigator.clipboard` is absent (an `http://` origin has none), and claims "copied"
+    /// only once the write landed.
+    #[test]
+    fn the_copy_button_copies_its_own_block_and_claims_success_only_after_the_write() {
+        assert!(
+            !INDEX_HTML.contains("writeText(st.pre"),
+            "the handler must not read the shared streaming state: a finished fence nulls it"
+        );
+        assert!(
+            INDEX_HTML.contains("writeText(text)"),
+            "the handler copies the text its own block holds"
+        );
+        assert!(
+            INDEX_HTML.contains("execCommand"),
+            "an origin without navigator.clipboard still copies, via the fallback"
+        );
+        assert!(
+            INDEX_HTML.contains("ok ? 'copied' : 'no clipboard'"),
+            "the label tells the truth about whether the write landed"
+        );
+    }
+
     /// `#339`: the transcript pane decides where the pane is, in one place.
     ///
     /// The bug was nine call sites each ending in the same scroll to the bottom, so every streamed
