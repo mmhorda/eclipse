@@ -2952,14 +2952,43 @@ pub(crate) async fn apply_setting(
             // `None` is `{"value": null}`: comment the line out, so the file reads what a default
             // file reads. `Some` is a value, read as TOML when it parses and as a string when it
             // does not — the rule `config set` follows, so the two cannot disagree.
-            let edited = match &value {
-                Some(raw) => {
-                    let typed = eclipse_core::config::parse_value(raw);
-                    eclipse_core::config::set_in_text(&text, &edited_key, &typed)
-                }
-                None => eclipse_core::config::unset_in_text(&text, &edited_key),
-            }
-            .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+            let typed = value
+                .as_ref()
+                .map(|raw| eclipse_core::config::parse_value(raw));
+            // `#1008`: prove, then save. The page used to save first and put the old file back when
+            // the load failed (`#998`), which is a window where every reload in this process fails
+            // on a file nobody meant to write.
+            //
+            // An overlay is not a configuration on its own — the loader merges it over the base —
+            // so an edit to one is proved by handing both texts to the loader, and an edit to the
+            // base takes the profile's overlay from disk.
+            let overlay = match &base {
+                Some(base_path) if *base_path != path => Some(base_path.clone()),
+                _ => None,
+            };
+            let base_text = overlay
+                .as_ref()
+                .map(|p| std::fs::read_to_string(p).unwrap_or_default());
+            let (edited, cfg) =
+                eclipse_core::config::set_and_prove(&text, &edited_key, typed.as_ref(), |edited| {
+                    match &overlay {
+                        None => eclipse_core::config::Config::load_with_text(
+                            base.as_deref(),
+                            profile.as_deref(),
+                            edited,
+                            None,
+                            &eclipse_core::config::process_env,
+                        ),
+                        Some(_) => eclipse_core::config::Config::load_with_text(
+                            base.as_deref(),
+                            profile.as_deref(),
+                            base_text.as_deref().unwrap_or_default(),
+                            Some(edited),
+                            &eclipse_core::config::process_env,
+                        ),
+                    }
+                })
+                .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| {
                     (
@@ -2970,20 +2999,7 @@ pub(crate) async fn apply_setting(
             }
             eclipse_core::config::save_config_text(&path, &edited)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            // `#998`: the write is proved by loading it, so a config that does not load has to be
-            // put back — every reload in this process fails on it, and the page has no path to
-            // undo a value it has already saved.
-            match eclipse_core::config::Config::load_with_profile(
-                base.as_deref(),
-                profile.as_deref(),
-                &eclipse_core::config::process_env,
-            ) {
-                Ok(cfg) => Ok(cfg),
-                Err(e) => {
-                    let _ = eclipse_core::config::save_config_text(&path, &text);
-                    Err((StatusCode::BAD_REQUEST, format!("{e}")))
-                }
-            }
+            Ok(cfg)
         },
     )
     .await;
@@ -12546,6 +12562,67 @@ mod tests {
         assert!(
             INDEX_HTML.contains("'delete the transcript, its title and its memory', 'danger'"),
             "delete is still the only irreversible row"
+        );
+    }
+
+    /// `#1010`: the workspace toggle is the row's last control, and it is the rail toggle's shape.
+    ///
+    /// It sat between `effort` and the model, so a pane switch read as a third setting in a row of
+    /// settings, and it was the one control on that row the browser drew itself: a raw user-agent
+    /// button, a word wide, a hair taller than the pills beside it.
+    #[test]
+    fn the_workspace_toggle_is_the_rows_last_control_and_is_drawn_like_the_rails() {
+        let files = INDEX_HTML
+            .find("id=\"filesbtn\"")
+            .expect("the workspace toggle is on the page");
+        for after in ["id=\"model\"", "id=\"models\""] {
+            assert!(
+                files > INDEX_HTML.find(after).unwrap(),
+                "the pane toggle comes before {after}: a switch between the settings"
+            );
+        }
+        // A glyph has no words, so the words move: an accessible name, and the shortcut in the title.
+        assert!(
+            !INDEX_HTML.contains(">files</button>"),
+            "the button still carries a text node"
+        );
+        assert!(
+            INDEX_HTML.contains("aria-label=\"the workspace pane\""),
+            "a glyph with no accessible name is a button a screen reader cannot describe"
+        );
+        assert!(
+            INDEX_HTML.contains("the workspace the agent writes into (Ctrl+Shift+F)"),
+            "the shortcut left the title"
+        );
+        // An explicit fill would freeze the glyph's colour; `currentColor` lets the one
+        // `[aria-expanded="true"]` rule turn it accent with no second rule.
+        assert!(INDEX_HTML.contains("fill=\"none\""), "the glyph has a fill");
+        assert!(
+            INDEX_HTML.contains("stroke=\"currentColor\""),
+            "the glyph does not take the button's colour"
+        );
+        assert!(
+            INDEX_HTML.contains("#filesbtn[aria-expanded=\"true\"] { color:var(--accent); }"),
+            "the open pane is no longer the accent colour"
+        );
+        // The two toggles are one control in two places: one rule, one height, one colour.
+        assert!(
+            INDEX_HTML.contains("#railtoggle, #filesbtn {"),
+            "the pane toggles no longer share a rule, so they can drift apart"
+        );
+        // The menu belongs to the pill, not to the row's edge.
+        assert!(
+            !INDEX_HTML.contains("#models { position:absolute; right:20px"),
+            "the menu is still anchored to the row's right edge, which is the toggle's now"
+        );
+        assert!(
+            INDEX_HTML.contains("#modelwrap { position:relative;"),
+            "nothing carries the position the menu hangs from"
+        );
+        // The row itself is unchanged in every other way.
+        assert!(
+            INDEX_HTML.contains("#statsrow #stats { flex:1;"),
+            "the stats column stopped taking the free space"
         );
     }
 
