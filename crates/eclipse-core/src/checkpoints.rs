@@ -341,6 +341,10 @@ impl Checkpoints {
         // One writer per project at a time. Two threads of one run shared a temp index name and
         // a ledger temp path, so the loser's rename could fail with `ENOENT` (#931).
         let lock = ProjectLock::acquire(&self.base, &hash)?;
+        // The store lock is what keeps a sweep's `gc --prune=now` off the blobs this snapshot is
+        // about to write: they are unreachable until `update-ref` lands below. Shared, so two
+        // projects still snapshot in parallel (#971).
+        let store_lock = StoreLock::acquire(&self.base, LockMode::Shared)?;
         let tip = self.rev(&refname);
 
         // A throwaway index per snapshot: seeding a long-lived one from the ref drifts as soon
@@ -443,6 +447,8 @@ impl Checkpoints {
         if !updated.status.success() {
             return Err(String::from_utf8_lossy(&updated.stderr).trim().to_string());
         }
+        // Every object this snapshot wrote is named by the ref now, so the sweep may prune again.
+        drop(store_lock);
         self.record_project(dir, &hash);
         // Released before the sweep: `prune` takes the same lock, and a lock never nests.
         drop(lock);
@@ -949,12 +955,25 @@ impl Checkpoints {
             }
         }
         if dropped > 0 {
-            let _ = git(
-                &store,
-                &self.workspace,
-                None,
-                &["gc", "--prune=now", "--quiet"],
-            );
+            // `--prune=now` ignores age, and a snapshot in another project holds blobs on disk
+            // that no ref names until its `update-ref` lands: the per-project lock cannot see
+            // those, this one can (#971). Non-blocking on purpose — a slow snapshot must not
+            // wedge the sweep, and the next sweep asks again.
+            match StoreLock::acquire(&self.base, LockMode::TryExclusive) {
+                Ok(_store) => {
+                    if let Err(why) = git_ok(
+                        &store,
+                        &self.workspace,
+                        None,
+                        &["gc", "--prune=now", "--quiet"],
+                    ) {
+                        // The `let _ =` this replaces swallowed the one failure that explains why
+                        // the next snapshot's store looks confused.
+                        tracing::warn!(why, "checkpoint store gc failed");
+                    }
+                }
+                Err(why) => tracing::warn!(why, "checkpoint store gc skipped: store busy"),
+            }
         }
         dropped
     }
@@ -1420,6 +1439,48 @@ fn git_ok<S: AsRef<std::ffi::OsStr>>(
     Ok(out)
 }
 
+/// How [`lock_file`] asks for a lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockMode {
+    /// Other readers may hold it too: what a snapshot in flight asks for.
+    Shared,
+    /// Nobody else, waiting as long as it takes.
+    Exclusive,
+    /// Nobody else, or an error straight away — a sweep must not queue behind a slow snapshot.
+    TryExclusive,
+}
+
+/// One advisory lock over the whole store, for the work that is store-wide and that a per-project
+/// lock cannot see.
+///
+/// Two callers, both because `--prune=now` and a half-built store are facts about the store rather
+/// than about one project: a snapshot holds it [`LockMode::Shared`] while it writes objects no ref
+/// names yet, and the sweep's `gc` asks for [`LockMode::TryExclusive`] so it cannot delete those
+/// objects mid-write, stepping aside instead of queueing behind a slow snapshot (#971); `init`
+/// takes it exclusive so two first snapshots cannot race an exclude file into existence (#972).
+struct StoreLock {
+    // Held for its file description: closing it is what releases the lock.
+    #[allow(dead_code)]
+    file: fs::File,
+}
+
+impl StoreLock {
+    fn acquire(base: &Path, mode: LockMode) -> Result<Self, String> {
+        let dir = base.join("locks");
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // A name no project hash can take: those are sixteen lowercase hex characters.
+        let path = dir.join("store");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        lock_file(&file, mode).map_err(|e| format!("could not lock {}: {e}", path.display()))?;
+        Ok(Self { file })
+    }
+}
+
 /// One advisory lock per project, held across the read-modify-write of that project's ref, index
 /// and ledger.
 ///
@@ -1443,17 +1504,23 @@ impl ProjectLock {
             .truncate(false)
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        lock_exclusive(&file).map_err(|e| format!("could not lock {}: {e}", path.display()))?;
+        lock_file(&file, LockMode::Exclusive)
+            .map_err(|e| format!("could not lock {}: {e}", path.display()))?;
         Ok(Self { file })
     }
 }
 
 #[cfg(unix)]
-fn lock_exclusive(file: &fs::File) -> std::io::Result<()> {
+fn lock_file(file: &fs::File, mode: LockMode) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    let op = match mode {
+        LockMode::Shared => libc::LOCK_SH,
+        LockMode::Exclusive => libc::LOCK_EX,
+        LockMode::TryExclusive => libc::LOCK_EX | libc::LOCK_NB,
+    };
     // SAFETY: the fd belongs to this live `File` and the call takes no pointer; the lock lives as
     // long as the file description does.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -1463,7 +1530,7 @@ fn lock_exclusive(file: &fs::File) -> std::io::Result<()> {
 /// Without `flock` there is no cross-process exclusion: two runs behave as they did before the
 /// lock existed, and the per-writer temp names below still keep their writes apart.
 #[cfg(not(unix))]
-fn lock_exclusive(_file: &fs::File) -> std::io::Result<()> {
+fn lock_file(_file: &fs::File, _mode: LockMode) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1810,6 +1877,13 @@ mod tests {
         (work, cp)
     }
 
+    /// Whether an object is in the store — the only way to tell a staged file from one git never
+    /// read.
+    fn in_store(store: &Path, dir: &Path, object: &str) -> bool {
+        git(store, dir, None, &["cat-file", "-e", object])
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
     fn git_available() -> bool {
         Command::new("git")
             .arg("--version")
@@ -2420,5 +2494,75 @@ mod tests {
 
         let why = result.expect_err("a file that cannot be unstaged has not been unstaged");
         assert!(why.contains("rm"), "{why}");
+    }
+
+    /// The sweep's `gc --prune=now` is store-wide. A snapshot's blobs are unreachable until its
+    /// `update-ref` lands, so a gc that ignores an in-flight snapshot can delete them; the store
+    /// lock is what keeps it off them (#971).
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_does_not_prune_objects_a_snapshot_is_still_writing() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("store-lock");
+        let base = work.0.join(".store");
+        let cfg = |max_snapshots: usize| CheckpointsConfig {
+            enabled: true,
+            max_snapshots,
+            max_total_size_mb: 0,
+            max_file_size_mb: 10,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        // Two handles over one store: one that keeps five snapshots to build a chain, one with a
+        // cap of one, which is what makes `prune` drop something and reach its `gc`.
+        let five = Arc::new(Checkpoints::new(&cfg(5), base.clone(), work.0.clone()));
+        let one = Arc::new(Checkpoints::new(&cfg(1), base.clone(), work.0.clone()));
+        let file = work.0.join("a.txt");
+        for i in 0..3 {
+            fs::write(&file, format!("{i}\n")).unwrap();
+            assert!(five.capture_file(&file, "snapshot"), "snapshot {i}");
+            five.new_turn();
+        }
+        assert_eq!(five.list(&work.0).len(), 3);
+
+        // An object nothing references, the shape of the blobs a snapshot has written but not yet
+        // named.
+        let loose = |name: &str, body: &str| {
+            let path = work.0.join(name);
+            fs::write(&path, body).unwrap();
+            let out = git(&one.store(), &work.0, None, &["hash-object", "-w", name]).unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let first = loose("loose-one.txt", "unreachable one\n");
+        assert!(in_store(&one.store(), &work.0, &first), "the blob is there");
+
+        // Control: with nothing in flight the sweep's gc reclaims it, which is what makes the
+        // assertion below mean something.
+        assert_eq!(one.prune(), 2);
+        assert!(
+            !in_store(&one.store(), &work.0, &first),
+            "an unheld sweep does reclaim unreachable objects"
+        );
+
+        // Two more snapshots, so `prune` has something to drop again.
+        for i in 3..5 {
+            fs::write(&file, format!("{i}\n")).unwrap();
+            assert!(five.capture_file(&file, "snapshot"), "snapshot {i}");
+            five.new_turn();
+        }
+        let second = loose("loose-two.txt", "unreachable two\n");
+        assert!(in_store(&one.store(), &work.0, &second));
+
+        // A snapshot in flight: it holds the store lock shared between `add` and `update-ref`.
+        let held = StoreLock::acquire(&one.base, LockMode::Shared).expect("store lock");
+        assert_eq!(one.prune(), 2, "the sweep still drops what retention says");
+        assert!(
+            in_store(&one.store(), &work.0, &second),
+            "a gc must not run while a snapshot is writing objects"
+        );
+        drop(held);
     }
 }
