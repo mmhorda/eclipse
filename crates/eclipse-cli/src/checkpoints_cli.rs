@@ -117,6 +117,7 @@ pub fn list(cfg: &Config, style: &Style, dir: Option<PathBuf>, as_json: bool) ->
                     "short": entry.short,
                     "taken_at": entry.taken_at,
                     "reason": entry.reason,
+                    "skipped": entry.skipped,
                 })
             })
             .collect();
@@ -145,6 +146,17 @@ pub fn list(cfg: &Config, style: &Style, dir: Option<PathBuf>, as_json: bool) ->
             style.cyan(&entry.short),
             entry.reason
         );
+        if !entry.skipped.is_empty() {
+            // A snapshot that left files out has to say so, or a rollback to it silently stops at
+            // the files it has and the person concludes the tree is back.
+            println!(
+                "     {}",
+                style.yellow(&format!(
+                    "left out, over the size cap: {}",
+                    entry.skipped.join(", ")
+                ))
+            );
+        }
     }
     println!(
         "{}",
