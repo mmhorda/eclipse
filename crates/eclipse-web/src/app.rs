@@ -1113,6 +1113,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/questions/:id", post(answer_question))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(steer_run))
+        // `#813`: the terminal. The tree's only socket — `terminal.rs` argues why this surface
+        // is not SSE like every other live one, and lists the four gates it opens behind.
+        .route(crate::terminal::PATH, get(crate::terminal::upgrade))
         // The mark and the tab's icon. No login: a favicon request carries no cookie the browser
         // will use, and a sign-in page with a blank icon is exactly what #247 set out to fix.
         .route("/logo.svg", get(logo))
@@ -1209,7 +1212,7 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         })
 }
 
-fn is_logged_in(st: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn is_logged_in(st: &AppState, headers: &HeaderMap) -> bool {
     cookie_value(headers, SESSION_COOKIE).is_some_and(|id| st.logins.is_valid(id))
 }
 
@@ -1264,6 +1267,10 @@ fn public_path(path: &str) -> bool {
         path,
         "/healthz" | "/login" | "/logout" | "/logo.svg" | "/favicon.ico"
     ) || TERMINAL_ASSETS.contains(&path)
+        // The terminal socket reads the cookie itself, in its first gate, and refuses with a
+        // close code and a sentence the pane can draw (`4401`). A 401 during the handshake
+        // would leave the pane blank instead, which is the one thing it must never be.
+        || path == crate::terminal::PATH
 }
 
 /// Everything except [`public_path`] needs a valid login cookie.
@@ -1563,7 +1570,7 @@ async fn logout(State(st): State<Shared>, headers: HeaderMap) -> Response {
     resp
 }
 
-fn is_loopback_host(authority: &str) -> bool {
+pub(crate) fn is_loopback_host(authority: &str) -> bool {
     let host = if let Some(rest) = authority.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
@@ -1593,7 +1600,7 @@ fn header_text(req: &Request, name: &str) -> Option<String> {
 /// The authority of an `Origin` value: `http://127.0.0.1:8787` → `127.0.0.1:8787`. `null` — the
 /// opaque origin a browser reports for a sandboxed frame, an embedded pane or a `file://` page —
 /// comes back as `null`, which never matches a host.
-fn authority_of(origin: &str) -> &str {
+pub(crate) fn authority_of(origin: &str) -> &str {
     origin.split_once("://").map_or(origin, |(_, rest)| rest)
 }
 
@@ -9172,6 +9179,289 @@ mod tests {
             !page.contains("{{"),
             "a placeholder was left unfilled, and would render literally"
         );
+    }
+
+    // ---- `#813`: the terminal socket ----------------------------------------------------------
+
+    /// The socket's client end, in `tokio-tungstenite`'s types: the crate axum's `ws` feature is
+    /// built on, so the test's client and the server cannot disagree about the protocol.
+    type WsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Give the tests a shell that asks its terminal nothing.
+    ///
+    /// `$SHELL` on a developer's box is fish here, and fish blocks for ten seconds waiting for a
+    /// reply to a Primary Device Attribute query that only a real emulator answers — a test client
+    /// is not one, so every shell test would sit on a shell that had not started. `/bin/sh` is the
+    /// branch CI already gets, because a service has no `$SHELL` at all, and it is the one this
+    /// suite has to work on wherever it runs. `Once` because the write must happen-before every
+    /// read: one thread sets it, before any server task that spawns a shell exists.
+    fn plain_shell() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| std::env::set_var("SHELL", "/bin/sh"));
+    }
+
+    /// A state whose terminal is on, rooted in `dir` — so a shell the tests start lands there.
+    fn terminal_state(dir: &std::path::Path) -> Shared {
+        match Arc::try_unwrap(state(dir, true)) {
+            Ok(mut st) => {
+                st.terminal = TerminalSlot::new(true, dir.to_path_buf());
+                Arc::new(st)
+            }
+            Err(_) => panic!("a state built here is not shared yet"),
+        }
+    }
+
+    /// Serve a dashboard on a real socket, which is the only way to drive a websocket, and say
+    /// where. The task is detached: the test's runtime ends it.
+    async fn serve(st: Shared) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(st)).await;
+        });
+        addr
+    }
+
+    /// Connect the way the page does. `None` for the cookie or the origin is what a browser cannot
+    /// do, and is how the two gates are proved.
+    async fn terminal_client(
+        addr: std::net::SocketAddr,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+    ) -> std::result::Result<WsClient, String> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        // `tungstenite::Error` is 136 bytes; a test reads its sentence and nothing else.
+        let mut req = format!("ws://{addr}{}", crate::terminal::PATH)
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        if let Some(cookie) = cookie {
+            req.headers_mut().insert(
+                "cookie",
+                format!("{SESSION_COOKIE}={cookie}").parse().unwrap(),
+            );
+        }
+        if let Some(origin) = origin {
+            req.headers_mut().insert("origin", origin.parse().unwrap());
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ws)
+    }
+
+    /// The code and the sentence a refusal arrived with.
+    async fn close_of(ws: &mut WsClient) -> (u16, String) {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame))))) => {
+                    return (u16::from(frame.code), frame.reason.to_string());
+                }
+                Ok(Some(Ok(_))) => continue,
+                other => panic!("no close frame: {other:?}"),
+            }
+        }
+    }
+
+    /// Type a line into the shell, newline and all.
+    async fn send_text(ws: &mut WsClient, text: &str) {
+        use futures_util::SinkExt as _;
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            text.to_string(),
+        ))
+        .await
+        .expect("the socket takes a keystroke");
+    }
+
+    /// Read the pty's output until `needle` appears, or fail saying what did arrive.
+    async fn read_frame_until(ws: &mut WsClient, needle: &str) {
+        let mut seen = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes)))) => {
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                    if seen.contains(needle) {
+                        return;
+                    }
+                }
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    seen.push_str(&text);
+                    if seen.contains(needle) {
+                        return;
+                    }
+                }
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(e))) => panic!("the socket failed while waiting for {needle:?}: {e}"),
+                Ok(None) => panic!("the socket closed while waiting for {needle:?}; saw {seen:?}"),
+                Err(_) => continue,
+            }
+        }
+        panic!("never saw {needle:?} on the socket; saw {seen:?}");
+    }
+
+    /// Wait for the slot to report a shell — the spawn is asynchronous with the handshake.
+    async fn wait_for_pid(st: &Shared) -> u32 {
+        for _ in 0..200 {
+            if let Some(pid) = st.terminal.pid() {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no shell appeared in the slot");
+    }
+
+    /// `#813` gate 1: a browser with no session gets a sentence, not a shell.
+    #[tokio::test]
+    async fn the_terminal_socket_refuses_a_browser_with_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, None, Some(&format!("http://{addr}")))
+            .await
+            .expect("the upgrade is accepted; the refusal is a websocket close");
+        let (code, why) = close_of(&mut ws).await;
+        assert_eq!(code, 4401, "{why}");
+        assert!(
+            why.contains("sign-in"),
+            "the pane can say what to do: {why}"
+        );
+        assert!(
+            !st.terminal.claimed(),
+            "no shell for a browser with no session"
+        );
+    }
+
+    /// `#813` gate 2: another site's page cannot open this terminal.
+    #[tokio::test]
+    async fn the_terminal_socket_refuses_a_foreign_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, Some(LOGIN_ID), Some("http://elsewhere.example"))
+            .await
+            .expect("the upgrade is accepted");
+        let (code, why) = close_of(&mut ws).await;
+        assert_eq!(code, 4403, "{why}");
+        assert!(why.contains("origin"), "{why}");
+        assert!(!st.terminal.claimed(), "a refused origin spawns nothing");
+        assert_eq!(st.terminal.pid(), None);
+    }
+
+    /// `#813` gate 3: off is off. The sentence names the key, because that is what the reader has
+    /// to change.
+    #[tokio::test]
+    async fn the_terminal_socket_is_off_unless_the_config_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, Some(LOGIN_ID), Some(&format!("http://{addr}")))
+            .await
+            .expect("the upgrade is accepted");
+        let (code, why) = close_of(&mut ws).await;
+        assert_eq!(code, 4404, "{why}");
+        assert!(
+            why.contains("web.terminal"),
+            "the sentence names the key to set: {why}"
+        );
+    }
+
+    /// `#813` gate 4, and the whole point: a command typed into the socket runs in the workspace and
+    /// its output comes back.
+    ///
+    /// The marker is `printf '813-%s\n' hi`, not `echo 813-hi`, because the pty echoes what was
+    /// typed: a test that looked for its own sentence would pass with no shell behind it at all. The
+    /// typed line reads `813-%s`; only the shell's answer reads `813-hi`.
+    #[tokio::test]
+    async fn the_terminal_runs_a_command_in_the_workspace() {
+        plain_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, Some(LOGIN_ID), Some(&format!("http://{addr}")))
+            .await
+            .expect("a same-origin browser with a session is let in");
+
+        let workspace = dir.path().to_string_lossy().into_owned();
+        send_text(&mut ws, "pwd\r\n").await;
+        read_frame_until(&mut ws, &workspace).await;
+
+        send_text(&mut ws, "printf '813-%s\\n' hi\r\n").await;
+        read_frame_until(&mut ws, "813-hi").await;
+    }
+
+    /// `#813`: the pane's size reaches the pty, so `stty size` is the truth and nothing draws to
+    /// 80 columns in a 100-column drawer.
+    #[tokio::test]
+    async fn a_resize_reaches_the_pty() {
+        plain_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, Some(LOGIN_ID), Some(&format!("http://{addr}")))
+            .await
+            .expect("let in");
+        send_text(&mut ws, r#"{"resize":[100,30]}"#).await;
+        send_text(&mut ws, "stty size\r\n").await;
+        read_frame_until(&mut ws, "30 100").await;
+    }
+
+    /// `#813`: one shell. A second tab is refused rather than typing into the first one's pty, where
+    /// two prompts interleaved would look like one shell gone mad.
+    #[tokio::test]
+    async fn a_second_tab_is_refused_rather_than_sharing_the_shell() {
+        plain_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let origin = format!("http://{addr}");
+
+        let first = terminal_client(addr, Some(LOGIN_ID), Some(&origin))
+            .await
+            .expect("the first tab is let in");
+        wait_for_pid(&st).await;
+
+        let mut second = terminal_client(addr, Some(LOGIN_ID), Some(&origin))
+            .await
+            .expect("the second tab reaches the gate");
+        let (code, why) = close_of(&mut second).await;
+        assert_eq!(code, 4409, "{why}");
+        assert!(why.contains("another tab"), "{why}");
+
+        drop(first);
+        // And the refusal did not disturb the shell that was already running.
+        assert!(st.terminal.claimed(), "the first tab still holds it");
+    }
+
+    /// `#813`: a closed tab leaves no shell behind. The claim is given back and the process is
+    /// gone — reaped, so `kill(pid, 0)` is `ESRCH` rather than a zombie that still answers.
+    #[tokio::test]
+    async fn closing_the_socket_kills_the_shell() {
+        plain_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let ws = terminal_client(addr, Some(LOGIN_ID), Some(&format!("http://{addr}")))
+            .await
+            .expect("let in");
+        let pid = wait_for_pid(&st).await;
+        assert_eq!(
+            unsafe { libc::kill(pid as i32, 0) },
+            0,
+            "the shell is running"
+        );
+
+        drop(ws);
+
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                assert!(!st.terminal.claimed(), "the slot was given back too");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the shell outlived its socket");
     }
 
     /// `#813`: the slot reports what the config said, and off is the default.
