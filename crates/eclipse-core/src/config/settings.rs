@@ -612,6 +612,11 @@ pub fn about(path: &str) -> &'static str {
         // [plugins]
         ("plugins.dir", "Root of the shared plugin directory (default `<config_dir>/plugins`)"),
         ("plugins.enabled", "The plugins to load, by directory name; one that is not listed loads only as a wire profile"),
+        (
+            "plugins.trust",
+            "The plugin tools whose manifest may grant itself `allow` or `override`, as \
+             `plugin:tool` or `plugin`; the rest ask",
+        ),
         ("plugins.mcp_timeout_secs", "Ceiling on one MCP call, for `[[mcp]]` entries that state none of their own"),
         // [provider]
         ("provider.api_key", "A key written into the file; prefer `api_key_env` or `ECLIPSE_API_KEY`, which keep it out of it"),

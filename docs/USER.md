@@ -4658,10 +4658,24 @@ Hooks add a process per tool call, so keep them small and fast.
 A plugin is code execution with your privileges, exactly like a skill or a shell script — and so is
 every MCP server it starts, which is why nothing is downloaded for you: `command` names a program you
 already have.
-The controls are: nothing loads unless you name it, replacing a built-in tool needs an
-explicit `override = true`, plugin tools still go through the normal `deny`/`ask`/`allow`
-policy (default `ask`), and the environment is reduced. Nothing else is sandboxed: a plugin
-tool can do what your user can do. Read a plugin before you enable it.
+The controls are: nothing loads unless you name it, plugin tools still go through the normal
+`deny`/`ask`/`allow` policy (default `ask`), and the environment is reduced. **A manifest's own
+`policy = "allow"` and `override = true` are the plugin's word, so the config has to agree**: list
+the tool in `[plugins] trust`, as `"plugin:tool"` for one tool or `"plugin"` for everything that
+plugin ships.
+
+```toml
+[plugins]
+enabled = ["git"]
+trust = ["git:git_status"]
+```
+
+Without an entry, a tool the manifest marks `allow` still loads and asks — refusing it would break a
+working install for asking a question — and a tool that would replace a built-in (`shell`,
+`read_file`) is refused, because an install should not find out about that afterwards. `eclipse
+doctor` names the exact entry to add under `plugins`, and `config set plugins.trust "git:git_status"`
+writes one. Nothing else is sandboxed: a plugin tool can do what your user can do. Read a plugin
+before you enable it.
 
 ## Profiles
 

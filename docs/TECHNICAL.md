@@ -1735,6 +1735,11 @@ they never stop the agent, because a broken plugin must not lock you out of your
   `[[tool]]`. A tool whose name already exists (a built-in, or an earlier plugin's tool) is
   rejected unless the manifest says `override = true`; then `ToolRegistry::register`
   replaces it (the registry is keyed by name, so last write wins).
+- **A manifest's permissions are the config's to grant** (`#1012`). `policy = "allow"` and
+  `override = true` reach a `[[tool]]`, and an MCP server's own policy reaching its tools, only when
+  `[plugins] trust` holds `plugin:item` or a bare `plugin`; otherwise the tool registers as `ask`
+  and an override is refused with a problem naming the entry. `with_config_mcp_env` is where the
+  list is copied in, so the agent, `mcp list` and `doctor` all read the same trust.
 - `Plugins::hooks()` builds `Hook`s; the runtime passes them to
   `ToolRegistry::with_hooks`, and `ToolRegistry::dispatch` runs them around every call:
   `policy deny` → **`before` hooks** → approval → the tool → **`after` hooks**. Guards

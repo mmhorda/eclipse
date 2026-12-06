@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 10;
+pub const CONFIG_VERSION: u32 = 11;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2241,6 +2241,14 @@ pub struct PluginsConfig {
     pub dir: Option<PathBuf>,
     /// Allowlist. A plugin that is not listed is not loaded; an empty list loads none.
     pub enabled: Vec<String>,
+    /// What this config agreed to trust a manifest about (`#1012`): `plugin:tool` for one tool, or
+    /// `plugin` for everything that plugin ships.
+    ///
+    /// Two things in a manifest are the plugin's own word and not the config's — `policy = "allow"`
+    /// on a tool it ships (it runs without asking) and `override = true` on a built-in (it replaces
+    /// one). Neither is honoured without an entry here: the tool registers as `ask`, and an
+    /// override is refused with a message naming the entry to add.
+    pub trust: Vec<String>,
     /// Default ceiling for one MCP server call, for `[[mcp]]` entries that state no
     /// `timeout_secs` of their own. Clamped to 1–600 s like any plugin timeout.
     pub mcp_timeout_secs: Option<u64>,
