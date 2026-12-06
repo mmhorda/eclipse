@@ -350,7 +350,9 @@ impl Checkpoints {
         let index = unique_temp(&dirs, &format!("{hash}-take"));
         let _index = TempPath(index.clone());
         if let Some(tip) = tip.as_deref() {
-            git(&store, dir, Some(&index), &["read-tree", tip]).map_err(|e| e.to_string())?;
+            // A `read-tree` that did not run leaves this index empty or stale, and the snapshot
+            // below would then describe a tree the project never had (#970).
+            git_ok(&store, dir, Some(&index), &["read-tree", tip])?;
         }
 
         // What not to stage is decided *before* git reads it: `git add` writes every file into
@@ -385,16 +387,16 @@ impl Checkpoints {
             }
         }
         if let Some(tip) = tip.as_deref() {
-            // Exit 1 is "they differ"; anything else is the git itself failing.
-            let cmp = git(
-                &store,
-                dir,
-                Some(&index),
-                &["diff-index", "--cached", "--quiet", tip],
-            )
-            .map_err(|e| e.to_string())?;
-            if cmp.status.code() == Some(0) {
-                return Err("no changes since the last snapshot".into());
+            // Three-way, as `diff-index --quiet` documents it: 0 is the same, 1 is "they differ",
+            // and anything else is the git itself failing — which used to fall through as "they
+            // differ" and snapshot a store mid-failure (#970).
+            let args = ["diff-index", "--cached", "--quiet", tip];
+            let cmp = git(&store, dir, Some(&index), &args)
+                .map_err(|e| format!("git {}: {e}", command_line(&args)))?;
+            match cmp.status.code() {
+                Some(0) => return Err("no changes since the last snapshot".into()),
+                Some(1) => {}
+                _ => return Err(git_failed(&args, &cmp)),
             }
         }
 
@@ -697,8 +699,7 @@ impl Checkpoints {
         // Stage the current tree into a throwaway index seeded from the snapshot: the name-only
         // diff against the commit is then exactly "what changed since", new files included.
         let changed = (|| -> Result<Vec<String>, String> {
-            git(&store, &dir, Some(&index), &["read-tree", commit.as_str()])
-                .map_err(|e| e.to_string())?;
+            git_ok(&store, &dir, Some(&index), &["read-tree", commit.as_str()])?;
             let add = self.add_args(&dir, &[]);
             let staged = git(&store, &dir, Some(&index), &add).map_err(|e| e.to_string())?;
             if !staged.status.success() {
@@ -1381,6 +1382,44 @@ fn git_with_env<S: AsRef<std::ffi::OsStr>>(
         .output()
 }
 
+/// The command as a person would type it, so a message can name the call that failed.
+fn command_line<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> String {
+    args.iter()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The error for a git call whose exit status says it failed: the command, named, with its stderr.
+/// A bare status leaves the reader guessing which of a snapshot's five calls broke.
+fn git_failed<S: AsRef<std::ffi::OsStr>>(args: &[S], out: &std::process::Output) -> String {
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if why.is_empty() {
+        format!("git {}: {}", command_line(args), out.status)
+    } else {
+        format!("git {}: {why}", command_line(args))
+    }
+}
+
+/// One git call that must succeed: a spawn that failed *and* a status that is not zero are both
+/// errors here, so no caller can read a fatal as an answer (#970).
+///
+/// `diff-index --quiet` is the one call this cannot cover — it exits 1 for "they differ" — so that
+/// site reads its status itself and sends everything but 0 and 1 through [`git_failed`].
+fn git_ok<S: AsRef<std::ffi::OsStr>>(
+    store: &Path,
+    workdir: &Path,
+    index: Option<&Path>,
+    args: &[S],
+) -> Result<std::process::Output, String> {
+    let out =
+        git(store, workdir, index, args).map_err(|e| format!("git {}: {e}", command_line(args)))?;
+    if !out.status.success() {
+        return Err(git_failed(args, &out));
+    }
+    Ok(out)
+}
+
 /// One advisory lock per project, held across the read-modify-write of that project's ref, index
 /// and ledger.
 ///
@@ -1552,10 +1591,10 @@ fn excluded(name: &str) -> bool {
 /// snapshot enormous (or make `git add` spend a minute hashing it).
 fn drop_oversize(store: &Path, dir: &Path, index: &Path, max_mb: u64) -> Result<(), String> {
     let cap = max_mb.saturating_mul(1024 * 1024);
-    let out = git(store, dir, Some(index), &["ls-files", "-z"]).map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Ok(());
-    }
+    // Both calls below must succeed. Read as "nothing oversize", a failed `ls-files` silently
+    // passed the assertion #930 left here; and a `rm --cached` whose spawn returned is not a file
+    // that was unstaged, so an oversize file stayed staged and got committed (#970).
+    let out = git_ok(store, dir, Some(index), &["ls-files", "-z"])?;
     let mut oversize: Vec<String> = Vec::new();
     for rel in String::from_utf8_lossy(&out.stdout).split('\0') {
         if rel.is_empty() || !is_safe_relative(rel) {
@@ -1578,7 +1617,7 @@ fn drop_oversize(store: &Path, dir: &Path, index: &Path, max_mb: u64) -> Result<
             "--",
         ];
         args.extend(chunk.iter().map(String::as_str));
-        git(store, dir, Some(index), &args).map_err(|e| e.to_string())?;
+        git_ok(store, dir, Some(index), &args)?;
     }
     Ok(())
 }
@@ -2264,5 +2303,122 @@ mod tests {
             .diff(&work.0, &commit, None)
             .expect_err("a missing object is an error, not an empty diff");
         assert!(!why.is_empty());
+    }
+
+    /// The helper every checked call goes through: a spawn failure and a non-zero exit are both
+    /// errors, and the message names the command and carries its stderr (#970).
+    #[test]
+    fn a_git_outcome_carries_the_command_and_its_stderr() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("git-outcome");
+        cp.init().expect("init");
+        let why = git_ok(
+            &cp.store(),
+            &work.0,
+            None,
+            &["cat-file", "-e", "no-such-object"],
+        )
+        .expect_err("a missing object is a failure");
+        assert!(
+            why.starts_with("git cat-file -e no-such-object: "),
+            "the command is named: {why}"
+        );
+        assert!(
+            why.len() > "git cat-file -e no-such-object: ".len(),
+            "the stderr is in the message: {why}"
+        );
+    }
+
+    /// `take` and `restore` both read their tree from a throwaway index. A `read-tree` that did not
+    /// run used to leave that index empty: the snapshot described a tree the project never had and
+    /// the rollback diffed every file as changed (#970).
+    #[test]
+    fn a_read_tree_that_git_cannot_run_is_an_error() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("read-tree-fail");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        assert!(cp.capture_file(&file, "first"));
+        let commit = cp.list(&work.0)[0].hash.clone();
+
+        // The commit stays readable, which is what `rev-parse` and `log` go through; its tree does
+        // not, which is exactly what `read-tree` needs.
+        let out = git(
+            &cp.store(),
+            &work.0,
+            None,
+            &[
+                "--no-pager",
+                "log",
+                "--format=%T",
+                "-n",
+                "1",
+                commit.as_str(),
+            ],
+        )
+        .unwrap();
+        assert!(out.status.success());
+        let tree = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        fs::remove_file(cp.store().join("objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+
+        let why = cp
+            .take(&work.0, "second", now_secs())
+            .expect_err("a snapshot needs the tree it is based on");
+        assert!(why.contains("read-tree"), "{why}");
+
+        let why = cp
+            .restore(&work.0, "1", None, true)
+            .expect_err("a rollback needs the tree it is restoring");
+        assert!(why.contains("read-tree"), "{why}");
+    }
+
+    /// `drop_oversize` is the assertion #930 left behind. Read as "nothing oversize", a failed
+    /// `ls-files` passed it; read as success, a failed `rm --cached` left the file staged and
+    /// committed (#970).
+    #[cfg(unix)]
+    #[test]
+    fn an_oversize_drop_that_git_cannot_run_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("oversize-fail");
+        // Two megabytes: under `store_for`'s ten, over the one megabyte used below.
+        fs::write(work.0.join("big.bin"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        let store = cp.store();
+        cp.init().expect("init");
+        let dirs = cp.base.join("indexes");
+        fs::create_dir_all(&dirs).unwrap();
+        let index = dirs.join("oversize-probe");
+        let out = git(&store, &work.0, Some(&index), &["add", "-A", "--", "."]).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            drop_oversize(&store, &work.0, &index, 10).is_ok(),
+            "nothing is over ten megabytes"
+        );
+
+        // A corrupt index is a `ls-files` that cannot answer.
+        fs::write(&index, "not an index").unwrap();
+        let why = drop_oversize(&store, &work.0, &index, 10)
+            .expect_err("a corrupt index is a failure, not an empty list");
+        assert!(why.contains("ls-files"), "{why}");
+
+        // A valid index, over the cap, in a directory git cannot write its lock into.
+        fs::remove_file(&index).unwrap();
+        let out = git(&store, &work.0, Some(&index), &["add", "-A", "--", "."]).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let before = fs::metadata(&dirs).unwrap().permissions();
+        let mut locked = before.clone();
+        locked.set_mode(0o500);
+        fs::set_permissions(&dirs, locked).unwrap();
+        let result = drop_oversize(&store, &work.0, &index, 1);
+        fs::set_permissions(&dirs, before).unwrap();
+
+        let why = result.expect_err("a file that cannot be unstaged has not been unstaged");
+        assert!(why.contains("rm"), "{why}");
     }
 }
