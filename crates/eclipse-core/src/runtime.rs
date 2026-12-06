@@ -3512,7 +3512,7 @@ Rules, and an answer that breaks them is thrown away whole:
             })
             .await;
         // `#802`: a settled run hands its own prompt and answer to the bank, once, when
-        // `[memory.hindsight] retain = "settled"` asks for it. Bounded by the bank's own timeout
+        // `[memory] bank_retain = "settled"` asks for it. Bounded by the bank's own timeout
         // and *recorded*, never returned: a memory server that is down is a row in `doctor` and a
         // line in `problems`, and it must not turn a run that answered into one that failed.
         if self.retain == crate::config::RetainWhen::Settled {

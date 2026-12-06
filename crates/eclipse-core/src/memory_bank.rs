@@ -98,8 +98,12 @@ impl Bank {
     }
 
     fn client(&self) -> Result<reqwest::Client, String> {
+        self.client_for(self.timeout)
+    }
+
+    fn client_for(&self, timeout: Duration) -> Result<reqwest::Client, String> {
         reqwest::Client::builder()
-            .timeout(self.timeout)
+            .timeout(timeout)
             .build()
             .map_err(|e| format!("could not build an HTTP client for {}: {e}", self.url))
     }
@@ -178,7 +182,11 @@ impl Bank {
     /// the caller shows it as prose because that is what it is.
     pub async fn reflect(&self, query: &str) -> Result<String, String> {
         let body = json!({ "query": query });
-        let client = self.client()?;
+        // Not `self.timeout`: a reflect is a model loop over the bank's own store, not one query,
+        // and a 20-second cap turned the first attempt of every reflect on a busy server into a
+        // failure — seen live, before this line. The floor is the point; a larger configured
+        // timeout still wins.
+        let client = self.client_for(self.timeout.max(Duration::from_secs(120)))?;
         let value = self
             .json(
                 "memory reflect",
@@ -240,19 +248,27 @@ impl Bank {
             .unwrap_or(items.len() as u64) as usize)
     }
 
-    /// `GET /v1/default/banks/<bank>`: how much the bank holds. A 404 here is the one answer that
-    /// names the bank rather than the server, which is why `doctor` reads it and not `/health/ready`.
+    /// `GET …/stats`: how much the bank holds. A 404 here is the one answer that names the bank
+    /// rather than the server — there is no `GET` on the bank itself, only `PUT`/`PATCH`/`DELETE` —
+    /// which is why `doctor` asks this and not `/health/ready`.
     pub async fn stats(&self) -> Result<Stats, String> {
         let client = self.client()?;
+        // `refresh=true`: the count is a cached recompute, and a `list` that reports the number
+        // from before the last retain is a `list` that lies.
         let value = self
-            .json("memory list", client.get(self.at("").trim_end_matches('/')))
+            .json(
+                "memory list",
+                client.get(format!("{}?refresh=true", self.at("stats"))),
+            )
             .await?;
-        let bank = value.get("bank").unwrap_or(&value);
         Ok(Stats {
-            facts: bank.get("fact_count").and_then(Value::as_u64).unwrap_or(0),
-            last_write: bank
-                .get("last_write_at")
-                .or_else(|| bank.get("last_document_at"))
+            facts: value
+                .get("total_nodes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            last_write: value
+                .get("last_memory_write_at")
+                .or_else(|| value.get("last_consolidated_at"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
         })

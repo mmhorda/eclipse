@@ -1971,7 +1971,8 @@ pub struct MemoryConfig {
     pub bank_allow_cloud: bool,
     /// What a finished run does with its own transcript: nothing, or hand it over once.
     pub bank_retain: RetainWhen,
-    /// How long one bank call may take. A bank that is down must cost this much and no more.
+    /// How long one bank call may take. A bank that is down must cost this much and no more;
+    /// `reflect` asks the bank to run a model, so it gets at least 120 s whatever this says.
     pub bank_timeout_secs: u64,
 }
 

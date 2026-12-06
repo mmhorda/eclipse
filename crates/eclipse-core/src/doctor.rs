@@ -195,7 +195,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
 /// The external memory bank, when `[memory] backend = "hindsight"` names one (`#802`).
 ///
 /// Two questions, because they fail differently. `/health/ready` says whether the server is up at
-/// all; `GET /v1/default/banks/<bank>` says whether *that bank* exists, and its 404 is the one
+/// all; `GET /v1/default/banks/<bank>/stats` says whether *that bank* exists, and its 404 is the one
 /// answer that names the bank rather than the host. Both are one status line over a `TcpStream`
 /// with a short bound — a doctor that hung on a dead bank would be worse than no row — and an
 /// `https` URL is answered by the connect alone, because a hand-written TLS handshake for a status
@@ -213,7 +213,7 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         match crate::memory_bank::probe(&url, "/health/ready", timeout) {
             Ok(200) => match crate::memory_bank::probe(
                 &url,
-                &format!("/v1/default/banks/{}", bank.bank.trim()),
+                &format!("/v1/default/banks/{}/stats", bank.bank.trim()),
                 timeout,
             ) {
                 Ok(200) => found.push(Finding::ok(
