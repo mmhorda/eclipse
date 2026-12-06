@@ -5339,6 +5339,14 @@ the top of this file).
   a test asserts it. The page's surfaces are held to AA against the accent and the body text
   (15.2:1 for text, 6.6:1 for the accent), and the numbers live in a test rather than in a comment,
   because a colour that fails them has to change the surface and not the brand.
+- **The session rail closes, and on a phone it floats.** The `☰` in the stats row (`Ctrl+B`) hides
+  and shows the session list; the button sits in the *main* column rather than in the rail, because
+  a control inside the thing it hides goes away with it. The choice is remembered per browser, a
+  first visit follows the viewport — open on a wide screen, closed under 720 px — and below that
+  breakpoint the rail is an overlay over the transcript, closed by `Escape`, by a tap outside it, or
+  by its own button. The page measures nothing to do this: `hidden` on the aside is the whole
+  layout, and a page served closed paints closed. `100dvh` (with `100vh` as the fallback) keeps the
+  composer above a phone's address bar and keyboard (#964).
 - **The pane says which session you are reading.** Above the transcript, the session's name with
   its id in small grey type — the sidebar scrolls away from the row you clicked, and "which session
   am I in" is not a question the list can answer once it has scrolled. It is the same `title` the
