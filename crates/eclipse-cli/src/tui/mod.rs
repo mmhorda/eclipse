@@ -151,7 +151,13 @@ impl Approver for UiApprover {
                 Ok(Err(_)) => return Answered::timed_out(),
                 Err(_) => return Answered::timed_out(),
             },
-            None => rx.await.unwrap_or(Choice::Deny),
+            // `#997`: a card dropped without an answer (a second gate replaced it, or the run was
+            // cancelled) is not the person declining it. `Deny(..)` said "declined in the panel"
+            // in their name.
+            None => match rx.await {
+                Ok(choice) => choice,
+                Err(_) => return Answered::timed_out(),
+            },
         };
         if choice == Choice::Session {
             self.allows.insert(tool);
@@ -654,7 +660,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // `#857`: a card that receives `y`/`s`/`N` must be the only thing on the frame. A
                 // picker left open over it hid the call while the keystroke granted it.
                 app.picker = None;
-                app.approval = Some(Approval::new(tool, summary, reply));
+                // `#997`: a second gate used to overwrite the first card, and the dropped card was
+                // answered for the person: `Deny("declined in the panel")`, by `User`. Queue it.
+                let card = Approval::new(tool, summary, reply);
+                if app.approval.is_none() && app.asking.is_none() {
+                    app.approval = Some(card);
+                } else {
+                    app.pending_approvals.push_back(card);
+                }
                 redraw = true;
             }
             Ok(UiEvent::Question { asked, reply }) => {
@@ -761,11 +774,19 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 }
                 match act(&mut app, key) {
                     Action::None => redraw = true,
-                    Action::Submit(text) => {
+                    Action::Submit {
+                        text,
+                        bang: allow_bang,
+                    } => {
                         // A leading bang is a command for the shell, not a turn for the model:
                         // nothing about it reaches the store, so it costs no tokens and cannot
                         // disturb the conversation. `fix the bug!` is still a prompt.
-                        if let bang::Line::Bang(b) = bang::parse(&text) {
+                        let command = if allow_bang {
+                            bang::parse(&text)
+                        } else {
+                            bang::Line::Prompt("")
+                        };
+                        if let bang::Line::Bang(b) = command {
                             if let Some(why) = bang::refusal(bang::Surface::Tui) {
                                 app.note(NoteKind::Warn, why);
                             } else if app.busy() {
@@ -1539,6 +1560,21 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     // An approval owns the keyboard while it is up: a stray key must not answer it. It comes
     // before the session list and the command list, and neither opens over it.
     if app.approval.is_some() {
+        // `#855`/`#996`: a key typed in the first moments of a card's life belongs to the sentence
+        // the person was writing. The window gated the letters and digits but not the cursor keys,
+        // so a `k` in a steer moved the choice off Deny and the Enter that sent the steer confirmed
+        // it. Movement waits for the card to settle too.
+        if !app.approval.as_ref().is_some_and(|a| a.settled()) {
+            // Esc and Enter still mean "no" and the cursor has not moved, so they stay live; every
+            // other key belongs to the sentence, and the movement keys are swallowed rather than
+            // typed into it.
+            if !matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                if let KeyCode::Char(c) = key.code {
+                    app.input.push(c);
+                }
+                return Action::None;
+            }
+        }
         match key.code {
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
                 if let Some(a) = app.approval.as_mut() {
@@ -1568,23 +1604,49 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 app.input.push(c);
                 return Action::None;
             }
-            KeyCode::Char('1') => {
+            // `#995`: the answer arms matched the character alone, so Ctrl-Y (yank), Alt-Y (an Esc
+            // prefix) and Alt-2 answered the card. A stray key must not be an answer.
+            KeyCode::Char('1')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 app.answer_approval(Choice::Once);
                 return Action::None;
             }
-            KeyCode::Char('2') => {
+            KeyCode::Char('2')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 app.answer_approval(Choice::Session);
                 return Action::None;
             }
-            KeyCode::Char('3') => {
+            KeyCode::Char('3')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 app.answer_approval(Choice::Deny);
                 return Action::None;
             }
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
+            KeyCode::Char('y') | KeyCode::Char('Y')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 app.answer_approval(Choice::Once);
                 return Action::None;
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            KeyCode::Char('n') | KeyCode::Char('N')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.answer_approval(Choice::Deny);
+                return Action::None;
+            }
+            KeyCode::Esc => {
                 app.answer_approval(Choice::Deny);
                 return Action::None;
             }
@@ -1789,7 +1851,8 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             // `#860`: a chip is what the composer draws; the paste behind it is what the line
             // means. Expanding here covers every way a line is consumed — a turn, a steer, a slash
             // command's argument, a `!` line the shell would otherwise be handed `[Pasted #1: …]`.
-            let trimmed = app.expand_pastes(text.trim());
+            let typed = text.trim().to_string();
+            let trimmed = app.expand_pastes(&typed);
             if trimmed.is_empty() {
                 // A list that is still on its way is not a keystroke that did nothing.
                 if app.listing_models {
@@ -1800,15 +1863,28 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 }
                 return Action::None;
             }
-            if let Some(cmd) = trimmed.strip_prefix('/') {
-                let cmd = format!("/{cmd}");
-                // The paste has been put back into the command, so nothing is left to restore.
-                app.pastes.clear();
-                // Echo the command, the way a shell shows what it ran.
-                app.blocks.push(Block::User(trimmed));
-                return Action::Command(cmd);
+            // `#994`: what the line *is* is decided on what the person typed. A line that begins
+            // with a paste chip is a prompt whatever the pasted text starts with — expanding first
+            // let a pasted `!cmd` reach the shell, and a pasted `/yolo on` rewrite the config, from
+            // a line that was only ever shown to them as `[Pasted #1: 2 line(s)]`.
+            let chip_first = app
+                .pastes
+                .iter()
+                .any(|paste| typed.starts_with(&paste.chip));
+            if !chip_first {
+                if let Some(rest) = typed.strip_prefix('/') {
+                    let cmd = format!("/{}", app.expand_pastes(rest));
+                    // The paste has been put back into the command, so nothing is left to restore.
+                    app.pastes.clear();
+                    // Echo the command, the way a shell shows what it ran.
+                    app.blocks.push(Block::User(trimmed));
+                    return Action::Command(cmd);
+                }
             }
-            Action::Submit(trimmed)
+            Action::Submit {
+                text: trimmed,
+                bang: !chip_first,
+            }
         }
         // `#870`: an Alt sequence is not typing. `Esc` followed quickly by a letter is how a
         // terminal sends Alt+<letter>, and it used to insert the letter.
@@ -2804,7 +2880,10 @@ mod tests {
         }
         assert_eq!(
             act(&mut a, key(KeyCode::Enter)),
-            Action::Submit("hello".into())
+            Action::Submit {
+                text: "hello".into(),
+                bang: true,
+            }
         );
         assert!(a.input.is_empty(), "the composer is emptied by submitting");
 
@@ -2913,7 +2992,10 @@ mod tests {
         a.cursor = a.input.chars().count();
         assert_eq!(
             act(&mut a, key(KeyCode::Enter)),
-            Action::Submit("! echo one\ntwo".into())
+            Action::Submit {
+                text: "! echo one\ntwo".into(),
+                bang: true,
+            }
         );
     }
 
@@ -2934,11 +3016,89 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Choice::Deny));
     }
 
+    /// `#994`: a pasted line is a prompt. Expanding first let the pasted text decide what the line
+    /// *was*, so a clipboard whose first character is `!` went to the shell from a chip the person
+    /// never expanded.
+    #[test]
+    fn a_pasted_bang_line_is_a_prompt_not_a_shell_command() {
+        let mut a = app();
+        a.take_paste("! rm -rf /tmp/important\nand the second line");
+        assert!(a.input.contains("[Pasted"), "{}", a.input);
+        match act(&mut a, key(KeyCode::Enter)) {
+            Action::Submit { text, bang } => {
+                assert!(!bang, "a chip-first line never reaches the shell");
+                assert!(text.contains("rm -rf"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `#994`, the slash half: `/yolo on` in a clipboard used to switch approvals off, from a line
+    /// shown only as a chip.
+    #[test]
+    fn a_pasted_slash_line_is_a_prompt_not_a_command() {
+        let mut a = app();
+        a.take_paste("/yolo on\nand the second line");
+        match act(&mut a, key(KeyCode::Enter)) {
+            Action::Command(cmd) => panic!("a pasted command ran: {cmd}"),
+            Action::Submit { bang, .. } => assert!(!bang, "a pasted line is a prompt"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(a.pastes.len(), 1, "the paste is still there, unanswered");
+    }
+
+    /// The typed forms still work: a slash the person typed is a command.
+    #[test]
+    fn a_typed_slash_is_still_a_command() {
+        let mut a = app();
+        a.insert_str("/model");
+        assert_eq!(
+            act(&mut a, key(KeyCode::Enter)),
+            Action::Command("/model".into())
+        );
+    }
+
+    /// `#995`: Ctrl-Y is yank and Alt-Y is an Esc prefix; neither is an answer to a card.
+    #[test]
+    fn a_modifier_is_not_an_answer() {
+        let mut a = app();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut card = Approval::new("shell".into(), "rm -rf".into(), tx);
+        card.backdate();
+        a.approval = Some(card);
+
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let pressed = KeyEvent::new(KeyCode::Char('y'), modifiers);
+            assert_eq!(act(&mut a, pressed), Action::None);
+            assert!(a.approval.is_some(), "{modifiers:?} answered the card");
+            assert!(rx.try_recv().is_err(), "{modifiers:?} answered the card");
+        }
+        // A plain `y` after the window is an answer.
+        assert_eq!(act(&mut a, key(KeyCode::Char('y'))), Action::None);
+        assert_eq!(rx.try_recv(), Ok(Choice::Once));
+    }
+
+    /// `#996`: a `k` typed into a steer inside the grace window moved the cursor off Deny, and the
+    /// Enter that sent the steer confirmed whatever it had moved to.
+    #[test]
+    fn a_movement_key_inside_the_grace_window_does_not_move_the_cursor() {
+        let mut a = app();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "rm -rf".into(), tx));
+        assert_eq!(act(&mut a, key(KeyCode::Char('k'))), Action::None);
+        assert_eq!(a.pending_choice(), Some(Choice::Deny), "still on Deny");
+        assert_eq!(a.input, "k", "the key belongs to the sentence");
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn the_cursor_rests_on_deny_and_the_arrows_move_it() {
         let mut a = app();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        a.approval = Some(Approval::new("shell".into(), "date".into(), tx));
+        let mut card = Approval::new("shell".into(), "date".into(), tx);
+        // `#996`: movement waits for the card to settle, like the letters always did.
+        card.backdate();
+        a.approval = Some(card);
         assert_eq!(a.pending_choice(), Some(Choice::Deny), "safe by default");
 
         // One press of enter must not run a command.
@@ -2947,7 +3107,9 @@ mod tests {
 
         // ...but one arrow up makes it easy to say yes on purpose.
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        a.approval = Some(Approval::new("shell".into(), "date".into(), tx));
+        let mut card = Approval::new("shell".into(), "date".into(), tx);
+        card.backdate();
+        a.approval = Some(card);
         assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
         assert_eq!(a.pending_choice(), Some(Choice::Session));
         assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
@@ -4638,7 +4800,10 @@ mod wheel_and_paste_tests {
         }
         assert_eq!(
             act(&mut a, key(KeyCode::Enter)),
-            Action::Submit("use the other file".into()),
+            Action::Submit {
+                text: "use the other file".into(),
+                bang: true,
+            },
             "the same action an idle Enter produces — the loop routes it, not the keyboard"
         );
         assert_eq!(a.input, "", "and the line is spent");

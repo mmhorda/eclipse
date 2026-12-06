@@ -2152,6 +2152,24 @@ fn warn_about_plugins(agent: &Agent) {
     }
 }
 
+/// What the plugins, the context and the skills had to say at startup, one line each.
+///
+/// `#1005`: the interface clears the screen *and the scrollback* on entry, so a warning printed to
+/// stderr is a warning nobody sees — the whole `AGENT.md` layer could be missing from a run whose
+/// only front end is the screen. These lines become notes instead.
+fn startup_notes(agent: &Agent) -> Vec<String> {
+    let mut lines: Vec<String> = agent
+        .plugins()
+        .problems
+        .iter()
+        .map(|problem| format!("plugin: {problem}"))
+        .collect();
+    let ctx = agent.context();
+    lines.extend(ctx.notes.iter().map(|note| format!("context: {note}")));
+    lines.extend(ctx.skill_notes.iter().map(|note| format!("skills: {note}")));
+    lines
+}
+
 /// A skill that is broken, or an index that had to leave entries out, is a warning on stderr:
 /// the agent carries on without them, and `eclipse skills list` shows the detail.
 fn warn_about_skills(agent: &Agent) {
@@ -5555,8 +5573,15 @@ async fn real_main() -> Result<()> {
                 // Fail here, at the door, rather than on the first prompt.
                 agent.set_model(Some(model))?;
             }
-            warn_about_plugins(&agent);
-            warn_about_skills(&agent);
+            if tui_ok {
+                // On the screen, after `Terminal::enter` — never on stderr, which it clears.
+                if let Ok(mut sink) = hook_notes.lock() {
+                    sink.extend(startup_notes(&agent));
+                }
+            } else {
+                warn_about_plugins(&agent);
+                warn_about_skills(&agent);
+            }
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
             // One switch for both front ends and for the spawner. What it starts as is what
