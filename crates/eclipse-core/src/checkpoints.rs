@@ -1167,10 +1167,24 @@ impl Checkpoints {
             .map_err(|e| format!("ran git: {e}"))?;
         if !out.status.success() {
             // Two threads of one run, or two runs, can reach this at the same time; the loser's
-            // `git init` trips over the winner's template copy. A store that now has a `HEAD` is
-            // the answer, and the setup below is idempotent, so both of them do it.
-            if !store.join("HEAD").exists() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            // `git init` trips over the winner's template copy (`File exists` on `description`).
+            // A store with a `HEAD` is the answer — but the winner writes `HEAD` *last*, so looking
+            // once is a race the loser loses, and it used to return the other thread's fatal as the
+            // snapshot's own report (#953). Wait for it, re-trying the init, and only then give up.
+            let mut tries = 0;
+            while !store.join("HEAD").exists() {
+                if tries >= 100 {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                tries += 1;
+                if tries % 25 == 0 {
+                    let _ = Command::new("git")
+                        .args(["init", "--quiet", "--bare"])
+                        .arg(&store)
+                        .stdin(Stdio::null())
+                        .output();
+                }
             }
         }
         // `bare` refuses path-based operations unless a work tree is named; every call here
