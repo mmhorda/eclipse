@@ -2795,9 +2795,17 @@ that would drift from the one driving the prompts.
 
 **The store.** `state/checkpoints/store` is one bare-ish git repository driven by `--git-dir`,
 `--work-tree` and `GIT_INDEX_FILE`, so every project shares an object database and git deduplicates
-blobs across projects and snapshots. Per project, keyed by `sha256(canonical dir)[:16]`: an index
-under `indexes/`, history at `refs/eclipse/<hash>`, and the agent-write ledger under `ledgers/`.
-The project's own `.git` is never read or written.
+blobs across projects and snapshots. Per project, keyed by `sha256(canonical dir)[:16]`: history at
+`refs/eclipse/<hash>`, a record under `projects/`, an advisory lock under `locks/`, and the
+agent-write ledger under `ledgers/`. The project's own `.git` is never read or written.
+
+**Why the ref is rewritten when it shrinks.** A snapshot's parent commit is part of its hash, so a
+linear chain cannot lose its oldest entries in place: pointing the ref at an ancestor makes
+everything *newer* than that ancestor unreachable, which kept the oldest snapshots and orphaned the
+newest — including the one the sweep had just taken. `prune` therefore writes the kept suffix again
+as a fresh chain, oldest first, reusing the original trees, and preserves each commit's date so
+`retention_days` still reads the truth. `max_snapshots` per project, `retention_days` and the
+store's size cap all go through that one primitive.
 
 **The unit is a working directory.** A snapshot of a single file is cheap and useless: what a person
 wants back is the project the edit was part of. `workdir_for` walks up to the nearest marker
@@ -2809,15 +2817,20 @@ broad, so a file in an unmarked directory never turns the home directory into a 
 snapshot. A snapshot stages into a throwaway index seeded from the ref tip and compares with
 `diff-index --cached --quiet`: no change, no commit, no cost. `info/exclude` holds the exclusions so
 `git add` never reads build output, dependency trees, VCS metadata, media, `.env*` or caches; a
-directory over 50,000 files is declined and a single file over `max_file_size_mb` is dropped from
-the index before the tree is written. The per-project cap runs after every snapshot (one `log`),
-and the store-wide sweep — retention, size cap, `gc` — is throttled by `min_interval_hours`.
+directory over 50,000 files is declined, and a file over `max_file_size_mb` is excluded from the
+pathspec *before* `git add` reads it — unstaging it afterwards would leave its blob in the object
+store, which is the disk the cap exists to save. The per-project cap runs after every snapshot (one
+`log`), and the store-wide sweep — retention, size cap, `gc` — is throttled by
+`min_interval_hours`.
 
 **Why the agent-write ledger exists.** A safe restore has to tell "the agent's content" from "what
 the person typed afterwards", and no file can answer that on its own. After a landed call,
 `record_agent_write` stores the sha256 of what the tool wrote; `restore` in safe mode rewrites only
 paths whose current hash still matches, and names the ones it skipped. An empty ledger (a store with
-no recorded writes) falls back to restoring the tree, because the question has no answer there.
+no recorded writes) falls back to restoring the tree, because the question has no answer there. A
+symlink hashes as its target *string*, not the bytes behind it, so a link and the file it points at
+cannot be mistaken for one another. The ledger write and the ref update both happen under one
+`flock` per project, so two runs — or two threads of one run — cannot interleave either.
 
 **Why a throwaway index per snapshot.** A long-lived per-project index drifts as soon as an
 exclusion changes, and a stale index stages nothing while reporting success — the failure mode that
