@@ -1,4 +1,6 @@
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -1319,32 +1321,92 @@ fn a_session_running_in_another_process_is_refused_not_interleaved() {
     let _ = server.join();
 }
 
+/// #911: a launcher that blocks signals — `nohup`, a detached job, a backgrounded editor task —
+/// leaves SIGINT and SIGQUIT blocked in every descendant it spawns. A `kill()` the test then
+/// sends sits *pending* forever and the child never cancels, so the elapsed-time assertion in
+/// `ctrl_c_cancels_the_run_and_keeps_the_prompt` reads a launcher fact as a product bug. The
+/// child starts with both signals unblocked whatever its launcher did; the mask is set
+/// explicitly so nobody removes it as redundant.
+#[cfg(unix)]
+fn unblock_ctrl_c() -> std::io::Result<()> {
+    // SAFETY: runs in the forked child between fork and exec. sigemptyset, sigaddset and
+    // pthread_sigmask are async-signal-safe, and `set` is initialised before use.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        if libc::sigemptyset(&mut set) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::sigaddset(&mut set, libc::SIGINT) != 0
+            || libc::sigaddset(&mut set, libc::SIGQUIT) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// #911: the child's own blocked-signal mask, read from `/proc` while it is still alive. Used
+/// to say *why* a cancellation test could not pass when it could not.
+#[cfg(unix)]
+fn child_sigblk(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("SigBlk:") {
+            return u32::from_str_radix(rest.trim(), 16).ok();
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 #[test]
 fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
     let (base, arrived, server, _listener) = hanging_provider();
     let home = tempfile::tempdir().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
-        .args(["run", "--session", "interrupted", "hi"])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    cmd.args(["run", "--session", "interrupted", "hi"])
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
         .env("ECLIPSE_BASE_URL", &base)
         .env("ECLIPSE_MODEL", "m")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    // #911: the child starts with SIGINT and SIGQUIT unblocked whatever the launcher's
+    // mask was — a detached run must still be able to test cancellation. Kept explicit
+    // so nobody removes it as redundant.
+    // SAFETY: the closure only calls async-signal-safe libc functions (sigemptyset,
+    // sigaddset, pthread_sigmask), in the forked child between fork and exec.
+    unsafe { cmd.pre_exec(unblock_ctrl_c) };
+    let child = cmd.spawn().unwrap();
     arrived
         .recv_timeout(Duration::from_secs(10))
         .expect("the run never reached the provider");
+
+    // #911: read the child's mask before the kill, so a long wait can name a blocked signal
+    // instead of blaming the product for a launcher's doing.
+    let blocked = child_sigblk(child.id());
 
     let started = std::time::Instant::now();
     // SAFETY: the pid is this test's own child and is still alive.
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
     let out = child.wait_with_output().unwrap();
+    let elapsed = started.elapsed();
+    // #911: SigBlk bit i-1 is signal i, so 0b110 is SIGINT (2) and SIGQUIT (3). A child
+    // started with either blocked can never be cancelled by this test: say that, because
+    // "Ctrl-C must not wait" would read a launcher fact as a product bug.
+    let blocked_int_or_quit = matches!(blocked, Some(m) if m & 0b110 != 0);
+    if elapsed >= Duration::from_secs(10) && blocked_int_or_quit {
+        panic!(
+            "the child was started with SIGINT blocked, so this run cannot test cancellation: \
+             run the suite without nohup/backgrounding (inherited SigBlk: {blocked:?})"
+        );
+    }
     assert!(
-        started.elapsed() < Duration::from_secs(10),
+        elapsed < Duration::from_secs(10),
         "Ctrl-C must not wait for the model call to finish"
     );
     let err = String::from_utf8_lossy(&out.stderr);
