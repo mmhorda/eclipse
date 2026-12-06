@@ -10566,6 +10566,48 @@ mod tests {
         );
     }
 
+    /// `#1020`: the reply's unfinished line is drawn as the delta arrives, not held back until
+    /// its newline. `#901` paints completed lines from spans — right for markdown, since half of
+    /// `**bold**` is not a bold span — but that made the paint rate proportional to line length:
+    /// against a local model writing long paragraphs it was a fraction of a second of silence and
+    /// then a whole paragraph at once. The raw delta was on the wire the whole time and the page
+    /// threw it away.
+    #[test]
+    fn the_unfinished_line_is_drawn_as_the_delta_arrives() {
+        // The `md` event already carried `text`; the painter has to be given it.
+        assert!(
+            INDEX_HTML.contains(r"mdTailPaint(live, data.text)"),
+            "the raw delta has to reach the painter, or the paint rate is the line rate again"
+        );
+        // One painter for the open line, and the tail starts where the painted rows stop.
+        assert!(
+            INDEX_HTML.contains(r"function mdTailPaint("),
+            "one painter for the open line"
+        );
+        assert!(
+            INDEX_HTML.contains(r"mdSoFar.lastIndexOf('\n')"),
+            "the tail is everything after the last newline, and nothing before it"
+        );
+        // An open fence swallows the unfinished line, so the tail wears the code font before the
+        // closing marker arrives rather than changing shape when it does.
+        assert!(
+            INDEX_HTML.contains("md-tail-fence"),
+            "a fenced tail is drawn as code"
+        );
+        assert!(
+            INDEX_HTML.contains(".msg.md .md-tail-fence {"),
+            "and it is styled as code"
+        );
+        // The definition plus the three boundaries that clear it: the end of a streamed block,
+        // a fresh bubble, and the final message. A tool-call turn therefore cannot leave a
+        // fragment standing above the call.
+        assert_eq!(
+            INDEX_HTML.matches("mdTailReset()").count(),
+            4,
+            "the definition and the three boundaries that clear the tail"
+        );
+    }
+
     /// The footer bar reads exactly one event. It has to carry the numbers the terminal line
     /// prints — context fill against the budget, the cache share, first token, wall time, t/s —
     /// so a browser run and a CLI run of the same turn can be compared by eye.
