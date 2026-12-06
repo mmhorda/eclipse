@@ -3743,8 +3743,17 @@
   // 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
   // sentence rather than a request that dies halfway. Several files are all attached, in order.
   async function attachPictures(files) {
+    // One type check for every door — the picker, a drop and the clipboard — and it runs before the
+    // cap and before `FileReader`, because a non-picture under the cap used to be read whole into a
+    // data URL and only then refused (#984).
+    const offered = Array.from(files || []);
+    const pictures = offered.filter(f => f.type && f.type.startsWith('image/'));
+    if (offered.length && !pictures.length) {
+      status.textContent = (offered[0].name || 'that file') + ' is not a picture; the drop carries ' +
+        PICTURE_TYPES.join(', ');
+    }
     let last = '';
-    for (const f of Array.from(files || [])) {
+    for (const f of pictures) {
       // A clipboard screenshot has no name at all, and the chip is what tells a person which
       // picture they are sending.
       const name = f.name || 'pasted image';

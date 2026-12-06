@@ -10805,6 +10805,37 @@ mod tests {
         assert!(handler.contains("railBtn.focus();"), "{handler}");
     }
 
+    /// `#984`: a drop used to hand every file straight to `attachPictures`, which read the bytes and
+    /// only then tested the type — a 4 MB `.zip` became a 5.3 MB data URL before being refused. The
+    /// filter runs at the top of the one function both doors share, ahead of the cap and the reader.
+    #[test]
+    fn the_page_refuses_a_dropped_non_picture_before_it_reads_it() {
+        let start = INDEX_HTML
+            .find("async function attachPictures(")
+            .expect("the one picture function");
+        let body = &INDEX_HTML[start..];
+        let filter = body
+            .find("startsWith('image/')")
+            .expect("the picture type filter");
+        let reader = body.find("new FileReader()").expect("the reader");
+        assert!(
+            filter < reader,
+            "the type filter runs before the file is read"
+        );
+        // Both doors still reach the same function, and the paste door keeps its own early filter so
+        // clipboard text is not diverted into the picture path.
+        assert!(INDEX_HTML.contains("attachPictures(e.dataTransfer.files)"));
+        assert!(INDEX_HTML.contains("attachPictures(pictures)"));
+        assert!(
+            !body[..filter].contains("readAsDataURL"),
+            "nothing is read before the filter"
+        );
+        // The accepted list is still the one the server enforces.
+        assert!(INDEX_HTML.contains(
+            "const PICTURE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];"
+        ));
+    }
+
     #[test]
     fn the_page_has_a_cron_pane_that_talks_to_the_cron_routes() {
         for needle in [
