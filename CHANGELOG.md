@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Routes
+
+- `/api/providers` listed the fallback chain alone, so a route declared beside `fallback` was
+  missing from the dashboard's provider step while `/model` offered it (#959).
+- The picker's list of off-chain routes still carried `doctor`'s role filter, so a route a role
+  named — `approver`, `judge`, `title`, `aux`, `delegate`, a vision route, an audio lane — was
+  never offered in `/model` or the dashboard, although `/route <name>` worked (#958).
+
 ## [0.22.1] — 2026-12-06
 
 Twenty-four defects found by the project-wide audit, and nothing else: no feature moves here. Each

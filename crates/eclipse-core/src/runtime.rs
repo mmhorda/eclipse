@@ -2073,9 +2073,11 @@ impl Agent {
         }
         // `#920`: a route declared beside `fallback` is not a hop in any chain, so nothing above
         // built it. Keep it so the `/model` picker and `/route` can offer it; it is built only if
-        // chosen, so a dead off-chain route cannot stop the agent from starting.
+        // chosen, so a dead off-chain route cannot stop the agent from starting. `#958`: the list
+        // is the picker's (`pickable_…`), not the doctor's — a route a role names is still a route
+        // a person may pin a turn to.
         let off_chain: Vec<crate::config::NamedRoute> = {
-            let outside = cfg.routes_outside_chain();
+            let outside = cfg.pickable_routes_outside_chain();
             cfg.declared_routes()
                 .into_iter()
                 .filter(|r| outside.contains(&r.name))

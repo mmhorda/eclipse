@@ -2286,7 +2286,37 @@ impl Config {
     /// A route a role names (`aux`, `delegate`, `[vision] route`, `[audio]`) does reach a request,
     /// so it is not reported here: those are the routes that are used without being in the chain.
     pub fn routes_outside_chain(&self) -> Vec<String> {
-        let chain: Vec<String> = match &self.provider.fallback {
+        let chain = self.chain_route_names();
+        self.provider
+            .route
+            .iter()
+            .map(|r| r.name.clone())
+            .filter(|name| !chain.contains(name) && !self.named_as_role(name))
+            .collect()
+    }
+
+    /// The declared routes the run chain never reaches, whether or not a role names them (`#958`).
+    ///
+    /// This is the picker's list, not `doctor`'s, and the difference is the whole point: a route is
+    /// pickable because it is declared and outside the chain. A role naming it (`approver`,
+    /// `judge`, `title`, `aux`, `delegate`, `[vision] route`, an audio lane) says where *that*
+    /// request goes; it says nothing about whether a person may pin a turn there. `#875` added the
+    /// role filter to `routes_outside_chain` because its sentence is advice about `fallback`, and a
+    /// route a role already drives does not need that advice — but the filter then hid those routes
+    /// from `/model` and the dashboard, which is not advice at all.
+    pub fn pickable_routes_outside_chain(&self) -> Vec<String> {
+        let chain = self.chain_route_names();
+        self.provider
+            .route
+            .iter()
+            .map(|r| r.name.clone())
+            .filter(|name| !chain.contains(name))
+            .collect()
+    }
+
+    /// The names `[provider] fallback` lists, or the single hop the chain means without a list.
+    fn chain_route_names(&self) -> Vec<String> {
+        match &self.provider.fallback {
             Some(list) if !list.is_empty() => list.clone(),
             // Without a list the chain is `default` alone, and `chain()` refuses a config that
             // declares routes and says nothing about which to use — that error names them already.
@@ -2294,13 +2324,7 @@ impl Config {
                 vec![DEFAULT_ROUTE.to_string()]
             }
             _ => Vec::new(),
-        };
-        self.provider
-            .route
-            .iter()
-            .map(|r| r.name.clone())
-            .filter(|name| !chain.contains(name) && !self.named_as_role(name))
-            .collect()
+        }
     }
 
     /// Whether some role in the config sends requests to the route called `name`.
@@ -4491,6 +4515,38 @@ api_key_env = "OLLAMA_API_KEY"
         assert!(
             vision.routes_outside_chain().is_empty(),
             "`[vision] route` reaches it"
+        );
+    }
+
+    /// `#958`: the doctor's role filter must not narrow the picker. A route a role names is still
+    /// an ordinary declared endpoint, so it stays in the list `/model` and the dashboard offer.
+    #[test]
+    fn a_role_named_route_is_still_pickable() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+base_url = "https://llama.example/v1"
+model = "m"
+fallback = ["default"]
+approver = "ovms"
+judge = "ovms"
+
+[[provider.route]]
+name = "ovms"
+base_url = "http://192.168.1.120:18000/v3"
+model = "qwen-3.6-35b-a3b"
+"#,
+        )
+        .unwrap();
+        assert!(
+            cfg.routes_outside_chain().is_empty(),
+            "the verdict roles reach it, so `doctor` has nothing to say: {:?}",
+            cfg.routes_outside_chain()
+        );
+        assert_eq!(
+            cfg.pickable_routes_outside_chain(),
+            vec!["ovms".to_string()],
+            "but a person may still pin a turn there"
         );
     }
 
