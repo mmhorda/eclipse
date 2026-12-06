@@ -2952,14 +2952,43 @@ pub(crate) async fn apply_setting(
             // `None` is `{"value": null}`: comment the line out, so the file reads what a default
             // file reads. `Some` is a value, read as TOML when it parses and as a string when it
             // does not — the rule `config set` follows, so the two cannot disagree.
-            let edited = match &value {
-                Some(raw) => {
-                    let typed = eclipse_core::config::parse_value(raw);
-                    eclipse_core::config::set_in_text(&text, &edited_key, &typed)
-                }
-                None => eclipse_core::config::unset_in_text(&text, &edited_key),
-            }
-            .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+            let typed = value
+                .as_ref()
+                .map(|raw| eclipse_core::config::parse_value(raw));
+            // `#1008`: prove, then save. The page used to save first and put the old file back when
+            // the load failed (`#998`), which is a window where every reload in this process fails
+            // on a file nobody meant to write.
+            //
+            // An overlay is not a configuration on its own — the loader merges it over the base —
+            // so an edit to one is proved by handing both texts to the loader, and an edit to the
+            // base takes the profile's overlay from disk.
+            let overlay = match &base {
+                Some(base_path) if *base_path != path => Some(base_path.clone()),
+                _ => None,
+            };
+            let base_text = overlay
+                .as_ref()
+                .map(|p| std::fs::read_to_string(p).unwrap_or_default());
+            let (edited, cfg) =
+                eclipse_core::config::set_and_prove(&text, &edited_key, typed.as_ref(), |edited| {
+                    match &overlay {
+                        None => eclipse_core::config::Config::load_with_text(
+                            base.as_deref(),
+                            profile.as_deref(),
+                            edited,
+                            None,
+                            &eclipse_core::config::process_env,
+                        ),
+                        Some(_) => eclipse_core::config::Config::load_with_text(
+                            base.as_deref(),
+                            profile.as_deref(),
+                            base_text.as_deref().unwrap_or_default(),
+                            Some(edited),
+                            &eclipse_core::config::process_env,
+                        ),
+                    }
+                })
+                .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| {
                     (
@@ -2970,20 +2999,7 @@ pub(crate) async fn apply_setting(
             }
             eclipse_core::config::save_config_text(&path, &edited)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            // `#998`: the write is proved by loading it, so a config that does not load has to be
-            // put back — every reload in this process fails on it, and the page has no path to
-            // undo a value it has already saved.
-            match eclipse_core::config::Config::load_with_profile(
-                base.as_deref(),
-                profile.as_deref(),
-                &eclipse_core::config::process_env,
-            ) {
-                Ok(cfg) => Ok(cfg),
-                Err(e) => {
-                    let _ = eclipse_core::config::save_config_text(&path, &text);
-                    Err((StatusCode::BAD_REQUEST, format!("{e}")))
-                }
-            }
+            Ok(cfg)
         },
     )
     .await;

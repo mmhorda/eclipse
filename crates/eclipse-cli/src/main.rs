@@ -3271,6 +3271,12 @@ fn config_write_target(cli: &Cli) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A settings write is proved before it is saved, and the refusal is the sentence a person reads
+/// (`#1008`). The loader is the only judge that cannot go stale, so it is the one asked.
+fn prove_or_refuse(load: impl FnOnce() -> Result<Config>) -> Result<Config, String> {
+    load().map_err(|e| format!("that would not load, so nothing was saved: {e:#}"))
+}
+
 fn save_read_back(
     path: &Path,
     previous: &str,
@@ -4405,20 +4411,43 @@ async fn real_main() -> Result<()> {
                 // replaced until a copy of it has loaded, because a `config set` that breaks the
                 // config leaves nothing to run `config set` with.
                 //
-                // Only for the base file: with `--profile` the target is the overlay, which the
-                // loader merges *over* the base at load, so a copy of it cannot be loaded the way
-                // the next run will — that would need "base plus this text", and the loader has no
-                // entry point for it. The overlay path keeps the read-back below.
-                let proved = match cli.profile {
-                    None => Some(
-                        settings_cli::load_before_saving(&path, &edited, |p| {
-                            let mut cfg = Config::load_with_profile(Some(p), None, &process_env)?;
+                // The loader takes the text, so a profile overlay is proved as base-plus-overlay
+                // instead of being saved and checked afterwards (`#1008`).
+                let proved = match cli.profile.as_deref() {
+                    // The base file: the profile's overlay, if any, still comes from disk, so the
+                    // proof is exactly what the next run loads.
+                    None | Some("default") => Some(
+                        prove_or_refuse(|| {
+                            let mut cfg = Config::load_with_text(
+                                Some(&path),
+                                cli.profile.as_deref(),
+                                &edited,
+                                None,
+                                &process_env,
+                            )?;
                             cfg.pin_route(cli.route.as_deref(), &process_env)?;
                             Ok(cfg)
                         })
                         .map_err(|e| anyhow::anyhow!("{e}"))?,
                     ),
-                    Some(_) => None,
+                    // A profile's overlay: the overlay alone is not a configuration, so the base
+                    // text and the edited overlay go to the loader together.
+                    Some(name) => {
+                        let base = config_target(&cli)?;
+                        Some(
+                            prove_or_refuse(|| {
+                                let base_text = config_text_or_empty(&base)?;
+                                Ok(Config::load_with_text(
+                                    Some(&base),
+                                    Some(name),
+                                    &base_text,
+                                    Some(&edited),
+                                    &process_env,
+                                )?)
+                            })
+                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                        )
+                    }
                 };
                 let after = save_read_back(&path, &text, &edited, proved, || load_config(&cli))?;
                 println!(
@@ -4443,18 +4472,38 @@ async fn real_main() -> Result<()> {
                 let edited = eclipse_core::config::unset_in_text(&text, key)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 // Proved before it is written, like `set` above and for the same reason: commenting
-                // a line out can still leave a file the loader refuses. Base file only — see the
-                // note on `set` for why a profile overlay cannot be proved this way.
-                let proved = match cli.profile {
-                    None => Some(
-                        settings_cli::load_before_saving(&path, &edited, |p| {
-                            let mut cfg = Config::load_with_profile(Some(p), None, &process_env)?;
+                // a line out can still leave a file the loader refuses.
+                let proved = match cli.profile.as_deref() {
+                    None | Some("default") => Some(
+                        prove_or_refuse(|| {
+                            let mut cfg = Config::load_with_text(
+                                Some(&path),
+                                cli.profile.as_deref(),
+                                &edited,
+                                None,
+                                &process_env,
+                            )?;
                             cfg.pin_route(cli.route.as_deref(), &process_env)?;
                             Ok(cfg)
                         })
                         .map_err(|e| anyhow::anyhow!("{e}"))?,
                     ),
-                    Some(_) => None,
+                    Some(name) => {
+                        let base = config_target(&cli)?;
+                        Some(
+                            prove_or_refuse(|| {
+                                let base_text = config_text_or_empty(&base)?;
+                                Ok(Config::load_with_text(
+                                    Some(&base),
+                                    Some(name),
+                                    &base_text,
+                                    Some(&edited),
+                                    &process_env,
+                                )?)
+                            })
+                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                        )
+                    }
                 };
                 let after = save_read_back(&path, &text, &edited, proved, || load_config(&cli))?;
                 match after.setting(key) {

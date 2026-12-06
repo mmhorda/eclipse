@@ -16,7 +16,7 @@ use crate::approve::{Choice, SessionAllows};
 use crate::bang;
 use crate::farewell;
 use crate::loops_cli;
-use app::{Action, Activity, App, Approval, Block, NoteKind};
+use app::{Action, Activity, App, Approval, Block, NoteKind, Overlay};
 use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::loops::{Owner, State as LoopState, Tick as LoopTick};
@@ -1473,7 +1473,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     // `#714`: a question owns the keyboard the way an approval does, and comes first because only
     // one of them can be up. The typed line takes every printable key — a label that begins with
     // `e` must be typeable — and escape leaves the line rather than the question.
-    if app.asking.is_some() {
+    if app.overlay() == Overlay::Question {
         let typing = app.asking.as_ref().is_some_and(|a| a.text.is_some());
         if typing {
             match key.code {
@@ -1559,18 +1559,29 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 
     // An approval owns the keyboard while it is up: a stray key must not answer it. It comes
     // before the session list and the command list, and neither opens over it.
-    if app.approval.is_some() {
+    if app.overlay() == Overlay::Approval {
         // `#855`/`#996`: a key typed in the first moments of a card's life belongs to the sentence
         // the person was writing. The window gated the letters and digits but not the cursor keys,
         // so a `k` in a steer moved the choice off Deny and the Enter that sent the steer confirmed
         // it. Movement waits for the card to settle too.
         if !app.approval.as_ref().is_some_and(|a| a.settled()) {
-            // Esc and Enter still mean "no" and the cursor has not moved, so they stay live; every
-            // other key belongs to the sentence, and the movement keys are swallowed rather than
-            // typed into it.
-            if !matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+            // Esc and Enter still mean "no" and the cursor has not moved, so they stay live —
+            // and so do Ctrl-C and Ctrl-D, which are a refusal and a quit everywhere else in the
+            // interface (`#1008`: the window swallowed both, so a person pressing Ctrl-C at a card
+            // that had just appeared cancelled nothing).
+            let live = matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                || (ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')));
+            if !live {
+                // Everything else belongs to the sentence being written. Movement is swallowed
+                // rather than typed into it (`#996`), and an Alt sequence is not a letter (`#870`).
                 if let KeyCode::Char(c) = key.code {
-                    app.input.push(c);
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control()
+                    {
+                        app.input.push(c);
+                    }
                 }
                 return Action::None;
             }
@@ -1680,7 +1691,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     //
     // Every printable key narrows the list, so `j` and `k` type rather than move — arrows and Tab
     // are the movement keys here, because a filter you cannot type "json" into is not a filter.
-    if app.picker.is_some() {
+    if app.overlay() == Overlay::Picker {
         match key.code {
             KeyCode::Up | KeyCode::BackTab => {
                 if let Some(p) = app.picker.as_mut() {
@@ -1776,7 +1787,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     // Not `j`/`k` (#610): they are letters before they are motions, and a menu open on `/tas`
     // ate the `k` and became `/tass`. The arrows and `Tab`/`Shift-Tab` are the motions here; the
     // picker gives up its letters for the same reason.
-    if app.menu.is_some() {
+    if app.overlay() == Overlay::Menu {
         match key.code {
             KeyCode::Up | KeyCode::BackTab => {
                 if let Some(m) = app.menu.as_mut() {
@@ -1804,11 +1815,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 app.menu_dismissed = true;
                 return Action::None;
             }
-            KeyCode::Char(ch) if !ctrl => {
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 app.insert(ch);
                 app.refilter_menu();
                 return Action::None;
             }
+            // `#1008`: an Alt sequence reached the line from here, so `Esc <letter>` typed a letter
+            // into a command word — the one path into the composer that a modifier could reach
+            // (#870 closed the others). It is an escape prefix, not a decision: the menu stays.
+            KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::ALT) => return Action::None,
             KeyCode::Backspace => {
                 app.backspace();
                 app.refilter_menu();
@@ -2958,6 +2977,417 @@ mod tests {
         assert_eq!(act(&mut a, key(KeyCode::Char('y'))), Action::None);
         assert!(a.approval.is_none());
         assert_eq!(rx.try_recv(), Ok(Choice::Once));
+    }
+
+    // ---- the key-routing matrix (`#1008`) ------------------------------------------------
+
+    /// The action's name, exhaustively: a new `Action` variant is a compile error here, so this
+    /// table cannot quietly stop being a table of everything the routing can do.
+    fn action_name(action: &Action) -> &'static str {
+        match action {
+            Action::None => "none",
+            Action::Resume(_) => "resume",
+            Action::Submit { .. } => "submit",
+            Action::CancelRun => "cancel-run",
+            Action::Quit => "quit",
+            Action::Command(_) => "command",
+            Action::PickModel(..) => "pick-model",
+            Action::PickProvider(_) => "pick-provider",
+        }
+    }
+
+    /// The overlay's name, exhaustively, for the same reason.
+    fn overlay_name(overlay: Overlay) -> &'static str {
+        match overlay {
+            Overlay::Question => "question",
+            Overlay::Approval => "approval",
+            Overlay::Picker => "picker",
+            Overlay::Menu => "menu",
+            Overlay::Running => "running",
+            Overlay::Line => "line",
+        }
+    }
+
+    fn plain(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn alt(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+
+    /// A question, as the panel is handed one.
+    fn question() -> eclipse_core::question::Asked {
+        eclipse_core::question::Asked {
+            question: "Which lane?".into(),
+            options: vec![
+                eclipse_core::question::Offered {
+                    label: "fast".into(),
+                    description: None,
+                },
+                eclipse_core::question::Offered {
+                    label: "careful".into(),
+                    description: None,
+                },
+            ],
+            multi: false,
+        }
+    }
+
+    /// An app with `overlay` in front of the composer, built the way the loop builds it.
+    fn over(overlay: Overlay) -> App {
+        let mut a = app();
+        match overlay {
+            Overlay::Question => {
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                a.asking = Some(app::Asking::new(question(), tx));
+            }
+            Overlay::Approval => {
+                let (tx, _rx) = tokio::sync::oneshot::channel();
+                let mut card = Approval::new("shell".into(), "rm -rf".into(), tx);
+                // Past the grace window: this row is about what a settled card does with a key.
+                card.backdate();
+                a.approval = Some(card);
+            }
+            Overlay::Picker => {
+                a.set_sessions(vec![picked("s1", "max horda", "we fixed the search")])
+            }
+            Overlay::Menu => {
+                a.input = "/".into();
+                a.cursor = 1;
+                a.refilter_menu();
+            }
+            Overlay::Running => a.running = true,
+            Overlay::Line => {}
+        }
+        assert_eq!(
+            a.overlay(),
+            overlay,
+            "the fixture did not build the {} overlay",
+            overlay_name(overlay)
+        );
+        a
+    }
+
+    /// One key, one overlay, and what has to happen.
+    struct Row {
+        overlay: Overlay,
+        /// What the composer holds when the key arrives.
+        typed: &'static str,
+        key: KeyEvent,
+        /// The action's name, from `action_name`.
+        action: &'static str,
+        /// The composer afterwards; `None` means it was not touched.
+        input: Option<&'static str>,
+        /// Which surface owns the keyboard afterwards.
+        after: Overlay,
+    }
+
+    fn row(overlay: Overlay, key: KeyEvent, action: &'static str) -> Row {
+        Row {
+            overlay,
+            typed: "",
+            key,
+            action,
+            input: None,
+            after: overlay,
+        }
+    }
+
+    /// `#1008`: every key class, in every overlay, and what each one does.
+    ///
+    /// The audit found four TUI majors that were all routing (#994, #995, #996, and the overwritten
+    /// card) and each one was a single combination nobody had written down: a pasted `!` arriving as
+    /// a shell command, a modifier answering a card, a cursor key moving the card mid-sentence. This
+    /// is the writing-down. Two holes turned up while it was being filled: a Ctrl-C at a card still
+    /// inside its grace window cancelled nothing and typed a control character into the composer,
+    /// and an Alt sequence typed a letter into a command word from the menu.
+    #[test]
+    fn every_overlay_routes_every_class_of_key() {
+        let rows = vec![
+            // A question owns the keyboard. Only the free-text row takes letters, the digits jump,
+            // and escape declines.
+            row(Overlay::Question, plain(KeyCode::Char('x')), "none"),
+            row(Overlay::Question, plain(KeyCode::Char('2')), "none"),
+            row(Overlay::Question, plain(KeyCode::Char('!')), "none"),
+            row(Overlay::Question, plain(KeyCode::Char('/')), "none"),
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Question, plain(KeyCode::Enter), "none")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Question, plain(KeyCode::Esc), "none")
+            },
+            row(Overlay::Question, plain(KeyCode::Up), "none"),
+            row(Overlay::Question, ctrl('c'), "none"),
+            Row {
+                input: Some(""),
+                ..row(Overlay::Question, alt('x'), "none")
+            },
+            // An approval card: a plain key is type-ahead for the sentence being written, an
+            // answer closes it, and the two control keys mean what they mean everywhere else.
+            Row {
+                input: Some("x"),
+                ..row(Overlay::Approval, plain(KeyCode::Char('x')), "none")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Approval, plain(KeyCode::Char('2')), "none")
+            },
+            Row {
+                input: Some("!"),
+                ..row(Overlay::Approval, plain(KeyCode::Char('!')), "none")
+            },
+            Row {
+                input: Some("/"),
+                ..row(Overlay::Approval, plain(KeyCode::Char('/')), "none")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Approval, plain(KeyCode::Enter), "none")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Approval, plain(KeyCode::Esc), "none")
+            },
+            row(Overlay::Approval, plain(KeyCode::Up), "none"),
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Approval, ctrl('c'), "cancel-run")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Approval, ctrl('d'), "quit")
+            },
+            Row {
+                input: Some(""),
+                ..row(Overlay::Approval, alt('x'), "none")
+            },
+            // The session list: every printable key narrows it rather than reaching the composer,
+            // and Enter picks the row under the cursor.
+            row(Overlay::Picker, plain(KeyCode::Char('x')), "none"),
+            row(Overlay::Picker, plain(KeyCode::Char('2')), "none"),
+            row(Overlay::Picker, plain(KeyCode::Char('!')), "none"),
+            row(Overlay::Picker, plain(KeyCode::Char('/')), "none"),
+            row(Overlay::Picker, plain(KeyCode::Enter), "resume"),
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Picker, plain(KeyCode::Esc), "none")
+            },
+            row(Overlay::Picker, plain(KeyCode::Up), "none"),
+            row(Overlay::Picker, ctrl('c'), "none"),
+            Row {
+                input: Some(""),
+                ..row(Overlay::Picker, alt('x'), "none")
+            },
+            // The command menu: a letter filters, Enter accepts and runs what it accepted, escape
+            // drops it, and an Alt sequence is neither typing nor a reason to close it.
+            Row {
+                input: Some("/x"),
+                ..row(Overlay::Menu, plain(KeyCode::Char('x')), "none")
+            },
+            Row {
+                input: Some("/2"),
+                ..row(Overlay::Menu, plain(KeyCode::Char('2')), "none")
+            },
+            Row {
+                input: Some("/!"),
+                ..row(Overlay::Menu, plain(KeyCode::Char('!')), "none")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Menu, plain(KeyCode::Enter), "command")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Menu, plain(KeyCode::Esc), "none")
+            },
+            row(Overlay::Menu, plain(KeyCode::Up), "none"),
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Menu, ctrl('c'), "none")
+            },
+            // The line is unchanged: an Alt sequence is not a letter, and `Esc <x>` used to type
+            // one into a command word.
+            Row {
+                input: Some("/"),
+                ..row(Overlay::Menu, alt('x'), "none")
+            },
+            // A run in flight: Enter steers instead of starting a second turn, escape cancels.
+            Row {
+                input: Some("x"),
+                ..row(Overlay::Running, plain(KeyCode::Char('x')), "none")
+            },
+            Row {
+                input: Some("2"),
+                ..row(Overlay::Running, plain(KeyCode::Char('2')), "none")
+            },
+            Row {
+                input: Some("!"),
+                ..row(Overlay::Running, plain(KeyCode::Char('!')), "none")
+            },
+            Row {
+                input: Some("/"),
+                after: Overlay::Menu,
+                ..row(Overlay::Running, plain(KeyCode::Char('/')), "none")
+            },
+            Row {
+                typed: "steer",
+                input: Some(""),
+                ..row(Overlay::Running, plain(KeyCode::Enter), "submit")
+            },
+            row(Overlay::Running, plain(KeyCode::Enter), "none"),
+            row(Overlay::Running, plain(KeyCode::Esc), "cancel-run"),
+            row(Overlay::Running, ctrl('c'), "cancel-run"),
+            row(Overlay::Running, ctrl('d'), "quit"),
+            row(Overlay::Running, plain(KeyCode::Up), "none"),
+            Row {
+                input: Some(""),
+                ..row(Overlay::Running, alt('x'), "none")
+            },
+            // The composer: `!` and `/` are text on the way in, Enter submits or runs the command,
+            // and the control keys are the editor's.
+            Row {
+                input: Some("x"),
+                ..row(Overlay::Line, plain(KeyCode::Char('x')), "none")
+            },
+            Row {
+                input: Some("2"),
+                ..row(Overlay::Line, plain(KeyCode::Char('2')), "none")
+            },
+            Row {
+                input: Some("!"),
+                ..row(Overlay::Line, plain(KeyCode::Char('!')), "none")
+            },
+            Row {
+                input: Some("/"),
+                after: Overlay::Menu,
+                ..row(Overlay::Line, plain(KeyCode::Char('/')), "none")
+            },
+            Row {
+                typed: "hi",
+                input: Some(""),
+                ..row(Overlay::Line, plain(KeyCode::Enter), "submit")
+            },
+            Row {
+                input: Some(""),
+                ..row(Overlay::Line, plain(KeyCode::Enter), "none")
+            },
+            Row {
+                typed: "/model",
+                ..row(Overlay::Line, plain(KeyCode::Enter), "command")
+            },
+            Row {
+                typed: "hi",
+                input: Some(""),
+                ..row(Overlay::Line, plain(KeyCode::Esc), "none")
+            },
+            Row {
+                typed: "hi",
+                input: Some(""),
+                ..row(Overlay::Line, ctrl('c'), "none")
+            },
+            row(Overlay::Line, ctrl('d'), "quit"),
+            Row {
+                input: Some(""),
+                ..row(Overlay::Line, alt('x'), "none")
+            },
+            row(Overlay::Line, plain(KeyCode::Up), "none"),
+        ];
+
+        // Every overlay has to appear: a surface that owns the keyboard with no row here is the
+        // hole the last three bugs lived in.
+        let mut covered = std::collections::BTreeSet::new();
+        for r in &rows {
+            covered.insert(overlay_name(r.overlay));
+        }
+        for overlay in [
+            Overlay::Question,
+            Overlay::Approval,
+            Overlay::Picker,
+            Overlay::Menu,
+            Overlay::Running,
+            Overlay::Line,
+        ] {
+            assert!(
+                covered.contains(overlay_name(overlay)),
+                "no row exercises the {} overlay",
+                overlay_name(overlay)
+            );
+        }
+
+        for r in rows {
+            let mut a = over(r.overlay);
+            // The menu's fixture carries a line of its own, so only a row that names one replaces it.
+            if !r.typed.is_empty() {
+                a.input = r.typed.to_string();
+                a.cursor = a.input.chars().count();
+            }
+            let action = act(&mut a, r.key);
+            let case = format!(
+                "{} + {:?} (typed {:?})",
+                overlay_name(r.overlay),
+                r.key.code,
+                r.typed
+            );
+            assert_eq!(action_name(&action), r.action, "{case}: {action:?}");
+            if let Some(expected) = r.input {
+                assert_eq!(a.input, expected, "{case}: the composer afterwards");
+            }
+            assert_eq!(
+                a.overlay(),
+                r.after,
+                "{case}: the wrong surface owns the keyboard afterwards"
+            );
+        }
+    }
+
+    /// `#1008`: a card that has only just appeared collects the sentence being written — but a
+    /// refusal is not part of a sentence.
+    ///
+    /// The grace window (`#855`, `#996`) swallowed every key that was not Esc or Enter, so a Ctrl-C
+    /// at a card less than a moment old cancelled nothing and pushed a control character into the
+    /// composer, and an Alt sequence typed its letter into it (`#870` fixed every other path).
+    #[test]
+    fn a_card_still_inside_its_grace_window_still_honours_a_refusal() {
+        fn fresh(key: KeyEvent) -> (Action, App) {
+            let mut a = app();
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            a.approval = Some(Approval::new("shell".into(), "rm -rf".into(), tx));
+            let action = act(&mut a, key);
+            (action, a)
+        }
+
+        // The letter still belongs to the sentence: that is what the window is for.
+        let (action, a) = fresh(plain(KeyCode::Char('y')));
+        assert_eq!(action_name(&action), "none", "a letter answered the card");
+        assert!(a.approval.is_some(), "a letter answered the card");
+        assert_eq!(a.input, "y", "the letter belongs to the sentence");
+
+        // A refusal and a quit are answers to the card, and they are not words in a sentence.
+        let (action, a) = fresh(ctrl('c'));
+        assert_eq!(action_name(&action), "cancel-run", "{action:?}");
+        assert!(a.approval.is_none(), "the card outlived a refusal");
+        assert_eq!(a.input, "", "a control key was typed into the composer");
+
+        let (action, a) = fresh(ctrl('d'));
+        assert_eq!(action_name(&action), "quit", "{action:?}");
+        assert!(a.approval.is_none());
+
+        // An Alt sequence is neither a letter nor a decision.
+        let (action, a) = fresh(alt('x'));
+        assert_eq!(action_name(&action), "none");
+        assert_eq!(a.input, "", "an Alt sequence was typed into the sentence");
+
+        // Movement still waits for the card to settle (`#996`).
+        let (action, a) = fresh(plain(KeyCode::Up));
+        assert_eq!(action_name(&action), "none");
+        assert!(a.approval.is_some(), "the card closed on a movement key");
     }
 
     /// `#860`: a slash command's argument is the paste, not the chip that stands for it. `!` too:

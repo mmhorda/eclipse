@@ -283,6 +283,15 @@ impl Approver for Judge<'_> {
     async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
         self.inner.ask(asked).await
     }
+
+    /// Whether a call could still reach a person through this judge (`#1008`).
+    ///
+    /// A judge rules on *may this run*; when it escalates, the card comes from the wrapper inside,
+    /// so "can anybody be asked at all" is that wrapper's answer. The trait's default is `true`,
+    /// which is the wrong claim for a judge built around a gate that answers every call itself.
+    fn can_ask(&self) -> bool {
+        self.inner.can_ask()
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +378,58 @@ mod tests {
             0,
             "the judge spent a ruling on a question"
         );
+    }
+
+    /// `#1008`: `can_ask` is the person's answer, not the trait's default.
+    ///
+    /// Nothing drove this through a judge, because nothing could: the inherited method answered
+    /// `true` for a judge wrapped around a gate that can never show a card, and no assertion said
+    /// otherwise. The aux route is never consulted — the answer is known without asking it.
+    #[test]
+    fn a_judge_reports_whether_the_person_behind_it_can_be_asked() {
+        struct Silent;
+
+        #[async_trait::async_trait]
+        impl crate::provider::ChatProvider for Silent {
+            async fn chat(
+                &self,
+                _: &[crate::message::Message],
+                _: &[crate::tools::ToolSpec],
+            ) -> crate::error::Result<crate::message::Message> {
+                Err(crate::error::Error::Provider(
+                    "can_ask is not a reason to consult the judge".into(),
+                ))
+            }
+        }
+
+        struct Front(bool);
+
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for Front {
+            async fn decide(&self, _: &Pending) -> Decision {
+                Decision::Allow
+            }
+
+            fn can_ask(&self) -> bool {
+                self.0
+            }
+        }
+
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = std::sync::Arc::new(Silent);
+        for can in [true, false] {
+            let front = Front(can);
+            let judge = Judge::new(
+                &aux,
+                "the user's ask",
+                std::time::Duration::from_secs(5),
+                &front,
+            );
+            assert_eq!(
+                crate::tools::Approver::can_ask(&judge),
+                can,
+                "the judge answered for itself instead of for the person behind it"
+            );
+        }
     }
 
     /// `#551`: the allow arm ignored everything after a separator and the separator list included a

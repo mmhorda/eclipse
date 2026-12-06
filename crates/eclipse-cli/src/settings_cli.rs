@@ -58,7 +58,7 @@ pub(crate) fn shown(s: &config::Setting) -> String {
 /// `value` is what a person typed: read as TOML when it parses and as a string when it does not,
 /// which is the rule `config set` follows because the two share `parse_value`.
 ///
-/// Nothing is written until a copy of the edited file has *loaded*. `set_in_text` already parses the
+/// Nothing is written until the edited text has *loaded*. `set_in_text` already parses the
 /// text it produces, but `parse_text` runs none of the checks the loader runs — `validate_routes`,
 /// `context.validate`, `validate_bots` — so an edit the next start would refuse was saved over the
 /// file that worked, and the refusal arrived as "written, but the file no longer loads" with the
@@ -72,13 +72,10 @@ pub fn set_one(
 ) -> Result<String, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let typed = config::parse_value(value);
-    let edited = config::set_in_text(&text, key, &typed)?;
-    let cfg = load_before_saving(path, &edited, |p| {
-        Ok(Config::load_with_profile(
-            Some(p),
-            profile,
-            &config::process_env,
-        )?)
+    // `#1008`: the one shape of a settings write — set, prove, then save. The proof loads the edited
+    // text with the profile's overlay, which no copy of the base file could carry.
+    let (edited, cfg) = config::set_and_prove(&text, key, Some(&typed), |edited| {
+        Config::load_with_text(Some(path), profile, edited, None, &config::process_env)
     })?;
     config::save_config_text(path, &edited).map_err(|e| e.to_string())?;
     let setting = cfg
@@ -90,29 +87,6 @@ pub fn set_one(
         shown(&setting),
         setting.applies.as_str()
     ))
-}
-
-/// Load `edited` as the next run would, from a copy beside the file, and take the copy away again.
-///
-/// The caller supplies the load, because "as the next run would" differs by entry point: `config set`
-/// also pins `--route`/`ECLIPSE_ROUTE` (`load_config`), and a guard that skipped that would pass a
-/// file the command itself then refuses.
-///
-/// The copy is written `0600` like the file itself because it holds the same secrets, and its name
-/// carries a counter as well as the pid: the dashboard answers several `/set` calls from one
-/// process, and two writers sharing a scratch name would delete each other's mid-load (`#337`).
-pub(crate) fn load_before_saving(
-    path: &Path,
-    edited: &str,
-    load: impl FnOnce(&Path) -> anyhow::Result<Config>,
-) -> Result<Config, String> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let staged = path.with_extension(format!("toml.check-{}-{n}", std::process::id()));
-    config::save_config_text(&staged, edited).map_err(|e| format!("{}: {e}", staged.display()))?;
-    let loaded = load(&staged);
-    let _ = std::fs::remove_file(&staged);
-    loaded.map_err(|e| format!("that would not load, so nothing was saved: {e:#}"))
 }
 
 #[cfg(test)]
