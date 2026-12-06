@@ -1460,17 +1460,35 @@
       copy.className = 'copy';
       copy.textContent = 'copy';
       copy.setAttribute('aria-label', (lang.textContent || 'code') + ' block: copy');
+      const pre = document.createElement('pre');
+      // The button owns its block: the closure captures this `pre`, not the message's shared
+      // streaming state. `fence_end` nulls `st.pre`, so a handler that read it copied the
+      // empty string on every finished fence — and a message with two fences copied the last
+      // block from both buttons (#916).
       copy.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(st.pre ? st.pre.textContent.replace(/\n$/, '') : '');
-          copy.textContent = 'copied';
-        } catch (e) {
-          copy.textContent = 'no clipboard';
+        const text = pre.textContent.replace(/\n$/, '');
+        let ok = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { ok = false; }
         }
+        if (!ok) {
+          // `navigator.clipboard` is absent outside a secure context — an http:// origin on
+          // the LAN has none — so fall back to a hidden textarea and the legacy command.
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+          ta.remove();
+        }
+        // The label tells the truth: "copied" only once the write actually landed.
+        copy.textContent = ok ? 'copied' : 'no clipboard';
         setTimeout(() => { copy.textContent = 'copy'; }, 1200);
       });
       head.appendChild(copy);
-      const pre = document.createElement('pre');
       box.appendChild(head);
       box.appendChild(pre);
       el.appendChild(box);
