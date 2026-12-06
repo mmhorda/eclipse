@@ -3533,8 +3533,16 @@ Rules, and an answer that breaks them is thrown away whole:
         // line in `problems`, and it must not turn a run that answered into one that failed.
         if self.retain == crate::config::RetainWhen::Settled {
             if let (Some(bank), Ok(run)) = (&self.bank, &result) {
-                self.retain_settled(bank, &session_id, prompt, &run.reply)
-                    .await;
+                // `#979`: the bank's timeout bounds the call; it does not make the call
+                // unreadable to Stop. Raced with the cancel token, a person who cancels after
+                // the answer has landed stops now instead of when the bank gives up — and the
+                // retain it stopped is recorded as one that did not land, because the run that
+                // answered still answered.
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => self.report_cancelled_retain(bank, &session_id),
+                    _ = self.retain_settled(bank, &session_id, prompt, &run.reply) => {}
+                }
             }
         }
         // `#172`: a finished turn is judged against the session's standing goal, here rather than
@@ -3614,6 +3622,31 @@ Rules, and an answer that breaks them is thrown away whole:
                 }
             }
         };
+        self.record_retain(&report);
+    }
+
+    /// A retain the cancel token stopped before the bank answered (`#979`): recorded as one that
+    /// did not land, which is the one place `problems` reads it. Never an error and never a wait
+    /// — the run whose transcript this was had already answered.
+    fn report_cancelled_retain(&self, bank: &crate::memory_bank::Bank, session: &str) {
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        tracing::debug!(session = %session, "memory retain cancelled with the run");
+        self.record_retain(&crate::memory_bank::RetainReport {
+            at_ms,
+            ok: false,
+            bank: bank.bank.clone(),
+            url: bank.url.clone(),
+            items: 0,
+            error: Some("the run was cancelled before the bank answered; nothing was sent".into()),
+        });
+    }
+
+    /// Write one retain's outcome where `doctor` and `problems` read it. Nothing here fails a run:
+    /// a state directory that will not take the file is a debug line.
+    fn record_retain(&self, report: &crate::memory_bank::RetainReport) {
         if let Some(dir) = &self.state_dir {
             if let Err(e) = std::fs::create_dir_all(dir) {
                 tracing::debug!("could not make {}: {e}", dir.display());
@@ -6468,6 +6501,91 @@ mod tests {
         );
 
         first.await.unwrap().unwrap();
+    }
+
+    /// `#979`: the settled retain awaited the bank with no cancel token, so a person who pressed
+    /// Stop after the answer had landed waited for the bank's whole timeout. The endpoint here
+    /// never answers; the run must come back on the cancel, and the retain it interrupted is
+    /// recorded as one that did not land rather than failing the run.
+    #[tokio::test]
+    async fn a_cancelled_settled_run_does_not_wait_for_the_bank() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (contacted, mut reached) = tokio::sync::oneshot::channel();
+        let held = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("the retain's connection");
+            let _ = contacted.send(());
+            // Read the request and never answer it: a bank that is thinking is a bank this run
+            // used to wait the whole `bank_timeout_secs` for.
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        let mut a = agent(
+            Scripted::new(vec![Message::assistant("answered")]),
+            dir.path(),
+            3,
+        );
+        a.bank = Some(crate::memory_bank::Bank {
+            url: url.clone(),
+            bank: "memory-test".into(),
+            budget_tokens: 800,
+            timeout: std::time::Duration::from_secs(30),
+        });
+        a.retain = crate::config::RetainWhen::Settled;
+        a.state_dir = Some(dir.path().to_path_buf());
+        let a = Arc::new(a);
+
+        let cancel = crate::cancel::Cancel::new();
+        let run = {
+            let a = Arc::clone(&a);
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                a.run_cancellable_with(
+                    Some("s"),
+                    "a question",
+                    &DenyAll,
+                    &|_| {},
+                    &cancel,
+                    &RunOptions::default(),
+                )
+                .await
+            })
+        };
+        // The retain begins only after the answer has landed; the connection is the proof.
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut reached)
+            .await
+            .expect("the settled retain never reached the bank")
+            .expect("the endpoint reported its connection");
+
+        let started = std::time::Instant::now();
+        cancel.cancel();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("the cancel did not end the run: the retain was still waiting on the bank");
+        let outcome = outcome
+            .unwrap()
+            .expect("the run that answered still answers");
+        assert_eq!(outcome.reply, "answered");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the cancel returned on the cancel, not on the 30 s bank timeout"
+        );
+        let report = crate::memory_bank::RetainReport::read(dir.path())
+            .expect("the cancelled retain is recorded");
+        assert!(!report.ok, "a cancelled retain did not land");
+        assert!(
+            report
+                .error
+                .unwrap_or_default()
+                .contains("cancelled before the bank answered"),
+            "and says why, which is what `problems` shows"
+        );
+        held.abort();
     }
 
     #[tokio::test]
