@@ -538,6 +538,20 @@ impl Plugins {
     ) -> Self {
         self.config_mcp = cfg.mcp.clone();
         self.secrets = cfg.dotenv.values.clone();
+        // `#1007`: `token_env` was read from *this process's* environment at the moment a server
+        // started, while `.env` came from the config — so `doctor` run under a different
+        // environment, and any caller that passes its own, resolved a different token than the
+        // config was written against. The caller's environment is folded in here, once, where the
+        // config that names the variables is at hand.
+        for entry in &cfg.mcp {
+            if let Some(var) = entry.token_env.as_deref().map(str::trim) {
+                if !var.is_empty() {
+                    if let Some(value) = env(var) {
+                        self.secrets.insert(var.to_string(), value);
+                    }
+                }
+            }
+        }
         // `#803`: an OAuth entry's token file lives beside the state directory's other
         // credentials. Resolved here so every caller — the agent, `mcp list`, the dashboard,
         // doctor — reaches the same path without threading it through each one.
