@@ -5620,7 +5620,7 @@ async fn chat(
     //     /help" rather than asking the model about it, and this surface did the opposite.
     // A `!` line is neither a verb nor prose (`#283`): the dashboard has no bang, and forwarding the
     // line would turn "run this" into "ask the model about this" — see `verb::bang_refusal`.
-    if let Some(answer) = verb::bang_refusal(&req.message) {
+    if let Some(answer) = verb::bang_refusal(&req.message, st.terminal.enabled) {
         return Ok(notice_stream(answer));
     }
     let parsed = eclipse_core::commands::parse(&req.message, Front::Web);
@@ -12059,6 +12059,12 @@ mod tests {
             assert_eq!(events[0].1["kind"], json!("refusal"), "{line}: {events:?}");
             let said = events[0].1["text"].as_str().unwrap();
             assert!(said.contains("terminal and nowhere else"), "{line}: {said}");
+            // `#813`: this state has no terminal drawn, so the sentence names the key that
+            // would give it one rather than a button that is not on the row.
+            assert!(
+                said.contains("web.terminal = true"),
+                "{line}: the key is named when no pane is drawn: {said}"
+            );
             // No run, no session, no provider: the stream is the refusal and the return to idle.
             assert_eq!(events[1].0, "done", "{line}: the composer returns to idle");
             assert!(
