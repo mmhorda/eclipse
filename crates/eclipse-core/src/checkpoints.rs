@@ -1175,7 +1175,15 @@ impl Checkpoints {
         // killed outright, and nothing else references these (#933). Only old ones, because a temp
         // belongs to a live writer for as long as its snapshot takes.
         self.sweep_temps(&self.base, 86_400);
-        if store.join("HEAD").exists() {
+        if self.ready(&store) {
+            return Ok(());
+        }
+        // Serialised on the store, and judged by the last thing the winner writes rather than by
+        // `HEAD`: `git init` writes `HEAD` before `core.bare` and `info/exclude`, so a second
+        // process that read `HEAD` as "done" staged a tree with no excludes at all — `.env` into
+        // the store's objects, durable and invisible to `status` (#972).
+        let _lock = StoreLock::acquire(&self.base, LockMode::Exclusive)?;
+        if self.ready(&store) {
             return Ok(());
         }
         fs::create_dir_all(&store).map_err(|e| e.to_string())?;
@@ -1214,14 +1222,25 @@ impl Checkpoints {
             .arg(&store)
             .args(["config", "core.bare", "false"])
             .output();
-        let info = store.join("info");
-        fs::create_dir_all(&info).map_err(|e| e.to_string())?;
-        fs::write(info.join("exclude"), format!("{}\n", EXCLUDES.join("\n")))
-            .map_err(|e| e.to_string())?;
         for dir in ["indexes", "ledgers", "projects", "locks"] {
             fs::create_dir_all(store.join(dir)).map_err(|e| e.to_string())?;
         }
+        // The excludes are written last, through a temp and a rename, because this file *is* the
+        // marker [`Self::ready`] reads: a half-written exclude list must never look like a finished
+        // store, and neither must one that never got `core.bare`.
+        let info = store.join("info");
+        fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+        let tmp = unique_temp(&info, "exclude");
+        let _guard = TempPath(tmp.clone());
+        fs::write(&tmp, format!("{}\n", EXCLUDES.join("\n"))).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, info.join("exclude")).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// A store is initialised when the excludes that keep secrets out of it are on disk. `HEAD`
+    /// alone is the half a concurrent `take` used to mistake for the whole (#972).
+    fn ready(&self, store: &Path) -> bool {
+        store.join("HEAD").exists() && store.join("info").join("exclude").exists()
     }
 
     /// Delete temp files under `indexes/` and `ledgers/` older than `max_age` seconds.
@@ -1883,6 +1902,17 @@ mod tests {
         git(store, dir, None, &["cat-file", "-e", object])
             .map(|out| out.status.success())
             .unwrap_or(false)
+    }
+
+    /// The blob id of a file's bytes, computed without writing them into any store.
+    fn blob_of(path: &Path) -> String {
+        let out = Command::new("git")
+            .arg("hash-object")
+            .arg(path)
+            .output()
+            .expect("git hash-object");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
     fn git_available() -> bool {
         Command::new("git")
@@ -2564,5 +2594,89 @@ mod tests {
             "a gc must not run while a snapshot is writing objects"
         );
         drop(held);
+    }
+
+    /// A store is not initialised until its excludes are on disk. Trusting `HEAD` made a second
+    /// process stage a tree with no excludes, `.env` and all (#972).
+    #[test]
+    fn a_half_initialised_store_is_finished_before_anything_is_staged() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("exclude-window");
+        cp.init().expect("init");
+        // The window the winner is in: `git init` has written `HEAD`, `info/exclude` is not there.
+        fs::remove_file(cp.store().join("info").join("exclude")).unwrap();
+        let secret = work.0.join(".env");
+        fs::write(&secret, "TOKEN=secret\n").unwrap();
+        fs::write(work.0.join("a.txt"), "one\n").unwrap();
+
+        assert!(cp.capture_file(&work.0.join("a.txt"), "first"));
+
+        let entry = cp.list(&work.0).pop().expect("a snapshot");
+        let out = git(
+            &cp.store(),
+            &work.0,
+            None,
+            &["ls-tree", "-r", "--name-only", entry.hash.as_str()],
+        )
+        .unwrap();
+        let tree = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.success(), "{tree}");
+        assert!(!tree.contains(".env"), "a secret is never staged: {tree}");
+        assert!(
+            !in_store(&cp.store(), &work.0, &blob_of(&secret)),
+            "no blob of the secret may reach the store"
+        );
+    }
+
+    /// Two first snapshots of a fresh store, at the same moment: whichever wins the init, neither
+    /// may stage the `.env` that was in the tree before an exclude file existed (#972).
+    #[test]
+    fn two_first_snapshots_at_once_stage_no_secret() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("first-init");
+        let cfg = CheckpointsConfig {
+            enabled: true,
+            max_snapshots: 20,
+            max_total_size_mb: 0,
+            max_file_size_mb: 10,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        let base = work.0.join(".store");
+        let secret = work.0.join(".env");
+        fs::write(&secret, "TOKEN=secret\n").unwrap();
+        fs::write(work.0.join("a.txt"), "one\n").unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let cp = Arc::new(Checkpoints::new(&cfg, base.clone(), work.0.clone()));
+                let barrier = barrier.clone();
+                let dir = work.0.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cp.take(&dir, "first", now_secs())
+                })
+            })
+            .collect();
+        let mut landed = 0;
+        for handle in handles {
+            match handle.join().expect("thread") {
+                Ok(()) => landed += 1,
+                Err(why) => assert_eq!(why, "no changes since the last snapshot"),
+            }
+        }
+        assert!(landed >= 1, "one of the two first snapshots must land");
+
+        let cp = Checkpoints::new(&cfg, base, work.0.clone());
+        assert!(!cp.list(&work.0).is_empty(), "a snapshot landed");
+        assert!(
+            !in_store(&cp.store(), &work.0, &blob_of(&secret)),
+            "a concurrent first init must not stage the secret"
+        );
     }
 }
