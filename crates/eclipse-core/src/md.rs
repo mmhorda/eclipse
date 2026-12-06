@@ -326,6 +326,17 @@ fn parse_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
     Some((chars[i + 1..close].iter().collect(), url, end + 1))
 }
 
+/// CommonMark's inline-code rule: remove exactly one space from each end, and only when both ends
+/// have one and the content is not all spaces. `` `  x  ` `` is ` x `, `` ` a ` `` is `a`, and
+/// `` `   ` `` stays a code span rather than collapsing to nothing.
+fn strip_one_space(code: &str) -> &str {
+    if code.starts_with(' ') && code.ends_with(' ') && !code.trim().is_empty() {
+        &code[1..code.len() - 1]
+    } else {
+        code
+    }
+}
+
 /// The inline spans of one line of prose.
 ///
 /// `strong` and `em` are carried on the nested spans, not on a wrapper: a surface that draws
@@ -356,7 +367,10 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
                 if let Some(end) = find_backtick_run(&chars, i + n, n) {
                     let code: String = chars[i + n..end].iter().collect();
                     flush!();
-                    out.push(Span::new(code.trim_matches(' '), Kind::Code));
+                    // CommonMark's rule, not a trim: one space comes off each end, and only when both
+                    // ends have one. `trim_matches` took every space, so `` ` a ` `` was drawn as `a`
+                    // and a span written to show padding lost it (#947).
+                    out.push(Span::new(strip_one_space(&code), Kind::Code));
                     i = end + n;
                     continue;
                 }
@@ -999,5 +1013,34 @@ mod tests {
         let line = Parser::default().line("plain words with no markers at all");
         assert_eq!(line.spans.len(), 1);
         assert_eq!(kinds(&[line])[0], vec![Kind::Plain]);
+    }
+
+    /// `#947`: an inline code span is literal. CommonMark removes **one** space from each end, and
+    /// only when both ends have one — `trim_matches` removed every space, so a span written to show
+    /// padding lost it, which is the one place this parse rewrote model text.
+    ///
+    /// The issue's own example calls `` ` a ` `` "keeps its single spaces"; the rule it states, and
+    /// CommonMark, both yield `a` there. The rule is what ships, and the example that shows it is
+    /// `` `  x  ` `` → ` x `.
+    #[test]
+    fn an_inline_code_span_keeps_the_spaces_inside_it_minus_the_one_commonmark_removes() {
+        let spans = inline("` a ` and `  x  ` and `   ` and `--flag`");
+        let code: Vec<String> = spans
+            .iter()
+            .filter(|span| span.kind == Kind::Code)
+            .map(|span| span.text.clone())
+            .collect();
+        assert_eq!(code, vec!["a", " x ", "   ", "--flag"]);
+    }
+
+    /// A span that is all spaces is still a span: it must not collapse to nothing.
+    #[test]
+    fn an_all_space_code_span_is_not_collapsed() {
+        assert_eq!(strip_one_space("   "), "   ");
+        assert_eq!(strip_one_space(" x "), "x");
+        assert_eq!(strip_one_space("  x  "), " x ");
+        assert_eq!(strip_one_space("x"), "x");
+        assert_eq!(strip_one_space(" x"), " x");
+        assert_eq!(strip_one_space("x "), "x ");
     }
 }
