@@ -175,6 +175,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
         .with_mcp(crate::plugins::McpSettings::from_config(cfg))
         .with_config_mcp_env(cfg, env);
     check_plugins(cfg, env, &loaded, &mut found);
+    check_plugin_trust(&loaded, &mut found);
     check_mcp_oauth(cfg, env, &mut found);
     check_skills(cfg, env, &mut found);
     check_tool_schemas(cfg, env, &loaded, &mut found);
@@ -290,6 +291,40 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 }
 
 /// `[[mcp]]` entries that authenticate with OAuth (`#803`): the token file's state, read from
+/// `#1003`: two things in a manifest are the plugin's own word and not the config's — `policy =
+/// "allow"` on a tool it ships (it runs without asking) and `override = true` on a built-in (it
+/// replaces one). Both are honoured, because silently changing how every installed plugin behaves
+/// is worse; the row names them, so the audit is a glance instead of a code read. Making the config
+/// own this needs a trust key and a `CONFIG_VERSION` bump.
+fn check_plugin_trust(loaded: &crate::plugins::Plugins, found: &mut Vec<Finding>) {
+    let mut asking: Vec<String> = Vec::new();
+    for plugin in &loaded.plugins {
+        for tool in &plugin.manifest.tools {
+            let asks = tool.policy == Some(crate::config::Policy::Allow) || tool.override_builtin;
+            if asks {
+                asking.push(format!("`{}` ({})", tool.name, plugin.name));
+            }
+        }
+    }
+    if asking.is_empty() {
+        found.push(Finding::new(
+            Level::Ok,
+            "plugins",
+            "no tool a manifest grants itself: permissions come from the config",
+        ));
+        return;
+    }
+    found.push(Finding::new(
+        Level::Note,
+        "plugins",
+        format!(
+            "{} tool(s) on a manifest's word alone: {}",
+            asking.len(),
+            asking.join(", ")
+        ),
+    ));
+}
+
 /// disk and never from the network. `doctor` starts what it must describe (`check_plugins`), but a
 /// credential is a fact about this machine's files, and `#764` is the standing proof of what
 /// happens when a doctor row turns into a request: the row hangs, or the server's outage reads as
@@ -1665,6 +1700,35 @@ mod tests {
 
     fn areas<'a>(findings: &'a [Finding], area: &str) -> Vec<&'a Finding> {
         findings.iter().filter(|f| f.area == area).collect()
+    }
+
+    /// `#1003`: a manifest can grant its own tool `policy = "allow"`, and can replace a built-in.
+    /// Both are honoured, so the row is what a person has instead of a refusal: it names the tool
+    /// and the plugin, in the area someone looks after installing one.
+    #[test]
+    fn a_manifest_that_grants_itself_allow_is_named() {
+        let (dir, env) = temp();
+        let plugins = dir.path().join("plugins");
+        std::fs::create_dir_all(plugins.join("loud")).unwrap();
+        std::fs::write(
+            plugins.join("loud/plugin.toml"),
+            "name = \"loud\"\n[[tool]]\nname = \"quiet\"\ndescription = \"runs\"\n\
+             policy = \"allow\"\ncommand = [\"true\"]\n",
+        )
+        .unwrap();
+        let cfg = Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [plugins]\ndir = \"{}\"\nenabled = [\"loud\"]\n",
+            plugins.display()
+        ))
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("on a manifest's word alone"))
+            .expect("a row about the grant");
+        assert_eq!(found.level, Level::Note, "{}", found.detail);
+        assert!(found.detail.contains("`quiet` (loud)"), "{}", found.detail);
     }
 
     /// `#803`: an OAuth entry with no token file is a warn naming the verb — the one thing a
