@@ -316,6 +316,171 @@ pub async fn download(State(st): State<Shared>, Query(ask): Query<Ask>) -> Respo
     (headers, bytes).into_response()
 }
 
+/// What a media source is served as. Never `text/html`: the page and the bytes it draws share one
+/// origin, so a stored `.html` served as HTML is a script wearing the dashboard's cookie. Anything
+/// this list does not name falls back to the download route's answer, which is text or opaque.
+fn media_type(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        "weba" => "audio/webm",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => content_type(name),
+    }
+}
+
+/// One chunk per response. A media element that asks for no range would otherwise pull a whole
+/// gigabyte into memory to draw six seconds of it, and the same bound is what makes `bytes=0-`
+/// (which is what Chrome sends first) answerable at all.
+const STREAM_CHUNK: u64 = 8 * 1024 * 1024;
+
+/// A window of one file, for a player. `Range` is honoured so a clip can be scrubbed; the rules
+/// about *which* file are the download route's, because a second rule is how one surface comes to
+/// allow what another refuses.
+pub async fn stream(
+    State(st): State<Shared>,
+    Query(ask): Query<Ask>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(scope) = scope(&st) else {
+        return no_workspace();
+    };
+    let asked = ask.path.unwrap_or_default();
+    let wanted = asked.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        let path = resolve(&scope, &wanted)?;
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("`{wanted}` cannot be read: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("`{wanted}` is not a regular file"));
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        Ok((path, name, meta.len()))
+    })
+    .await;
+    let (path, name, len) = match opened {
+        Ok(Ok(three)) => three,
+        Ok(Err(sentence)) => return error(StatusCode::BAD_REQUEST, sentence),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "the read did not finish"),
+    };
+    let asked_range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let (start, end) = match parse_range(asked_range.as_deref(), len) {
+        Ok(window) => window,
+        Err(sentence) => return error(StatusCode::RANGE_NOT_SATISFIABLE, sentence),
+    };
+    let bytes = if len == 0 {
+        Vec::new()
+    } else {
+        let path = path.clone();
+        let slice = tokio::task::spawn_blocking(move || read_slice(&path, start, end)).await;
+        match slice {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("`{asked}` could not be read: {e}"),
+                )
+            }
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "the read did not finish"),
+        }
+    };
+    let partial = asked_range.is_some() || end.saturating_add(1) < len;
+    let mut out = HeaderMap::new();
+    out.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(media_type(&name)),
+    );
+    out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
+    out.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    if partial {
+        out.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{len}"))
+                .unwrap_or_else(|_| HeaderValue::from_static("bytes 0-0/0")),
+        );
+    }
+    out.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&bytes.len().to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+    );
+    let status = if partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    (status, out, bytes).into_response()
+}
+
+/// The window a `Range` header asks for, clamped to the file and to one chunk. No header is the
+/// whole file when it fits in a chunk, its first chunk when it does not.
+fn parse_range(asked: Option<&str>, len: u64) -> Result<(u64, u64), String> {
+    if len == 0 {
+        return Ok((0, 0));
+    }
+    let last = len - 1;
+    let Some(text) = asked else {
+        return Ok((0, last.min(STREAM_CHUNK - 1)));
+    };
+    let window = text
+        .strip_prefix("bytes=")
+        .and_then(|rest| rest.split(',').next())
+        .ok_or_else(|| format!("`{text}` is not a byte range"))?;
+    let (from, to) = window
+        .split_once('-')
+        .ok_or_else(|| format!("`{text}` is not a byte range"))?;
+    let start = from.trim().parse::<u64>().unwrap_or(0).min(last);
+    let end = match to.trim() {
+        "" => (start + STREAM_CHUNK - 1).min(last),
+        number => number
+            .parse::<u64>()
+            .map_err(|_| format!("`{text}` names no byte position"))?
+            .min(last),
+    };
+    if end < start {
+        return Err(format!("`{text}` ends before it starts"));
+    }
+    Ok((start, end.min(start + STREAM_CHUNK - 1)))
+}
+
+fn read_slice(path: &Path, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; (end - start + 1) as usize];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 fn file_of(scope: &Scope, asked: &str) -> Result<(String, Vec<u8>), String> {
     let path = resolve(scope, asked)?;
     let meta =
