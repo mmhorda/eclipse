@@ -6,6 +6,45 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-12-06
+
+### Memory
+
+- `[memory] backend = "hindsight"` puts an external memory bank behind the `memory` tool: `recall`
+  and `reflect` search it, `add` retains to it, and `MEMORY.md` stays the identity layer on disk and
+  in every prompt (#802). Off by default; `bank_allow_cloud = false` refuses a bank that is not on
+  this machine or this LAN, and every retain is redacted before it leaves the box.
+- `bank_retain = "settled"` hands each finished run's own prompt and answer to the bank once. A
+  failed retain is a `doctor` row and a problems line, never a failed run. `CONFIG_VERSION` 10.
+
+### Questions
+
+- A question raised by a run reached no front at all: the wrappers the loop puts around the run's
+  approver — `SerialApprover`, `Logging`, and the `smart` judge — all left `Approver::ask` at its
+  default, so every surface, however capable, answered the model with the unattended sentence
+  (#962). All three forward now, and a subagent's question is refused in a sentence that names the
+  subagent rather than the run.
+
+### Routes
+
+- `/api/providers` listed the fallback chain alone, so a route declared beside `fallback` was
+  missing from the dashboard's provider step while `/model` offered it (#959).
+- The picker's list of off-chain routes still carried `doctor`'s role filter, so a route a role
+  named — `approver`, `judge`, `title`, `aux`, `delegate`, a vision route, an audio lane — was
+  never offered in `/model` or the dashboard, although `/route <name>` worked (#958).
+
+### Dashboard
+
+- A picture could only arrive through the `+` menu: a file dropped on the composer did nothing and
+  a pasted screenshot was read as empty text and lost (#963). One `attachPictures` now has three
+  doors — the picker, a drop on the composer, and the clipboard — so the 2 MiB cap, the four types
+  and the chip are one set of rules. Text paste is unchanged.
+- The session sidebar was a fixed 260 px column with no way to close it, which left a phone about
+  130 px of chat and put the composer under the address bar (#964). It now closes from a `☰` in the
+  stats row (`Ctrl+B`), remembers the choice, opens closed on a first visit under 720 px, and below
+  that breakpoint floats over the transcript instead of pushing it. `100dvh` keeps the composer
+  above a phone's chrome.
+
 ## [0.22.1] — 2026-12-06
 
 Twenty-four defects found by the project-wide audit, and nothing else: no feature moves here. Each

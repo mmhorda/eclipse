@@ -2623,9 +2623,11 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
 
 /// `GET /api/providers` — the provider step of the dashboard's model menu (`#641`, `#718`).
 ///
-/// One row per *endpoint*: [`eclipse_core::router::providers`] groups the chain by `base_url`, the
-/// same call the interface's own provider step makes, so the two surfaces cannot disagree about
-/// names, count or order. A `fallback` hop on an endpoint that is already listed adds a lane, not
+/// One row per *endpoint*: [`eclipse_core::router::providers`] groups the list by `base_url`, and
+/// that list is `providers_all` — the chain first, then every route declared beside it — which is
+/// the same call the interface's own provider step makes, so the two surfaces cannot disagree
+/// about names, count or order. Before `#959` this read `providers()`, which is the chain alone,
+/// and a declared off-chain route was missing here while `/model` listed it. A `fallback` hop on an endpoint that is already listed adds a lane, not
 /// a row — two rows for one box is a step that asks which of two identical answers to use.
 /// `reachable` is a TCP connect with a short bound: the question is whether anything answers on
 /// that address, not whether the key is right, and a dead endpoint is a fact the picker should
@@ -2634,7 +2636,7 @@ async fn list_providers(State(st): State<Shared>) -> Response {
     let Some(agent) = st.agent.clone() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
     };
-    let listed = agent.providers();
+    let listed = agent.providers_all();
     // One 400 ms probe per dead endpoint, one after another, is what the menu waited for (`#775`).
     // They do not depend on each other, so they are asked together and zipped back in order.
     let reached: Vec<bool> =
@@ -2657,7 +2659,7 @@ async fn list_providers(State(st): State<Shared>) -> Response {
         // happens to come first must not wear the word (`#718`).
         "current": agent
             .pinned_route()
-            .or_else(|| agent.route_infos().first().map(|r| r.name.clone())),
+            .or_else(|| agent.route_infos_all().first().map(|r| r.name.clone())),
         "providers": rows,
     }))
     .into_response()
@@ -9126,8 +9128,10 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        // `#964`: the sidebar carries an id now, so the split is on the tag rather than the exact
+        // markup — a test that spelled the whole opening tag broke the day the aside got a name.
         let aside = html
-            .split("<aside>")
+            .split("<aside")
             .nth(1)
             .and_then(|rest| rest.split("</aside>").next())
             .expect("the sidebar");
@@ -10689,6 +10693,95 @@ mod tests {
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 
+    /// `#963`: a picture has one way in and three doors — the picker, a file dropped on the
+    /// composer, and the clipboard — so the cap, the accepted types and the chip cannot drift
+    /// apart. Before this, the drop did nothing and a pasted screenshot was read as an empty
+    /// string, which is what a plain keypress looks like.
+    #[test]
+    fn the_page_attaches_a_picture_from_the_picker_a_drop_and_the_clipboard() {
+        assert_eq!(
+            INDEX_HTML.matches("async function attachPictures(").count(),
+            1,
+            "one function owns the rules"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("const PICTURE_MAX_BYTES").count(),
+            1,
+            "one constant holds the cap"
+        );
+        for door in [
+            "pictureInput.addEventListener('change'",
+            "composerBox.addEventListener('drop'",
+            "attachPictures(e.dataTransfer.files)",
+            "attachPictures(pictures)",
+        ] {
+            assert!(
+                INDEX_HTML.contains(door),
+                "the picture path opens from {door}"
+            );
+        }
+        // The picker's own copy of the rules is gone: it calls the one function like the others.
+        assert!(
+            !INDEX_HTML.contains("attached.push({ kind: 'image', name: f.name"),
+            "the picker kept its own copy of the rules"
+        );
+        // The composer is the drop target, and a drag over it cancels the browser's handling —
+        // without that, dropping a PNG opens the picture and the draft is gone.
+        for needle in [
+            "for (const kind of ['dragenter', 'dragover'])",
+            "e.dataTransfer.dropEffect = 'copy'",
+            "markDrop(true)",
+            "markDrop(false)",
+            "if (!composerBox.contains(e.relatedTarget)) markDrop(false)",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the drop target has {needle}");
+        }
+        // A clipboard screenshot has no name at all, and the chip is the only thing that says
+        // which picture is on its way.
+        assert!(INDEX_HTML.contains("f.name || 'pasted image'"));
+        // Text paste is untouched: a sentence still lands at the caret and a big one is a chip.
+        assert!(INDEX_HTML.contains("if (!text || fitsInline(text)) return;"));
+        assert!(INDEX_HTML.contains("pastes.push({ chip, text });"));
+    }
+
+    /// `#964`: the session rail closes, and on a phone it is an overlay rather than a column. The
+    /// toggle lives in `main`'s row, because a control inside the thing it hides disappears with
+    /// it — the one bug this button cannot have.
+    #[test]
+    fn the_page_closes_the_session_rail_and_overlays_it_on_a_phone() {
+        for needle in [
+            "id=\"sessionsrail\"",
+            "aria-controls=\"sessionsrail\"",
+            "id=\"railtoggle\"",
+            "aside#sessionsrail[hidden] { display:none; }",
+            "@media (max-width: 719px)",
+            "height:100vh; height:100dvh",
+            "localStorage.setItem(RAIL_KEY",
+            "eclipse.sessionsrail",
+            "railBtn.focus()",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the rail has {needle}");
+        }
+        // The overlay, not a column, below the breakpoint.
+        let media = INDEX_HTML
+            .find("@media (max-width: 719px)")
+            .expect("a breakpoint");
+        assert!(
+            INDEX_HTML[media..].contains("aside#sessionsrail { position:fixed"),
+            "below the breakpoint the rail floats over the page"
+        );
+        // The toggle is served inside the main column: after `<main`, and on the stats row, and not
+        // somewhere inside the aside it hides.
+        let main_at = INDEX_HTML.find("<main").expect("a main column");
+        let row_at = INDEX_HTML.find("id=\"statsrow\"").expect("a stats row");
+        let btn_at = INDEX_HTML.find("id=\"railtoggle\"").expect("a toggle");
+        assert!(btn_at > main_at, "the toggle is not inside the aside");
+        assert!(btn_at > row_at, "the toggle sits on main's own row");
+        // Page state, not a route: closing a pane must not put a request on the wire.
+        assert!(!INDEX_HTML.contains("'/api/rail"));
+        assert!(!INDEX_HTML.contains("'/api/sidebar"));
+    }
+
     #[test]
     fn the_page_has_a_cron_pane_that_talks_to_the_cron_routes() {
         for needle in [
@@ -10812,6 +10905,95 @@ mod tests {
             v["current"],
             json!("default"),
             "unpinned: the row the next turn goes to"
+        );
+    }
+
+    /// `#959`: the page offers what the terminal offers. A route declared beside `fallback` is a
+    /// provider row here — probed and listed — and pinning it is what `current` then names.
+    #[tokio::test]
+    async fn a_declared_off_chain_route_is_a_provider_row_in_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", None)]).await;
+        let off = serve_models(&[("qwen-3.6-35b-a3b", None)]).await;
+        let cfg = |url: &str, model: &str| eclipse_core::config::ProviderConfig {
+            base_url: url.to_string(),
+            model: model.to_string(),
+            ..Default::default()
+        };
+        let main = cfg(&base, "small");
+        let off_cfg = cfg(&off, "qwen-3.6-35b-a3b");
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_routes(
+                vec![eclipse_core::runtime::AgentRoute {
+                    name: "default".to_string(),
+                    label: "default".to_string(),
+                    config: main.clone(),
+                    provider: Arc::new(eclipse_core::provider::OpenAiProvider::new(&main).unwrap()),
+                }],
+                eclipse_core::config::ChainSource::Pinned,
+            )
+            .with_off_chain(vec![eclipse_core::config::NamedRoute {
+                name: "ovms".to_string(),
+                label: "ovms".to_string(),
+                max_parallel: None,
+                group: None,
+                config: off_cfg.clone(),
+            }]),
+        );
+        let app = router(Arc::new(authed(Some(agent.clone()), store, "small", None)));
+
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        let rows = v["providers"].as_array().expect("a list");
+        let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            ["default", "ovms"],
+            "the chain, then the route declared beside it: {v}"
+        );
+        assert_eq!(
+            rows[1]["base_url"],
+            json!(off),
+            "the row carries the address it dials: {v}"
+        );
+        assert_eq!(
+            rows[1]["reachable"],
+            json!(true),
+            "the stub answers, and the row says so: {v}"
+        );
+        assert_eq!(v["current"], json!("default"), "nothing is pinned yet: {v}");
+
+        // The pin, made the way a person makes it, moves `current` to the off-chain row.
+        agent.set_route(Some("ovms")).expect("ovms is a route");
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/providers", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(
+            v["current"],
+            json!("ovms"),
+            "the pinned route is the one in force: {v}"
+        );
+        let rows = v["providers"].as_array().expect("a list");
+        assert_eq!(
+            rows[0]["name"],
+            json!("ovms"),
+            "and it leads, because it is where the next turn goes: {v}"
         );
     }
 

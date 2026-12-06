@@ -156,11 +156,100 @@ fn clip_chars(input: &str, max_chars: usize) -> String {
 
 pub struct MemoryTool {
     memory: Memory,
+    /// The bank `[memory] backend = "hindsight"` names, when there is one (`#802`). `None` is the
+    /// `file` backend: `MEMORY.md`, one budget, no network — every install before this had it.
+    bank: Option<crate::memory_bank::Bank>,
 }
 
 impl MemoryTool {
     pub fn new(memory: Memory) -> Self {
-        Self { memory }
+        Self { memory, bank: None }
+    }
+
+    /// The same tool, writing to and searching a bank. `MEMORY.md` stays where it is and stays
+    /// injected: the bank is the archive behind it, not a replacement for the identity layer.
+    pub fn with_bank(mut self, bank: crate::memory_bank::Bank) -> Self {
+        self.bank = Some(bank);
+        self
+    }
+
+    /// `recall`: ranked facts, with the score that ranked them and the date they were mentioned.
+    /// A score is what makes two entries that read alike distinguishable, so it is printed rather
+    /// than left to the order of a list.
+    async fn recall(
+        &self,
+        bank: &crate::memory_bank::Bank,
+        args: &Value,
+    ) -> Result<String, ToolError> {
+        let query = str_arg(args, "query")?;
+        let facts = bank.recall(query).await.map_err(ToolError::Failed)?;
+        if facts.is_empty() {
+            return Ok(format!("nothing in {} answers {query:?}", bank.describe()));
+        }
+        let mut out = format!(
+            "{} fact(s) from {} for {query:?}:\n",
+            facts.len(),
+            bank.describe()
+        );
+        // The bank already cut the answer to `budget_tokens`; the printed line is cut here so what
+        // the model reads is the same size on every backend, and the note says how much it lost.
+        let cap = bank.budget_tokens.saturating_mul(4);
+        let mut used = 0;
+        let mut shown = 0;
+        for (i, fact) in facts.iter().enumerate() {
+            let score = fact.score.map(|s| format!("[{s:.2}] ")).unwrap_or_default();
+            let kind = fact
+                .kind
+                .as_deref()
+                .map(|k| format!(" {k}"))
+                .unwrap_or_default();
+            let when = fact
+                .mentioned_at
+                .as_deref()
+                .map(|w| format!(" ({w})"))
+                .unwrap_or_default();
+            let line = format!("{}. {score}{}{kind}{when}\n", i + 1, fact.text);
+            if shown > 0 && used + line.chars().count() > cap {
+                break;
+            }
+            used += line.chars().count();
+            shown += 1;
+            out.push_str(&line);
+        }
+        if shown < facts.len() {
+            out.push_str(&format!(
+                "({} more fact(s) did not fit memory.bank_budget_tokens = {}\n",
+                facts.len() - shown,
+                bank.budget_tokens
+            ));
+        }
+        Ok(out)
+    }
+
+    /// `reflect`: the bank's own synthesis, as prose, because that is what it is.
+    async fn reflect(
+        &self,
+        bank: &crate::memory_bank::Bank,
+        args: &Value,
+    ) -> Result<String, ToolError> {
+        let query = str_arg(args, "query")?;
+        let answer = bank.reflect(query).await.map_err(ToolError::Failed)?;
+        let cap = bank.budget_tokens.saturating_mul(4);
+        let mut chars = answer.chars();
+        let head: String = chars.by_ref().take(cap).collect();
+        if chars.next().is_some() {
+            Ok(format!(
+                "{} reflected on {query:?}:\n\n{head}\n\n(the answer was cut at \
+                 memory.bank_budget_tokens = {})",
+                bank.describe(),
+                bank.budget_tokens
+            ))
+        } else {
+            Ok(format!(
+                "{} reflected on {query:?}:\n\n{head}",
+                bank.describe()
+            ))
+        }
     }
 
     fn taint_hit(&self, args: &Value, results: &TurnResults) -> Option<TaintHit> {
@@ -192,6 +281,15 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
+        if self.bank.is_some() {
+            return "Keep durable knowledge about the user and their setup across sessions. \
+`recall` searches the memory bank for facts relevant to a query and returns them ranked with \
+their scores; `reflect` asks the bank for a synthesised answer over everything it holds; `add` \
+retains a new fact to the bank. `patch` and `remove` do not exist on a bank — retain a correcting \
+fact instead. Use it for things worth remembering next time (how the user likes to be answered, \
+what their machines are called, a decision already made) — not for anything that belongs in this \
+session's conversation.";
+        }
         "Keep durable facts about the user and their setup across sessions: add, patch, \
 remove or list entries in MEMORY.md. Use it for things worth remembering next time (how \
 the user likes to be answered, what their machines are called, a decision already made) — not \
@@ -199,6 +297,30 @@ for anything that belongs in this session's conversation."
     }
 
     fn parameters(&self) -> Value {
+        // The verbs are the backend's: a `file` tool that advertised `recall` would be offering a
+        // call that always errors, and the schema is the one place a model reads what it may ask
+        // for (`#802`).
+        if self.bank.is_some() {
+            return json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["recall", "reflect", "add", "list"],
+                        "description": "recall facts relevant to `query`; reflect a synthesised answer over the whole bank; add a fact to retain; or list what the bank holds"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "For recall and reflect: what to look for, in the words the question was asked in"
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "For add: the fact to retain"
+                    }
+                },
+                "required": ["action"]
+            });
+        }
         json!({
             "type": "object",
             "properties": {
@@ -257,7 +379,59 @@ for anything that belongs in this session's conversation."
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let action = str_arg(&args, "action")?;
         let fail = |e: crate::Error| ToolError::Failed(e.to_string());
+        // `#802`: with a bank configured the tool writes and searches there. `MEMORY.md` is not
+        // touched — it stays the identity layer, on disk, injected every turn and hand-editable —
+        // so `list` answers with the bank's own count rather than a file this backend never edits.
+        if let Some(bank) = &self.bank {
+            return match action {
+                "recall" => self.recall(bank, &args).await,
+                "reflect" => self.reflect(bank, &args).await,
+                "add" => {
+                    let text = str_arg(&args, "text")?;
+                    let items = [crate::memory_bank::RetainItem {
+                        content: text.to_string(),
+                        context: Some("a fact the agent kept about its user".into()),
+                        document_id: None,
+                    }];
+                    let count = bank.retain(&items).await.map_err(ToolError::Failed)?;
+                    Ok(format!(
+                        "memory: retained {count} item(s) to {} — the bank extracts facts from it",
+                        bank.describe()
+                    ))
+                }
+                // A bank has no edit verb: a fact is an extracted row, not a line in a file, and
+                // pretending to patch one would be a write that silently did nothing.
+                "patch" | "remove" => Err(ToolError::InvalidArgs(format!(
+                    "memory {action}: {} has no edit verb. Retain a correcting fact with `add` — \
+                     the bank consolidates it against what it already holds — or edit MEMORY.md, \
+                     which is still the file this profile loads every turn",
+                    bank.describe()
+                ))),
+                "list" => {
+                    let stats = bank.stats().await.map_err(ToolError::Failed)?;
+                    let when = stats
+                        .last_write
+                        .as_deref()
+                        .map(|w| format!(", last written {w}"))
+                        .unwrap_or_default();
+                    Ok(format!(
+                        "{} holds {} fact(s){when}; MEMORY.md is still the file loaded from disk",
+                        bank.describe(),
+                        stats.facts
+                    ))
+                }
+                other => Err(ToolError::InvalidArgs(format!(
+                    "unknown action {other:?}: use recall, reflect, add or list"
+                ))),
+            };
+        }
         match action {
+            // The `file` backend has no bank, and saying so is more useful than an empty result.
+            "recall" | "reflect" => Err(ToolError::Failed(format!(
+                "memory {action} needs a bank, and this profile keeps its durable facts in \
+                 MEMORY.md: set [memory] backend = \"hindsight\" with [memory] bank_url and bank \
+                 to search an archive instead"
+            ))),
             "add" => {
                 let text = str_arg(&args, "text")?;
                 let outcome = self.memory.add(text).map_err(fail)?;
@@ -322,9 +496,161 @@ mod tests {
     use super::*;
     use crate::memory::Memory;
     use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn tool(dir: &std::path::Path, budget: usize) -> MemoryTool {
         MemoryTool::new(Memory::new(dir.join("MEMORY.md"), budget))
+    }
+
+    /// One-shot HTTP server: answers `body` and hands back the request it read.
+    async fn serve_once(body: &str) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(at) = text.find("\r\n\r\n") {
+                    let len = text[..at]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= at + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        (url, handle)
+    }
+
+    fn banked(dir: &std::path::Path, url: &str) -> MemoryTool {
+        MemoryTool::new(Memory::new(dir.join("MEMORY.md"), 1000)).with_bank(
+            crate::memory_bank::Bank {
+                url: url.to_string(),
+                bank: "hermes-default".into(),
+                budget_tokens: 100,
+                timeout: std::time::Duration::from_secs(5),
+            },
+        )
+    }
+
+    /// `#802`: the verbs are the backend's. A `file` tool that offered `recall` would be offering a
+    /// call that always errors, so the schema says which store it is and the call says how to get
+    /// the other one.
+    #[tokio::test]
+    async fn a_file_backend_refuses_recall_and_says_how_to_enable_a_bank() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tool(tmp.path(), 1000);
+        assert_eq!(
+            t.parameters()["properties"]["action"]["enum"],
+            json!(["add", "patch", "remove", "list"])
+        );
+        let err = t
+            .call(json!({"action": "recall", "query": "budget"}))
+            .await
+            .unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("[memory] backend = \"hindsight\""), "{err}");
+        assert!(err.contains("MEMORY.md"), "{err}");
+    }
+
+    /// The banked tool advertises `recall` and `reflect`, and a recall prints the score that
+    /// ranked each fact — two entries that read alike are told apart by that number.
+    #[tokio::test]
+    async fn a_banked_tool_recalls_ranked_facts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, server) = serve_once(
+            r#"{"results":[
+                {"id":"a","text":"the compaction budget is 0.85 of the window","type":"world","mentioned_at":"2026-12-01","scores":{"final":0.91}},
+                {"id":"b","text":"the handoff cap is 6000 characters","type":"world","scores":{"final":0.42}}
+            ]}"#,
+        )
+        .await;
+        let t = banked(tmp.path(), &url);
+        assert_eq!(
+            t.parameters()["properties"]["action"]["enum"],
+            json!(["recall", "reflect", "add", "list"])
+        );
+        let out = t
+            .call(json!({"action": "recall", "query": "compaction budget"}))
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        let _ = request;
+        assert!(out.contains("2 fact(s)"), "{out}");
+        assert!(out.contains("[0.91]"), "the score is shown: {out}");
+        assert!(out.contains("2026-12-01"), "{out}");
+        assert!(out.contains("0.85 of the window"), "{out}");
+    }
+
+    /// `add` on a bank retains through the bank rather than appending to `MEMORY.md`, and says so.
+    #[tokio::test]
+    async fn a_banked_add_retains_and_leaves_memory_md_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let memory = tmp.path().join("MEMORY.md");
+        std::fs::write(&memory, "an entry that was already there\n").unwrap();
+        let before = std::fs::read(&memory).unwrap();
+        let (url, server) = serve_once(
+            r#"{"success":true,"bank_id":"hermes-default","items_count":1,"async":false}"#,
+        )
+        .await;
+        let t = banked(tmp.path(), &url);
+        let out = t
+            .call(json!({"action": "add", "text": "Max runs the dashboard on port 8642"}))
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        assert!(out.contains("retained 1 item(s)"), "{out}");
+        assert!(out.contains("hermes-default"), "{out}");
+        assert!(
+            request.contains("POST /v1/default/banks/hermes-default/memories "),
+            "{request}"
+        );
+        assert!(
+            request.contains("Max runs the dashboard on port 8642"),
+            "{request}"
+        );
+        assert_eq!(
+            std::fs::read(&memory).unwrap(),
+            before,
+            "the identity layer is not what this backend edits"
+        );
+    }
+
+    /// A bank has no edit verb, and a `patch` that quietly did nothing would be the worst answer.
+    #[tokio::test]
+    async fn a_banked_patch_or_remove_names_the_verb_that_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = banked(tmp.path(), "http://127.0.0.1:1");
+        for action in ["patch", "remove"] {
+            let err = t
+                .call(json!({"action": action, "old": "x", "text": "y"}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no edit verb"), "{action}: {err}");
+            assert!(err.contains("`add`"), "{action}: {err}");
+        }
     }
 
     /// `#420`: a `text` that is not a string used to reach `patch` as `""` — the same value as

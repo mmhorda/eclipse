@@ -404,6 +404,15 @@ pub struct Agent {
     /// The context files this agent was built with: kept so `eclipse context show` can print
     /// exactly what went into the prompt, paths and byte counts included.
     context: crate::context_files::Context,
+    /// The bank `[memory] backend = "hindsight"` names (`#802`), or `None` for `MEMORY.md` alone.
+    /// The tool holds its own copy; this one is what a settled run retains through.
+    bank: Option<crate::memory_bank::Bank>,
+    /// What a finished run does with its own transcript (`#802`). `Off` unless the file asks.
+    retain: crate::config::RetainWhen,
+    /// Where the last retain's outcome is written, for `doctor` and `problems` to read. `None` when
+    /// the state directory cannot be worked out, which leaves the retain unrecorded — and a retain
+    /// that is not recorded is not made up later.
+    state_dir: Option<std::path::PathBuf>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -456,6 +465,14 @@ impl Approver for SerialApprover<'_> {
         self.inner.answer(call).await
     }
 
+    /// `#962`: held, then forwarded — the second gate onto the same front gets the first gate's
+    /// reason. Two menus open at once over one terminal is the same bug as two approval cards,
+    /// and a question that reaches a person through a wrapper is still one person answering.
+    async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
+        let _held = self.gate.lock().await;
+        self.inner.ask(asked).await
+    }
+
     fn can_ask(&self) -> bool {
         self.inner.can_ask()
     }
@@ -497,6 +514,14 @@ impl Approver for Logging<'_> {
             );
         }
         answered
+    }
+
+    /// `#962`: forwarded, and deliberately not written down. `log_decision` takes a
+    /// [`Decision`](crate::approvals::Decision); an answer to a question is words, and recording
+    /// one would put a sentence in a column of verdicts. The log's subject is "may this run", and
+    /// a question is not one of those.
+    async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
+        self.inner.ask(asked).await
     }
 
     fn can_ask(&self) -> bool {
@@ -725,10 +750,15 @@ fn base_registry(
             dir.join(&cfg.user.memory_file),
             cfg.user.memory_budget_chars,
         );
-        registry.register(
-            Arc::new(crate::tools_memory::MemoryTool::new(memory)),
-            cfg.tools.memory,
-        );
+        // `#802`: with a bank the same tool gains `recall` and `reflect` and writes there instead
+        // of to the file. `MEMORY.md` is still built into the prompt — it is the identity layer,
+        // and this backend changes where the *archive* lives, not what a session is told it knows.
+        let tool = match cfg.memory.backend {
+            crate::config::MemoryBackend::Hindsight => crate::tools_memory::MemoryTool::new(memory)
+                .with_bank(crate::memory_bank::Bank::new(&cfg.memory)),
+            crate::config::MemoryBackend::File => crate::tools_memory::MemoryTool::new(memory),
+        };
+        registry.register(Arc::new(tool), cfg.tools.memory);
     }
 
     // `session_search` reads the session archive this run is already writing: a compiled
@@ -877,11 +907,29 @@ impl Agent {
             max_malformed_calls: 0,
             tool_concurrency: 1,
             context: crate::context_files::Context::default(),
+            bank: None,
+            retain: crate::config::RetainWhen::Off,
+            state_dir: None,
             trace_content: false,
             cassette: None,
             last_recorder: Mutex::default(),
             locks: Mutex::default(),
         }
+    }
+
+    /// `#802`: the bank this agent recalls and retains through, and what a settled run does with
+    /// its own transcript. `None` with `RetainWhen::Off` is the `file` backend, which is what every
+    /// install before this had.
+    pub fn with_memory(
+        mut self,
+        bank: Option<crate::memory_bank::Bank>,
+        retain: crate::config::RetainWhen,
+        state_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.bank = bank;
+        self.retain = retain;
+        self.state_dir = state_dir;
+        self
     }
 
     /// Stop a run after `iterations` model <-> tool round-trips. This is the agent's own
@@ -2073,9 +2121,11 @@ impl Agent {
         }
         // `#920`: a route declared beside `fallback` is not a hop in any chain, so nothing above
         // built it. Keep it so the `/model` picker and `/route` can offer it; it is built only if
-        // chosen, so a dead off-chain route cannot stop the agent from starting.
+        // chosen, so a dead off-chain route cannot stop the agent from starting. `#958`: the list
+        // is the picker's (`pickable_…`), not the doctor's — a route a role names is still a route
+        // a person may pin a turn to.
         let off_chain: Vec<crate::config::NamedRoute> = {
-            let outside = cfg.routes_outside_chain();
+            let outside = cfg.pickable_routes_outside_chain();
             cfg.declared_routes()
                 .into_iter()
                 .filter(|r| outside.contains(&r.name))
@@ -2254,6 +2304,18 @@ impl Agent {
         .with_reasoning(reasoning)
         .with_route_dials(route_dials)
         .with_trace_content(cfg.agent.trace_content)
+        // `#802`: the bank the same tool was given, plus what a settled run does with its own
+        // transcript. Absent backend or `retain = "off"`: `None` and `Off`, nothing changes.
+        .with_memory(
+            match cfg.memory.backend {
+                crate::config::MemoryBackend::Hindsight => {
+                    Some(crate::memory_bank::Bank::new(&cfg.memory))
+                }
+                crate::config::MemoryBackend::File => None,
+            },
+            cfg.memory.bank_retain,
+            cfg.state_dir(env).ok(),
+        )
         .with_sight(cfg.vision.clone(), sight);
         // `#799`: each role's provider, when the config named one. An unset key leaves the field
         // `None`, and the accessors then answer with `aux` — the behaviour every existing file has.
@@ -3465,6 +3527,16 @@ Rules, and an answer that breaks them is thrown away whole:
                 ending,
             })
             .await;
+        // `#802`: a settled run hands its own prompt and answer to the bank, once, when
+        // `[memory] bank_retain = "settled"` asks for it. Bounded by the bank's own timeout
+        // and *recorded*, never returned: a memory server that is down is a row in `doctor` and a
+        // line in `problems`, and it must not turn a run that answered into one that failed.
+        if self.retain == crate::config::RetainWhen::Settled {
+            if let (Some(bank), Ok(run)) = (&self.bank, &result) {
+                self.retain_settled(bank, &session_id, prompt, &run.reply)
+                    .await;
+            }
+        }
         // `#172`: a finished turn is judged against the session's standing goal, here rather than
         // in any front, so the CLI, the interface and the gateway cannot disagree about what "the
         // goal says keep going" means. A goal that is not active costs nothing: one row read.
@@ -3483,6 +3555,72 @@ Rules, and an answer that breaks them is thrown away whole:
             run.children = scope.children.runs();
             run
         })
+    }
+
+    /// Hand one settled run's prompt and answer to the bank, and record what came back (`#802`).
+    ///
+    /// The document id is a fingerprint of the content, so a resumed run that re-sends the same
+    /// exchange consolidates with the first instead of filing it twice — the bank's own dedup is
+    /// keyed by document, and a document id that changed on every attempt would defeat it.
+    /// Long exchanges are cut: a retain is a summary of what was decided, not a transcript dump,
+    /// and the bank's own extraction reads a document, not a log.
+    async fn retain_settled(
+        &self,
+        bank: &crate::memory_bank::Bank,
+        session: &str,
+        prompt: &str,
+        reply: &str,
+    ) {
+        const MAX_CHARS: usize = 24_000;
+        let mut content = format!(
+            "user: {}\n\nassistant: {reply}",
+            clip_chars(prompt, MAX_CHARS / 3)
+        );
+        if content.chars().count() > MAX_CHARS {
+            content = clip_chars(&content, MAX_CHARS);
+        }
+        let id = format!(
+            "eclipse:{}:{:016x}",
+            session,
+            crate::memory_bank::fingerprint(&content)
+        );
+        let items = [crate::memory_bank::RetainItem {
+            content,
+            context: Some(format!("one answered turn in Eclipse session {session}")),
+            document_id: Some(id),
+        }];
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let report = match bank.retain(&items).await {
+            Ok(count) => crate::memory_bank::RetainReport {
+                at_ms,
+                ok: true,
+                bank: bank.bank.clone(),
+                url: bank.url.clone(),
+                items: count,
+                error: None,
+            },
+            Err(error) => {
+                tracing::warn!(session = %session, "memory retain failed: {error}");
+                crate::memory_bank::RetainReport {
+                    at_ms,
+                    ok: false,
+                    bank: bank.bank.clone(),
+                    url: bank.url.clone(),
+                    items: 0,
+                    error: Some(error),
+                }
+            }
+        };
+        if let Some(dir) = &self.state_dir {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                tracing::debug!("could not make {}: {e}", dir.display());
+            } else if let Err(e) = report.write(dir) {
+                tracing::debug!("could not record the retain: {e}");
+            }
+        }
     }
 
     /// The run proper: history, turns, tools. Split out so `run_cancellable` has one place to
@@ -4197,6 +4335,21 @@ Rules, and an answer that breaks them is thrown away whole:
             return Err(Error::Unparsed { error, reply });
         }
         Err(Error::MaxIterations(budget))
+    }
+}
+
+/// Cut `text` to `max` characters, on a character boundary, with the ellipsis that says so.
+///
+/// One here rather than shared with `tools_memory`: the two cut different things (a tool result a
+/// model reads, a document a bank extracts) and a shared helper would invite one to be tuned for
+/// the other's budget.
+fn clip_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -7271,6 +7424,118 @@ mod tests {
         );
         assert_eq!(rows[0].call.call_id, "c1");
         assert!(rows[0].is_waiting());
+    }
+
+    /// A front that can put a question to a person (`#962`) — the modal, the dashboard card, the
+    /// `--yes` sentence: it records that it was reached and answers with the words a person
+    /// pressed, the way every real front does.
+    #[derive(Default)]
+    struct Words {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Words {
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl Approver for Words {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            crate::approvals::Decision::Allow
+        }
+
+        async fn ask(&self, _: &crate::question::Asked) -> crate::question::Answer {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::question::Answer::answered([WORDS.to_string()])
+        }
+    }
+
+    const WORDS: &str = "the careful lane";
+
+    fn asked() -> crate::question::Asked {
+        crate::question::Asked {
+            question: "Which lane?".into(),
+            options: vec![
+                crate::question::Offered {
+                    label: "fast".into(),
+                    description: None,
+                },
+                crate::question::Offered {
+                    label: WORDS.into(),
+                    description: None,
+                },
+            ],
+            multi: false,
+        }
+    }
+
+    /// `#962`: every wrapper the loop puts around the front's approver dropped `ask` on the floor,
+    /// because it is a defaulted method and they compile without it. `SerialApprover` is the last
+    /// in that chain — the one the tool is actually handed — so a question sent here came back as
+    /// the trait's unattended sentence however capable the front behind it was.
+    #[tokio::test]
+    async fn a_serial_approver_forwards_a_question_to_the_front() {
+        let front = Words::default();
+        let serial = SerialApprover {
+            inner: &front,
+            gate: tokio::sync::Mutex::new(()),
+        };
+        let answered = serial.ask(&asked()).await;
+        assert_eq!(front.asked(), 1, "the front was never handed the question");
+        assert!(
+            matches!(&answered, crate::question::Answer::Answered(w) if w == &[WORDS.to_string()]),
+            "{answered:?}"
+        );
+    }
+
+    /// `#962`: `Logging` records verdicts. An answer to a question is words, not one of the three
+    /// the column holds, so it forwards unchanged and writes nothing — a sentence in a column of
+    /// `allow|deny` reads as a ruling nobody gave.
+    #[tokio::test]
+    async fn a_logging_approver_forwards_a_question_without_writing_a_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = Words::default();
+        let logging = Logging {
+            inner: &front,
+            store: SessionStore::new(dir.path().join("sessions")),
+            session: "s1".into(),
+        };
+        let answered = logging.ask(&asked()).await;
+        assert_eq!(front.asked(), 1, "the front was never handed the question");
+        assert!(
+            matches!(answered, crate::question::Answer::Answered(_)),
+            "{answered:?}"
+        );
+    }
+
+    /// `#962`, and `#714`'s own acceptance line: a run calls `question` and the front answers it,
+    /// and the model reads the words back. The wrapper tests above call `ask` directly; this one
+    /// runs the chain the loop builds — `SerialApprover` around `Logging` around the front — so
+    /// the next wrapper that forgets `ask` fails here instead of in somebody's session.
+    #[tokio::test]
+    async fn a_run_that_asks_reaches_the_front_and_the_model_reads_the_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![
+            tool_call(
+                "q1",
+                "question",
+                r#"{"question":"Which lane?","options":[{"label":"fast"},{"label":"the careful lane"}]}"#,
+            ),
+            Message::assistant("noted"),
+        ]);
+        let front = Words::default();
+        let a = agent(provider.clone(), dir.path(), 4);
+        a.run(None, "pick a lane", &front, &|_| {}).await.unwrap();
+        assert_eq!(front.asked(), 1, "the question never reached the front");
+        let seen = provider.seen.lock().unwrap();
+        let last = serde_json::to_string(seen.last().unwrap()).unwrap();
+        assert!(
+            last.contains(WORDS),
+            "the model never read the chosen words: {last}"
+        );
     }
 
     /// Two calls of one assistant message that both stop at the gate are two rows, not one. Each

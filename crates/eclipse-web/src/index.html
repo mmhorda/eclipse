@@ -9,8 +9,27 @@
 <style>
   {{PALETTE}}
   * { box-sizing: border-box; }
-  body { margin:0; height:100vh; display:flex; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
+  /* `100dvh` is the height a phone actually leaves for the page, with the address bar and the
+     on-screen keyboard taken off (#964); `100vh` stays as the fallback, and it is the height
+     that puts the composer under the chrome on the one surface that can serve a phone. */
+  body { margin:0; height:100vh; height:100dvh; display:flex; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
   aside { width:260px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; }
+  /* `#964`: `aside { display:flex }` is an author rule and beats the user agent's `[hidden]`,
+     so the attribute needs a rule of its own — the same one `aside.files` already carries.
+     One attribute is the whole layout: `main { flex:1 }` grows into the space it already
+     claims, nothing is re-measured in script, and a page served closed paints closed. */
+  aside#sessionsrail[hidden] { display:none; }
+  #railtoggle { background:transparent; border:1px solid var(--line); color:var(--dim);
+    border-radius:6px; padding:0 7px; font:inherit; line-height:20px; cursor:pointer; }
+  #railtoggle:hover, #railtoggle:focus-visible { color:var(--fg); }
+  /* Below the breakpoint a column that pushes the transcript is unusable whatever its width
+     (390 px of phone, 260 px of rail), so the rail floats over the page instead and closes on
+     `Escape`, a tap outside it, or its own button. */
+  @media (max-width: 719px) {
+    aside#sessionsrail { position:fixed; top:0; bottom:0; left:0; z-index:40;
+      box-shadow:0 0 24px rgba(0,0,0,.45); }
+    #railtoggle { line-height:24px; }
+  }
   aside h1 { font-size:16px; margin:0; padding:14px 16px; border-bottom:1px solid var(--line); }
   aside small { display:block; color:var(--dim); font-weight:normal; margin-top:2px; }
   #model { background:transparent; border:0; padding:0; font:inherit; color:var(--dim); cursor:pointer; text-align:left; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -480,6 +499,9 @@
   #thinkall:hover { color:var(--fg); border-color:var(--dim); }
   .msg.composing { opacity:.7; }
   #form { display:flex; flex-direction:column; gap:8px; padding:14px 20px; border-top:1px solid var(--line); width:100%; }
+  /* The composer under a dragged file (#963): the page says where it will land before the drop
+     does, and nothing else on the page marks itself. */
+  #composer.dropping { outline: 2px dashed var(--line); outline-offset: -2px; }
   #composer { display:flex; gap:8px; align-items:flex-start; }
   #pastes { display:flex; flex-wrap:wrap; gap:6px; }
   #pastes[hidden] { display:none; }
@@ -734,7 +756,7 @@
 </style>
 </head>
 <body>
-<aside>
+<aside id="sessionsrail" aria-label="sessions">
   <!-- The same three things the terminal's header line carries: the mark, the word, the version.
        `aria-hidden` on the picture, because the accessible name is the word beside it — a screen
        reader should not be read a picture. The model moved out of here into the stats row, where
@@ -920,6 +942,11 @@
   </section>
   <div id="log"></div>
   <div id="statsrow">
+    <!-- `#964`: the session rail's toggle. It lives in this row and not in the rail, because a
+         control inside the thing it hides disappears with it — the one bug this button cannot
+         have. The shortcut is in the title for the same reason `files` carries its own. -->
+    <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
+            title="the session list (Ctrl+B)">&#9776;</button>
     <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
     <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
          a session can be running a level nobody chose in the file, and that was invisible here.
@@ -3532,7 +3559,17 @@
   }
 
   input.addEventListener('paste', e => {
-    const text = (e.clipboardData || window.clipboardData).getData('text');
+    const data = e.clipboardData || window.clipboardData;
+    // A screenshot is not text: `getData('text')` is empty for one, which is exactly what a plain
+    // keypress looks like — so the old handler returned and the picture was never sent. Pictures
+    // go where the picker's go (#963); text keeps the caret, the chip and all.
+    const pictures = Array.from((data && data.files) || []).filter(f => f.type && f.type.startsWith('image/'));
+    if (pictures.length) {
+      e.preventDefault();
+      attachPictures(pictures);
+      return;
+    }
+    const text = data.getData('text');
     if (!text || fitsInline(text)) return;   // a path or a sentence lands where the caret is
     e.preventDefault();
     const chip = chipFor(text);
@@ -3672,39 +3709,80 @@
     input.focus();
   });
 
+  // One way in for a picture, three doors (#963): the picker, a file dropped on the composer, and
+  // the clipboard. The cap, the accepted types and the chip live here and nowhere else, so a door
+  // cannot drift from the others — which is what a second copy of these rules in the `+` row did.
+  //
+  // The composer is the drop target, not the page (#963). A picture dragged over the transcript or
+  // a code block is somebody reading, and the browser's default for a dropped file — open it, or
+  // navigate away and lose the draft — is never what was meant.
+  const composerBox = document.getElementById('composer');
+  function carriesFiles(e) {
+    const types = e.dataTransfer && e.dataTransfer.types;
+    return !!types && Array.prototype.indexOf.call(types, 'Files') >= 0;
+  }
+  function markDrop(on) { composerBox.classList.toggle('dropping', on); }
+  for (const kind of ['dragenter', 'dragover']) {
+    composerBox.addEventListener(kind, e => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      markDrop(true);
+    });
+  }
+  composerBox.addEventListener('dragleave', e => {
+    if (!composerBox.contains(e.relatedTarget)) markDrop(false);
+  });
+  composerBox.addEventListener('drop', e => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    markDrop(false);
+    attachPictures(e.dataTransfer.files);
+  });
+
   // 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
-  // sentence rather than a request that dies halfway.
-  pictureInput.addEventListener('change', async e => {
-    const f = e.target.files && e.target.files[0];
-    e.target.value = '';
-    if (!f) return;
-    if (f.size > PICTURE_MAX_BYTES) {
-      status.textContent = f.name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
-        Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
-      return;
+  // sentence rather than a request that dies halfway. Several files are all attached, in order.
+  async function attachPictures(files) {
+    let last = '';
+    for (const f of Array.from(files || [])) {
+      // A clipboard screenshot has no name at all, and the chip is what tells a person which
+      // picture they are sending.
+      const name = f.name || 'pasted image';
+      if (f.size > PICTURE_MAX_BYTES) {
+        status.textContent = name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
+          Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
+        continue;
+      }
+      let url;
+      try {
+        url = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error || 'could not read it');
+          reader.readAsDataURL(f);
+        });
+      } catch (err) {
+        status.textContent = name + ' could not be read: ' + err;
+        continue;
+      }
+      const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
+      if (!PICTURE_TYPES.includes(mime)) {
+        status.textContent = name + ' is ' + (mime || 'an unknown type') +
+          '; this build carries ' + PICTURE_TYPES.join(', ');
+        continue;
+      }
+      attached.push({ kind: 'image', name, value: url });
+      last = 'attached picture: ' + name + ' · ' + Math.round(f.size / 1024) + ' KB';
     }
-    let url;
-    try {
-      url = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error || 'could not read it');
-        reader.readAsDataURL(f);
-      });
-    } catch (err) {
-      status.textContent = f.name + ' could not be read: ' + err;
-      return;
-    }
-    const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
-    if (!PICTURE_TYPES.includes(mime)) {
-      status.textContent = f.name + ' is ' + (mime || 'an unknown type') +
-        '; this build carries ' + PICTURE_TYPES.join(', ');
-      return;
-    }
-    attached.push({ kind: 'image', name: f.name, value: url });
     renderAttached();
-    status.textContent = 'attached picture: ' + f.name + ' · ' + Math.round(f.size / 1024) + ' KB';
+    if (last) status.textContent = last;
     input.focus();
+  }
+
+  pictureInput.addEventListener('change', e => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    attachPictures(files);
   });
 
   audioInput.addEventListener('change', async e => {
@@ -5486,6 +5564,51 @@
     }
   });
   try { if (localStorage.getItem(KEY) === '1') setOpen(true); } catch (e) {}
+
+  // `#964`: the session rail is a column on a wide screen and an overlay on a narrow one, and it
+  // answers to a button in *main's* row — a control inside the sidebar disappears with the sidebar,
+  // which is the one bug this button cannot have. The attribute is the layout: nothing is measured
+  // in script, and a page served closed paints closed on the first frame.
+  const rail = document.getElementById('sessionsrail');
+  const railBtn = document.getElementById('railtoggle');
+  const RAIL_KEY = 'eclipse.sessionsrail';
+  const narrowRail = window.matchMedia('(max-width: 719px)');
+  const railShow = (open) => {
+    rail.hidden = !open;
+    railBtn.setAttribute('aria-expanded', String(open));
+  };
+  const railSet = (open) => {
+    railShow(open);
+    try { localStorage.setItem(RAIL_KEY, open ? '1' : '0'); } catch (e) {}
+  };
+  if (rail && railBtn) {
+    railBtn.addEventListener('click', () => railSet(rail.hidden));
+    // `Escape` closes it and leaves focus on the button that closed it, so the keyboard path back
+    // into the page does not start from the top of the document.
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape' || rail.hidden) return;
+      railSet(false);
+      railBtn.focus();
+    });
+    document.addEventListener('keydown', e => {
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === 'b' || e.key === 'B')) {
+        e.preventDefault();
+        railSet(rail.hidden);
+      }
+    });
+    // A tap anywhere else closes the overlay. On a wide screen the column is not in the way, so a
+    // click in the transcript must not close it.
+    document.addEventListener('click', e => {
+      if (rail.hidden || !narrowRail.matches) return;
+      if (rail.contains(e.target) || railBtn.contains(e.target)) return;
+      railSet(false);
+    });
+    let saved = null;
+    try { saved = localStorage.getItem(RAIL_KEY); } catch (e) {}
+    // A first visit follows the viewport; after that the person's own answer wins, and turning the
+    // phone does not reopen what they closed.
+    railShow(saved === null ? !narrowRail.matches : saved === '1');
+  }
 
   // Resolves true when the level is on screen, so the caller can mark it loaded — and only then.
   async function load(path, container, isRoot) {

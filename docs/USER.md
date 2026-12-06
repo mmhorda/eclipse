@@ -910,6 +910,11 @@ card on, so the tool answers in one sentence that says so — `--yes` approves t
 pick an answer — and the run carries on from that sentence. Being told you are alone is a different
 thing from being told the answer is A.
 
+A **subagent** gets a third answer, and it is a refusal that names the subagent. A child's turn has
+nowhere to wait — the parent is inside its own `delegate` call, so there is no boundary at which the
+run could stop — and a sentence saying the run is unattended would send the model looking for a way
+round a wall that is really one layer up.
+
 A question whose process is killed is recorded as a waiting call, the way a pending approval is, and
 `eclipse approve <session>` lists it. This build cannot hand it words from there: a question has to
 be asked again by a front that can draw it. The rest of the feature — the three fronts, the refusal
@@ -1454,6 +1459,46 @@ reason appears in `context show`'s notes. A clone is somebody else's code, and a
 reaches into your home directory through it would be in the system prompt with no tool call to
 approve. The global `AGENT.md` in your profile is yours, so it may point anywhere. A context
 file larger than 1 MB is read only up to that point.
+
+### An external memory bank
+
+`MEMORY.md` is small on purpose: a few thousand characters, injected verbatim into every turn, and
+hand-editable. The archive behind it can be large — a server that indexes what you have worked on
+and finds things by meaning rather than by keyword. Eclipse can use one:
+
+```toml
+[memory]
+backend = "hindsight"                          # `file` (the default) is MEMORY.md alone
+bank_url = "http://192.168.1.120:9177"
+bank = "hermes-default"
+bank_budget_tokens = 1200                     # what one recall may answer with
+bank_allow_cloud = false                      # a bank off this machine and this LAN is refused
+bank_retain = "off"                           # `settled` also sends each finished run's turn
+bank_timeout_secs = 20
+```
+
+**Two layers, not one store.** `MEMORY.md` stays what it is: the identity layer, on disk, in every
+prompt, still printed by `eclipse context show`. The bank is the archive layer, reached only when the
+model decides to look, with a query it writes. That is why nothing from the bank appears in a fresh
+session on its own — the same reasoning that keeps `recall-sessions` off by default (see
+[Memory across sessions](#memory-across-sessions-recall-sessions)).
+
+**The verbs.** With a bank, the `memory` tool offers `recall` (ranked facts, with the score that
+ranked them and the date each was mentioned), `reflect` (the bank's own synthesised answer over
+everything it holds), `add` (retain a fact), and `list` (how much the bank holds). `patch` and
+`remove` do not exist on a bank — a fact is an extracted row, not a line in a file — so the tool says
+so and suggests retaining a correcting fact instead, or editing `MEMORY.md` by hand.
+
+**Privacy is code.** `bank_allow_cloud = false` refuses a `bank_url` that is not on this machine or
+this LAN at load, with the same sentence `[vision]` gives a picture route: retaining a transcript
+off this box is the largest egress the program makes. `bank_retain = "settled"` is the one setting
+that sends something without a tool call — the run's own prompt and answer, once, after it finishes
+— and it is off unless you ask. Every retain is passed through the `redact-secrets` patterns first,
+so a key in a transcript does not leave the machine.
+
+**When the bank is down** nothing fails: `memory recall` answers with the URL and the HTTP status,
+`eclipse doctor` shows one row, and the problems pane carries one line about the last retain that
+did not land. A memory server is not a dependency of a run.
 
 **What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
 blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
@@ -5238,7 +5283,11 @@ the top of this file).
   decides whether the turn model sees it directly or reads a description). **audio…** reads an
   audio clip and transcribes it through `[audio] transcribe` before the turn starts, entering the
   stored user message as a labelled transcript block (or refuses honestly naming `[audio]
-  transcribe` when unset). Each attachment is a chip above the box that says what it is and how
+  transcribe` when unset). A picture does not need the menu to be found: **drop** one on the
+  composer, or **paste** a screenshot into it, and the same chip appears — the cap, the four types
+  and the chip are one set of rules with three doors, and a clipboard picture with no name at all
+  is called `pasted image`. Dropping outside the composer attaches nothing, and the page says the
+  composer is the target while a file is over it. Each attachment is a chip above the box that says what it is and how
   much of it
   there is, and its `×` removes it before sending. A turn can be the attachment alone — "this is the
   file" needs no sentence. Two caps, both refused in words rather than quietly: 64 KiB per file and
@@ -5290,6 +5339,14 @@ the top of this file).
   a test asserts it. The page's surfaces are held to AA against the accent and the body text
   (15.2:1 for text, 6.6:1 for the accent), and the numbers live in a test rather than in a comment,
   because a colour that fails them has to change the surface and not the brand.
+- **The session rail closes, and on a phone it floats.** The `☰` in the stats row (`Ctrl+B`) hides
+  and shows the session list; the button sits in the *main* column rather than in the rail, because
+  a control inside the thing it hides goes away with it. The choice is remembered per browser, a
+  first visit follows the viewport — open on a wide screen, closed under 720 px — and below that
+  breakpoint the rail is an overlay over the transcript, closed by `Escape`, by a tap outside it, or
+  by its own button. The page measures nothing to do this: `hidden` on the aside is the whole
+  layout, and a page served closed paints closed. `100dvh` (with `100vh` as the fallback) keeps the
+  composer above a phone's address bar and keyboard (#964).
 - **The pane says which session you are reading.** Above the transcript, the session's name with
   its id in small grey type — the sidebar scrolls away from the row you clicked, and "which session
   am I in" is not a question the list can answer once it has scrolled. It is the same `title` the

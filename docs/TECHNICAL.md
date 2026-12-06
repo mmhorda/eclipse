@@ -98,6 +98,20 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `diff` | `#656`: one parse of a unified diff into rows (`parse`), the pair of counts (`change`), the words a row carries (`label`, `+A −B`), the rows a tool result should be drawn as (`of_tool`), and a surface-sized `preview`. Three renderers consume it and none re-reads the text: the TUI's tool block, the REPL's stderr printer, and the dashboard's `calls::change`. |
 | `md` | The parse of an assistant reply (`#901`): one `Line` per source line, each a `LineKind` (`body`, `heading`, `fence`, `code`, `fence_end`) and a list of spans (`plain`, `strong`, `em`, `code`, `link`, `image`, `bullet`, `bar`, and the token kinds `keyword`, `str`, `comment`, `number`, `func`, `type`). Line-oriented because a reply streams: `parse_range` slices a character range but always parses from the top, so a chunk that begins inside a fence is still code. Token colour comes from a small table per language, never a grammar, and an unknown language is one colour. |
 
+**A wrapper owes `ask` too** (`#962`). The loop hands the tool a chain — `SerialApprover` around
+`Logging` around the front, with `Judge` inside it when `approval = "smart"` — and `ask` is a
+*defaulted* trait method, so a wrapper written without it compiles and silently replaces every
+front's menu with the trait's unattended sentence. That is what happened between `#714` and
+`#962`: three fronts could draw a question and none of them was ever called. All three forward now,
+each for its own reason: `Serial` holds its gate first, because two menus open at once is the same
+bug as two approval cards; `Logging` forwards without writing, because an answer is words and its
+column holds verdicts; `Judge` forwards without consulting the aux route at all, because a ruling
+on a menu would be inventing the words the model reads back as somebody's choice — and `ask` carries
+no `Pending`, so there is no call here to rule on. `ChildApprover` is the one deliberate refusal: a
+subagent's turn has nowhere to wait for an answer, and its sentence names the child rather than
+blaming the run for being unattended. Any future wrapper owes `decide`, `answer`, `can_ask` **and**
+`ask`.
+
 ### `eclipse-cli` modules
 
 | Module | Purpose |
@@ -803,6 +817,18 @@ status check:
 `RouteInfo`s by `base_url`, so a `fallback` hop or a `delegate` lane on an endpoint that is already
 listed is a lane, not a second provider, and `/model`'s first step and `GET /api/providers` count
 endpoints instead of chain members (#718).
+
+**Two lists of off-chain routes, and the difference is the role filter (#958).**
+`Config::routes_outside_chain()` is `doctor`'s and `config check`'s: the routes `[provider] fallback`
+does not name *and* no role reaches. The second half is there because that sentence is advice about
+adding a hop to the chain, and a route a role already drives does not need it (`#875`).
+`Config::pickable_routes_outside_chain()` is the picker's: the same list minus the role filter,
+because where a verdict, a title or a vision request goes says nothing about whether a person may
+pin a turn there. `Agent::from_config_with_env` builds `off_chain` from the pickable list, so
+`route_infos_all` / `providers_all` — `/model`, the `/route` readout and `GET /api/providers` — offer
+every declared route while `doctor` keeps its quiet. A surface that wants "every route a pin can
+name" reads the pickable list; one that wants "a route nothing reaches" reads the other, and they
+are no longer the same question.
 
 **An id is an identity; a label is a spelling (#735).** `[provider]` is the route whose id is
 `DEFAULT_ROUTE` (`"default"`), because that string is what a chain, a pin and `/api/models?route=`
@@ -2740,6 +2766,44 @@ want for a standup bot. Naming it in `order` turns it on; `describe()` prints it
 without reading code. A `[hooks.recall-sessions]` table with the hook *not* in `order` is a parse
 error rather than a silent no-op, which is why the starter documents its knobs in the comment and
 configures nothing.
+
+## An external memory bank (`#802`)
+
+`[memory] backend = "file" | "hindsight"`, and `file` is byte for byte what every earlier build did:
+`MEMORY.md`, one budget, no network. `hindsight` adds a second layer — a bank on this machine or this
+LAN — and changes nothing about the first: `MEMORY.md` is still discovered, still budgeted, still
+injected, still printed by `context show`. The split is the whole design. The identity layer is small,
+verbatim and always present; the archive is large, searched on demand and absent until a tool call
+asks for it. An ambient recall would anchor a fresh topic on last week's, which is why
+`recall-sessions` ships off and why nothing here injects.
+
+**Four decisions worth being able to find later.**
+
+- **The bank's keys are flat, `bank_*`, inside `[memory]`.** The first cut had `[memory.hindsight]`,
+  which is the shape a reader expects — and the settings catalogue cannot express it:
+  `the_catalogue_is_derived_from_the_config_itself` holds every path to exactly one dot, because
+  `place_line` edits one key inside one section and the dashboard's settings form is built from the
+  same list. Teaching the catalogue to descend is a change to every surface; prefixing six keys is a
+  change to one. `config set memory.bank_url …` works, so the exception never has to exist.
+- **Redaction lives inside `Bank::retain`, not at its call sites.** A retain is the largest egress
+  the program makes, and a step every caller must remember is a step one caller will forget.
+  `[hooks.redact-secrets] allow` deliberately does not reach this path: an exemption is a promise
+  about a file staying local, and this call is the one place that promise cannot hold.
+- **A failed retain is recorded, never returned.** `retain_settled` writes `state/memory-retain.json`
+  — one attempt, overwritten, `ok` and the sentence that came back — and `problems::collect` and
+  `doctor` read it. A run that answered must not fail because the memory server was down, and a
+  spawn-and-forget would lose the failure entirely on a one-shot CLI, which is why the call is
+  awaited at settle with the bank's own timeout and the `retain = "settled"` opt-in.
+- **The document id is a fingerprint of the content** (`memory_bank::fingerprint`, FNV-1a). A resumed
+  run that re-sends the same exchange names the same document, so the bank consolidates instead of
+  filing it twice; an id that changed per attempt would defeat its own dedup.
+
+**The probe is not the client.** `doctor` is a synchronous report over a config that may be broken,
+so `memory_bank::probe` is one HTTP/1.1 status line over a `TcpStream` with the caller's timeout: it
+asks `/health/ready`, then the bank id itself, because a 404 on the second is the one answer that
+names the bank rather than the host. An `https` bank is answered by the connect alone — a
+hand-written TLS handshake for a status code is not worth the code, and the run is the authority on
+whether a TLS bank serves.
 
 ## A timeout is a silence budget, not a deadline
 
