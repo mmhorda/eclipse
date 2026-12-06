@@ -2329,7 +2329,7 @@ repeats, and `check = "off"` produces `behind: false` no matter what the cache h
 
 ## The files pane: what the agent wrote, read-only
 
-`Ctrl+Shift+F` (or the *files* button) opens the workspace beside the chat: one directory level at a
+`Ctrl+Shift+F` (or the folder button beside the model) opens the workspace beside the chat: one directory level at a
 time, from `GET /api/fs/list`, with a preview and a download for a file. Nothing in it writes — the
 three routes behind it answer `GET` and nothing else — so a pane that shows a bad edit can be looked
 at without being the place it gets fixed.
