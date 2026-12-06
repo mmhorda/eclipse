@@ -3357,7 +3357,9 @@ changes nothing.
 **What is not captured.** `target/`, `node_modules/`, `.git/`, virtualenvs, caches, media, compiled
 binaries, logs and `.env*`. Build output is regenerable, VCS metadata belongs to the repository's
 own history, and a copy of a key in a store that never expires is a liability rather than a backup.
-A single file over `max_file_size_mb` is left out; a directory over 50,000 files is skipped whole.
+A single file over `max_file_size_mb` is left out — and named in `eclipse checkpoints list`, so a
+snapshot never quietly claims a file it does not hold. A directory over 50,000 files is skipped
+whole.
 
 **What it costs.** One snapshot per project per model round, and a snapshot identical to the last
 one writes nothing — so a turn that edits nothing costs nothing. `state/checkpoints/store` is a git
@@ -3374,6 +3376,9 @@ eclipse checkpoints prune           # drop what is past the caps
 **A rollback is safe by default.** A file you edited by hand after the agent wrote it is skipped
 and named, not overwritten: only what the agent's own last write left behind is put back. `--all`
 is you saying you meant the tree as it was, hand-edits included; `--file PATH` puts back one file.
+A file the agent created after the snapshot was not in it, so putting the tree back removes that
+file rather than failing on it. What comes back is what was stored: the file's mode, and a symlink
+as a link rather than a copy of its target.
 
 ```toml
 [checkpoints]
