@@ -447,15 +447,22 @@ async fn discover(client: &reqwest::Client, url: &str) -> Result<ServerMetadata,
     }
     // RFC 8414 §3.3: the document has to name the issuer it was fetched for. A document that names
     // a different one is the mix-up attack — the server a person is shown is not the server whose
-    // token is kept.
-    if let Some(claimed) = &server.issuer {
-        if !same_resource(claimed, &issuer) {
-            return Err(format!(
-                "the metadata served from {issuer} names itself `{claimed}`: RFC 8414 §3.3 \
-                 requires the document to name the issuer it was fetched for, and this mismatch is \
-                 the mix-up the check exists to refuse"
-            ));
-        }
+    // token is kept — and so is one that names none (`#976`): `pick` drops an empty string, so an
+    // absent `issuer` and `"issuer": ""` arrive here as the same silence, and silence cannot be
+    // told from the attack. The rule is enforced, not merely described.
+    let Some(claimed) = &server.issuer else {
+        return Err(format!(
+            "the metadata served from {issuer} omits `issuer`: RFC 8414 §3.3 requires the document \
+             to name the issuer it was fetched for, and a document that names none is the mix-up \
+             the check exists to refuse"
+        ));
+    };
+    if !same_resource(claimed, &issuer) {
+        return Err(format!(
+            "the metadata served from {issuer} names itself `{claimed}`: RFC 8414 §3.3 \
+             requires the document to name the issuer it was fetched for, and this mismatch is \
+             the mix-up the check exists to refuse"
+        ));
     }
     Ok(server)
 }
@@ -1055,6 +1062,98 @@ mod tests {
     fn an_issuer_that_is_not_the_one_that_was_asked_is_a_mismatch() {
         assert!(same_resource("https://as.example/", "https://as.example"));
         assert!(!same_resource("https://evil.example", "https://as.example"));
+    }
+
+    /// Serve one RFC 8414 metadata document on a loopback port and run [`discover`] against it, so a
+    /// test can shape the document the check reads (`#976`). The origin the client asks for is
+    /// handed to `doc`, which is the only way a document can name the issuer it was fetched for.
+    async fn discovery_with(doc: impl FnOnce(&str) -> String) -> Result<ServerMetadata, String> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let body = doc(&origin);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match std::io::Read::read(&mut stream, &mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                // The protected-resource document is optional (RFC 9728): 404 sends `discover` to
+                // the origin fallback, which is the document under test.
+                let reply = if head.contains("oauth-authorization-server") {
+                    let meta = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, meta.as_bytes());
+                    let _ = std::io::Write::flush(&mut stream);
+                    break;
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = std::io::Write::write_all(&mut stream, reply.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+        });
+        let client = reqwest::Client::new();
+        let out = discover(&client, &format!("{origin}/mcp")).await;
+        let _ = server.join();
+        out
+    }
+
+    /// The words `discover` refuses `doc` with — a document that is accepted is a failed test, and
+    /// `ServerMetadata` carries no `Debug` to print it with.
+    async fn discovery_refusal(doc: impl FnOnce(&str) -> String) -> String {
+        match discovery_with(doc).await {
+            Ok(meta) => panic!("the document was accepted: issuer = {:?}", meta.issuer),
+            Err(why) => why,
+        }
+    }
+
+    /// `#976`: RFC 8414 §3.3 says the document *has to* name the issuer it was fetched for. One
+    /// that omits the field used to skip the comparison, so a hostile or broken discovery endpoint
+    /// defeated the check by staying silent. It is now the refusal the mismatch already was.
+    #[tokio::test]
+    async fn a_metadata_document_that_omits_its_issuer_is_refused() {
+        let honest = discovery_with(|origin| {
+            format!(
+                r#"{{"issuer":"{origin}","authorization_endpoint":"{origin}/authorize","token_endpoint":"{origin}/token"}}"#
+            )
+        })
+        .await
+        .expect("a document that names the issuer it was fetched for is accepted");
+        assert!(honest.issuer.is_some());
+
+        let why = discovery_refusal(|_| {
+            r#"{"authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token"}"#
+                .to_string()
+        })
+        .await;
+        assert!(why.contains("omits `issuer`"), "{why}");
+        assert!(
+            why.contains("mix-up"),
+            "the reason, not just the rule: {why}"
+        );
+    }
+
+    /// `#976`: `pick` filters empty strings, so `"issuer": ""` reaches the check as absence — which
+    /// is the same refusal, not an exemption.
+    #[tokio::test]
+    async fn a_metadata_document_with_an_empty_issuer_is_refused() {
+        let why = discovery_refusal(|_| {
+            r#"{"issuer":"","authorization_endpoint":"https://as.example/authorize","token_endpoint":"https://as.example/token"}"#
+                .to_string()
+        })
+        .await;
+        assert!(why.contains("omits `issuer`"), "{why}");
+        assert!(why.contains("mix-up"), "{why}");
     }
 
     /// `#940`: a browser asking for a favicon, a port scan, or a client that says nothing is not

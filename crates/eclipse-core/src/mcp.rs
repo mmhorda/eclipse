@@ -321,9 +321,10 @@ pub enum TokenSource {
     Dotenv,
     /// It resolves from the OAuth token file `eclipse mcp auth` wrote (`#803`).
     File,
-    /// A credential file is there but this build cannot read it (`#950`). Not `unset`: the file
-    /// exists and is wrong, which is the one conclusion a listing must not invite the reader to
-    /// draw wrongly.
+    /// A credential file is there but cannot be used (`#950`, `#977`). Not `unset`: the file exists
+    /// and is wrong — it does not parse, it carries no access token, or it records no resource or
+    /// another server's — which is the one conclusion a listing must not invite the reader to draw
+    /// wrongly.
     Unreadable,
     /// It is named and resolves nowhere: this server cannot authenticate as configured.
     Unset,
@@ -341,6 +342,35 @@ impl TokenSource {
             TokenSource::Unset => "unset",
         }
     }
+}
+
+/// Why a minted credential cannot be sent to `url`, or `None` when it can (`#938`, `#977`).
+///
+/// One sentence, one place: `Server::start_http` refuses on it, and the two surfaces that report
+/// credential state — `mcp list` (`oauth_token_state`) and `doctor` — say the same words about the
+/// same file. A file bound to no resource and one bound to another host are both unusable here; the
+/// entry can have been repointed since the flow ran, and only the file records what it was minted
+/// for.
+pub(crate) fn credential_binding_refusal(
+    name: &str,
+    path: &Path,
+    resource: &str,
+    url: &str,
+) -> Option<String> {
+    if resource.is_empty() {
+        return Some(format!(
+            "the OAuth credential for `{name}` at {} records no resource, so nothing says which \
+             server it was minted for — run `eclipse mcp auth {name}`",
+            path.display()
+        ));
+    }
+    if !crate::mcp_oauth::same_resource(resource, url) {
+        return Some(format!(
+            "the OAuth credential for `{name}` was minted for {resource} and this entry now points \
+             at {url} — run `eclipse mcp auth {name}` to mint one for this server"
+        ));
+    }
+    None
 }
 
 /// A tool as the server described it, before this build puts it in the registry.
@@ -1006,20 +1036,13 @@ impl Server {
                 crate::mcp_oauth::TokenState::Unreadable(why) => return Err(why),
             };
             // `#938`: a credential belongs to the resource it was minted for, and this is where it
-            // is loaded — the entry can have been repointed since the flow ran.
-            if file.resource.is_empty() {
-                return Err(format!(
-                    "the OAuth credential for `{}` at {} records no resource, so nothing says which server it was minted for — run `eclipse mcp auth {}`",
-                    self.spec.name,
-                    path.display(),
-                    self.spec.name
-                ));
-            }
-            if !crate::mcp_oauth::same_resource(&file.resource, &url) {
-                return Err(format!(
-                    "the OAuth credential for `{}` was minted for {} and this entry now points at {url} — run `eclipse mcp auth {}` to mint one for this server",
-                    self.spec.name, file.resource, self.spec.name
-                ));
+            // is loaded — the entry can have been repointed since the flow ran. The sentence lives
+            // in `credential_binding_refusal`, so `mcp list` and `doctor` report the same refusal
+            // before the first call fails (`#977`).
+            if let Some(why) =
+                credential_binding_refusal(&self.spec.name, &path, &file.resource, &url)
+            {
+                return Err(why);
             }
             oauth_path = Some(path);
             Some(file.access_token)
