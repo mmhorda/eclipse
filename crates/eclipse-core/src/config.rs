@@ -2028,6 +2028,17 @@ impl MemoryConfig {
     /// and the moment to say so is before a session starts believing it has an archive.
     pub fn validate(&self) -> Result<()> {
         if self.backend == MemoryBackend::File {
+            // `#981`: the file backend builds no bank, so the settled retain never runs — the run
+            // constructs `None` and the block that would send a transcript is skipped. Refused
+            // rather than accepted-and-inert, because a key that is set and can never do anything
+            // is exactly what the catalogue and `config check` exist to catch.
+            if self.bank_retain == RetainWhen::Settled {
+                return Err(Error::Config(
+                    "memory.bank_retain = \"settled\" needs memory.backend = \"hindsight\": the \
+                     file backend has no bank to hand a finished run's transcript to"
+                        .into(),
+                ));
+            }
             return Ok(());
         }
         if self.bank_url.trim().is_empty() {
@@ -2065,6 +2076,37 @@ impl MemoryConfig {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(Error::Config(format!(
                 "memory.bank_url: {} is not an http or https URL",
+                self.bank_url.trim()
+            )));
+        }
+        // `#980`: this address is the base every bank path is appended to
+        // (`<url>/v1/default/banks/<bank>`), so the parts that would swallow that path are
+        // refused here rather than misbehaving at the first recall. A query or a fragment would
+        // turn the bank path into part of the query or the fragment; a base path would be ignored
+        // by `probe`, which builds its request from the host and the caller's path — so `doctor`
+        // would report on an endpoint no run ever calls.
+        if let Some(query) = parsed.query().filter(|q| !q.is_empty()) {
+            return Err(Error::Config(format!(
+                "memory.bank_url: {} carries a query (`?{query}`); every call appends the bank \
+                 path to this address, so give the scheme, host and port and nothing after them",
+                self.bank_url.trim()
+            )));
+        }
+        if let Some(fragment) = parsed.fragment().filter(|f| !f.is_empty()) {
+            return Err(Error::Config(format!(
+                "memory.bank_url: {} carries a fragment (`#{fragment}`); every call appends the \
+                 bank path to this address, so give the scheme, host and port and nothing after \
+                 them",
+                self.bank_url.trim()
+            )));
+        }
+        let base_path = parsed.path();
+        if !matches!(base_path, "" | "/") {
+            return Err(Error::Config(format!(
+                "memory.bank_url: {} carries a base path (`{base_path}`); `probe` builds its \
+                 request from the host while a run appends `/v1/default/banks/<bank>` to this \
+                 address, so the two would address different endpoints — give the scheme, host \
+                 and port alone",
                 self.bank_url.trim()
             )));
         }
@@ -4798,6 +4840,73 @@ model = "qwen-3.6-35b-a3b"
             Config::from_toml_str(&text).unwrap().memory.bank_url,
             "http://127.0.0.1:9177"
         );
+    }
+
+    /// `#980`: the bank address is a base, and the three shapes that are not one are refused at
+    /// load with a sentence naming the part. A query or a fragment would swallow the bank path
+    /// every call appends; a base path would be ignored by `probe`, so `doctor` and a run would
+    /// disagree about the same config.
+    #[test]
+    fn a_bank_url_that_is_not_a_bare_base_is_refused_at_load() {
+        let build = |url: &str| {
+            Config::from_toml_str(&format!(
+                "[memory]\nbackend = \"hindsight\"\nbank_url = \"{url}\"\nbank = \"hermes-default\"\n"
+            ))
+            .unwrap()
+            .memory
+            .validate()
+            .unwrap_err()
+            .to_string()
+        };
+        let query = build("http://127.0.0.1:9177/?refresh=true");
+        assert!(query.contains("memory.bank_url"), "{query}");
+        assert!(query.contains("query"), "the part is named: {query}");
+        let fragment = build("http://127.0.0.1:9177/#banks");
+        assert!(
+            fragment.contains("fragment"),
+            "the part is named: {fragment}"
+        );
+        let base = build("http://127.0.0.1:9177/hindsight");
+        assert!(base.contains("base path"), "the part is named: {base}");
+        assert!(base.contains("/hindsight"), "{base}");
+        // The bare base is the one shape a run and `doctor` both address, and it still loads.
+        Config::from_toml_str(
+            "[memory]\nbackend = \"hindsight\"\nbank_url = \"http://127.0.0.1:9177\"\n\
+             bank = \"hermes-default\"\n",
+        )
+        .unwrap()
+        .memory
+        .validate()
+        .unwrap();
+    }
+
+    /// `#981`: `bank_retain = "settled"` with the file backend is a promise nothing keeps — no
+    /// bank is built for `file`, so the retain block never runs. Refused at load, naming both
+    /// keys, instead of loading clean and silently doing nothing.
+    #[test]
+    fn a_settled_retain_without_a_bank_is_refused_at_load() {
+        let cfg =
+            Config::from_toml_str("[memory]\nbackend = \"file\"\nbank_retain = \"settled\"\n")
+                .unwrap();
+        let err = cfg.memory.validate().unwrap_err().to_string();
+        assert!(err.contains("memory.bank_retain"), "{err}");
+        assert!(err.contains("memory.backend"), "both keys are named: {err}");
+        assert!(err.contains("hindsight"), "{err}");
+        // `off` is the default and needs no bank; and with `hindsight` the pair is what the run
+        // actually does, so it still loads.
+        Config::from_toml_str("[memory]\nbackend = \"file\"\n")
+            .unwrap()
+            .memory
+            .validate()
+            .unwrap();
+        Config::from_toml_str(
+            "[memory]\nbackend = \"hindsight\"\nbank_url = \"http://127.0.0.1:9177\"\n\
+             bank = \"hermes-default\"\nbank_retain = \"settled\"\n",
+        )
+        .unwrap()
+        .memory
+        .validate()
+        .unwrap();
     }
 
     // ---------------------------------------------------------------------------------------

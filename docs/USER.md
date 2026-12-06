@@ -1496,6 +1496,14 @@ that sends something without a tool call — the run's own prompt and answer, on
 — and it is off unless you ask. Every retain is passed through the `redact-secrets` patterns first,
 so a key in a transcript does not leave the machine.
 
+**Two refusals at load, not at first use.** `bank_url` is a base address and nothing more: the
+client appends `/v1/default/banks/<bank>` to it, so a URL carrying a query, a fragment or a base
+path is refused with a sentence naming the part — otherwise every call would go somewhere the
+config never mentioned while `doctor` probed the host alone. And `bank_retain = "settled"` together
+with `backend = "file"` is refused too, naming both keys: the file backend builds no bank, so that
+setting could never fire, and an accepted setting that can never do anything is the failure the
+catalogue and `doctor` exist to catch.
+
 **When the bank is down** nothing fails: `memory recall` answers with the URL and the HTTP status,
 `eclipse doctor` shows one row, and the problems pane carries one line about the last retain that
 did not land. A memory server is not a dependency of a run.
@@ -3439,7 +3447,9 @@ eclipse checkpoints prune           # drop what is past the caps
 and named, not overwritten: only what the agent's own last write left behind is put back. `--all`
 is you saying you meant the tree as it was, hand-edits included; `--file PATH` puts back one file.
 A file the agent created after the snapshot was not in it, so putting the tree back removes that
-file rather than failing on it. What comes back is what was stored: the file's mode, and a symlink
+file rather than failing on it — unless it is over `max_file_size_mb`, which no snapshot or rollback
+stages: an oversize artefact is left where it is rather than copied into the store the cap exists
+to keep small. What comes back is what was stored: the file's mode, and a symlink
 as a link rather than a copy of its target.
 
 ```toml
@@ -4552,7 +4562,9 @@ token. Three rules are checked rather than assumed: every endpoint must be `http
 allowed only for a loopback server), the metadata must name the issuer it was served from, and the
 authorization request and the token exchange both carry `resource=<url>`, so the token is scoped to
 this one server. The file records that `url` too: repointing the entry at another host refuses to
-send the old credential there and names both URLs.
+send the old credential there and names both URLs. `eclipse mcp list` and `eclipse doctor` report
+that stale credential before any call is attempted — a row naming `eclipse mcp auth <name>` — so the
+refusal is visible without waiting for a tool call to fail.
 
 A 401 from that server is answered with exactly one refresh and one replay of the same request, using
 the refresh token in the file; a second 401 is reported as the server's refusal and is never looped.

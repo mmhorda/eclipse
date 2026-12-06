@@ -3743,8 +3743,17 @@
   // 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
   // sentence rather than a request that dies halfway. Several files are all attached, in order.
   async function attachPictures(files) {
+    // One type check for every door — the picker, a drop and the clipboard — and it runs before the
+    // cap and before `FileReader`, because a non-picture under the cap used to be read whole into a
+    // data URL and only then refused (#984).
+    const offered = Array.from(files || []);
+    const pictures = offered.filter(f => f.type && f.type.startsWith('image/'));
+    if (offered.length && !pictures.length) {
+      status.textContent = (offered[0].name || 'that file') + ' is not a picture; the drop carries ' +
+        PICTURE_TYPES.join(', ');
+    }
     let last = '';
-    for (const f of Array.from(files || [])) {
+    for (const f of pictures) {
       // A clipboard screenshot has no name at all, and the chip is what tells a person which
       // picture they are sending.
       const name = f.name || 'pasted image';
@@ -5583,10 +5592,13 @@
   };
   if (rail && railBtn) {
     railBtn.addEventListener('click', () => railSet(rail.hidden));
-    // `Escape` closes it and leaves focus on the button that closed it, so the keyboard path back
-    // into the page does not start from the top of the document.
+    // `Escape` closes the overlay and leaves focus on the button that closed it, so the keyboard
+    // path back into the page does not start from the top of the document. Only the overlay is
+    // Escape's to close: on a wide screen the rail is a persistent column, and Escape belongs to the
+    // find bar, the menus and the attach sheet, whose document-level handlers never
+    // stopPropagation — so this one would shut the column while closing any of them (#983).
     document.addEventListener('keydown', e => {
-      if (e.key !== 'Escape' || rail.hidden) return;
+      if (e.key !== 'Escape' || rail.hidden || !narrowRail.matches) return;
       railSet(false);
       railBtn.focus();
     });

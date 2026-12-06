@@ -161,6 +161,16 @@ fn list_dir(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
     if !meta.is_dir() {
         return Err(format!("`{asked}` is not a directory"));
     }
+    // A hidden root may itself be a link (`shell_isolate_hide` can name one), and `resolve` refuses
+    // what lies behind it because it compares the canonical form. The listing has to make the same
+    // comparison on the same form, or the tree advertises entries the page then refuses (#982). Each
+    // root is canonicalised once per call, as `resolve` does, and a root that cannot be resolved
+    // stays as it was named.
+    let hidden: Vec<PathBuf> = scope
+        .hidden
+        .iter()
+        .map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.clone()))
+        .collect();
     let mut entries = Vec::new();
     let mut more = 0usize;
     let read = std::fs::read_dir(&dir).map_err(|e| format!("`{asked}` cannot be listed: {e}"))?;
@@ -174,8 +184,7 @@ fn list_dir(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
         if is_secret_file(&path) || is_secret_file(&real) {
             continue;
         }
-        if scope
-            .hidden
+        if hidden
             .iter()
             .any(|h| path.starts_with(h) || path == *h || real.starts_with(h))
         {
@@ -465,6 +474,55 @@ mod tests {
             names.contains(&"real.txt"),
             "the ordinary file is still there: {names:?}"
         );
+    }
+
+    /// `#982`: a hidden root can itself be a link — `~/.ssh` pointing at `~/dots/ssh` is the shape
+    /// `shell_isolate_hide` allows. `resolve` canonicalises the root, so it refuses the target; the
+    /// listing compared the raw name only, and so offered a directory the page could not open.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_hidden_root_hides_its_target_from_the_listing_as_the_reader_refuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "hello\n").unwrap();
+        std::fs::create_dir(dir.path().join("dots")).unwrap();
+        std::fs::create_dir(dir.path().join("dots/ssh")).unwrap();
+        std::fs::write(dir.path().join("dots/ssh/id_ed25519"), "PRIVATE\n").unwrap();
+        // The hidden root is the link, not the directory it points at.
+        std::os::unix::fs::symlink("dots/ssh", dir.path().join(".ssh")).unwrap();
+        let scope = Scope {
+            root: dir.path().to_path_buf(),
+            hidden: vec![dir.path().join(".ssh")],
+        };
+
+        // The reader refuses the target through either name, because it resolves first.
+        let why =
+            resolve(&scope, "dots/ssh/id_ed25519").expect_err("the target is under a hidden root");
+        assert!(why.contains("which this page does not read"), "{why}");
+        assert!(text_of(&scope, ".ssh/id_ed25519").is_err());
+
+        // The listing agrees: `dots` shows its ordinary entries and not the hidden target.
+        let listing = list_dir(&scope, "dots").expect("a listing");
+        let names: Vec<&str> = listing["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"ssh"), "{names:?}");
+        // The root still lists the link itself, under the name the config hides.
+        let root_listing = list_dir(&scope, ".").expect("a root listing");
+        let root_names: Vec<&str> = root_listing["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert!(!root_names.contains(&".ssh"), "{root_names:?}");
+        assert!(
+            root_names.contains(&"dots"),
+            "the parent is not hidden: {root_names:?}"
+        );
+        assert!(root_names.contains(&"real.txt"), "{root_names:?}");
     }
 
     /// `#943`: a FIFO in the workspace used to hold a `spawn_blocking` worker in `open` forever.

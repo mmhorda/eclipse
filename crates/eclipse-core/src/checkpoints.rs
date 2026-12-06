@@ -341,6 +341,10 @@ impl Checkpoints {
         // One writer per project at a time. Two threads of one run shared a temp index name and
         // a ledger temp path, so the loser's rename could fail with `ENOENT` (#931).
         let lock = ProjectLock::acquire(&self.base, &hash)?;
+        // The store lock is what keeps a sweep's `gc --prune=now` off the blobs this snapshot is
+        // about to write: they are unreachable until `update-ref` lands below. Shared, so two
+        // projects still snapshot in parallel (#971).
+        let store_lock = StoreLock::acquire(&self.base, LockMode::Shared)?;
         let tip = self.rev(&refname);
 
         // A throwaway index per snapshot: seeding a long-lived one from the ref drifts as soon
@@ -350,7 +354,9 @@ impl Checkpoints {
         let index = unique_temp(&dirs, &format!("{hash}-take"));
         let _index = TempPath(index.clone());
         if let Some(tip) = tip.as_deref() {
-            git(&store, dir, Some(&index), &["read-tree", tip]).map_err(|e| e.to_string())?;
+            // A `read-tree` that did not run leaves this index empty or stale, and the snapshot
+            // below would then describe a tree the project never had (#970).
+            git_ok(&store, dir, Some(&index), &["read-tree", tip])?;
         }
 
         // What not to stage is decided *before* git reads it: `git add` writes every file into
@@ -385,16 +391,16 @@ impl Checkpoints {
             }
         }
         if let Some(tip) = tip.as_deref() {
-            // Exit 1 is "they differ"; anything else is the git itself failing.
-            let cmp = git(
-                &store,
-                dir,
-                Some(&index),
-                &["diff-index", "--cached", "--quiet", tip],
-            )
-            .map_err(|e| e.to_string())?;
-            if cmp.status.code() == Some(0) {
-                return Err("no changes since the last snapshot".into());
+            // Three-way, as `diff-index --quiet` documents it: 0 is the same, 1 is "they differ",
+            // and anything else is the git itself failing — which used to fall through as "they
+            // differ" and snapshot a store mid-failure (#970).
+            let args = ["diff-index", "--cached", "--quiet", tip];
+            let cmp = git(&store, dir, Some(&index), &args)
+                .map_err(|e| format!("git {}: {e}", command_line(&args)))?;
+            match cmp.status.code() {
+                Some(0) => return Err("no changes since the last snapshot".into()),
+                Some(1) => {}
+                _ => return Err(git_failed(&args, &cmp)),
             }
         }
 
@@ -441,6 +447,8 @@ impl Checkpoints {
         if !updated.status.success() {
             return Err(String::from_utf8_lossy(&updated.stderr).trim().to_string());
         }
+        // Every object this snapshot wrote is named by the ref now, so the sweep may prune again.
+        drop(store_lock);
         self.record_project(dir, &hash);
         // Released before the sweep: `prune` takes the same lock, and a lock never nests.
         drop(lock);
@@ -531,9 +539,18 @@ impl Checkpoints {
             "ref": format!("refs/eclipse/{hash}"),
             "updated_at": now_secs(),
         });
-        if let Ok(text) = serde_json::to_string(&document) {
-            let _ = fs::write(&path, text);
+        let Ok(text) = serde_json::to_string(&document) else {
+            return;
+        };
+        // The rename is the only mutation of the final path, so a run killed mid-write leaves the
+        // old record or the new one and never half of both (#973). A truncated record parses as
+        // nothing, and every reader — `status`, retention, the size cap — skipped it in silence.
+        let tmp = unique_temp(parent, "project");
+        let _guard = TempPath(tmp.clone());
+        if fs::write(&tmp, text).is_err() {
+            return;
         }
+        let _ = fs::rename(&tmp, &path);
     }
 
     // ------------------------------------------------------------------
@@ -697,9 +714,16 @@ impl Checkpoints {
         // Stage the current tree into a throwaway index seeded from the snapshot: the name-only
         // diff against the commit is then exactly "what changed since", new files included.
         let changed = (|| -> Result<Vec<String>, String> {
-            git(&store, &dir, Some(&index), &["read-tree", commit.as_str()])
-                .map_err(|e| e.to_string())?;
-            let add = self.add_args(&dir, &[]);
+            git_ok(&store, &dir, Some(&index), &["read-tree", commit.as_str()])?;
+            // The same exclusions `take` decides before git reads anything, and for the same
+            // reason: `git add` writes every file into the object store, so an untracked artefact
+            // over the cap would be hashed into a store the cap exists to keep it out of (#974).
+            let oversize = if self.max_file_size_mb > 0 {
+                self.oversize_paths(&store, &dir, &index)?
+            } else {
+                Vec::new()
+            };
+            let add = self.add_args(&dir, &oversize);
             let staged = git(&store, &dir, Some(&index), &add).map_err(|e| e.to_string())?;
             if !staged.status.success() {
                 return Err(String::from_utf8_lossy(&staged.stderr).trim().to_string());
@@ -948,12 +972,25 @@ impl Checkpoints {
             }
         }
         if dropped > 0 {
-            let _ = git(
-                &store,
-                &self.workspace,
-                None,
-                &["gc", "--prune=now", "--quiet"],
-            );
+            // `--prune=now` ignores age, and a snapshot in another project holds blobs on disk
+            // that no ref names until its `update-ref` lands: the per-project lock cannot see
+            // those, this one can (#971). Non-blocking on purpose — a slow snapshot must not
+            // wedge the sweep, and the next sweep asks again.
+            match StoreLock::acquire(&self.base, LockMode::TryExclusive) {
+                Ok(_store) => {
+                    if let Err(why) = git_ok(
+                        &store,
+                        &self.workspace,
+                        None,
+                        &["gc", "--prune=now", "--quiet"],
+                    ) {
+                        // The `let _ =` this replaces swallowed the one failure that explains why
+                        // the next snapshot's store looks confused.
+                        tracing::warn!(why, "checkpoint store gc failed");
+                    }
+                }
+                Err(why) => tracing::warn!(why, "checkpoint store gc skipped: store busy"),
+            }
         }
         dropped
     }
@@ -1155,7 +1192,15 @@ impl Checkpoints {
         // killed outright, and nothing else references these (#933). Only old ones, because a temp
         // belongs to a live writer for as long as its snapshot takes.
         self.sweep_temps(&self.base, 86_400);
-        if store.join("HEAD").exists() {
+        if self.ready(&store) {
+            return Ok(());
+        }
+        // Serialised on the store, and judged by the last thing the winner writes rather than by
+        // `HEAD`: `git init` writes `HEAD` before `core.bare` and `info/exclude`, so a second
+        // process that read `HEAD` as "done" staged a tree with no excludes at all — `.env` into
+        // the store's objects, durable and invisible to `status` (#972).
+        let _lock = StoreLock::acquire(&self.base, LockMode::Exclusive)?;
+        if self.ready(&store) {
             return Ok(());
         }
         fs::create_dir_all(&store).map_err(|e| e.to_string())?;
@@ -1194,19 +1239,32 @@ impl Checkpoints {
             .arg(&store)
             .args(["config", "core.bare", "false"])
             .output();
-        let info = store.join("info");
-        fs::create_dir_all(&info).map_err(|e| e.to_string())?;
-        fs::write(info.join("exclude"), format!("{}\n", EXCLUDES.join("\n")))
-            .map_err(|e| e.to_string())?;
         for dir in ["indexes", "ledgers", "projects", "locks"] {
             fs::create_dir_all(store.join(dir)).map_err(|e| e.to_string())?;
         }
+        // The excludes are written last, through a temp and a rename, because this file *is* the
+        // marker [`Self::ready`] reads: a half-written exclude list must never look like a finished
+        // store, and neither must one that never got `core.bare`.
+        let info = store.join("info");
+        fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+        let tmp = unique_temp(&info, "exclude");
+        let _guard = TempPath(tmp.clone());
+        fs::write(&tmp, format!("{}\n", EXCLUDES.join("\n"))).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, info.join("exclude")).map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// A store is initialised when the excludes that keep secrets out of it are on disk. `HEAD`
+    /// alone is the half a concurrent `take` used to mistake for the whole (#972).
+    fn ready(&self, store: &Path) -> bool {
+        store.join("HEAD").exists() && store.join("info").join("exclude").exists()
     }
 
     /// Delete temp files under `indexes/` and `ledgers/` older than `max_age` seconds.
     fn sweep_temps(&self, base: &Path, max_age: u64) {
-        for dir in ["indexes", "ledgers"] {
+        // `projects` too: the record is written through a temp file as well, and a killed writer
+        // leaves one behind (#973).
+        for dir in ["indexes", "ledgers", "projects"] {
             let Ok(entries) = fs::read_dir(base.join(dir)) else {
                 continue;
             };
@@ -1381,6 +1439,86 @@ fn git_with_env<S: AsRef<std::ffi::OsStr>>(
         .output()
 }
 
+/// The command as a person would type it, so a message can name the call that failed.
+fn command_line<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> String {
+    args.iter()
+        .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The error for a git call whose exit status says it failed: the command, named, with its stderr.
+/// A bare status leaves the reader guessing which of a snapshot's five calls broke.
+fn git_failed<S: AsRef<std::ffi::OsStr>>(args: &[S], out: &std::process::Output) -> String {
+    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if why.is_empty() {
+        format!("git {}: {}", command_line(args), out.status)
+    } else {
+        format!("git {}: {why}", command_line(args))
+    }
+}
+
+/// One git call that must succeed: a spawn that failed *and* a status that is not zero are both
+/// errors here, so no caller can read a fatal as an answer (#970).
+///
+/// `diff-index --quiet` is the one call this cannot cover — it exits 1 for "they differ" — so that
+/// site reads its status itself and sends everything but 0 and 1 through [`git_failed`].
+fn git_ok<S: AsRef<std::ffi::OsStr>>(
+    store: &Path,
+    workdir: &Path,
+    index: Option<&Path>,
+    args: &[S],
+) -> Result<std::process::Output, String> {
+    let out =
+        git(store, workdir, index, args).map_err(|e| format!("git {}: {e}", command_line(args)))?;
+    if !out.status.success() {
+        return Err(git_failed(args, &out));
+    }
+    Ok(out)
+}
+
+/// How [`lock_file`] asks for a lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockMode {
+    /// Other readers may hold it too: what a snapshot in flight asks for.
+    Shared,
+    /// Nobody else, waiting as long as it takes.
+    Exclusive,
+    /// Nobody else, or an error straight away — a sweep must not queue behind a slow snapshot.
+    TryExclusive,
+}
+
+/// One advisory lock over the whole store, for the work that is store-wide and that a per-project
+/// lock cannot see.
+///
+/// Two callers, both because `--prune=now` and a half-built store are facts about the store rather
+/// than about one project: a snapshot holds it [`LockMode::Shared`] while it writes objects no ref
+/// names yet, and the sweep's `gc` asks for [`LockMode::TryExclusive`] so it cannot delete those
+/// objects mid-write, stepping aside instead of queueing behind a slow snapshot (#971); `init`
+/// takes it exclusive so two first snapshots cannot race an exclude file into existence (#972).
+struct StoreLock {
+    // Held for its file description: closing it is what releases the lock.
+    #[allow(dead_code)]
+    file: fs::File,
+}
+
+impl StoreLock {
+    fn acquire(base: &Path, mode: LockMode) -> Result<Self, String> {
+        let dir = base.join("locks");
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // A name no project hash can take: those are sixteen lowercase hex characters.
+        let path = dir.join("store");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        lock_file(&file, mode).map_err(|e| format!("could not lock {}: {e}", path.display()))?;
+        Ok(Self { file })
+    }
+}
+
 /// One advisory lock per project, held across the read-modify-write of that project's ref, index
 /// and ledger.
 ///
@@ -1404,17 +1542,23 @@ impl ProjectLock {
             .truncate(false)
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        lock_exclusive(&file).map_err(|e| format!("could not lock {}: {e}", path.display()))?;
+        lock_file(&file, LockMode::Exclusive)
+            .map_err(|e| format!("could not lock {}: {e}", path.display()))?;
         Ok(Self { file })
     }
 }
 
 #[cfg(unix)]
-fn lock_exclusive(file: &fs::File) -> std::io::Result<()> {
+fn lock_file(file: &fs::File, mode: LockMode) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
+    let op = match mode {
+        LockMode::Shared => libc::LOCK_SH,
+        LockMode::Exclusive => libc::LOCK_EX,
+        LockMode::TryExclusive => libc::LOCK_EX | libc::LOCK_NB,
+    };
     // SAFETY: the fd belongs to this live `File` and the call takes no pointer; the lock lives as
     // long as the file description does.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
@@ -1424,7 +1568,7 @@ fn lock_exclusive(file: &fs::File) -> std::io::Result<()> {
 /// Without `flock` there is no cross-process exclusion: two runs behave as they did before the
 /// lock existed, and the per-writer temp names below still keep their writes apart.
 #[cfg(not(unix))]
-fn lock_exclusive(_file: &fs::File) -> std::io::Result<()> {
+fn lock_file(_file: &fs::File, _mode: LockMode) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1552,10 +1696,10 @@ fn excluded(name: &str) -> bool {
 /// snapshot enormous (or make `git add` spend a minute hashing it).
 fn drop_oversize(store: &Path, dir: &Path, index: &Path, max_mb: u64) -> Result<(), String> {
     let cap = max_mb.saturating_mul(1024 * 1024);
-    let out = git(store, dir, Some(index), &["ls-files", "-z"]).map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Ok(());
-    }
+    // Both calls below must succeed. Read as "nothing oversize", a failed `ls-files` silently
+    // passed the assertion #930 left here; and a `rm --cached` whose spawn returned is not a file
+    // that was unstaged, so an oversize file stayed staged and got committed (#970).
+    let out = git_ok(store, dir, Some(index), &["ls-files", "-z"])?;
     let mut oversize: Vec<String> = Vec::new();
     for rel in String::from_utf8_lossy(&out.stdout).split('\0') {
         if rel.is_empty() || !is_safe_relative(rel) {
@@ -1578,7 +1722,7 @@ fn drop_oversize(store: &Path, dir: &Path, index: &Path, max_mb: u64) -> Result<
             "--",
         ];
         args.extend(chunk.iter().map(String::as_str));
-        git(store, dir, Some(index), &args).map_err(|e| e.to_string())?;
+        git_ok(store, dir, Some(index), &args)?;
     }
     Ok(())
 }
@@ -1771,6 +1915,24 @@ mod tests {
         (work, cp)
     }
 
+    /// Whether an object is in the store — the only way to tell a staged file from one git never
+    /// read.
+    fn in_store(store: &Path, dir: &Path, object: &str) -> bool {
+        git(store, dir, None, &["cat-file", "-e", object])
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// The blob id of a file's bytes, computed without writing them into any store.
+    fn blob_of(path: &Path) -> String {
+        let out = Command::new("git")
+            .arg("hash-object")
+            .arg(path)
+            .output()
+            .expect("git hash-object");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
     fn git_available() -> bool {
         Command::new("git")
             .arg("--version")
@@ -2264,5 +2426,363 @@ mod tests {
             .diff(&work.0, &commit, None)
             .expect_err("a missing object is an error, not an empty diff");
         assert!(!why.is_empty());
+    }
+
+    /// The helper every checked call goes through: a spawn failure and a non-zero exit are both
+    /// errors, and the message names the command and carries its stderr (#970).
+    #[test]
+    fn a_git_outcome_carries_the_command_and_its_stderr() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("git-outcome");
+        cp.init().expect("init");
+        let why = git_ok(
+            &cp.store(),
+            &work.0,
+            None,
+            &["cat-file", "-e", "no-such-object"],
+        )
+        .expect_err("a missing object is a failure");
+        assert!(
+            why.starts_with("git cat-file -e no-such-object: "),
+            "the command is named: {why}"
+        );
+        assert!(
+            why.len() > "git cat-file -e no-such-object: ".len(),
+            "the stderr is in the message: {why}"
+        );
+    }
+
+    /// `take` and `restore` both read their tree from a throwaway index. A `read-tree` that did not
+    /// run used to leave that index empty: the snapshot described a tree the project never had and
+    /// the rollback diffed every file as changed (#970).
+    #[test]
+    fn a_read_tree_that_git_cannot_run_is_an_error() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("read-tree-fail");
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        assert!(cp.capture_file(&file, "first"));
+        let commit = cp.list(&work.0)[0].hash.clone();
+
+        // The commit stays readable, which is what `rev-parse` and `log` go through; its tree does
+        // not, which is exactly what `read-tree` needs.
+        let out = git(
+            &cp.store(),
+            &work.0,
+            None,
+            &[
+                "--no-pager",
+                "log",
+                "--format=%T",
+                "-n",
+                "1",
+                commit.as_str(),
+            ],
+        )
+        .unwrap();
+        assert!(out.status.success());
+        let tree = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        fs::remove_file(cp.store().join("objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+
+        let why = cp
+            .take(&work.0, "second", now_secs())
+            .expect_err("a snapshot needs the tree it is based on");
+        assert!(why.contains("read-tree"), "{why}");
+
+        let why = cp
+            .restore(&work.0, "1", None, true)
+            .expect_err("a rollback needs the tree it is restoring");
+        assert!(why.contains("read-tree"), "{why}");
+    }
+
+    /// `drop_oversize` is the assertion #930 left behind. Read as "nothing oversize", a failed
+    /// `ls-files` passed it; read as success, a failed `rm --cached` left the file staged and
+    /// committed (#970).
+    #[cfg(unix)]
+    #[test]
+    fn an_oversize_drop_that_git_cannot_run_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("oversize-fail");
+        // Two megabytes: under `store_for`'s ten, over the one megabyte used below.
+        fs::write(work.0.join("big.bin"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        let store = cp.store();
+        cp.init().expect("init");
+        let dirs = cp.base.join("indexes");
+        fs::create_dir_all(&dirs).unwrap();
+        let index = dirs.join("oversize-probe");
+        let out = git(&store, &work.0, Some(&index), &["add", "-A", "--", "."]).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            drop_oversize(&store, &work.0, &index, 10).is_ok(),
+            "nothing is over ten megabytes"
+        );
+
+        // A corrupt index is a `ls-files` that cannot answer.
+        fs::write(&index, "not an index").unwrap();
+        let why = drop_oversize(&store, &work.0, &index, 10)
+            .expect_err("a corrupt index is a failure, not an empty list");
+        assert!(why.contains("ls-files"), "{why}");
+
+        // A valid index, over the cap, in a directory git cannot write its lock into.
+        fs::remove_file(&index).unwrap();
+        let out = git(&store, &work.0, Some(&index), &["add", "-A", "--", "."]).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let before = fs::metadata(&dirs).unwrap().permissions();
+        let mut locked = before.clone();
+        locked.set_mode(0o500);
+        fs::set_permissions(&dirs, locked).unwrap();
+        let result = drop_oversize(&store, &work.0, &index, 1);
+        fs::set_permissions(&dirs, before).unwrap();
+
+        let why = result.expect_err("a file that cannot be unstaged has not been unstaged");
+        assert!(why.contains("rm"), "{why}");
+    }
+
+    /// The sweep's `gc --prune=now` is store-wide. A snapshot's blobs are unreachable until its
+    /// `update-ref` lands, so a gc that ignores an in-flight snapshot can delete them; the store
+    /// lock is what keeps it off them (#971).
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_does_not_prune_objects_a_snapshot_is_still_writing() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("store-lock");
+        let base = work.0.join(".store");
+        let cfg = |max_snapshots: usize| CheckpointsConfig {
+            enabled: true,
+            max_snapshots,
+            max_total_size_mb: 0,
+            max_file_size_mb: 10,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        // Two handles over one store: one that keeps five snapshots to build a chain, one with a
+        // cap of one, which is what makes `prune` drop something and reach its `gc`.
+        let five = Arc::new(Checkpoints::new(&cfg(5), base.clone(), work.0.clone()));
+        let one = Arc::new(Checkpoints::new(&cfg(1), base.clone(), work.0.clone()));
+        let file = work.0.join("a.txt");
+        for i in 0..3 {
+            fs::write(&file, format!("{i}\n")).unwrap();
+            assert!(five.capture_file(&file, "snapshot"), "snapshot {i}");
+            five.new_turn();
+        }
+        assert_eq!(five.list(&work.0).len(), 3);
+
+        // An object nothing references, the shape of the blobs a snapshot has written but not yet
+        // named.
+        let loose = |name: &str, body: &str| {
+            let path = work.0.join(name);
+            fs::write(&path, body).unwrap();
+            let out = git(&one.store(), &work.0, None, &["hash-object", "-w", name]).unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let first = loose("loose-one.txt", "unreachable one\n");
+        assert!(in_store(&one.store(), &work.0, &first), "the blob is there");
+
+        // Control: with nothing in flight the sweep's gc reclaims it, which is what makes the
+        // assertion below mean something.
+        assert_eq!(one.prune(), 2);
+        assert!(
+            !in_store(&one.store(), &work.0, &first),
+            "an unheld sweep does reclaim unreachable objects"
+        );
+
+        // Two more snapshots, so `prune` has something to drop again.
+        for i in 3..5 {
+            fs::write(&file, format!("{i}\n")).unwrap();
+            assert!(five.capture_file(&file, "snapshot"), "snapshot {i}");
+            five.new_turn();
+        }
+        let second = loose("loose-two.txt", "unreachable two\n");
+        assert!(in_store(&one.store(), &work.0, &second));
+
+        // A snapshot in flight: it holds the store lock shared between `add` and `update-ref`.
+        let held = StoreLock::acquire(&one.base, LockMode::Shared).expect("store lock");
+        assert_eq!(one.prune(), 2, "the sweep still drops what retention says");
+        assert!(
+            in_store(&one.store(), &work.0, &second),
+            "a gc must not run while a snapshot is writing objects"
+        );
+        drop(held);
+    }
+
+    /// A store is not initialised until its excludes are on disk. Trusting `HEAD` made a second
+    /// process stage a tree with no excludes, `.env` and all (#972).
+    #[test]
+    fn a_half_initialised_store_is_finished_before_anything_is_staged() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("exclude-window");
+        cp.init().expect("init");
+        // The window the winner is in: `git init` has written `HEAD`, `info/exclude` is not there.
+        fs::remove_file(cp.store().join("info").join("exclude")).unwrap();
+        let secret = work.0.join(".env");
+        fs::write(&secret, "TOKEN=secret\n").unwrap();
+        fs::write(work.0.join("a.txt"), "one\n").unwrap();
+
+        assert!(cp.capture_file(&work.0.join("a.txt"), "first"));
+
+        let entry = cp.list(&work.0).pop().expect("a snapshot");
+        let out = git(
+            &cp.store(),
+            &work.0,
+            None,
+            &["ls-tree", "-r", "--name-only", entry.hash.as_str()],
+        )
+        .unwrap();
+        let tree = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.success(), "{tree}");
+        assert!(!tree.contains(".env"), "a secret is never staged: {tree}");
+        assert!(
+            !in_store(&cp.store(), &work.0, &blob_of(&secret)),
+            "no blob of the secret may reach the store"
+        );
+    }
+
+    /// Two first snapshots of a fresh store, at the same moment: whichever wins the init, neither
+    /// may stage the `.env` that was in the tree before an exclude file existed (#972).
+    #[test]
+    fn two_first_snapshots_at_once_stage_no_secret() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("first-init");
+        let cfg = CheckpointsConfig {
+            enabled: true,
+            max_snapshots: 20,
+            max_total_size_mb: 0,
+            max_file_size_mb: 10,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        let base = work.0.join(".store");
+        let secret = work.0.join(".env");
+        fs::write(&secret, "TOKEN=secret\n").unwrap();
+        fs::write(work.0.join("a.txt"), "one\n").unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let cp = Arc::new(Checkpoints::new(&cfg, base.clone(), work.0.clone()));
+                let barrier = barrier.clone();
+                let dir = work.0.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cp.take(&dir, "first", now_secs())
+                })
+            })
+            .collect();
+        let mut landed = 0;
+        for handle in handles {
+            match handle.join().expect("thread") {
+                Ok(()) => landed += 1,
+                Err(why) => assert_eq!(why, "no changes since the last snapshot"),
+            }
+        }
+        assert!(landed >= 1, "one of the two first snapshots must land");
+
+        let cp = Checkpoints::new(&cfg, base, work.0.clone());
+        assert!(!cp.list(&work.0).is_empty(), "a snapshot landed");
+        assert!(
+            !in_store(&cp.store(), &work.0, &blob_of(&secret)),
+            "a concurrent first init must not stage the secret"
+        );
+    }
+
+    /// A project record is replaced by a rename, never written in place: a run killed mid-write
+    /// leaves the old record or the new one, and a record a person made read-only is still
+    /// replaceable — which only a rename can do (#973).
+    #[cfg(unix)]
+    #[test]
+    fn a_project_record_is_replaced_not_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let (work, cp) = store_for("project-record");
+        let hash = project_hash(&work.0);
+        let path = cp.store().join("projects").join(format!("{hash}.json"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A complete record from an older run, and a file a plain `fs::write` cannot truncate.
+        let old = json!({
+            "workdir": work.0.to_string_lossy(),
+            "ref": format!("refs/eclipse/{hash}"),
+            "updated_at": 7,
+        });
+        fs::write(&path, old.to_string()).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&path, perms).unwrap();
+
+        cp.record_project(&work.0, &hash);
+
+        let text = fs::read_to_string(&path).expect("a record");
+        let value: Value = serde_json::from_str(&text).expect("a record that parses");
+        assert_ne!(
+            value.get("updated_at").and_then(Value::as_i64),
+            Some(7),
+            "the new record must land over a read-only one: {text}"
+        );
+        assert_eq!(cp.projects().len(), 1, "and stay readable");
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a rename leaves no temp file behind: {leftovers:?}"
+        );
+    }
+
+    /// `take` decides its exclusions before git reads anything; `restore` now does too, so a
+    /// rollback cannot hash an oversize untracked artefact into the store whose cap exists to keep
+    /// it out (#974).
+    #[test]
+    fn a_rollback_never_hashes_an_oversize_untracked_file() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("restore-oversize");
+        let cfg = CheckpointsConfig {
+            enabled: true,
+            max_snapshots: 20,
+            max_total_size_mb: 0,
+            max_file_size_mb: 1,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        let cp = Arc::new(Checkpoints::new(
+            &cfg,
+            work.0.join(".store"),
+            work.0.clone(),
+        ));
+        let small = work.0.join("notes.md");
+        fs::write(&small, "original\n").unwrap();
+        assert!(cp.capture_file(&small, "before patch"));
+
+        // An artefact the cap exists to keep out, untracked, so a staging restore sees a new file.
+        let big = work.0.join("model.bin");
+        fs::write(&big, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        let blob = blob_of(&big);
+
+        cp.restore(&work.0, "1", None, true).expect("rollback");
+
+        assert_eq!(fs::read_to_string(&small).unwrap(), "original\n");
+        assert!(
+            !in_store(&cp.store(), &work.0, &blob),
+            "a rollback must not hash an oversize file into the store"
+        );
+        assert!(
+            big.exists(),
+            "a file the snapshot never held is not a file a rollback removes"
+        );
     }
 }

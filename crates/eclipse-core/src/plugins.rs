@@ -391,15 +391,21 @@ pub struct McpServerState {
 }
 
 /// The word an OAuth entry's credential resolves to, where it lives, and — when it is not usable —
-/// why (`#803`, `#950`).
+/// why (`#803`, `#950`, `#977`).
 ///
 /// One helper for every surface that asks: a file that does not parse used to list as `unset`,
 /// which says *no credential*, and one with an empty `access_token` used to list as `file`, which
 /// `Server::start` then refused. Neither is a wrong word for a listing to pick on its own: it is
 /// the only surface that says which credential an entry sends.
+///
+/// `url` is the entry's endpoint, and it is threaded in because a minted credential is bound to the
+/// resource it was minted for (`#938`): a file that records no resource, or another server's while
+/// the entry has been repointed, is refused by `start` — so it must not list as `file` with no note
+/// (`#977`).
 fn oauth_token_state(
     token_dir: Option<&Path>,
     name: &str,
+    url: Option<&str>,
 ) -> (crate::mcp::TokenSource, Option<String>, Option<String>) {
     let Some(dir) = token_dir else {
         return (crate::mcp::TokenSource::Unset, None, None);
@@ -414,7 +420,12 @@ fn oauth_token_state(
         );
     };
     let (word, note) = match crate::mcp_oauth::token_state_at(&path) {
-        crate::mcp_oauth::TokenState::Ready(_) => (crate::mcp::TokenSource::File, None),
+        crate::mcp_oauth::TokenState::Ready(file) => match url.and_then(|url| {
+            crate::mcp::credential_binding_refusal(name, &path, &file.resource, url)
+        }) {
+            Some(why) => (crate::mcp::TokenSource::Unreadable, Some(why)),
+            None => (crate::mcp::TokenSource::File, None),
+        },
         crate::mcp_oauth::TokenState::Missing => (
             crate::mcp::TokenSource::Unset,
             Some(format!("there is no credential at {}", path.display())),
@@ -761,6 +772,18 @@ impl Plugins {
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
             };
+            // `#803`/`#950`/`#977`: for an OAuth entry the question is not "does a variable resolve"
+            // but "is the token file a credential this build can send" — one helper answers it for
+            // the listing, `start` and `doctor` alike, and it needs the entry's `url` to notice a
+            // credential minted for a server this entry no longer points at. Read once: the three
+            // fields below are one answer, never three reads of the same file.
+            let oauth = (server.spec.auth == crate::mcp::AuthMode::OAuth).then(|| {
+                oauth_token_state(
+                    self.token_dir.as_deref(),
+                    &server.spec.name,
+                    server.spec.url.as_deref(),
+                )
+            });
             out.push(McpServerState {
                 name: server.spec.name.clone(),
                 source: server.source,
@@ -779,25 +802,13 @@ impl Plugins {
                     .unwrap_or(0),
                 disabled: server.spec.disabled,
                 token_env: server.spec.token_env.clone(),
-                // `#803`/`#950`: for an OAuth entry the question is not "does a variable resolve"
-                // but "is the token file a credential this build can send" — one helper answers it
-                // for the listing, `start` and `doctor` alike. Never the value.
-                token: if server.spec.auth == crate::mcp::AuthMode::OAuth {
-                    oauth_token_state(self.token_dir.as_deref(), &server.spec.name).0
-                } else {
-                    server.spec.token_source(&self.secrets)
+                token: match &oauth {
+                    Some((word, _, _)) => *word,
+                    None => server.spec.token_source(&self.secrets),
                 },
                 auth: server.spec.auth,
-                token_path: if server.spec.auth == crate::mcp::AuthMode::OAuth {
-                    oauth_token_state(self.token_dir.as_deref(), &server.spec.name).1
-                } else {
-                    None
-                },
-                token_note: if server.spec.auth == crate::mcp::AuthMode::OAuth {
-                    oauth_token_state(self.token_dir.as_deref(), &server.spec.name).2
-                } else {
-                    None
-                },
+                token_path: oauth.as_ref().and_then(|(_, path, _)| path.clone()),
+                token_note: oauth.as_ref().and_then(|(_, _, note)| note.clone()),
                 tools,
                 error,
                 protocol: field("protocolVersion"),
@@ -1717,7 +1728,11 @@ mod tests {
             token_dir: Some(dir.path().to_path_buf()),
             ..Plugins::default()
         };
-        let (unset, path, why) = oauth_token_state(plugins.token_dir.as_deref(), "ha");
+        let (unset, path, why) = oauth_token_state(
+            plugins.token_dir.as_deref(),
+            "ha",
+            Some("http://127.0.0.1:1/mcp"),
+        );
         assert!(matches!(unset, crate::mcp::TokenSource::Unset));
         assert!(
             why.as_deref()
@@ -1739,11 +1754,15 @@ mod tests {
             resource: "http://127.0.0.1:1/mcp".into(),
         };
         crate::mcp_oauth::write_token_file(std::path::Path::new(&path), &file).unwrap();
-        let (present, _, why) = oauth_token_state(plugins.token_dir.as_deref(), "ha");
+        let (present, _, why) = oauth_token_state(
+            plugins.token_dir.as_deref(),
+            "ha",
+            Some("http://127.0.0.1:1/mcp"),
+        );
         assert!(matches!(present, crate::mcp::TokenSource::File));
         assert!(why.is_none(), "{why:?}");
         // No state directory: the entry says where it cannot look, and nothing else.
-        let (blind, nowhere, _) = oauth_token_state(None, "ha");
+        let (blind, nowhere, _) = oauth_token_state(None, "ha", None);
         assert!(matches!(blind, crate::mcp::TokenSource::Unset));
         assert!(nowhere.is_none());
     }
@@ -3188,7 +3207,8 @@ mod size_cap_tests {
         )
         .unwrap();
 
-        let (word, path, why) = oauth_token_state(Some(dir.path()), "broken");
+        let (word, path, why) =
+            oauth_token_state(Some(dir.path()), "broken", Some("https://ha.example/mcp"));
         assert!(matches!(word, crate::mcp::TokenSource::Unreadable));
         assert!(path.is_some());
         assert!(
@@ -3197,7 +3217,8 @@ mod size_cap_tests {
             "{why:?}"
         );
 
-        let (word, _, why) = oauth_token_state(Some(dir.path()), "empty");
+        let (word, _, why) =
+            oauth_token_state(Some(dir.path()), "empty", Some("https://ha.example/mcp"));
         assert!(matches!(word, crate::mcp::TokenSource::Unreadable));
         assert!(
             why.as_deref()
@@ -3205,13 +3226,87 @@ mod size_cap_tests {
             "{why:?}"
         );
 
-        let (word, _, why) = oauth_token_state(Some(dir.path()), "absent");
+        let (word, _, why) =
+            oauth_token_state(Some(dir.path()), "absent", Some("https://ha.example/mcp"));
         assert!(matches!(word, crate::mcp::TokenSource::Unset));
         assert!(
             why.as_deref()
                 .is_some_and(|why| why.contains("no credential")),
             "{why:?}"
         );
+    }
+
+    /// `#977`: `start` refuses a credential whose recorded resource is empty or another server's, so
+    /// a listing row must say the same thing instead of `file` with no note. The entry here is
+    /// repointed at a second host while its token file still records the first — the state a person
+    /// is in after editing `url`, and the state that used to look green until the first call failed.
+    #[test]
+    fn a_listing_row_reports_a_credential_minted_for_another_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = {
+            let home = dir.path().display().to_string();
+            move |k: &str| (k == "HOME").then(|| home.clone())
+        };
+        let cfg = crate::config::parse_text(
+            "[[mcp]]\nname = \"ha\"\ntransport = \"http\"\n\
+             url = \"https://new.example/mcp\"\nauth = \"oauth\"\ndisabled = true\n\n\
+             [[mcp]]\nname = \"unbound\"\ntransport = \"http\"\n\
+             url = \"https://new.example/mcp\"\nauth = \"oauth\"\ndisabled = true\n",
+        )
+        .unwrap();
+        let tokens = cfg.state_dir(&env).unwrap().join("mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let file = |resource: &str| crate::mcp_oauth::TokenFile {
+            access_token: "do-not-read".into(),
+            refresh_token: Some("do-not-read-either".into()),
+            expires_at: None,
+            token_endpoint: "https://old.example/token".into(),
+            client_id: "dyn-client".into(),
+            client_secret: None,
+            scope: None,
+            issuer: None,
+            authorized_at: None,
+            resource: resource.into(),
+        };
+        crate::mcp_oauth::write_token_file(
+            &tokens.join("ha.json"),
+            &file("https://old.example/mcp"),
+        )
+        .unwrap();
+        crate::mcp_oauth::write_token_file(&tokens.join("unbound.json"), &file("")).unwrap();
+
+        let loaded = load(&[], &[]).with_config_mcp_env(&cfg, &env);
+        let (rows, _) = loaded.mcp_report(dir.path());
+        let row = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("{name} is not listed: {rows:?}"))
+        };
+
+        let stale = row("ha");
+        assert_eq!(stale.token, crate::mcp::TokenSource::Unreadable);
+        assert_eq!(
+            stale.token.as_str(),
+            "unreadable",
+            "the word says it will fail"
+        );
+        let note = stale.token_note.as_deref().expect("a note on the row");
+        assert!(
+            note.contains("was minted for https://old.example/mcp"),
+            "{note}"
+        );
+        assert!(
+            note.contains("this entry now points at https://new.example/mcp"),
+            "{note}"
+        );
+        assert!(note.contains("eclipse mcp auth ha"), "{note}");
+        assert!(!note.contains("do-not-read"), "a note carries no value");
+
+        let unbound = row("unbound");
+        assert_eq!(unbound.token, crate::mcp::TokenSource::Unreadable);
+        let note = unbound.token_note.as_deref().expect("a note on the row");
+        assert!(note.contains("records no resource"), "{note}");
+        assert!(note.contains("eclipse mcp auth unbound"), "{note}");
     }
 
     /// `#949`: the token directory follows the environment the caller injected, not the process's.
