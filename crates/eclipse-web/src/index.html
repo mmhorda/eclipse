@@ -432,6 +432,10 @@
   .md-code pre, .md-code-orphan { margin: 0; padding: 6px 10px;
     font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre;
     overflow-x: auto; color: var(--fg); }
+  /* `#1020`: the line still being written, between the painted rows and the next delta. Plain
+     text, and the code font while a fence is open so it does not change shape on close. */
+  .msg.md .md-tail { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg.md .md-tail-fence { font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
   .md-k-keyword { color: var(--k-keyword); }
   .md-k-string  { color: var(--k-string); }
   .md-k-comment { color: var(--k-comment); }
@@ -1182,6 +1186,12 @@
   let deferredLine = null; // a `/` line whose echo waits for the server's answer (#254)
   let thinking = null; // reasoning block currently being filled by `reasoning` events
   let composing = null; // tool block whose arguments are still arriving
+  // `#1020`: what has arrived of the reply being streamed, and the span showing the line that
+  // has not closed yet. `mdSoFar` is the whole segment (the fence count needs it); `mdFences`
+  // is how many ``` markers are in it, recomputed on the deltas that carry one.
+  let mdSoFar = '';
+  let mdFences = 0;
+  let mdTailSpan = null;
 
   // A streamed block ends when the next kind of block starts: one bubble at a time, and a
   // finished reasoning block never collects the reply that follows it.
@@ -1189,6 +1199,9 @@
     thinking = null;
     composing = null;
     live = null;
+    // `#1020`: a block that ends takes its unfinished line with it, so a tool-call turn cannot
+    // leave a fragment of prose standing above the call.
+    mdTailReset();
   }
 
   // Who owns the scroll (#339). The pane followed the run unconditionally — nine call sites each
@@ -1655,6 +1668,41 @@
     }
     for (const line of lines) mdLine(el, line);
     follow();
+  }
+
+  // `#1020`: the line that has not closed yet. `#901` paints completed lines from spans, which
+  // is right for markdown — half of `**bold**` is not a bold span — and wrong for the paint
+  // rate: against a local model writing long paragraphs it was ~0.4 s of silence and then a
+  // whole paragraph, because a paint can only happen on a newline. The raw delta rides in every
+  // `md` event already, so the fragment after the last newline is drawn as plain text and
+  // replaced when its newline lands. It is deliberately not parsed: re-parsing a growing line on
+  // every token would bring back the repaint-on-close `#901` removed.
+  function mdTailReset() {
+    mdSoFar = '';
+    mdFences = 0;
+    if (mdTailSpan) { mdTailSpan.remove(); mdTailSpan = null; }
+  }
+
+  function mdTailPaint(el, text) {
+    mdSoFar += text || '';
+    // Only a backtick can change the fence count, so the scan happens on those deltas alone —
+    // and it scans the whole segment, which is what makes a ``` split across two deltas count
+    // once instead of never.
+    if ((text || '').indexOf('`') >= 0) mdFences = (mdSoFar.match(/```/g) || []).length;
+    const cut = mdSoFar.lastIndexOf('\n');
+    const open = cut < 0 ? mdSoFar : mdSoFar.slice(cut + 1);
+    if (mdTailSpan) { mdTailSpan.remove(); mdTailSpan = null; }
+    // The rows were painted, and followed, a moment before this, so a line that just closed
+    // needs nothing here. `follow()` counts the deltas a reader scrolled away from, and a
+    // second call per event would double that count; the growing tail needs only the scroll.
+    if (!open) return;
+    mdTailSpan = document.createElement('span');
+    // A fence that is open swallows the unfinished line, so the tail wears the code font now
+    // rather than changing shape the moment the closing marker arrives.
+    mdTailSpan.className = mdFences % 2 === 1 ? 'md-tail md-tail-fence' : 'md-tail';
+    mdTailSpan.textContent = open;
+    el.appendChild(mdTailSpan);
+    if (pinned) pin();
   }
 
   // One stored turn's answer, drawn by the painter the live one uses.
@@ -3428,8 +3476,11 @@
         break;
       case 'md':
         thinking = null; composing = null;
-        if (!live) live = add('assistant', '');
+        if (!live) { mdTailReset(); live = add('assistant', ''); }
         mdPaint(live, data.lines || []);
+        // `#1020`: `text` is this chunk's raw text and `lines` are the lines it completed. The
+        // lines are drawn; what has not reached a newline yet is the tail, drawn here.
+        mdTailPaint(live, data.text);
         break;
       case 'tool_call_delta':
         // Arguments arriving for a call that is still being composed. What arrives is JSON for a
@@ -3497,6 +3548,9 @@
         {
           const box = live || add('assistant', '');
           live = null;
+          // `#1020`: the final text replaces the bubble, tail included — clearing `md` below
+          // would otherwise leave the page holding a detached span.
+          mdTailReset();
           if (data.md) {
             box.classList.remove('md');
             box._md = null;

@@ -5107,6 +5107,14 @@ the button turns to the alert colour and names it — `↓ 1 approval` — so th
 it would be if the page had dragged you to it, without interrupting the sentence you went back to
 read. That is deliberate: a card that yanks you is the same bug with a better excuse.
 
+The answer moves at the speed of the model, not of its line breaks. A completed line is drawn as
+markdown the moment it closes, and the line still being written is drawn as plain text until its
+newline lands — so a reply appears at token rate instead of line rate. Against a local model
+writing long paragraphs that is the difference between the text advancing a word at a time and a
+whole paragraph appearing at once, and it is why the dashboard streams the way the terminal does.
+Inside a code fence the unfinished line wears the code font from the start, so it does not change
+shape when the closing marker arrives.
+
 The state is the page's, not the server's, and it is decided per read: open a stored session and it
 lands at its end; send a prompt and it follows, unless you have scrolled away.
 
@@ -5504,7 +5512,10 @@ the top of this file).
   | Event | Payload |
   |-------|---------|
   | `session` | `{session_id, run_id, max_iterations}`: first event; a new id is generated if none was sent, and `max_iterations` is the budget this run got |
-  | `delta` | `{text}`: a fragment of the reply |
+  | `md` | `{text, lines}`: a fragment of the reply and the complete lines parsed from it
+    (`#901`). The page draws `lines` and shows whatever has not reached a newline yet in `text`
+    as plain text until it does (`#1020`), which is what keeps a long paragraph from landing in
+    one piece. |
   | `reasoning` | `{text}`: a fragment of what the model thought before answering (`reasoning_content` on the wire) |
   | `tool_call_delta` | `{index, json}`: argument bytes for a call that is still being composed (the page shows that a call is being worked out, not the bytes) |
   | `tool_call` | `{name, arguments, summary}`: `summary` is the one line the page puts on the row (`eclipse_web::calls`), and `arguments` is the whole JSON, for the row's toggle; the row starts as `running` |
