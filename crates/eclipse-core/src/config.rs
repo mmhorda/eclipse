@@ -4819,8 +4819,11 @@ model = "qwen-3.6-35b-a3b"
     fn the_bank_keys_are_settings_a_person_can_set() {
         use crate::config::settings::set_in_text;
         let word = |text: &str| toml::Value::String(text.to_string());
-        let mut text =
-            set_in_text("", "memory.bank", &word("hermes-default")).expect("a settable key");
+        // `#998`: the order is the one the loader accepts — the address and the id before the
+        // backend that needs them, because the writer now runs the same check.
+        let mut text = set_in_text("", "memory.bank_url", &word("http://127.0.0.1:9177"))
+            .expect("a settable key");
+        text = set_in_text(&text, "memory.bank", &word("hermes-default")).expect("a settable key");
         assert_eq!(
             Config::from_toml_str(&text).unwrap().memory.bank,
             "hermes-default"
@@ -4834,8 +4837,6 @@ model = "qwen-3.6-35b-a3b"
             Config::from_toml_str(&text).unwrap().memory.bank_retain,
             RetainWhen::Settled
         );
-        text = set_in_text(&text, "memory.bank_url", &word("http://127.0.0.1:9177"))
-            .expect("a settable key");
         assert_eq!(
             Config::from_toml_str(&text).unwrap().memory.bank_url,
             "http://127.0.0.1:9177"

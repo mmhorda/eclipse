@@ -1457,11 +1457,32 @@
         });
     });
 
-    const get = document.createElement('a');
+    // `#944` fixed the tree's download and left this one: a plain anchor saved the server's
+    // `{"error": …}` body under the file's name when the path was refused (`#1006`). The bytes are
+    // fetched first and handed over only on a 2xx.
+    const get = document.createElement('button');
+    get.type = 'button';
     get.className = 'verb';
     get.textContent = 'download';
-    get.href = '/api/fs/download?path=' + encodeURIComponent(file);
-    get.setAttribute('download', base);
+    get.addEventListener('click', () => {
+      fetch('/api/fs/download?path=' + encodeURIComponent(file), { credentials: 'same-origin' })
+        .then(r => {
+          if (r.status === 401) { location.reload(); return null; }
+          return r.ok ? r.blob() : null;
+        })
+        .then(blob => {
+          if (!blob) return;
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = base;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        })
+        .catch(() => {});
+    });
 
     box.appendChild(view);
     box.appendChild(get);
@@ -3563,13 +3584,16 @@
     // A screenshot is not text: `getData('text')` is empty for one, which is exactly what a plain
     // keypress looks like — so the old handler returned and the picture was never sent. Pictures
     // go where the picker's go (#963); text keeps the caret, the chip and all.
+    const text = data.getData('text');
+    // `#963`/`#1006`: a spreadsheet range, or rich text from a word processor, arrives with an
+    // image *beside* `text/plain`. The picture branch used to run first and return, so the text was
+    // dropped — take the picture path only when there is no text at all.
     const pictures = Array.from((data && data.files) || []).filter(f => f.type && f.type.startsWith('image/'));
-    if (pictures.length) {
+    if (pictures.length && !text) {
       e.preventDefault();
       attachPictures(pictures);
       return;
     }
-    const text = data.getData('text');
     if (!text || fitsInline(text)) return;   // a path or a sentence lands where the caret is
     e.preventDefault();
     const chip = chipFor(text);

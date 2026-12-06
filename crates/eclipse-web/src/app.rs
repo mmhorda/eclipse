@@ -1196,6 +1196,27 @@ impl Default for LoginThrottle {
     }
 }
 
+/// A claimed sign-in slot: dropped without an answer, it hands the slot back (`#1000`).
+struct AttemptSlot<'a> {
+    throttle: &'a LoginThrottle,
+    held: bool,
+}
+
+impl AttemptSlot<'_> {
+    /// The answer is in `failed()`/`reset()`, which account for the slot themselves.
+    fn defuse(mut self) {
+        self.held = false;
+    }
+}
+
+impl Drop for AttemptSlot<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.throttle.abandon();
+        }
+    }
+}
+
 impl LoginThrottle {
     fn new(free: u32, base: Duration, cap: Duration) -> Self {
         Self {
@@ -1217,6 +1238,23 @@ impl LoginThrottle {
     /// The *deadline* is set by [`Self::failed`], after the comparison: anchoring it here made the
     /// wait start before a debug-build PBKDF2 that can take longer than the wait itself, and the
     /// attempt it was meant to stop went through.
+    /// The slot `attempt` claimed, given back on drop unless the call proved itself.
+    ///
+    /// `#1000`: a client that disconnects while the comparison runs drops this future, so neither
+    /// `failed()` nor `reset()` runs and the slot leaks. Three of those made `in_flight > free`
+    /// true for good: every sign-in, right token included, refused until the process restarted.
+    fn slot(&self) -> AttemptSlot<'_> {
+        AttemptSlot {
+            throttle: self,
+            held: true,
+        }
+    }
+
+    fn abandon(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.in_flight = g.in_flight.saturating_sub(1);
+    }
+
     fn attempt(&self) -> std::result::Result<(), u64> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(until) = g.until {
@@ -1312,6 +1350,7 @@ async fn login(
         );
         return resp;
     }
+    let slot = st.throttle.slot();
     // `#266`: both halves, in `eclipse_core::auth`. `secret` is the password in password mode and
     // the token in token mode, so one code path covers the migration case. The throttle above is
     // paid before this comparison either way, and `Credentials::check` computes the username and
@@ -1337,6 +1376,7 @@ async fn login(
         .await
         .unwrap_or(false);
     if !passed {
+        slot.defuse();
         st.throttle.failed();
 
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
@@ -1366,6 +1406,7 @@ async fn login(
         )
             .into_response();
     }
+    slot.defuse();
     st.throttle.reset();
     match st.logins.create() {
         Some((id, _csrf)) => redirect_home(Some(session_cookie(&id, st.login_ttl.as_secs()))),
@@ -2929,12 +2970,20 @@ pub(crate) async fn apply_setting(
             }
             eclipse_core::config::save_config_text(&path, &edited)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            eclipse_core::config::Config::load_with_profile(
+            // `#998`: the write is proved by loading it, so a config that does not load has to be
+            // put back — every reload in this process fails on it, and the page has no path to
+            // undo a value it has already saved.
+            match eclipse_core::config::Config::load_with_profile(
                 base.as_deref(),
                 profile.as_deref(),
                 &eclipse_core::config::process_env,
-            )
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            ) {
+                Ok(cfg) => Ok(cfg),
+                Err(e) => {
+                    let _ = eclipse_core::config::save_config_text(&path, &text);
+                    Err((StatusCode::BAD_REQUEST, format!("{e}")))
+                }
+            }
         },
     )
     .await;
@@ -3152,7 +3201,11 @@ pub(crate) async fn apply_model(
                 "configured": st.configured_model(),
                 // The route the next turn will use, so the readout can say which provider answered
                 // rather than only which model was typed (#641).
-                "route": agent.route_infos().first().map(|r| r.name.clone()),
+                // `#999`: the same rule `list_providers` follows — the pin first, then the chain.
+                // Reporting the chain's first route named a provider the next turn would not use.
+                "route": agent
+                    .pinned_route()
+                    .or_else(|| agent.route_infos_all().first().map(|r| r.name.clone())),
             }))
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),

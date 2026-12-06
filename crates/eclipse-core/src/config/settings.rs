@@ -514,6 +514,17 @@ pub fn set_in_text(
             )
         })?;
     }
+    // `[memory]` refuses a bank with no address, a URL with a path, and `retain = "settled"` on the
+    // file backend at load (`#978`-`#981`). Without this arm the writer accepted what the loader
+    // then refused, and the dashboard saved it before finding out (#998).
+    if setting.section == "memory" {
+        checked.memory.validate().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
         // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
@@ -1532,5 +1543,36 @@ mod tests {
         }
         assert!(set_in_text(&starter, "tools.shell_memory_max_mb", &parse_value("256")).is_ok());
         assert!(set_in_text(&starter, "tools.shell_pids_max", &parse_value("64")).is_ok());
+    }
+
+    /// `#998`: `[memory]` refuses at load a bank with no address, and `retain = "settled"` on the
+    /// file backend. The writer had no arm for the section, so it saved what the loader then
+    /// refused — and the dashboard saved before it loaded.
+    #[test]
+    fn config_set_refuses_a_memory_section_the_loader_would_reject() {
+        let starter = crate::config::starter_config().unwrap();
+        let err = match set_in_text(&starter, "memory.backend", &parse_value("hindsight")) {
+            Ok(edited) => panic!("must refuse a bank with no address: {edited}"),
+            Err(err) => err,
+        };
+        assert!(err.contains("memory."), "{err}");
+
+        let err = match set_in_text(&starter, "memory.bank_retain", &parse_value("settled")) {
+            Ok(edited) => panic!("must refuse retain on the file backend: {edited}"),
+            Err(err) => err,
+        };
+        assert!(err.contains("memory."), "{err}");
+
+        // The order that works is accepted: the address and the id first, then the backend that
+        // uses them. The refusal names the key, so the order is discoverable.
+        let with_url = set_in_text(
+            &starter,
+            "memory.bank_url",
+            &parse_value("http://192.168.1.120:9177"),
+        )
+        .expect("a local bank address");
+        let with_bank = set_in_text(&with_url, "memory.bank", &parse_value("hermes-default"))
+            .expect("a bank id");
+        assert!(set_in_text(&with_bank, "memory.backend", &parse_value("hindsight")).is_ok());
     }
 }
