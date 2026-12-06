@@ -31,8 +31,13 @@ fn open(cfg: &Config) -> Result<Checkpoints> {
 /// The project to act on: `--dir`, else the shell's own directory, which is the one a person
 /// means when they type `eclipse checkpoints list` after a bad edit.
 fn project(cfg: &Config, dir: Option<PathBuf>) -> PathBuf {
-    dir.or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| cfg.workspace_root(&process_env))
+    let asked = dir
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| cfg.workspace_root(&process_env));
+    // A snapshot is keyed by the marker root above the file that was touched, so a verb run from a
+    // subdirectory has to resolve the same way — otherwise it reports an empty history for a
+    // project that has one (#1004).
+    eclipse_core::checkpoints::workdir_for(&asked).unwrap_or(asked)
 }
 
 fn human(mut n: u64) -> String {
@@ -173,18 +178,41 @@ pub fn rollback(
     dir: Option<PathBuf>,
     all: bool,
     file: Option<String>,
+    dry_run: bool,
 ) -> Result<()> {
     let cp = open(cfg)?;
     let dir = project(cfg, dir);
-    let report = cp
-        .restore(&dir, rev, file.as_deref(), all)
-        .map_err(|why| anyhow::anyhow!(why))?;
-    if report.restored.is_empty() && report.skipped.is_empty() {
+    let report = if dry_run {
+        cp.restore_plan(&dir, rev, file.as_deref(), all)
+    } else {
+        cp.restore(&dir, rev, file.as_deref(), all)
+    }
+    .map_err(|why| anyhow::anyhow!(why))?;
+    if report.restored.is_empty() && report.removed.is_empty() && report.skipped.is_empty() {
         println!(
             "{}",
             style.dim("nothing differed at that snapshot: the working tree already matches it")
         );
         return Ok(());
+    }
+    let verb = |what: &str| {
+        if dry_run {
+            format!("would {what}")
+        } else {
+            what.to_string()
+        }
+    };
+    if report.unknown_provenance {
+        // The one case where a hand edit looks exactly like the agent's own write: say so, and say
+        // where the way back is.
+        println!(
+            "{}",
+            style.yellow(
+                "no record of what the agent wrote in this project (a session that only used \
+                 shell, or a ledger a crash lost), so a hand edit here is indistinguishable from \
+                 the agent's."
+            )
+        );
     }
     if !report.restored.is_empty() {
         println!(
@@ -195,6 +223,19 @@ pub fn rollback(
             dir.display()
         );
         for path in &report.restored {
+            println!("  {path}");
+        }
+    }
+    if !report.removed.is_empty() {
+        // A deletion is not a restore: say which verb ran, and never fold the two lists together.
+        println!(
+            "{} {} file(s) not in snapshot {} were deleted from {}:",
+            style.red(&verb("delete")),
+            report.removed.len(),
+            rev,
+            dir.display()
+        );
+        for path in &report.removed {
             println!("  {path}");
         }
     }
@@ -209,7 +250,25 @@ pub fn rollback(
         }
         println!(
             "{}",
-            style.dim("`--all` restores those too, and overwrites what was typed into them since.")
+            style.dim(
+                "`--all` restores those too, and deletes files the snapshot never held. \
+                 Nothing here was a deletion: a safe rollback only puts files back."
+            )
+        );
+    }
+    if dry_run {
+        println!(
+            "{}",
+            style.dim(
+                "dry run: nothing was changed. Run the same command without --dry-run to apply it."
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            style.dim(
+                "the tree as it was before this rollback is saved as the newest snapshot (`rollback 1 --all` undoes it)."
+            )
         );
     }
     Ok(())
@@ -243,13 +302,23 @@ pub fn diff(
 pub fn prune(cfg: &Config, style: &Style) -> Result<()> {
     let cp = open(cfg)?;
     let before = cp.size_bytes();
-    let dropped = cp.prune();
+    let (dropped, problems) = cp.prune();
     let after = cp.size_bytes();
+    for why in &problems {
+        println!("{} {why}", style.yellow("could not prune:"));
+    }
     if dropped == 0 {
-        println!(
-            "{}",
-            style.dim("nothing to prune: the store is inside its caps")
-        );
+        if problems.is_empty() {
+            println!(
+                "{}",
+                style.dim("nothing to prune: the store is inside its caps")
+            );
+        } else {
+            println!(
+                "{}",
+                style.dim("nothing was dropped: see the failures above")
+            );
+        }
         return Ok(());
     }
     println!(

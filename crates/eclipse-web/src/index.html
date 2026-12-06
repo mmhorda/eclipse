@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf" content="{{CSRF}}">
 <link rel="icon" href="/favicon.ico" sizes="any">
+<!-- `#813`: the terminal's renderer, vendored under `static/terminal/` — `VENDORED.md`
+     there records the version and the hashes. Only the dashboard uses it. -->
+<link rel="stylesheet" href="/static/terminal/xterm.css">
 <title>eclipse</title>
 <style>
   {{PALETTE}}
@@ -19,9 +22,20 @@
      One attribute is the whole layout: `main { flex:1 }` grows into the space it already
      claims, nothing is re-measured in script, and a page served closed paints closed. */
   aside#sessionsrail[hidden] { display:none; }
-  #railtoggle { background:transparent; border:1px solid var(--line); color:var(--dim);
-    border-radius:6px; padding:0 7px; font:inherit; line-height:20px; cursor:pointer; }
-  #railtoggle:hover, #railtoggle:focus-visible { color:var(--fg); }
+  /* `#964`, `#1010`: the two pane toggles on this row are one control in two places, so they share
+     one rule — a glyph in a drawn box, the same height, the same colour at rest and on hover, and an
+     icon that inherits that colour so the `[aria-expanded="true"]` rule below turns it accent with
+     no second rule. `align-self:center` because a flex item's baseline is its content's, and an
+     icon's is its bottom edge: baseline alignment would hang the folder over the row. */
+  #railtoggle, #filesbtn, #termbtn { background:transparent; border:1px solid var(--line);
+    color:var(--dim);
+    border-radius:6px; padding:0 7px; font:inherit; line-height:20px; height:22px;
+    box-sizing:border-box; cursor:pointer; display:inline-flex; align-items:center;
+    align-self:center; }
+  #railtoggle:hover, #railtoggle:focus-visible,
+  #filesbtn:hover, #filesbtn:focus-visible,
+  #termbtn:hover, #termbtn:focus-visible { color:var(--fg); }
+  #filesbtn svg, #termbtn svg { display:block; }
   /* Below the breakpoint a column that pushes the transcript is unusable whatever its width
      (390 px of phone, 260 px of rail), so the rail floats over the page instead and closes on
      `Escape`, a tap outside it, or its own button. */
@@ -95,7 +109,10 @@
   /* A task that died and a child that failed are the rows their section opened itself for: red,
      the colour the transcript already gives a failed call. */
   .prows li.bad { color:var(--bad); }
-  #models { position:absolute; right:20px; bottom:calc(100% + 6px); z-index:20; min-width:280px;
+  /* `#1010`: the menu is the pill's, so it hangs from the pill — a wrapper carries the position,
+     and the menu's right edge is the pill's right edge whatever else the row grows. */
+  #modelwrap { position:relative; flex:none; display:inline-flex; align-items:center; }
+  #models { position:absolute; right:0; bottom:calc(100% + 6px); z-index:20; min-width:280px;
     max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
     border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); }
   #models button { display:block; width:100%; text-align:left; background:transparent; color:var(--fg);
@@ -339,7 +356,7 @@
   #filestree button.entry.dir.open::before { content:'\25BE '; }
   #filestree .size { color:var(--faint); margin-left:6px; }
   #filestree .err { color:var(--bad); padding:2px 6px; }
-  #filesbtn[aria-expanded="true"] { color:var(--accent); }
+  #filesbtn[aria-expanded="true"], #termbtn[aria-expanded="true"] { color:var(--accent); }
   /* The update badge: a standing line at the top of the transcript column, opposite the header's
      version, shown only while the install is behind. The page never checks for itself — the
      gateway's schedule writes the cache and this reads it. */
@@ -357,6 +374,15 @@
     border:1px solid var(--line); border-radius:4px; padding:5px 8px; margin-bottom:6px; }
   #updatepop .why { color:var(--dim); font-size:12px; margin:8px 0 0; }
   #log { flex:1; overflow-y:auto; padding:20px; }
+  /* `#813`: the terminal is the chat column's last child, so opening it takes height from the
+     transcript — the composer and the chat move up rather than being covered. Closed is 0 and
+     draws nothing, which is today's layout to the pixel. Esc belongs to the shell, so the header's
+     button is the only way out; do not add a key handler that closes this. */
+  #terminal { flex:0 0 auto; height:0; overflow:hidden; border-top:1px solid var(--line);
+    background:var(--panel); transition:height .18s ease; }
+  #terminal.open { height:50%; }
+  @media (max-width: 640px) { #terminal.open { height:60%; } }
+  #terminal .xterm { height:100%; padding:6px 0 0 8px; }
   /* The column is the pane (#237). It used to be a letter-sized ribbon centred between two gutters
      while the sidebar ran to its own edge — two halves of one page, measured differently. There is
      no maximum width here on purpose: a cap is the thing that made the page read as a document in
@@ -963,20 +989,33 @@
          (already `position:relative`) for the same reason the model menu does. -->
     <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
     <span id="effort" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
-    <!-- `#811`: the workspace pane's toggle. It sits on the same row as the model and effort —
-         the other things this session is doing — and the shortcut is in its title, because a pane
-         nobody can find is a pane nobody has. -->
-    <button id="filesbtn" type="button" aria-expanded="false" aria-controls="files"
-            title="the workspace the agent writes into (Ctrl+Shift+F)">files</button>
     <!-- The model is the most-changed setting in the app, so it sits in the row that already
-         answers "what is this doing", not under the wordmark styled as a footnote (#238). -->
-    <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
-            title="the model the next turn uses — click to switch">{{MODEL}}</button>
-    <div id="models" hidden role="menu" aria-label="model">
-      <div id="modellist"></div>
-      <div id="modelsub" hidden></div>
-      <div id="modelnote"></div>
-    </div>
+         answers "what is this doing", not under the wordmark styled as a footnote (#238). The
+         wrapper is what the menu hangs from: the pill's own right edge, whatever follows it. -->
+    <span id="modelwrap">
+      <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
+              title="the model the next turn uses — click to switch">{{MODEL}}</button>
+      <div id="models" hidden role="menu" aria-label="model">
+        <div id="modellist"></div>
+        <div id="modelsub" hidden></div>
+        <div id="modelnote"></div>
+      </div>
+    </span>
+    <!-- `#811`, `#1010`: the workspace pane's toggle, and the row's last control. It opens a pane,
+         so it comes after the settings the row reports rather than between them, and it is drawn
+         like the rail's toggle — a glyph in a drawn box — because that is how this row already
+         spells "this opens something". A glyph cannot carry the word the button used to show, so
+         the word is an `aria-label` and the shortcut stays in the title. -->
+    <button id="filesbtn" type="button" aria-expanded="false" aria-controls="files"
+            aria-label="the workspace pane"
+            title="the workspace the agent writes into (Ctrl+Shift+F)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 4.2a1.1 1.1 0 0 1 1.1-1.1h3.1l1.5 1.7h5.9a1.1 1.1 0 0 1 1.1 1.1v6.9a1.1 1.1 0 0 1-1.1 1.1H2.7a1.1 1.1 0 0 1-1.1-1.1z"/></svg></button>
+    <!-- `#813`: the terminal's toggle, immediately after the folder because the two are the
+         same kind of control — a pane in the chat column, opened from this row. Drawn like it:
+         a bordered box with a `currentColor` glyph, the word in `aria-label`, the shortcut in
+         `title`, and accent while the drawer is open. -->
+    <button id="termbtn" type="button" aria-expanded="false" aria-controls="terminal"
+            aria-label="the terminal"
+            title="your shell in the workspace (Ctrl+Shift+`)"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l-3.5 3.5"/><path d="M8.5 11.5h5.5"/></svg></button>
   </div>
   <div id="status">{{STATUS}}</div>
   <!-- `#723`: the panel, above the composer — plan, background, queued and delegates, in that fixed
@@ -1019,6 +1058,10 @@
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
   </form>
+  <!-- `#813`: the terminal, the chat column's last child. It is a drawer, not an overlay: while
+       it is open the transcript gives up the height and the composer sits above it, in that
+       order, so nothing is covered. Closed it is 0 high and draws nothing. -->
+  <section id="terminal" hidden aria-label="your shell"></section>
 </main>
 <aside id="files" class="files" hidden aria-label="workspace files">
   <header>
@@ -1028,6 +1071,11 @@
   </header>
   <div id="filestree" role="tree" aria-label="the workspace the agent writes into"></div>
 </aside>
+<!-- `#813`: the terminal's renderer and its fit addon, deferred so they load after the document
+     and before any click can reach them — the page's own script is inline and runs while the
+     document parses, so it must not touch `Terminal` until a handler does. -->
+<script defer src="/static/terminal/xterm.js"></script>
+<script defer src="/static/terminal/addon-fit.js"></script>
 <script>
 (() => {
   // Anything that changes something carries the session's CSRF token. The guard accepts a browser
@@ -1457,11 +1505,32 @@
         });
     });
 
-    const get = document.createElement('a');
+    // `#944` fixed the tree's download and left this one: a plain anchor saved the server's
+    // `{"error": …}` body under the file's name when the path was refused (`#1006`). The bytes are
+    // fetched first and handed over only on a 2xx.
+    const get = document.createElement('button');
+    get.type = 'button';
     get.className = 'verb';
     get.textContent = 'download';
-    get.href = '/api/fs/download?path=' + encodeURIComponent(file);
-    get.setAttribute('download', base);
+    get.addEventListener('click', () => {
+      fetch('/api/fs/download?path=' + encodeURIComponent(file), { credentials: 'same-origin' })
+        .then(r => {
+          if (r.status === 401) { location.reload(); return null; }
+          return r.ok ? r.blob() : null;
+        })
+        .then(blob => {
+          if (!blob) return;
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = base;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 10000);
+        })
+        .catch(() => {});
+    });
 
     box.appendChild(view);
     box.appendChild(get);
@@ -3563,13 +3632,16 @@
     // A screenshot is not text: `getData('text')` is empty for one, which is exactly what a plain
     // keypress looks like — so the old handler returned and the picture was never sent. Pictures
     // go where the picker's go (#963); text keeps the caret, the chip and all.
+    const text = data.getData('text');
+    // `#963`/`#1006`: a spreadsheet range, or rich text from a word processor, arrives with an
+    // image *beside* `text/plain`. The picture branch used to run first and return, so the text was
+    // dropped — take the picture path only when there is no text at all.
     const pictures = Array.from((data && data.files) || []).filter(f => f.type && f.type.startsWith('image/'));
-    if (pictures.length) {
+    if (pictures.length && !text) {
       e.preventDefault();
       attachPictures(pictures);
       return;
     }
-    const text = data.getData('text');
     if (!text || fitsInline(text)) return;   // a path or a sentence lands where the caret is
     e.preventDefault();
     const chip = chipFor(text);
@@ -5573,6 +5645,86 @@
     }
   });
   try { if (localStorage.getItem(KEY) === '1') setOpen(true); } catch (e) {}
+
+  // `#813`: the terminal — the chat column's last child, opened from the header and nowhere else.
+  // Created on first open and thrown away on close, because closing also kills the shell: a
+  // kept-alive emulator would show a prompt with nothing behind it. Escape is not a way out — inside
+  // a terminal Escape belongs to the shell — so there is deliberately no handler for it here.
+  const termpane = document.getElementById('terminal');
+  const termbtn = document.getElementById('termbtn');
+  let term = null, termsock = null, termfit = null;
+  // The palette is the table's, not this page's: the custom properties the stylesheet draws with
+  // are the ones the emulator paints with, so the pane and the page cannot drift apart.
+  const tokenOf = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+  const terminalOpen = () => {
+    termpane.hidden = false;
+    termpane.classList.add('open');
+    termbtn.setAttribute('aria-expanded', 'true');
+    if (!term) {
+      term = new Terminal({
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+        fontSize: 13,
+        cursorBlink: true,
+        scrollback: 2000,
+        theme: { background: tokenOf('--bg'), foreground: tokenOf('--fg') },
+      });
+      termfit = new FitAddon.FitAddon();
+      term.loadAddon(termfit);
+      term.open(termpane);
+      // The drawer is still sliding open at this instant, so its height is 0 and a fit here would
+      // measure nothing. The observer below fits as the height arrives.
+      if (termpane.clientHeight > 8) termfit.fit();
+      term.onData((d) => { if (termsock && termsock.readyState === 1) termsock.send(d); });
+      new ResizeObserver(() => {
+        termfit.fit();
+        if (termsock && termsock.readyState === 1)
+          termsock.send(JSON.stringify({ resize: [term.cols, term.rows] }));
+      }).observe(termpane);
+      connectTerminal();
+    }
+    term.focus();
+  };
+
+  const connectTerminal = () => {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    termsock = new WebSocket(`${proto}://${location.host}/api/ws/terminal`);
+    termsock.binaryType = 'arraybuffer';
+    termsock.onmessage = (e) => term.write(new Uint8Array(e.data));
+    termsock.onclose = (e) => {
+      // Each gate closes with its own sentence in `reason`, and a shell that exited closes 1000.
+      // Anything else is said in one dim line: a pane that goes blank is a pane that explains
+      // nothing.
+      if (e.code !== 1000 && term)
+        term.writeln(`\r\n\x1b[2m[${e.code}] ${e.reason || 'the terminal closed'}\x1b[0m`);
+    };
+  };
+
+  const terminalClose = () => {
+    termpane.classList.remove('open');
+    termbtn.setAttribute('aria-expanded', 'false');
+    // After the slide, not during it: the drawer has to stay in the layout until its height is 0,
+    // and a reopen inside those 180 ms must not be hidden by this timer landing late.
+    setTimeout(() => {
+      if (!termpane.classList.contains('open')) termpane.hidden = true;
+    }, 180);
+    if (termsock) { termsock.close(); termsock = null; }
+    if (term) { term.dispose(); term = null; termfit = null; }
+  };
+
+  const terminalToggle = () => (term ? terminalClose() : terminalOpen());
+  if (termpane && termbtn) {
+    termbtn.addEventListener('click', terminalToggle);
+    // Ctrl+Shift+` — the terminal convention. `code` is the part a layout cannot move; the two
+    // characters cover the layouts that report the shifted glyph.
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey && e.shiftKey && !e.altKey &&
+          (e.code === 'Backquote' || e.key === '`' || e.key === '~')) {
+        e.preventDefault();
+        terminalToggle();
+      }
+    });
+  }
 
   // `#964`: the session rail is a column on a wide screen and an overlay on a narrow one, and it
   // answers to a button in *main's* row — a control inside the sidebar disappears with the sidebar,

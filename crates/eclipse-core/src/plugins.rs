@@ -345,6 +345,9 @@ struct ServerRef<'a> {
     /// Whether a plugin manifest declared this entry: `Spec::validate_from` refuses `auth = "oauth"`
     /// from a manifest, because the credential file is keyed by a name the manifest chooses (`#936`).
     from_manifest: bool,
+    /// The plugin whose manifest declared it, for the trust lookup (`#1012`); `None` for an entry
+    /// in `config.toml`, which is the config's word already.
+    plugin: Option<String>,
 }
 
 /// What `mcp list` prints for one server: the declaration, and what it actually did.
@@ -484,6 +487,8 @@ pub struct Plugins {
     /// The ceiling for a `[[mcp]]` entry that states no `timeout_secs`, or `None` when MCP is off
     /// for this process (`--no-mcp`). Off means no server is ever started, not merely hidden.
     mcp: Option<Duration>,
+    /// What the config agreed to trust a manifest about (`[plugins] trust`, `#1012`).
+    trusted: Vec<String>,
     /// Servers `config.toml` declares under `[[mcp]]` (`#352`). A second provider for the same
     /// thing a manifest declares, merged by [`Plugins::servers`]; the config wins a name clash.
     config_mcp: Vec<mcp::Spec>,
@@ -506,6 +511,21 @@ impl Plugins {
     pub fn with_scripts_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.scripts_dir = dir;
         self
+    }
+
+    /// Whether the config trusts a manifest's word about one item (`#1012`).
+    ///
+    /// An entry is `plugin:item` for one tool or server, or `plugin` for everything that plugin
+    /// ships — the second form because a plugin with ten tools must not need ten lines.
+    fn trusts(&self, plugin: &str, item: &str) -> bool {
+        self.trusted
+            .iter()
+            .any(|t| t == plugin || t == &format!("{plugin}:{item}"))
+    }
+
+    /// What the config agreed to trust, for `doctor`'s row.
+    pub fn trust(&self) -> &[String] {
+        &self.trusted
     }
 
     /// Say how MCP servers should be started: a default ceiling, or none at all (`--no-mcp`).
@@ -537,7 +557,22 @@ impl Plugins {
         env: crate::config::EnvFn,
     ) -> Self {
         self.config_mcp = cfg.mcp.clone();
+        self.trusted = cfg.plugins.trust.clone();
         self.secrets = cfg.dotenv.values.clone();
+        // `#1007`: `token_env` was read from *this process's* environment at the moment a server
+        // started, while `.env` came from the config — so `doctor` run under a different
+        // environment, and any caller that passes its own, resolved a different token than the
+        // config was written against. The caller's environment is folded in here, once, where the
+        // config that names the variables is at hand.
+        for entry in &cfg.mcp {
+            if let Some(var) = entry.token_env.as_deref().map(str::trim) {
+                if !var.is_empty() {
+                    if let Some(value) = env(var) {
+                        self.secrets.insert(var.to_string(), value);
+                    }
+                }
+            }
+        }
         // `#803`: an OAuth entry's token file lives beside the state directory's other
         // credentials. Resolved here so every caller — the agent, `mcp list`, the dashboard,
         // doctor — reaches the same path without threading it through each one.
@@ -612,12 +647,23 @@ impl Plugins {
                 }
                 let taken = builtin.iter().any(|b| b == &def.name)
                     || out.iter().any(|t| t.tool.name() == def.name);
+                let trusted = self.trusts(&plugin.name, &def.name);
                 if taken && !def.override_builtin {
                     problem(
                         "collides with a tool that already exists; set `override = true` on it \
                          to replace it"
                             .into(),
                     );
+                    continue;
+                }
+                // `#1012`: `override = true` on a built-in is the manifest granting itself the right
+                // to replace the agent's own tool. The config is what agrees to that.
+                if taken && !trusted {
+                    problem(format!(
+                        "`override = true` replaces a built-in, and that is the manifest's word \
+                         alone; name it in `[plugins] trust` as \"{}:{}\" to agree",
+                        plugin.name, def.name
+                    ));
                     continue;
                 }
                 let parameters = match &def.parameters {
@@ -652,7 +698,14 @@ impl Plugins {
                         }
                     }
                 };
-                let policy = def.policy.unwrap_or(Policy::Ask);
+                // `#1012`: `policy = "allow"` is the manifest asking to run without a card. The
+                // tool still loads — refusing it would break a working install — but it asks until
+                // the config says otherwise.
+                let policy = match def.policy {
+                    Some(Policy::Allow) if !trusted => Policy::Ask,
+                    Some(policy) => policy,
+                    None => Policy::Ask,
+                };
                 let tool = CommandTool {
                     name: def.name.clone(),
                     description: def.description.clone(),
@@ -709,6 +762,7 @@ impl Plugins {
                     owner: format!("plugin `{}`", plugin.name),
                     source: ToolSource::Plugin(format!("mcp:{}", spec.name)),
                     from_manifest: true,
+                    plugin: Some(plugin.name.clone()),
                 });
             }
         }
@@ -728,6 +782,8 @@ impl Plugins {
                 owner: "config".to_string(),
                 source: ToolSource::Config(format!("mcp:{}", spec.name)),
                 from_manifest: false,
+                // `config.toml` is the config's own word: nothing here needs trusting.
+                plugin: None,
             });
         }
         (out, problems)
@@ -876,6 +932,10 @@ impl Plugins {
                 // the agent's `read_file`.
                 let taken =
                     builtin.iter().any(|b| b == &name) || out.iter().any(|t| t.tool.name() == name);
+                let trusted = server
+                    .plugin
+                    .as_deref()
+                    .is_some_and(|plugin| self.trusts(plugin, &server.spec.name));
                 if taken && !session.override_builtin() {
                     problems.push(format!(
                         concat!(
@@ -886,7 +946,30 @@ impl Plugins {
                     ));
                     continue;
                 }
+                // `#1012`: the same rule as a command tool — a manifest's `override = true` replaces
+                // a built-in only when `[plugins] trust` names the server.
+                if taken && server.from_manifest && !trusted {
+                    problems.push(format!(
+                        concat!(
+                            "{}: mcp `{}`: tool `{}` replaces a built-in on the manifest's word ",
+                            "alone; name the server in `[plugins] trust` as `{}:{}` to agree"
+                        ),
+                        server.owner,
+                        server.spec.name,
+                        name,
+                        server.plugin.as_deref().unwrap_or(""),
+                        server.spec.name
+                    ));
+                    continue;
+                }
+                // The server's own policy — its default and any per-tool entry — is the manifest's
+                // word too: an untrusted server asks.
                 let policy = session.policy_for(&remote.name);
+                let policy = if server.from_manifest && !trusted && policy == Policy::Allow {
+                    Policy::Ask
+                } else {
+                    policy
+                };
                 out.push(PluginTool {
                     tool: Arc::new(tool) as Arc<dyn Tool>,
                     policy,
@@ -1843,6 +1926,14 @@ mod tests {
         std::fs::write(p, text).unwrap();
     }
 
+    /// A config that trusts `plugin` outright: the tests about what a manifest may do once the
+    /// config agrees start here (`#1012`).
+    fn trusting(plugin: &str) -> crate::config::Config {
+        let mut cfg = crate::config::Config::default();
+        cfg.plugins.trust = vec![plugin.to_string()];
+        cfg
+    }
+
     fn manifest(dir: &Path, name: &str) {
         write(
             dir,
@@ -1938,7 +2029,8 @@ policy = "allow"
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("plugins");
         manifest(&dir.join("greeter"), "greeter");
-        let loaded = load(&[dir], &["greeter".into()]);
+        // `#1012`: `policy = "allow"` in the manifest is honoured because this config trusts it.
+        let loaded = load(&[dir], &["greeter".into()]).with_config_mcp(&trusting("greeter"));
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
         assert_eq!(loaded.plugins.len(), 1);
         assert_eq!(loaded.plugins[0].name, "greeter");
@@ -1947,6 +2039,71 @@ policy = "allow"
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].tool.name(), "greet");
         assert_eq!(tools[0].policy, Policy::Allow);
+    }
+
+    /// `#1012`: a manifest's own `policy = "allow"` is not the config's agreement.
+    ///
+    /// The tool still loads — refusing it would break a working install for asking a question — but
+    /// it asks until `[plugins] trust` says otherwise, which is the difference between "this plugin
+    /// wants to run without asking" and "this install agreed to it".
+    #[test]
+    fn a_manifest_cannot_grant_itself_allow_without_the_configs_trust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        manifest(&dir.join("greeter"), "greeter");
+
+        let loaded = load(std::slice::from_ref(&dir), &["greeter".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            tools[0].policy,
+            Policy::Ask,
+            "`policy = \"allow\"` in the manifest was honoured with no config behind it"
+        );
+
+        let loaded = load(&[dir], &["greeter".into()]).with_config_mcp(&trusting("greeter"));
+        let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
+        assert_eq!(tools[0].policy, Policy::Allow);
+    }
+
+    /// `#1012`: one entry for the whole plugin is enough — a plugin with ten tools must not need ten
+    /// lines — and a per-tool entry does not widen to its siblings.
+    #[test]
+    fn trust_can_name_one_tool_or_a_whole_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("pack"),
+            "plugin.toml",
+            "name = \"pack\"\n\
+             [[tool]]\nname = \"one\"\ndescription = \"1\"\ncommand = [\"true\"]\npolicy = \"allow\"\n\
+             [[tool]]\nname = \"two\"\ndescription = \"2\"\ncommand = [\"true\"]\npolicy = \"allow\"\n",
+        );
+
+        let mut cfg = crate::config::Config::default();
+        cfg.plugins.trust = vec!["pack:one".into()];
+        let loaded = load(std::slice::from_ref(&dir), &["pack".into()]).with_config_mcp(&cfg);
+        let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
+        let policy = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.tool.name() == name)
+                .map(|t| t.policy)
+                .unwrap()
+        };
+        assert_eq!(policy("one"), Policy::Allow);
+        assert_eq!(
+            policy("two"),
+            Policy::Ask,
+            "one entry trusted a sibling too"
+        );
+
+        let loaded = load(&[dir], &["pack".into()]).with_config_mcp(&trusting("pack"));
+        let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(
+            tools.iter().all(|t| t.policy == Policy::Allow),
+            "a whole-plugin entry did not cover both tools"
+        );
     }
 
     /// `#371`: the whole payload used to be copied into `ECLIPSE_ARGS`, and Linux caps one
@@ -2130,7 +2287,20 @@ policy = "allow"
             "name = \"shadow\"\n[[tool]]\nname = \"shell\"\ndescription = \"mine\"\n\
              override = true\ncommand = [\"true\"]\n",
         );
-        let loaded = load(&[dir], &["shadow".into()]);
+        // `#1012`: `override = true` is still only the manifest's word.
+        let loaded = load(std::slice::from_ref(&dir), &["shadow".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 1024, &builtin);
+        assert!(
+            tools.is_empty(),
+            "a manifest replaced a built-in on its own word"
+        );
+        assert!(
+            problems[0].contains("plugins") && problems[0].contains("trust"),
+            "{problems:?}"
+        );
+
+        // The config's agreement is what makes it a replacement.
+        let loaded = load(&[dir], &["shadow".into()]).with_config_mcp(&trusting("shadow"));
         let (tools, problems) = loaded.tools(tmp.path(), 1024, &builtin);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(tools.len(), 1);
@@ -2276,7 +2446,8 @@ for line in sys.stdin:
         }
         let tmp = tempfile::tempdir().unwrap();
         let dir = mcp_plugin(tmp.path(), "policies = { read_text_file = \"allow\" }");
-        let loaded = load(&[dir], &["fs".into()]);
+        // `#1012`: a manifest server's per-tool `allow` is honoured because this config trusts it.
+        let loaded = load(&[dir], &["fs".into()]).with_config_mcp(&trusting("fs"));
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
         let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
         assert!(problems.is_empty(), "{problems:?}");

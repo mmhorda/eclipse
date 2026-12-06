@@ -6,14 +6,12 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** **0.13.4**, alpha, **public** (cut 2026-12-03). M1–M27 are done — the last five
-  are M23 (sessions you can manage), M24 (settings in both surfaces, and `doctor`), M25 (the
-  gateway), M26 (the archive as memory) and M27 (the mouse keeps selection and paste). The tree
-  is **132 630 lines of Rust in four crates** — `eclipse-core` 82 003, `eclipse-cli` 35 689,
-  `eclipse-web` 13 619, `eclipse-gateway` 1 319, over 126 files — plus a hand-written dashboard
-  (`index.html`) and a TOML writer that keeps a file's comments. **2 003 tests**, `fmt` +
-  `clippy -D warnings` clean, CI green on both jobs (`verify`, and the same suite on MSRV 1.95)
-  for every push.
+- **Status:** **0.24.0**, **beta**, **public** (cut 2026-12-06). M1–M27 are done. The tree is
+  **177 864 lines of Rust in four crates** — `eclipse-core` 111 950, `eclipse-cli` 44 056,
+  `eclipse-web` 18 578, `eclipse-gateway` 3 280 — plus a hand-written dashboard (`index.html`) and
+  a TOML writer that keeps a file's comments. **2 578 test functions**, `fmt` + `clippy -D
+  warnings` clean, CI green on both jobs (`verify`, and the same suite on MSRV 1.95) for every
+  push. **The issue backlog is empty.**
 - **What it is now:** a whole agent from one binary, and no service needed to start it. The loop
   — streaming, reasoning, tool calls, compaction — behind three front ends over one command
   table (REPL, full-screen TUI, loopback dashboard); sessions in SQLite with search and
@@ -24,23 +22,25 @@ milestone below carries the design decisions already made so they are not re-lit
   gateway carrying the OpenAI-compatible `/v1/chat/completions` endpoint, the dashboard and the
   scheduled upgrade check on one pid, with both upgrade channels and four crates on crates.io.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**. Every
-  tag from `v0.1.0` to `v0.13.4` is a GitHub release carrying an x86_64 Linux tarball and
-  `SHA256SUMS`; all four crates are published from **0.13.2** onward (`#241`). The repository is
-  the only remote copy, so a push is the backup, and the update notice works because the release
-  API answers without a token.
-- **What the work is now:** not milestones. The `agy` audit turned the loop, the surfaces and
-  the docs over line by line and filed **228 issues**; 188 are fixed and closed and **40 are
-  open** — 12 major, 28 minor — alongside 8 enhancements and 3 roadmap items. A batch of related
-  fixes lands on `develop`, a patch release carries it, the next cluster starts. *The audit
-  backlog* below is the queue; the issue is the finding, and it carries the `path:line`, the
-  proof and the **Done when** list.
-- **How a release is cut:** `chore(release): X.Y.Z` on a branch off `develop` — workspace
-  version in `Cargo.toml`, `Cargo.lock`, and the dated `CHANGELOG.md` section — then a pull
-  request from `develop` into `main` (the branch policy refuses anything else), squash-merged on
-  green, the tag cut on that merge commit, and the four crates published in dependency order
-  afterwards. The release workflow refuses a tag that is not an ancestor of `origin/main`, and
-  refuses one whose version disagrees with `Cargo.toml`. 2026-12-03 carried **0.12.7 → 0.13.4**
-  that way, one release per remediation batch: the audit set that cadence, it is not an accident.
+  tag from `v0.1.0` to `v0.24.0` is a GitHub release carrying an x86_64 Linux tarball and
+  `SHA256SUMS`. All four crates are on crates.io from **0.13.2** onward, but the newest published
+  set is **0.22.1**: publishing is a separate step, done when it is worth it, not on every
+  release (`#241`). The repository is the only remote copy, so a push is the backup, and the
+  update notice works because the release API answers without a token.
+- **What the work is now:** not milestones. The `agy` audit turned the loop, the surfaces and the
+  docs over line by line and filed **228 issues**; every one of them is closed, and so is the rest
+  of the backlog — **0 open** at the 0.24.0 cut. What is left is the `Later` list and the
+  non-goals. A new finding gets an issue in the audit's shape: what is true today with a
+  `path:line`, the proof, and a **Done when** list. *The audit backlog* section below is the
+  record of that sweep, not a queue.
+- **How a release is cut:** `chore(release): X.Y.Z` on a branch off `develop` — the workspace
+  version in `Cargo.toml` together with the four internal pins (the CLI and the web crate on
+  `eclipse-core`, the gateway on both), `Cargo.lock`, and the dated `CHANGELOG.md` section —
+  merged into `develop`, then a pull request from `develop` into `main` merged with a **merge
+  commit** (the branch policy refuses anything else, and a squash loses the shared history), and
+  the tag cut on that merge commit. The release workflow refuses a tag that is not an ancestor of
+  `origin/main`, and refuses one whose version disagrees with `Cargo.toml`. Publishing the crates
+  is a separate step in dependency order, when it is worth doing.
 - **A release that adds, removes or renames a config key bumps `CONFIG_VERSION`** and writes
   `crates/eclipse-core/tests/fixtures/starter-v<N>.keys`; `tests/config_shape.rs` fails until it
   does. Without the bump the file's stamp says the new shape is the old one, so `config migrate`

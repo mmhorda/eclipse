@@ -254,8 +254,12 @@ pub enum Action {
     None,
     /// Open this stored session: the loop loads it, because loading is I/O.
     Resume(String),
-    /// Send this text to the model.
-    Submit(String),
+    /// Send this text to the model. `bang` says whether a leading `!` is a shell command: it is
+    /// not, when the line began with a paste chip (#994).
+    Submit {
+        text: String,
+        bang: bool,
+    },
     /// Stop the run in flight; the prompt stays in the session.
     CancelRun,
     Quit,
@@ -266,6 +270,47 @@ pub enum Action {
     PickModel(String, Option<String>),
     /// `/model` step one: ask this route what it serves.
     PickProvider(String),
+}
+
+/// Which surface owns the keyboard, most-owning first (`#1008`).
+///
+/// The routing in `tui::act` is a chain of `if`s, and the order *is* the precedence: a question
+/// outranks an approval, which outranks the session list, which outranks the command menu. This
+/// makes that order a value — one the routing reads and a test can enumerate, so the two cannot
+/// drift apart. The audit found three separate routing bugs (#994, #995, #996) on this chain, each
+/// of them a combination nobody had written down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    /// The question panel, with its free-text row and its jump digits.
+    Question,
+    /// An approval card: answers, movement, and the grace window for keys already being typed.
+    Approval,
+    /// The session, model or task list.
+    Picker,
+    /// The `/` command menu.
+    Menu,
+    /// The composer, with a run in flight: Enter steers and escape cancels.
+    Running,
+    /// The composer, idle.
+    Line,
+}
+
+impl App {
+    pub fn overlay(&self) -> Overlay {
+        if self.asking.is_some() {
+            Overlay::Question
+        } else if self.approval.is_some() {
+            Overlay::Approval
+        } else if self.picker.is_some() {
+            Overlay::Picker
+        } else if self.menu.is_some() {
+            Overlay::Menu
+        } else if self.running {
+            Overlay::Running
+        } else {
+            Overlay::Line
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -435,6 +480,9 @@ pub struct App {
     /// Pastes that were too big, or too multi-line, to sit in a one-line composer. The line shows
     /// a chip and this keeps the text, which goes back in on submit.
     pub pastes: Vec<Paste>,
+    /// Cards that arrived while another dialog was up. A gate that is overwritten is a gate
+    /// nobody saw, reported as if the person had refused it (#997).
+    pub pending_approvals: std::collections::VecDeque<Approval>,
     /// The next frame clears the terminal first: `/clear` and `^L` drop what is in the scrollback,
     /// not just the blocks that produced it (`#870`).
     pub wipe: bool,
@@ -915,6 +963,7 @@ impl App {
             yolo: crate::yolo::Yolo::new(false),
             config_path: None,
             pastes: Vec::new(),
+            pending_approvals: std::collections::VecDeque::new(),
             next_paste: 1,
             wipe: false,
             update: None,
@@ -1652,6 +1701,17 @@ impl App {
             // A closed receiver means the run was cancelled meanwhile: nothing to tell.
             let _ = a.reply.send(choice);
         }
+        self.show_next_card();
+    }
+
+    /// Put the next queued card up, once the frame is free.
+    pub fn show_next_card(&mut self) {
+        if self.approval.is_some() || self.asking.is_some() {
+            return;
+        }
+        if let Some(next) = self.pending_approvals.pop_front() {
+            self.approval = Some(next);
+        }
     }
 
     /// `#714`: answer the model's question and close the panel. A closed receiver means the run
@@ -1660,6 +1720,7 @@ impl App {
         if let Some(a) = self.asking.take() {
             let _ = a.reply.send(answer);
         }
+        self.show_next_card();
     }
 
     /// The answer the cursor is on, without moving it.

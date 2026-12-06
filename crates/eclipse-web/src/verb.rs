@@ -61,15 +61,27 @@ impl Answer {
 /// The rule is `bang::parse`'s: a leading `!` after indentation. `!!x` is a bang too — the terminal
 /// hands `!x` to the shell, because `!!` is history expansion and the extra bang is what the typist
 /// meant. Anything else (`fix it!`, `a ! b`) is prose and reaches the model as it always did.
-pub fn bang_refusal(line: &str) -> Option<Answer> {
+///
+/// `#813`: the page has a terminal of its own now, so the refusal can name it — but only when
+/// `[web] terminal` turned it on. A sentence that points at a `>_` button the row does not
+/// carry sends the reader looking for the wrong thing, which is how a correct refusal gets
+/// read as a bug.
+pub fn bang_refusal(line: &str, terminal: bool) -> Option<Answer> {
     if !line.trim_start().starts_with('!') {
         return None;
     }
-    Some(Answer::refused(
+    let tail = if terminal {
+        "Type it in the terminal below the composer (the `>_` button), or send it without the \
+         `!` to ask about it."
+    } else {
+        "Type it in the terminal, or send it without the `!` to ask about it. This dashboard \
+         draws no terminal: `web.terminal = true` turns it on."
+    };
+    Some(Answer::refused(format!(
         "`!command` runs a shell in a terminal and nowhere else — nothing was run here. A `!` line \
          is refused rather than sent on, because sending it would turn \"run this\" into \"ask the \
-         model about this\". Type it in the terminal, or send it without the `!` to ask about it.",
-    ))
+         model about this\". {tail}"
+    )))
 }
 
 /// Run one command and answer it. `arg` is the text after the word, trimmed, exactly as `parse`
@@ -442,4 +454,42 @@ fn cron_readout(st: &AppState) -> String {
     }
     out.push_str("\nthe cron pane runs, edits and removes them");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `#813`: the refusal names the pane when there is one to name, and the key that would give it
+    /// one when there is not.
+    #[test]
+    fn the_bang_refusal_points_at_the_terminal_only_when_the_config_has_one() {
+        let on = bang_refusal("!ls", true).expect("a bang is refused").text;
+        assert!(on.contains("terminal and nowhere else"), "{on}");
+        assert!(on.contains("below the composer"), "it says where: {on}");
+        assert!(on.contains("`>_` button"), "it says which control: {on}");
+        assert!(!on.contains("web.terminal"), "{on}");
+
+        let off = bang_refusal("  !rm -rf /", false)
+            .expect("a bang is refused")
+            .text;
+        assert!(off.contains("terminal and nowhere else"), "{off}");
+        assert!(
+            off.contains("web.terminal = true"),
+            "no pane is drawn, so the sentence names the key: {off}"
+        );
+        assert!(
+            !off.contains("button"),
+            "nothing on the row is that button while the pane is off: {off}"
+        );
+
+        assert!(
+            bang_refusal("fix it!", true).is_none(),
+            "prose is not a bang"
+        );
+        assert!(
+            bang_refusal("a ! b", false).is_none(),
+            "nor is an inner one"
+        );
+    }
 }

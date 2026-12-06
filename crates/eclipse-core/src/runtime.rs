@@ -552,6 +552,8 @@ pub fn registry_for(
         env,
         problems,
         Arc::default(),
+        // A listing runs nothing, so no child is ever resolved against a pin.
+        Arc::default(),
         LoopHooks::default(),
         None,
     )
@@ -568,6 +570,7 @@ fn registry_sharing_model(
     env: EnvFn,
     problems: &mut Vec<String>,
     model: Arc<Mutex<Option<String>>>,
+    route_override: Arc<Mutex<Option<String>>>,
     hooks: LoopHooks,
     skills: Option<Vec<String>>,
 ) -> ToolRegistry {
@@ -642,6 +645,7 @@ fn registry_sharing_model(
                     selected.unwrap_or_else(|| crate::config::DEFAULT_ROUTE.to_string()),
                     pinned,
                     model,
+                    Arc::clone(&route_override),
                 )),
                 Arc::clone(&child_tools),
                 store.clone(),
@@ -952,6 +956,13 @@ impl Agent {
         self
     }
 
+    /// Share the cell a `/route` writes, so the child tools resolve against the pin in force
+    /// (`#1001`). `Agent::new` starts with its own, which nothing else reads.
+    pub fn with_route_override(mut self, route_override: Arc<Mutex<Option<String>>>) -> Self {
+        self.route_override = route_override;
+        self
+    }
+
     /// Include prompts, arguments and results in tracing spans. Off by default: the transcript
     /// already shows them, and the spans exist for timing and routing.
     pub fn with_trace_content(mut self, on: bool) -> Self {
@@ -1136,14 +1147,14 @@ impl Agent {
             Some(r) => (r.model, r.endpoint),
             None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
         };
-        let window = crate::provider::advertised_context_window(
-            &endpoint,
-            cfg.provider.api_key.as_deref(),
-            &model,
-            timeout,
-        )
-        .await
-        .unwrap_or(0);
+        // `#1002`: the endpoint may be a pinned, off-chain route with its own credential. Sending
+        // route 0's key to it pairs a secret with a host the config never paired it with — or 401s,
+        // leaving the window unknown so compaction never fires.
+        let key = self.effective_cfg().and_then(|route| route.api_key);
+        let window =
+            crate::provider::advertised_context_window(&endpoint, key.as_deref(), &model, timeout)
+                .await
+                .unwrap_or(0);
         self.set_advertised_window(window);
         self.context_budget()
     }
@@ -2157,6 +2168,9 @@ impl Agent {
         let workspace = cfg.workspace_root(env);
         let mut problems = std::mem::take(&mut loaded.problems);
         let model_cell: Arc<Mutex<Option<String>>> = Arc::default();
+        // The same cell `set_route_override` writes, so a child resolves against the pin in force
+        // rather than the one the process started with (`#1001`).
+        let route_cell: Arc<Mutex<Option<String>>> = Arc::default();
         // The store comes before the hooks: `recall-sessions` reads the archive, and the hook
         // built here is the one the agent and every subagent run with.
         let store = SessionStore::new(cfg.sessions_dir(env)?);
@@ -2168,6 +2182,7 @@ impl Agent {
             env,
             &mut problems,
             Arc::clone(&model_cell),
+            Arc::clone(&route_cell),
             loop_hooks.clone(),
             skills.clone(),
         );
@@ -2317,6 +2332,9 @@ impl Agent {
             cfg.state_dir(env).ok(),
         )
         .with_sight(cfg.vision.clone(), sight);
+        // `#1001`: the child tools read the cell the agent writes, so a `/route` set at runtime
+        // reaches every subagent and flare — and a pin bounds them the way `--route` does.
+        let agent = agent.with_route_override(Arc::clone(&route_cell));
         // `#799`: each role's provider, when the config named one. An unset key leaves the field
         // `None`, and the accessors then answer with `aux` — the behaviour every existing file has.
         let agent = match aux {
@@ -7590,6 +7608,67 @@ mod tests {
         }
     }
 
+    /// A person's gate that records what reached it, and cannot be asked (`#1008`).
+    ///
+    /// `can_ask = false` is the trait in its hostile shape: every wrapper in the chain has to
+    /// forward that answer rather than inherit the default `true`.
+    #[derive(Default)]
+    struct Gate {
+        asked: std::sync::atomic::AtomicUsize,
+        answered: std::sync::atomic::AtomicUsize,
+        decided: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Gate {
+        fn asked(&self) -> usize {
+            self.asked.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn answered(&self) -> usize {
+            self.answered.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn decided(&self) -> usize {
+            self.decided.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl Approver for Gate {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            self.decided
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::approvals::Decision::Allow
+        }
+
+        async fn answer(&self, _: &crate::approvals::Pending) -> crate::approvals::Answered {
+            self.answered
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::approvals::Answered {
+                decision: crate::approvals::Decision::Allow,
+                by: crate::approvals::Decider::User,
+            }
+        }
+
+        async fn ask(&self, _: &crate::question::Asked) -> crate::question::Answer {
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::question::Answer::answered([WORDS.to_string()])
+        }
+
+        fn can_ask(&self) -> bool {
+            false
+        }
+    }
+
+    /// One call, as the gate is handed it.
+    fn gate_call() -> crate::approvals::Pending {
+        crate::approvals::Pending::new(
+            "call_1",
+            "shell",
+            "run a command".to_string(),
+            r#"{"command":"ls"}"#.to_string(),
+        )
+    }
+
     /// `#962`: every wrapper the loop puts around the front's approver dropped `ask` on the floor,
     /// because it is a defaulted method and they compile without it. `SerialApprover` is the last
     /// in that chain — the one the tool is actually handed — so a question sent here came back as
@@ -7626,6 +7705,108 @@ mod tests {
         assert!(
             matches!(answered, crate::question::Answer::Answered(_)),
             "{answered:?}"
+        );
+    }
+
+    /// `#1008`: the chain the loop builds, driven through every trait method.
+    ///
+    /// `#962` survived two releases because each test called one method on one wrapper, and a
+    /// defaulted method missing from a wrapper compiles. `SerialApprover(Judge(Logging(front)))` is
+    /// what the loop hands a tool, so it is the chain asserted here: a ruling that needs no card, a
+    /// ruling that sends the card on with the judge's name, a question that is never ruled on, and
+    /// `can_ask`, which is the person's answer and not the trait's default.
+    #[tokio::test]
+    async fn the_approver_chain_answers_every_trait_method() {
+        let dir = tempfile::tempdir().unwrap();
+        let front = Gate::default();
+        let logging = Logging {
+            inner: &front,
+            store: SessionStore::new(dir.path().join("sessions")),
+            session: "s1".into(),
+        };
+
+        // A judge that rules `deny`: the person is never reached.
+        // Two rulings for two methods: a judge consulted twice for one call is a request the chain
+        // is not supposed to spend, and an exhausted script is how that shows up.
+        let rulings = Rulings::new(vec![
+            Ok("deny: that deletes the repository".into()),
+            Ok("deny: that deletes the repository".into()),
+        ]);
+        let aux: Arc<dyn ChatProvider> = rulings.clone();
+        let judge = crate::judge::Judge::new(
+            &aux,
+            "the user's ask",
+            std::time::Duration::from_secs(5),
+            &logging,
+        );
+        let serial = SerialApprover {
+            inner: &judge,
+            gate: tokio::sync::Mutex::new(()),
+        };
+        assert!(
+            !Approver::can_ask(&serial),
+            "the trait's default claimed a card this gate can never show"
+        );
+        let decision = Approver::decide(&serial, &gate_call()).await;
+        assert!(
+            matches!(decision, crate::approvals::Decision::Deny(_)),
+            "{decision:?}"
+        );
+        assert_eq!(
+            front.decided(),
+            0,
+            "the judge ruled, so the person was not asked"
+        );
+        let answered = Approver::answer(&serial, &gate_call()).await;
+        assert_eq!(
+            answered.by,
+            crate::approvals::Decider::Judge,
+            "a verdict the judge gave travelled as somebody else's"
+        );
+        assert_eq!(
+            front.answered(),
+            0,
+            "the judge ruled, so the person was not asked"
+        );
+        assert_eq!(
+            rulings.asked(),
+            2,
+            "each method that needs a ruling buys exactly one"
+        );
+
+        // A judge that escalates: the card reaches the person, and the answer is the person's.
+        let doubts = Rulings::new(vec![Ok(
+            "escalate: it writes outside the working directory".into(),
+        )]);
+        let aux2: Arc<dyn ChatProvider> = doubts.clone();
+        let judging = crate::judge::Judge::new(
+            &aux2,
+            "the user's ask",
+            std::time::Duration::from_secs(5),
+            &logging,
+        );
+        let via = SerialApprover {
+            inner: &judging,
+            gate: tokio::sync::Mutex::new(()),
+        };
+        let answered = Approver::answer(&via, &gate_call()).await;
+        assert_eq!(
+            answered.by,
+            crate::approvals::Decider::User,
+            "an escalate is the person's card, and their answer keeps their name"
+        );
+        assert_eq!(front.answered(), 1, "the escalate never reached the person");
+        // A question is not the judge's to rule on, so the ruling count must not move.
+        let said = Approver::ask(&via, &asked()).await;
+        assert!(
+            matches!(&said, crate::question::Answer::Answered(w) if w == &[WORDS.to_string()]),
+            "{said:?}"
+        );
+        assert_eq!(front.asked(), 1, "the question never reached the person");
+        assert_eq!(
+            doubts.asked(),
+            1,
+            "the judge spent a ruling on a question, or on the same question twice"
         );
     }
 

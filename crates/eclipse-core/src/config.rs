@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 10;
+pub const CONFIG_VERSION: u32 = 12;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1247,6 +1247,10 @@ pub struct WebConfig {
     /// draws no block at all while the text stays in the session; the page's own fold-all
     /// control still opens what is drawn.
     pub reasoning_display: ReasoningDisplay,
+    /// `#813`: whether the dashboard draws a terminal pane and answers its socket. Off by
+    /// default — a mode nobody can see must not be reachable. With it off the header has no
+    /// toggle and the socket closes `4404` with a sentence naming this key.
+    pub terminal: bool,
 }
 
 impl Default for WebConfig {
@@ -1258,6 +1262,7 @@ impl Default for WebConfig {
             session_ttl_hours: DEFAULT_SESSION_TTL_HOURS,
             default_profile: None,
             reasoning_display: ReasoningDisplay::default(),
+            terminal: false,
         }
     }
 }
@@ -2241,6 +2246,14 @@ pub struct PluginsConfig {
     pub dir: Option<PathBuf>,
     /// Allowlist. A plugin that is not listed is not loaded; an empty list loads none.
     pub enabled: Vec<String>,
+    /// What this config agreed to trust a manifest about (`#1012`): `plugin:tool` for one tool, or
+    /// `plugin` for everything that plugin ships.
+    ///
+    /// Two things in a manifest are the plugin's own word and not the config's — `policy = "allow"`
+    /// on a tool it ships (it runs without asking) and `override = true` on a built-in (it replaces
+    /// one). Neither is honoured without an entry here: the tool registers as `ask`, and an
+    /// override is refused with a message naming the entry to add.
+    pub trust: Vec<String>,
     /// Default ceiling for one MCP server call, for `[[mcp]]` entries that state no
     /// `timeout_secs` of their own. Clamped to 1–600 s like any plugin timeout.
     pub mcp_timeout_secs: Option<u64>,
@@ -2268,6 +2281,33 @@ impl Config {
     pub fn load_with_profile(
         explicit: Option<&Path>,
         profile: Option<&str>,
+        env: EnvFn,
+    ) -> Result<Config> {
+        Self::load_layers(explicit, profile, None, None, env)
+    }
+
+    /// Load `base_text` in place of reading the base file, with the profile's overlay taken from
+    /// `overlay_text` or, when that is `None`, from disk (`#1008`).
+    ///
+    /// This is what a settings writer needs to prove an edit before saving it. A base file can be
+    /// proved by loading a copy of it, but a profile's overlay cannot: the loader merges it over the
+    /// base, so the overlay on its own is not a configuration. Handing the text in is the only way
+    /// to ask "what would the next run load if this were the file" without writing it first.
+    pub fn load_with_text(
+        explicit: Option<&Path>,
+        profile: Option<&str>,
+        base_text: &str,
+        overlay_text: Option<&str>,
+        env: EnvFn,
+    ) -> Result<Config> {
+        Self::load_layers(explicit, profile, Some(base_text), overlay_text, env)
+    }
+
+    fn load_layers(
+        explicit: Option<&Path>,
+        profile: Option<&str>,
+        base_text: Option<&str>,
+        overlay_text: Option<&str>,
         env: EnvFn,
     ) -> Result<Config> {
         let profile = profile
@@ -2327,20 +2367,42 @@ impl Config {
         let source_path = base_path.clone();
         // The file a `[hooks]` mistake is blamed on: the overlay when the profile has one.
         let mut hooks_path = base_path.clone();
-        let mut value = match &base_path {
-            Some(p) => {
+        let mut value = match (&base_path, base_text) {
+            // The text a writer is about to save, blamed on the file it will be saved to: the
+            // interpolation and the profile directories both follow that path.
+            (Some(p), Some(text)) => {
+                let mut parsed = parse_toml_text(text, p)?;
+                crate::interpolate::in_value(&mut parsed, p, lookup)?;
+                parsed
+            }
+            (Some(p), None) => {
                 let mut parsed = read_toml(p)?;
                 crate::interpolate::in_value(&mut parsed, p, lookup)?;
                 parsed
             }
-            None => toml::Value::try_from(Config::default())
+            (None, Some(text)) => {
+                let named = Path::new("<text>");
+                let mut parsed = parse_toml_text(text, named)?;
+                crate::interpolate::in_value(&mut parsed, named, lookup)?;
+                parsed
+            }
+            (None, None) => toml::Value::try_from(Config::default())
                 .map_err(|e| Error::Config(e.to_string()))?,
         };
         if let Some(name) = &profile {
             if let Some(dir) = profile_dir(env, name) {
                 let overlay = dir.join("config.toml");
-                if overlay.try_exists().map_err(|e| Error::io(&overlay, e))? {
-                    let mut over = read_toml(&overlay)?;
+                // A writer's edited overlay text stands in for the file on disk: proving an overlay
+                // means asking what the next run would load if this text were saved (`#1008`).
+                let overlay_toml = match overlay_text {
+                    Some(text) => Some(text.to_string()),
+                    None if overlay.try_exists().map_err(|e| Error::io(&overlay, e))? => Some(
+                        std::fs::read_to_string(&overlay).map_err(|e| Error::io(&overlay, e))?,
+                    ),
+                    None => None,
+                };
+                if let Some(text) = overlay_toml {
+                    let mut over = parse_toml_text(&text, &overlay)?;
                     // The profile's own `.env` is already in `lookup`, so a `${VAR}` here can
                     // refer to a secret only that profile has.
                     crate::interpolate::in_value(&mut over, &overlay, lookup)?;
@@ -3204,7 +3266,13 @@ impl Where {
 /// Read and parse one TOML file, with an error that names it.
 fn read_toml(path: &Path) -> Result<toml::Value> {
     let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-    toml::from_str::<toml::Value>(&text).map_err(|message| Error::Parse {
+    parse_toml_text(&text, path)
+}
+
+/// The same parse as [`read_toml`], for text a writer has not saved yet: the path is only what an
+/// error is blamed on.
+fn parse_toml_text(text: &str, path: &Path) -> Result<toml::Value> {
+    toml::from_str::<toml::Value>(text).map_err(|message| Error::Parse {
         path: path.to_path_buf(),
         message: message.to_string(),
     })
@@ -4474,6 +4542,30 @@ pub fn save_config_text(path: &Path, text: &str) -> Result<()> {
     write_private(path, text)
 }
 
+/// Set (or, with `None`, comment out) one key in this config text, and prove the result loads —
+/// returning the text to save and the config it loads as. Nothing is written here (`#1008`).
+///
+/// This is the one shape of a settings write. Three surfaces had their own: `config set` proved a
+/// staged copy, `/set` did the same through a helper, and the dashboard saved first and put the old
+/// file back when the load failed (`#998`). The dashboard's version could not do better, because a
+/// profile's overlay cannot be proved from a copy of itself — hence [`Config::load_with_text`].
+/// "Prove, then save" cannot go stale, and a caller cannot skip the proof: there is no other way
+/// through this function.
+pub fn set_and_prove(
+    text: &str,
+    key: &str,
+    value: Option<&toml::Value>,
+    prove: impl FnOnce(&str) -> Result<Config>,
+) -> std::result::Result<(String, Config), String> {
+    let edited = match value {
+        Some(value) => settings::set_in_text(text, key, value)?,
+        None => settings::unset_in_text(text, key)?,
+    };
+    let proved =
+        prove(&edited).map_err(|e| format!("that would not load, so nothing was saved: {e}"))?;
+    Ok((edited, proved))
+}
+
 /// Parse config text exactly as the loader would. A writer uses this to prove what it is
 /// about to save is loadable *before* it replaces the user's file.
 pub fn parse_text(text: &str) -> Result<Config> {
@@ -4819,8 +4911,11 @@ model = "qwen-3.6-35b-a3b"
     fn the_bank_keys_are_settings_a_person_can_set() {
         use crate::config::settings::set_in_text;
         let word = |text: &str| toml::Value::String(text.to_string());
-        let mut text =
-            set_in_text("", "memory.bank", &word("hermes-default")).expect("a settable key");
+        // `#998`: the order is the one the loader accepts — the address and the id before the
+        // backend that needs them, because the writer now runs the same check.
+        let mut text = set_in_text("", "memory.bank_url", &word("http://127.0.0.1:9177"))
+            .expect("a settable key");
+        text = set_in_text(&text, "memory.bank", &word("hermes-default")).expect("a settable key");
         assert_eq!(
             Config::from_toml_str(&text).unwrap().memory.bank,
             "hermes-default"
@@ -4834,8 +4929,6 @@ model = "qwen-3.6-35b-a3b"
             Config::from_toml_str(&text).unwrap().memory.bank_retain,
             RetainWhen::Settled
         );
-        text = set_in_text(&text, "memory.bank_url", &word("http://127.0.0.1:9177"))
-            .expect("a settable key");
         assert_eq!(
             Config::from_toml_str(&text).unwrap().memory.bank_url,
             "http://127.0.0.1:9177"
@@ -5836,6 +5929,27 @@ timeout_secs = 900
         assert!(err.contains("full"), "{err}");
     }
 
+    /// `#813`: the terminal is off unless the file asks for it, and a file that asks keeps the
+    /// answer. The starter spells the default out, so a person reading `config.toml` sees that
+    /// the key exists and that it is `false` rather than having to know it is there at all.
+    #[test]
+    fn the_terminal_is_off_unless_the_config_asks_for_it() {
+        assert!(
+            !Config::default().web.terminal,
+            "a mode nobody can see is off"
+        );
+        let c = Config::from_toml_str("[web]\nterminal = true\n").unwrap();
+        assert!(c.web.terminal, "the file asked for it");
+        let c = Config::from_toml_str("[web]\nport = 8787\n").unwrap();
+        assert!(!c.web.terminal, "absent reads as off, not as an error");
+
+        let text = starter_config().expect("the starter writes");
+        assert!(
+            text.contains("\nterminal = false\n"),
+            "the starter spells the default out: {text}"
+        );
+    }
+
     #[test]
     fn web_section_parses_its_ttl_and_default_profile() {
         let d = Config::from_toml_str("").unwrap().web;
@@ -6365,6 +6479,76 @@ timeout_secs = 900
         let again = write_starter_config(&p, true, &env).unwrap();
         assert!(!again.dotenv_written);
         assert_eq!(std::fs::read_to_string(&again.dotenv).unwrap(), before);
+    }
+
+    /// `#1008`: the write is proved from the text, so nothing has to be written to find out.
+    ///
+    /// The refusal and the success are the same call, which is the point: a surface that wanted an
+    /// answer had to write the file first, and the dashboard did (`#998`).
+    #[test]
+    fn set_and_prove_returns_the_text_and_what_it_loads_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before = "[provider]\nmodel = \"old\"\n";
+        std::fs::write(&path, before).unwrap();
+        let env = env_of(&[("HOME", dir.path().to_str().unwrap())]);
+
+        let typed = parse_value("new-model");
+        let (edited, cfg) = set_and_prove(before, "provider.model", Some(&typed), |text| {
+            Config::load_with_text(Some(&path), None, text, None, &env)
+        })
+        .unwrap();
+        assert!(edited.contains("new-model"), "{edited}");
+        assert_eq!(cfg.provider.model, "new-model");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "proving an edit wrote the file"
+        );
+
+        // The same call, refused: the loader is the judge, so a value only it rejects comes back as
+        // a sentence and the file it would have replaced is untouched.
+        let broken = parse_value("[\"nope\"]");
+        let err = set_and_prove(before, "provider.fallback", Some(&broken), |text| {
+            Config::load_with_text(Some(&path), None, text, None, &env)
+        })
+        .unwrap_err();
+        assert!(err.contains("nothing was saved"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "a refused edit wrote the file"
+        );
+    }
+
+    /// `#1008`: an overlay text merges over a base text, which is what lets a dashboard prove an
+    /// edit to a profile's overlay without saving it first.
+    #[test]
+    fn load_with_text_merges_an_overlay_text_over_the_base_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cfg_dir = home.join(".eclipse");
+        std::fs::create_dir_all(cfg_dir.join("profiles/work")).unwrap();
+        let base_text = "[provider]\nbase_url = \"http://base/v1\"\nmodel = \"base-model\"\n";
+        std::fs::write(cfg_dir.join("config.toml"), base_text).unwrap();
+        let env = env_of(&[("HOME", home.to_str().unwrap())]);
+
+        let cfg = Config::load_with_text(
+            Some(&cfg_dir.join("config.toml")),
+            Some("work"),
+            base_text,
+            Some("[provider]\nmodel = \"overlay-model\"\n"),
+            &env,
+        )
+        .unwrap();
+        // The edited overlay replaced one key and left its siblings alone, exactly as a saved file
+        // would have — and no overlay file exists on disk.
+        assert_eq!(cfg.provider.model, "overlay-model");
+        assert_eq!(cfg.provider.base_url, "http://base/v1");
+        assert!(
+            !cfg_dir.join("profiles/work/config.toml").exists(),
+            "the proof wrote an overlay"
+        );
     }
 
     #[test]

@@ -678,6 +678,7 @@ history_size = 1000   # arrow-up entries the REPL keeps
 [web]
 # session_ttl_hours = 12   # how long a browser stays signed in; 0 means the default
 # default_profile = "work" # which profile the dashboard serves when none is named
+# terminal = true          # draw the terminal pane: your own shell, in the workspace
 ```
 
 `approval = "auto"` is the `--yes` flag written down, so it is worth being deliberate about:
@@ -2329,7 +2330,7 @@ repeats, and `check = "off"` produces `behind: false` no matter what the cache h
 
 ## The files pane: what the agent wrote, read-only
 
-`Ctrl+Shift+F` (or the *files* button) opens the workspace beside the chat: one directory level at a
+`Ctrl+Shift+F` (or the folder button beside the model) opens the workspace beside the chat: one directory level at a
 time, from `GET /api/fs/list`, with a preview and a download for a file. Nothing in it writes — the
 three routes behind it answer `GET` and nothing else — so a pane that shows a bad edit can be looked
 at without being the place it gets fixed.
@@ -2343,6 +2344,31 @@ are fetched first, and only a real answer is handed to the browser to save.
 
 A directory whose listing fails is retried the next time it is opened, and the pane relists the root
 when a run ends, so it does not go stale on the first failure.
+
+## The terminal pane: your own shell
+
+Ctrl+Shift+\` (or the `>_` button beside the folder) opens a terminal at the bottom of the chat
+column. It is a drawer, not a window: the transcript gives up the height, the composer sits above it
+and the chat moves up, so nothing is covered — half the column, and sixty percent on a phone.
+
+It is **your** shell — `$SHELL`, or `/bin/sh` where there is none — started in the workspace root, as
+the user the dashboard runs as. That is the same directory the agent writes into, and everything the
+shell can reach is everything you can reach: **this is not the agent's sandbox**, it is you at your
+own prompt. `[web] terminal = true` is what turns it on, and it is off unless you say so; with it off
+there is no button on the row and the socket answers `4404` with the key to set.
+
+Closing the drawer kills the shell, so reopening starts a fresh one — a new prompt and no history.
+One shell at a time: a second tab is refused (`4409`) rather than typing into the first tab's pty,
+where two prompts interleaved would look like one shell gone mad. Escape belongs to the shell, so the
+button is the only way out.
+
+`!command` in the composer is still refused. A `!` line is a command you typed and meant, and
+forwarding it would turn "run this" into "ask the model about this"; the terminal is the door for
+that, the composer is not.
+
+**The file pane is the confined surface; this one is not.** `/api/fs` is read-only, refuses hidden
+paths and never follows a symlink. The terminal is a shell you asked for, so it has whatever your
+user has — which is the point of it, and why `web.terminal` defaults to `false`.
 
 ## The panel above the composer
 
@@ -4658,10 +4684,24 @@ Hooks add a process per tool call, so keep them small and fast.
 A plugin is code execution with your privileges, exactly like a skill or a shell script — and so is
 every MCP server it starts, which is why nothing is downloaded for you: `command` names a program you
 already have.
-The controls are: nothing loads unless you name it, replacing a built-in tool needs an
-explicit `override = true`, plugin tools still go through the normal `deny`/`ask`/`allow`
-policy (default `ask`), and the environment is reduced. Nothing else is sandboxed: a plugin
-tool can do what your user can do. Read a plugin before you enable it.
+The controls are: nothing loads unless you name it, plugin tools still go through the normal
+`deny`/`ask`/`allow` policy (default `ask`), and the environment is reduced. **A manifest's own
+`policy = "allow"` and `override = true` are the plugin's word, so the config has to agree**: list
+the tool in `[plugins] trust`, as `"plugin:tool"` for one tool or `"plugin"` for everything that
+plugin ships.
+
+```toml
+[plugins]
+enabled = ["git"]
+trust = ["git:git_status"]
+```
+
+Without an entry, a tool the manifest marks `allow` still loads and asks — refusing it would break a
+working install for asking a question — and a tool that would replace a built-in (`shell`,
+`read_file`) is refused, because an install should not find out about that afterwards. `eclipse
+doctor` names the exact entry to add under `plugins`, and `config set plugins.trust "git:git_status"`
+writes one. Nothing else is sandboxed: a plugin tool can do what your user can do. Read a plugin
+before you enable it.
 
 ## Profiles
 

@@ -90,6 +90,13 @@ pub struct ConfigRoutes {
     pinned: Option<String>,
     /// `--model` / `/model`, shared with the agent: it changes the selected route's model.
     model: Arc<Mutex<Option<String>>>,
+    /// `/route`, shared with the agent for the same reason `model` is.
+    ///
+    /// `#1001`: a pin set at runtime lives in the agent, and this tool was built from the chain and
+    /// the `--route` flag alone — so after `/route b` a child asked for no route still went to
+    /// route 0, and a child naming `b` was refused by a pin nobody had dropped. The cell is the one
+    /// `set_route_override` writes, so both see the same pin.
+    route_override: Arc<Mutex<Option<String>>>,
 }
 
 impl ConfigRoutes {
@@ -100,6 +107,7 @@ impl ConfigRoutes {
         selected: String,
         pinned: Option<String>,
         model: Arc<Mutex<Option<String>>>,
+        route_override: Arc<Mutex<Option<String>>>,
     ) -> Self {
         Self {
             routes,
@@ -108,7 +116,17 @@ impl ConfigRoutes {
             selected,
             pinned,
             model,
+            route_override,
         }
+    }
+
+    /// The pin in force: `--route` until `/route` sets one, and `/route` after (`#1001`).
+    fn pin(&self) -> Option<String> {
+        self.route_override
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .or_else(|| self.pinned.clone())
     }
 }
 
@@ -116,8 +134,8 @@ impl ChildProviders for ConfigRoutes {
     fn routes(&self) -> Vec<RouteInfo> {
         self.routes
             .iter()
-            .filter(|r| match &self.pinned {
-                Some(pinned) => &r.name == pinned,
+            .filter(|r| match self.pin() {
+                Some(pinned) => r.name == pinned,
                 None => true,
             })
             .map(|r| RouteInfo {
@@ -130,19 +148,21 @@ impl ChildProviders for ConfigRoutes {
     }
 
     fn default_route(&self) -> String {
-        self.delegate
-            .clone()
+        // A pin bounds where the run's text may go, so it goes above `[provider] delegate` the
+        // same way it bounds an explicit `route` (`#1001`).
+        self.pin()
+            .or_else(|| self.delegate.clone())
             .unwrap_or_else(|| self.selected.clone())
     }
 
     fn refusal(&self, route: &str) -> Option<String> {
-        let pinned = self.pinned.as_deref()?;
+        let pinned = self.pin()?;
         if route == pinned || !self.routes.iter().any(|r| r.name == route) {
             return None;
         }
         Some(format!(
-            "this run is pinned to `{pinned}` with --route, so a subagent cannot be sent to \
-             `{route}`. Drop `route`, or drop the pin."
+            "this run is pinned to `{pinned}`, so a subagent cannot be sent to `{route}`. Drop \
+             `route`, or drop the pin."
         ))
     }
 
@@ -171,6 +191,90 @@ impl ChildProviders for ConfigRoutes {
             provider: Arc::new(provider),
             context_budget_tokens: cfg.context_budget_tokens,
         })
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use crate::config::{NamedRoute, ProviderConfig};
+
+    fn routes() -> Vec<NamedRoute> {
+        ["a", "b"]
+            .iter()
+            .map(|name| NamedRoute {
+                name: (*name).into(),
+                label: (*name).into(),
+                max_parallel: None,
+                group: None,
+                config: ProviderConfig {
+                    base_url: format!("http://127.0.0.1:1/{name}/v1"),
+                    model: "m".into(),
+                    ..Default::default()
+                },
+            })
+            .collect()
+    }
+
+    /// `#1001`: a pin set at runtime bounds the children the way `--route` does. Before, the tool
+    /// was built from the flag alone, so after `/route b` a child asked for no route still went to
+    /// `a` (and `b` was still refused by a pin nobody held).
+    #[test]
+    fn a_runtime_pin_bounds_the_children() {
+        let cell: Arc<Mutex<Option<String>>> = Arc::default();
+        let config = ConfigRoutes::new(
+            routes(),
+            Vec::new(),
+            None,
+            "a".into(),
+            None,
+            Arc::default(),
+            Arc::clone(&cell),
+        );
+        assert_eq!(config.default_route(), "a", "no pin: the parent's route");
+        assert_eq!(config.routes().len(), 2);
+
+        *cell.lock().unwrap() = Some("b".into());
+        assert_eq!(
+            config.default_route(),
+            "b",
+            "the pin, over `[provider] delegate`"
+        );
+        assert_eq!(
+            config
+                .routes()
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b"],
+            "only the pinned route is offered"
+        );
+        let why = config.refusal("a").expect("a is ruled out by the pin");
+        assert!(why.contains("`b`"), "{why}");
+        assert!(config.refusal("b").is_none());
+
+        // Dropping it puts the chain back.
+        *cell.lock().unwrap() = None;
+        assert_eq!(config.routes().len(), 2);
+        assert_eq!(config.default_route(), "a");
+    }
+
+    /// The flag still works, and a runtime pin replaces it rather than fighting it.
+    #[test]
+    fn a_runtime_pin_replaces_the_flag() {
+        let cell: Arc<Mutex<Option<String>>> = Arc::default();
+        let config = ConfigRoutes::new(
+            routes(),
+            Vec::new(),
+            Some("a".into()),
+            "a".into(),
+            Some("a".into()),
+            Arc::default(),
+            Arc::clone(&cell),
+        );
+        assert_eq!(config.default_route(), "a");
+        *cell.lock().unwrap() = Some("b".into());
+        assert_eq!(config.default_route(), "b");
     }
 }
 

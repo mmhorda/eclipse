@@ -162,7 +162,12 @@ impl Bank {
 
     /// `POST …/memories/recall`: facts ranked for this query, up to the budget's worth.
     pub async fn recall(&self, query: &str) -> Result<Vec<Fact>, String> {
-        let body = json!({ "query": query, "max_tokens": self.budget_tokens });
+        // `#1007`: a query is model-authored and may quote whatever it was just shown, so it goes
+        // through the same redaction a retained document does. Only `retain` did.
+        let body = json!({
+            "query": crate::redact::redact(query, &[]).text,
+            "max_tokens": self.budget_tokens
+        });
         let client = self.client()?;
         let value = self
             .json(
@@ -188,7 +193,7 @@ impl Bank {
     /// `POST …/reflect`: the bank's own synthesis over what it holds. One answer, not a list, and
     /// the caller shows it as prose because that is what it is.
     pub async fn reflect(&self, query: &str) -> Result<String, String> {
-        let body = json!({ "query": query });
+        let body = json!({ "query": crate::redact::redact(query, &[]).text });
         // Not `self.timeout`: a reflect is a model loop over the bank's own store, not one query,
         // and a 20-second cap turned the first attempt of every reflect on a busy server into a
         // failure — seen live, before this line. The floor is the point; a larger configured
@@ -268,26 +273,31 @@ impl Bank {
                 client.get(format!("{}?refresh=true", self.at("stats"))),
             )
             .await?;
-        // `#978`: `0 facts` is a claim about the bank, and a body without `total_nodes` has
-        // not made it. An operator reading `memory list` must not see zero for unreadable.
-        let facts = value
-            .get("total_nodes")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                format!(
-                    "memory list: the memory bank at {} answered without `total_nodes` as a number",
-                    self.url
-                )
-            })?;
-        Ok(Stats {
-            facts,
-            last_write: value
-                .get("last_memory_write_at")
-                .or_else(|| value.get("last_consolidated_at"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        })
+        stats_of(&value)
+            .map_err(|why| format!("memory list: the memory bank at {} {why}", self.url))
     }
+}
+
+/// What a bank's `stats` body says, or why it makes no claim (`#978`, `#1007`).
+///
+/// One reader for two callers: `memory list` and `doctor`. `doctor` used to stop at the status
+/// line, so a bank answering `200` with a body this cannot read was `ok` there and an error in
+/// `memory list` — the same state, two answers.
+pub fn stats_of(value: &Value) -> Result<Stats, String> {
+    // `#978`: `0 facts` is a claim about the bank, and a body without `total_nodes` has not made
+    // it. An operator reading `memory list` must not see zero for unreadable.
+    let facts = value
+        .get("total_nodes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "answered without `total_nodes` as a number".to_string())?;
+    Ok(Stats {
+        facts,
+        last_write: value
+            .get("last_memory_write_at")
+            .or_else(|| value.get("last_consolidated_at"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
 }
 
 /// FNV-1a over the bytes: a stable id for a document whose content has already been decided.
@@ -418,6 +428,12 @@ impl RetainReport {
 /// something to write by hand for a status line, and the run itself is the authority on whether a
 /// TLS bank serves — that is what makes this a probe and not a check.
 pub fn probe(url: &str, path: &str, timeout: Duration) -> Result<u16, String> {
+    probe_with_body(url, path, timeout).map(|(status, _)| status)
+}
+
+/// [`probe`], with the body: a caller that has to read the answer, not just its status line
+/// (`#1007` — `doctor` on a `stats` body).
+pub fn probe_with_body(url: &str, path: &str, timeout: Duration) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
     let parsed = reqwest::Url::parse(url.trim())
         .map_err(|e| format!("{} is not a URL ({e})", url.trim()))?;
@@ -436,7 +452,7 @@ pub fn probe(url: &str, path: &str, timeout: Duration) -> Result<u16, String> {
             continue;
         };
         if tls {
-            return Ok(0);
+            return Ok((0, String::new()));
         }
         let _ = socket.set_read_timeout(Some(timeout));
         let request = format!(
@@ -458,7 +474,7 @@ pub fn probe(url: &str, path: &str, timeout: Duration) -> Result<u16, String> {
             last = format!("{addr} answered something that is not an HTTP status line");
             continue;
         };
-        return Ok(status);
+        return Ok((status, text.into_owned()));
     }
     Err(if last.is_empty() {
         format!(

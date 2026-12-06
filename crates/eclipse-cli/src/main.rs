@@ -382,7 +382,8 @@ enum CheckpointsCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Put a snapshot back. Files edited by hand after the agent wrote them are kept
+    /// Put a snapshot back. The tree is snapshotted first, so a rollback can be undone; files
+    /// edited by hand after the agent wrote them are kept, and nothing is deleted without --all
     Rollback {
         /// The snapshot number `list` prints (1 = newest), or a hash prefix
         n: String,
@@ -395,6 +396,9 @@ enum CheckpointsCmd {
         /// Restore only this file, relative to the project
         #[arg(long)]
         file: Option<String>,
+        /// Report what a rollback would restore, overwrite and delete, and change nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show what a snapshot would change, as a unified diff
     Diff {
@@ -2148,6 +2152,24 @@ fn warn_about_plugins(agent: &Agent) {
     }
 }
 
+/// What the plugins, the context and the skills had to say at startup, one line each.
+///
+/// `#1005`: the interface clears the screen *and the scrollback* on entry, so a warning printed to
+/// stderr is a warning nobody sees — the whole `AGENT.md` layer could be missing from a run whose
+/// only front end is the screen. These lines become notes instead.
+fn startup_notes(agent: &Agent) -> Vec<String> {
+    let mut lines: Vec<String> = agent
+        .plugins()
+        .problems
+        .iter()
+        .map(|problem| format!("plugin: {problem}"))
+        .collect();
+    let ctx = agent.context();
+    lines.extend(ctx.notes.iter().map(|note| format!("context: {note}")));
+    lines.extend(ctx.skill_notes.iter().map(|note| format!("skills: {note}")));
+    lines
+}
+
 /// A skill that is broken, or an index that had to leave entries out, is a warning on stderr:
 /// the agent carries on without them, and `eclipse skills list` shows the detail.
 fn warn_about_skills(agent: &Agent) {
@@ -3249,6 +3271,12 @@ fn config_write_target(cli: &Cli) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A settings write is proved before it is saved, and the refusal is the sentence a person reads
+/// (`#1008`). The loader is the only judge that cannot go stale, so it is the one asked.
+fn prove_or_refuse(load: impl FnOnce() -> Result<Config>) -> Result<Config, String> {
+    load().map_err(|e| format!("that would not load, so nothing was saved: {e:#}"))
+}
+
 fn save_read_back(
     path: &Path,
     previous: &str,
@@ -3903,9 +3931,21 @@ async fn real_main() -> Result<()> {
                 Some(CheckpointsCmd::List { dir, json }) => {
                     checkpoints_cli::list(&cfg, &style, dir.clone(), *json)?
                 }
-                Some(CheckpointsCmd::Rollback { n, dir, all, file }) => {
-                    checkpoints_cli::rollback(&cfg, &style, n, dir.clone(), *all, file.clone())?
-                }
+                Some(CheckpointsCmd::Rollback {
+                    n,
+                    dir,
+                    all,
+                    file,
+                    dry_run,
+                }) => checkpoints_cli::rollback(
+                    &cfg,
+                    &style,
+                    n,
+                    dir.clone(),
+                    *all,
+                    file.clone(),
+                    *dry_run,
+                )?,
                 Some(CheckpointsCmd::Diff { n, dir, file }) => {
                     checkpoints_cli::diff(&cfg, &style, n, dir.clone(), file.clone())?
                 }
@@ -4371,20 +4411,43 @@ async fn real_main() -> Result<()> {
                 // replaced until a copy of it has loaded, because a `config set` that breaks the
                 // config leaves nothing to run `config set` with.
                 //
-                // Only for the base file: with `--profile` the target is the overlay, which the
-                // loader merges *over* the base at load, so a copy of it cannot be loaded the way
-                // the next run will — that would need "base plus this text", and the loader has no
-                // entry point for it. The overlay path keeps the read-back below.
-                let proved = match cli.profile {
-                    None => Some(
-                        settings_cli::load_before_saving(&path, &edited, |p| {
-                            let mut cfg = Config::load_with_profile(Some(p), None, &process_env)?;
+                // The loader takes the text, so a profile overlay is proved as base-plus-overlay
+                // instead of being saved and checked afterwards (`#1008`).
+                let proved = match cli.profile.as_deref() {
+                    // The base file: the profile's overlay, if any, still comes from disk, so the
+                    // proof is exactly what the next run loads.
+                    None | Some("default") => Some(
+                        prove_or_refuse(|| {
+                            let mut cfg = Config::load_with_text(
+                                Some(&path),
+                                cli.profile.as_deref(),
+                                &edited,
+                                None,
+                                &process_env,
+                            )?;
                             cfg.pin_route(cli.route.as_deref(), &process_env)?;
                             Ok(cfg)
                         })
                         .map_err(|e| anyhow::anyhow!("{e}"))?,
                     ),
-                    Some(_) => None,
+                    // A profile's overlay: the overlay alone is not a configuration, so the base
+                    // text and the edited overlay go to the loader together.
+                    Some(name) => {
+                        let base = config_target(&cli)?;
+                        Some(
+                            prove_or_refuse(|| {
+                                let base_text = config_text_or_empty(&base)?;
+                                Ok(Config::load_with_text(
+                                    Some(&base),
+                                    Some(name),
+                                    &base_text,
+                                    Some(&edited),
+                                    &process_env,
+                                )?)
+                            })
+                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                        )
+                    }
                 };
                 let after = save_read_back(&path, &text, &edited, proved, || load_config(&cli))?;
                 println!(
@@ -4409,18 +4472,38 @@ async fn real_main() -> Result<()> {
                 let edited = eclipse_core::config::unset_in_text(&text, key)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 // Proved before it is written, like `set` above and for the same reason: commenting
-                // a line out can still leave a file the loader refuses. Base file only — see the
-                // note on `set` for why a profile overlay cannot be proved this way.
-                let proved = match cli.profile {
-                    None => Some(
-                        settings_cli::load_before_saving(&path, &edited, |p| {
-                            let mut cfg = Config::load_with_profile(Some(p), None, &process_env)?;
+                // a line out can still leave a file the loader refuses.
+                let proved = match cli.profile.as_deref() {
+                    None | Some("default") => Some(
+                        prove_or_refuse(|| {
+                            let mut cfg = Config::load_with_text(
+                                Some(&path),
+                                cli.profile.as_deref(),
+                                &edited,
+                                None,
+                                &process_env,
+                            )?;
                             cfg.pin_route(cli.route.as_deref(), &process_env)?;
                             Ok(cfg)
                         })
                         .map_err(|e| anyhow::anyhow!("{e}"))?,
                     ),
-                    Some(_) => None,
+                    Some(name) => {
+                        let base = config_target(&cli)?;
+                        Some(
+                            prove_or_refuse(|| {
+                                let base_text = config_text_or_empty(&base)?;
+                                Ok(Config::load_with_text(
+                                    Some(&base),
+                                    Some(name),
+                                    &base_text,
+                                    Some(&edited),
+                                    &process_env,
+                                )?)
+                            })
+                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                        )
+                    }
                 };
                 let after = save_read_back(&path, &text, &edited, proved, || load_config(&cli))?;
                 match after.setting(key) {
@@ -5539,8 +5622,15 @@ async fn real_main() -> Result<()> {
                 // Fail here, at the door, rather than on the first prompt.
                 agent.set_model(Some(model))?;
             }
-            warn_about_plugins(&agent);
-            warn_about_skills(&agent);
+            if tui_ok {
+                // On the screen, after `Terminal::enter` — never on stderr, which it clears.
+                if let Ok(mut sink) = hook_notes.lock() {
+                    sink.extend(startup_notes(&agent));
+                }
+            } else {
+                warn_about_plugins(&agent);
+                warn_about_skills(&agent);
+            }
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
             // One switch for both front ends and for the spawner. What it starts as is what

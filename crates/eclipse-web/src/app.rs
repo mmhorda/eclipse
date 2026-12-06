@@ -119,6 +119,24 @@ const MARK_SVG: &str = include_str!("../static/eclipse-mark.svg");
 /// The multi-size icon, byte for byte — the geometry of the same mark, already rasterised.
 const FAVICON_ICO: &[u8] = include_bytes!("../static/eclipse.ico");
 
+/// `#813`: the terminal pane's renderer, vendored under `static/terminal/` and compiled in like
+/// every other asset — `VENDORED.md` beside them records the versions and the three hashes, and
+/// they are upstream releases rather than this project's code. Served without a login for the
+/// same reason the mark is: the page asks for them with `defer`, so the request can arrive
+/// before a cookie exists, and a 401 there is a blank pane with no clue in it.
+const XTERM_JS: &str = include_str!("../static/terminal/xterm.js");
+const XTERM_CSS: &str = include_str!("../static/terminal/xterm.css");
+const ADDON_FIT_JS: &str = include_str!("../static/terminal/addon-fit.js");
+
+/// The paths those three are served under. One list, because two rules read it: they are public
+/// (see [`public_path`]) and they are the only responses in this process allowed to be cached
+/// (see [`guard_local_origin`]).
+const TERMINAL_ASSETS: [&str; 3] = [
+    "/static/terminal/xterm.js",
+    "/static/terminal/xterm.css",
+    "/static/terminal/addon-fit.js",
+];
+
 /// `GET /logo.svg`: the mark in this build's colours.
 ///
 /// The source SVG names its own four colours (`#FF8A2B` halo, `#FFB45E` bloom, `#FFF7E8` ring,
@@ -588,6 +606,97 @@ impl Logins {
     }
 }
 
+/// `#813`: the one terminal this process serves.
+///
+/// One process, one shell. A second tab is refused rather than typing into the first tab's shell,
+/// which is corruption nobody can see: two prompts interleaved in one pty look exactly like one
+/// shell that has gone mad. The slot is the lock that makes "one" true, and it sits beside the
+/// config that turned the pane on so the two cannot disagree.
+pub struct TerminalSlot {
+    /// `[web] terminal`. False means no toggle in the header and `4404` on the socket.
+    pub enabled: bool,
+    /// The workspace root: the shell's `cwd`, the same directory the agent writes into. Empty on a
+    /// slot built without a config, which is every unit test of this module.
+    pub workspace: std::path::PathBuf,
+    /// The shell that is running, if one is. A `u32` because a pid outliving the socket is what the
+    /// close path has to kill. `Some(0)` is a claim whose pty has not been spawned yet, so a second
+    /// connection cannot slip through the gate while the first is still being made.
+    held: Mutex<Option<u32>>,
+}
+
+impl TerminalSlot {
+    /// A terminal that is off and owns nothing: every `AppState` built without a config, and a
+    /// process whose file says `terminal = false`.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            workspace: std::path::PathBuf::new(),
+            held: Mutex::new(None),
+        }
+    }
+
+    /// The slot a config asks for: `[web] terminal`, and the workspace the shell starts in.
+    pub fn new(enabled: bool, workspace: std::path::PathBuf) -> Self {
+        Self {
+            enabled,
+            workspace,
+            held: Mutex::new(None),
+        }
+    }
+
+    /// Take the terminal. `false` when a connection already holds it — the gate that makes "one
+    /// shell" a fact rather than a hope.
+    pub fn claim(&self) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() {
+            return false;
+        }
+        *held = Some(0);
+        true
+    }
+
+    /// Record the pid the claim became. Only while the claim is live, so a release followed by a
+    /// late spawn cannot take the slot back.
+    pub fn set_pid(&self, pid: u32) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_some() {
+            *held = Some(pid);
+        }
+    }
+
+    /// The running shell's pid, or `None` when nothing is running or the spawn has not landed yet.
+    pub fn pid(&self) -> Option<u32> {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|pid| *pid != 0)
+    }
+
+    /// Whether a connection holds the terminal, spawn or no spawn.
+    pub fn claimed(&self) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Give it back. Idempotent, because the close path and the refusal path can both reach it.
+    pub fn release(&self) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The directory the shell starts in. A slot built without a config has no workspace, and a
+    /// shell with an empty `cwd` cannot start, so that case falls back to this process's own
+    /// directory rather than failing in a way nobody could read.
+    pub fn cwd(&self) -> std::path::PathBuf {
+        if self.workspace.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        } else {
+            self.workspace.clone()
+        }
+    }
+}
+
 pub struct AppState {
     /// `None` when the provider is not configured; the dashboard still starts.
     pub agent: Option<Arc<Agent>>,
@@ -670,6 +779,9 @@ pub struct AppState {
     /// for every config without `[bots]`, which is what keeps the page identical for someone who
     /// has none.
     pub bots: crate::bots::Bots,
+    /// `#813`: the terminal the header's `>_` button opens, and the lock that says only one tab
+    /// may hold it.
+    pub terminal: TerminalSlot,
 }
 
 impl AppState {
@@ -717,6 +829,7 @@ impl AppState {
             ticking: Mutex::default(),
             update: None,
             bots: crate::bots::Bots::empty(),
+            terminal: TerminalSlot::disabled(),
         }
     }
 
@@ -730,6 +843,21 @@ impl AppState {
         env: eclipse_core::config::EnvFn,
     ) -> Self {
         self.bots = crate::bots::Bots::build(cfg, env);
+        self
+    }
+
+    /// `#813`: the terminal this process would serve, from `[web] terminal` and the workspace
+    /// root the agent already writes into.
+    ///
+    /// Read once, at startup, like every other `[web]` key: the setting says a mode is on, so the
+    /// process that was started with it is the one that serves it. Flipping it is a restart, which
+    /// is what the settings page tells the reader.
+    pub fn with_terminal(
+        mut self,
+        cfg: &eclipse_core::config::Config,
+        env: eclipse_core::config::EnvFn,
+    ) -> Self {
+        self.terminal = TerminalSlot::new(cfg.web.terminal, cfg.workspace_root(env));
         self
     }
 
@@ -985,10 +1113,18 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/questions/:id", post(answer_question))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(steer_run))
+        // `#813`: the terminal. The tree's only socket — `terminal.rs` argues why this surface
+        // is not SSE like every other live one, and lists the four gates it opens behind.
+        .route(crate::terminal::PATH, get(crate::terminal::upgrade))
         // The mark and the tab's icon. No login: a favicon request carries no cookie the browser
         // will use, and a sign-in page with a blank icon is exactly what #247 set out to fix.
         .route("/logo.svg", get(logo))
         .route("/favicon.ico", get(favicon))
+        // `#813`: the terminal pane's vendored renderer, in the same unauthenticated group and
+        // for the same reason — inert upstream files, asked for before the cookie is read.
+        .route("/static/terminal/xterm.js", get(xterm_js))
+        .route("/static/terminal/xterm.css", get(xterm_css))
+        .route("/static/terminal/addon-fit.js", get(addon_fit_js))
         // Cron: the same jobs `eclipse cron` reads and the timer runs. Every write goes through
         // the store functions the CLI calls, and the layer's CSRF/origin guard covers these
         // routes with no per-handler ceremony.
@@ -1076,7 +1212,7 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         })
 }
 
-fn is_logged_in(st: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) fn is_logged_in(st: &AppState, headers: &HeaderMap) -> bool {
     cookie_value(headers, SESSION_COOKIE).is_some_and(|id| st.logins.is_valid(id))
 }
 
@@ -1120,18 +1256,28 @@ fn login_html(mode: &str, error: &str, hint: &str) -> Html<String> {
     )
 }
 
-/// Everything except `/healthz`, the login/logout routes and the two icons needs a valid login
-/// cookie. The icons are here because a browser asks for them *before* anyone signs in — a sign-in
-/// page with a blank tab icon is the thing #247 set out to fix — and because a mark is not a secret;
-/// the response carries no state and no config.
+/// The paths that answer without a cookie.
+///
+/// A browser asks for the icons *before* anyone signs in — a sign-in page with a blank tab icon is
+/// the thing #247 set out to fix — and it asks for the terminal's libraries with `defer`, which can
+/// beat the cookie too (`#813`). None of them is a secret: a mark, an icon, and two MIT-licensed
+/// upstream releases, served with no state and no config in the response.
+fn public_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/healthz" | "/login" | "/logout" | "/logo.svg" | "/favicon.ico"
+    ) || TERMINAL_ASSETS.contains(&path)
+        // The terminal socket reads the cookie itself, in its first gate, and refuses with a
+        // close code and a sentence the pane can draw (`4401`). A 401 during the handshake
+        // would leave the pane blank instead, which is the one thing it must never be.
+        || path == crate::terminal::PATH
+}
+
+/// Everything except [`public_path`] needs a valid login cookie.
 /// Without one, `/` answers 401 with the login form and everything else 401 with JSON.
 async fn require_login(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if matches!(
-        path,
-        "/healthz" | "/login" | "/logout" | "/logo.svg" | "/favicon.ico"
-    ) || is_logged_in(&st, req.headers())
-    {
+    if public_path(path) || is_logged_in(&st, req.headers()) {
         return next.run(req).await;
     }
     if path == "/" {
@@ -1196,6 +1342,27 @@ impl Default for LoginThrottle {
     }
 }
 
+/// A claimed sign-in slot: dropped without an answer, it hands the slot back (`#1000`).
+struct AttemptSlot<'a> {
+    throttle: &'a LoginThrottle,
+    held: bool,
+}
+
+impl AttemptSlot<'_> {
+    /// The answer is in `failed()`/`reset()`, which account for the slot themselves.
+    fn defuse(mut self) {
+        self.held = false;
+    }
+}
+
+impl Drop for AttemptSlot<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.throttle.abandon();
+        }
+    }
+}
+
 impl LoginThrottle {
     fn new(free: u32, base: Duration, cap: Duration) -> Self {
         Self {
@@ -1217,6 +1384,23 @@ impl LoginThrottle {
     /// The *deadline* is set by [`Self::failed`], after the comparison: anchoring it here made the
     /// wait start before a debug-build PBKDF2 that can take longer than the wait itself, and the
     /// attempt it was meant to stop went through.
+    /// The slot `attempt` claimed, given back on drop unless the call proved itself.
+    ///
+    /// `#1000`: a client that disconnects while the comparison runs drops this future, so neither
+    /// `failed()` nor `reset()` runs and the slot leaks. Three of those made `in_flight > free`
+    /// true for good: every sign-in, right token included, refused until the process restarted.
+    fn slot(&self) -> AttemptSlot<'_> {
+        AttemptSlot {
+            throttle: self,
+            held: true,
+        }
+    }
+
+    fn abandon(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.in_flight = g.in_flight.saturating_sub(1);
+    }
+
     fn attempt(&self) -> std::result::Result<(), u64> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(until) = g.until {
@@ -1312,6 +1496,7 @@ async fn login(
         );
         return resp;
     }
+    let slot = st.throttle.slot();
     // `#266`: both halves, in `eclipse_core::auth`. `secret` is the password in password mode and
     // the token in token mode, so one code path covers the migration case. The throttle above is
     // paid before this comparison either way, and `Credentials::check` computes the username and
@@ -1337,6 +1522,7 @@ async fn login(
         .await
         .unwrap_or(false);
     if !passed {
+        slot.defuse();
         st.throttle.failed();
 
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
@@ -1366,6 +1552,7 @@ async fn login(
         )
             .into_response();
     }
+    slot.defuse();
     st.throttle.reset();
     match st.logins.create() {
         Some((id, _csrf)) => redirect_home(Some(session_cookie(&id, st.login_ttl.as_secs()))),
@@ -1383,7 +1570,7 @@ async fn logout(State(st): State<Shared>, headers: HeaderMap) -> Response {
     resp
 }
 
-fn is_loopback_host(authority: &str) -> bool {
+pub(crate) fn is_loopback_host(authority: &str) -> bool {
     let host = if let Some(rest) = authority.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
@@ -1413,7 +1600,7 @@ fn header_text(req: &Request, name: &str) -> Option<String> {
 /// The authority of an `Origin` value: `http://127.0.0.1:8787` → `127.0.0.1:8787`. `null` — the
 /// opaque origin a browser reports for a sandboxed frame, an embedded pane or a `file://` page —
 /// comes back as `null`, which never matches a host.
-fn authority_of(origin: &str) -> &str {
+pub(crate) fn authority_of(origin: &str) -> &str {
     origin.split_once("://").map_or(origin, |(_, rest)| rest)
 }
 
@@ -1576,7 +1763,14 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // and a reopened session showed a broken-image box where its screenshot was). A `data:`
             // image cannot execute script, and `script-src` is untouched: still no remote host, so
             // a transcript that renders a URL cannot phone home.
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+            //
+            // `'self'` in `script-src` and `style-src` is `#813`: the terminal's renderer and its
+            // stylesheet are files of this origin (`/static/terminal/xterm.js` and friends), not
+            // inline code, and `'unsafe-inline'` alone blocked them. `'self'` is this page's own
+            // address and nothing else — no remote host was added, which is the point these
+            // directives still make.
+            "default-src 'none'; script-src 'self' 'unsafe-inline'; \
+             style-src 'self' 'unsafe-inline'; \
              img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; \
              frame-ancestors 'none'",
         ),
@@ -1585,7 +1779,12 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Every response in this process is uncacheable but the terminal's vendored libraries, which
+    // are inert, 486 KB, and asked for again on every page load: their handler sets a one-year
+    // `immutable` lifetime and this layer would otherwise overwrite it with `no-store` (`#813`).
+    if !TERMINAL_ASSETS.contains(&path.as_str()) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -1961,6 +2160,39 @@ async fn favicon() -> impl IntoResponse {
         ],
         FAVICON_ICO,
     )
+}
+
+/// A vendored terminal asset: the bytes, their type, and a one-year `immutable` cache.
+///
+/// The path carries no version — `VENDORED.md` beside the files does — so replacing one means
+/// replacing the file and the recorded hash in the same commit, and a browser that had already
+/// loaded it keeps the old bytes until its cache is cleared. That is the trade the plan asked
+/// for in exchange for not re-sending 477 KB per page view; do not hand-edit a file under
+/// `static/terminal/` and expect the change to arrive.
+fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
+    (
+        [
+            ("content-type", content_type),
+            ("cache-control", "public, max-age=31536000, immutable"),
+        ],
+        body,
+    )
+}
+
+/// `GET /static/terminal/xterm.js` — the renderer, `@xterm/xterm` 6.0.0.
+async fn xterm_js() -> impl IntoResponse {
+    asset("text/javascript; charset=utf-8", XTERM_JS)
+}
+
+/// `GET /static/terminal/xterm.css` — the renderer's stylesheet.
+async fn xterm_css() -> impl IntoResponse {
+    asset("text/css; charset=utf-8", XTERM_CSS)
+}
+
+/// `GET /static/terminal/addon-fit.js` — `@xterm/addon-fit` 0.11.0, which sizes the grid to the
+/// pane. Without it the terminal is 80x24 whatever shape the drawer is.
+async fn addon_fit_js() -> impl IntoResponse {
+    asset("text/javascript; charset=utf-8", ADDON_FIT_JS)
 }
 
 /// `GET /healthz` — up, or a full report to the person who is signed in.
@@ -2911,14 +3143,43 @@ pub(crate) async fn apply_setting(
             // `None` is `{"value": null}`: comment the line out, so the file reads what a default
             // file reads. `Some` is a value, read as TOML when it parses and as a string when it
             // does not — the rule `config set` follows, so the two cannot disagree.
-            let edited = match &value {
-                Some(raw) => {
-                    let typed = eclipse_core::config::parse_value(raw);
-                    eclipse_core::config::set_in_text(&text, &edited_key, &typed)
-                }
-                None => eclipse_core::config::unset_in_text(&text, &edited_key),
-            }
-            .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+            let typed = value
+                .as_ref()
+                .map(|raw| eclipse_core::config::parse_value(raw));
+            // `#1008`: prove, then save. The page used to save first and put the old file back when
+            // the load failed (`#998`), which is a window where every reload in this process fails
+            // on a file nobody meant to write.
+            //
+            // An overlay is not a configuration on its own — the loader merges it over the base —
+            // so an edit to one is proved by handing both texts to the loader, and an edit to the
+            // base takes the profile's overlay from disk.
+            let overlay = match &base {
+                Some(base_path) if *base_path != path => Some(base_path.clone()),
+                _ => None,
+            };
+            let base_text = overlay
+                .as_ref()
+                .map(|p| std::fs::read_to_string(p).unwrap_or_default());
+            let (edited, cfg) =
+                eclipse_core::config::set_and_prove(&text, &edited_key, typed.as_ref(), |edited| {
+                    match &overlay {
+                        None => eclipse_core::config::Config::load_with_text(
+                            base.as_deref(),
+                            profile.as_deref(),
+                            edited,
+                            None,
+                            &eclipse_core::config::process_env,
+                        ),
+                        Some(_) => eclipse_core::config::Config::load_with_text(
+                            base.as_deref(),
+                            profile.as_deref(),
+                            base_text.as_deref().unwrap_or_default(),
+                            Some(edited),
+                            &eclipse_core::config::process_env,
+                        ),
+                    }
+                })
+                .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| {
                     (
@@ -2929,12 +3190,7 @@ pub(crate) async fn apply_setting(
             }
             eclipse_core::config::save_config_text(&path, &edited)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            eclipse_core::config::Config::load_with_profile(
-                base.as_deref(),
-                profile.as_deref(),
-                &eclipse_core::config::process_env,
-            )
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            Ok(cfg)
         },
     )
     .await;
@@ -3152,7 +3408,11 @@ pub(crate) async fn apply_model(
                 "configured": st.configured_model(),
                 // The route the next turn will use, so the readout can say which provider answered
                 // rather than only which model was typed (#641).
-                "route": agent.route_infos().first().map(|r| r.name.clone()),
+                // `#999`: the same rule `list_providers` follows — the pin first, then the chain.
+                // Reporting the chain's first route named a provider the next turn would not use.
+                "route": agent
+                    .pinned_route()
+                    .or_else(|| agent.route_infos_all().first().map(|r| r.name.clone())),
             }))
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
@@ -5360,7 +5620,7 @@ async fn chat(
     //     /help" rather than asking the model about it, and this surface did the opposite.
     // A `!` line is neither a verb nor prose (`#283`): the dashboard has no bang, and forwarding the
     // line would turn "run this" into "ask the model about this" — see `verb::bang_refusal`.
-    if let Some(answer) = verb::bang_refusal(&req.message) {
+    if let Some(answer) = verb::bang_refusal(&req.message, st.terminal.enabled) {
         return Ok(notice_stream(answer));
     }
     let parsed = eclipse_core::commands::parse(&req.message, Front::Web);
@@ -8928,6 +9188,376 @@ mod tests {
         );
     }
 
+    // ---- `#813`: the terminal socket ----------------------------------------------------------
+
+    /// The socket's client end, in `tokio-tungstenite`'s types: the crate axum's `ws` feature is
+    /// built on, so the test's client and the server cannot disagree about the protocol.
+    type WsClient = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Give the tests a shell that asks its terminal nothing.
+    ///
+    /// `$SHELL` on a developer's box is fish here, and fish blocks for ten seconds waiting for a
+    /// reply to a Primary Device Attribute query that only a real emulator answers — a test client
+    /// is not one, so every shell test would sit on a shell that had not started. `/bin/sh` is the
+    /// branch CI already gets, because a service has no `$SHELL` at all, and it is the one this
+    /// suite has to work on wherever it runs. `Once` because the write must happen-before every
+    /// read: one thread sets it, before any server task that spawns a shell exists.
+    fn plain_shell() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| std::env::set_var("SHELL", "/bin/sh"));
+    }
+
+    /// A state whose terminal is on, rooted in `dir` — so a shell the tests start lands there.
+    fn terminal_state(dir: &std::path::Path) -> Shared {
+        match Arc::try_unwrap(state(dir, true)) {
+            Ok(mut st) => {
+                st.terminal = TerminalSlot::new(true, dir.to_path_buf());
+                Arc::new(st)
+            }
+            Err(_) => panic!("a state built here is not shared yet"),
+        }
+    }
+
+    /// Serve a dashboard on a real socket, which is the only way to drive a websocket, and say
+    /// where. The task is detached: the test's runtime ends it.
+    async fn serve(st: Shared) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router(st)).await;
+        });
+        addr
+    }
+
+    /// Connect the way the page does. `None` for the cookie or the origin is what a browser cannot
+    /// do, and is how the two gates are proved.
+    async fn terminal_client(
+        addr: std::net::SocketAddr,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+    ) -> std::result::Result<WsClient, String> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        // `tungstenite::Error` is 136 bytes; a test reads its sentence and nothing else.
+        let mut req = format!("ws://{addr}{}", crate::terminal::PATH)
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        if let Some(cookie) = cookie {
+            req.headers_mut().insert(
+                "cookie",
+                format!("{SESSION_COOKIE}={cookie}").parse().unwrap(),
+            );
+        }
+        if let Some(origin) = origin {
+            req.headers_mut().insert("origin", origin.parse().unwrap());
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ws)
+    }
+
+    /// The code and the sentence a refusal arrived with.
+    async fn close_of(ws: &mut WsClient) -> (u16, String) {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame))))) => {
+                    return (u16::from(frame.code), frame.reason.to_string());
+                }
+                Ok(Some(Ok(_))) => continue,
+                other => panic!("no close frame: {other:?}"),
+            }
+        }
+    }
+
+    /// Type a line into the shell, newline and all.
+    async fn send_text(ws: &mut WsClient, text: &str) {
+        use futures_util::SinkExt as _;
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            text.to_string(),
+        ))
+        .await
+        .expect("the socket takes a keystroke");
+    }
+
+    /// Read the pty's output until `needle` appears, or fail saying what did arrive.
+    async fn read_frame_until(ws: &mut WsClient, needle: &str) {
+        let mut seen = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes)))) => {
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                    if seen.contains(needle) {
+                        return;
+                    }
+                }
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text)))) => {
+                    seen.push_str(&text);
+                    if seen.contains(needle) {
+                        return;
+                    }
+                }
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(e))) => panic!("the socket failed while waiting for {needle:?}: {e}"),
+                Ok(None) => panic!("the socket closed while waiting for {needle:?}; saw {seen:?}"),
+                Err(_) => continue,
+            }
+        }
+        panic!("never saw {needle:?} on the socket; saw {seen:?}");
+    }
+
+    /// Wait for the slot to report a shell — the spawn is asynchronous with the handshake.
+    async fn wait_for_pid(st: &Shared) -> u32 {
+        for _ in 0..200 {
+            if let Some(pid) = st.terminal.pid() {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no shell appeared in the slot");
+    }
+
+    /// `#813` gate 1: a browser with no session gets a sentence, not a shell.
+    #[tokio::test]
+    async fn the_terminal_socket_refuses_a_browser_with_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, None, Some(&format!("http://{addr}")))
+            .await
+            .expect("the upgrade is accepted; the refusal is a websocket close");
+        let (code, why) = close_of(&mut ws).await;
+        assert_eq!(code, 4401, "{why}");
+        assert!(
+            why.contains("sign-in"),
+            "the pane can say what to do: {why}"
+        );
+        assert!(
+            !st.terminal.claimed(),
+            "no shell for a browser with no session"
+        );
+    }
+
+    /// `#813` gate 2: another site's page cannot open this terminal.
+    #[tokio::test]
+    async fn the_terminal_socket_refuses_a_foreign_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, Some(LOGIN_ID), Some("http://elsewhere.example"))
+            .await
+            .expect("the upgrade is accepted");
+        let (code, why) = close_of(&mut ws).await;
+        assert_eq!(code, 4403, "{why}");
+        assert!(why.contains("origin"), "{why}");
+        assert!(!st.terminal.claimed(), "a refused origin spawns nothing");
+        assert_eq!(st.terminal.pid(), None);
+    }
+
+    /// `#813` gate 3: off is off. The sentence names the key, because that is what the reader has
+    /// to change.
+    #[tokio::test]
+    async fn the_terminal_socket_is_off_unless_the_config_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, Some(LOGIN_ID), Some(&format!("http://{addr}")))
+            .await
+            .expect("the upgrade is accepted");
+        let (code, why) = close_of(&mut ws).await;
+        assert_eq!(code, 4404, "{why}");
+        assert!(
+            why.contains("web.terminal"),
+            "the sentence names the key to set: {why}"
+        );
+    }
+
+    /// `#813` gate 4, and the whole point: a command typed into the socket runs in the workspace and
+    /// its output comes back.
+    ///
+    /// The marker is `printf '813-%s\n' hi`, not `echo 813-hi`, because the pty echoes what was
+    /// typed: a test that looked for its own sentence would pass with no shell behind it at all. The
+    /// typed line reads `813-%s`; only the shell's answer reads `813-hi`.
+    #[tokio::test]
+    async fn the_terminal_runs_a_command_in_the_workspace() {
+        plain_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, Some(LOGIN_ID), Some(&format!("http://{addr}")))
+            .await
+            .expect("a same-origin browser with a session is let in");
+
+        let workspace = dir.path().to_string_lossy().into_owned();
+        send_text(&mut ws, "pwd\r\n").await;
+        read_frame_until(&mut ws, &workspace).await;
+
+        send_text(&mut ws, "printf '813-%s\\n' hi\r\n").await;
+        read_frame_until(&mut ws, "813-hi").await;
+    }
+
+    /// `#813`: the pane's size reaches the pty, so `stty size` is the truth and nothing draws to
+    /// 80 columns in a 100-column drawer.
+    #[tokio::test]
+    async fn a_resize_reaches_the_pty() {
+        plain_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let mut ws = terminal_client(addr, Some(LOGIN_ID), Some(&format!("http://{addr}")))
+            .await
+            .expect("let in");
+        send_text(&mut ws, r#"{"resize":[100,30]}"#).await;
+        send_text(&mut ws, "stty size\r\n").await;
+        read_frame_until(&mut ws, "30 100").await;
+    }
+
+    /// `#813`: one shell. A second tab is refused rather than typing into the first one's pty, where
+    /// two prompts interleaved would look like one shell gone mad.
+    #[tokio::test]
+    async fn a_second_tab_is_refused_rather_than_sharing_the_shell() {
+        plain_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let origin = format!("http://{addr}");
+
+        let first = terminal_client(addr, Some(LOGIN_ID), Some(&origin))
+            .await
+            .expect("the first tab is let in");
+        wait_for_pid(&st).await;
+
+        let mut second = terminal_client(addr, Some(LOGIN_ID), Some(&origin))
+            .await
+            .expect("the second tab reaches the gate");
+        let (code, why) = close_of(&mut second).await;
+        assert_eq!(code, 4409, "{why}");
+        assert!(why.contains("another tab"), "{why}");
+
+        drop(first);
+        // And the refusal did not disturb the shell that was already running.
+        assert!(st.terminal.claimed(), "the first tab still holds it");
+    }
+
+    /// `#813`: a closed tab leaves no shell behind. The claim is given back and the process is
+    /// gone — reaped, so `kill(pid, 0)` is `ESRCH` rather than a zombie that still answers.
+    #[tokio::test]
+    async fn closing_the_socket_kills_the_shell() {
+        plain_shell();
+        let dir = tempfile::tempdir().unwrap();
+        let st = terminal_state(dir.path());
+        let addr = serve(Arc::clone(&st)).await;
+        let ws = terminal_client(addr, Some(LOGIN_ID), Some(&format!("http://{addr}")))
+            .await
+            .expect("let in");
+        let pid = wait_for_pid(&st).await;
+        assert_eq!(
+            unsafe { libc::kill(pid as i32, 0) },
+            0,
+            "the shell is running"
+        );
+
+        drop(ws);
+
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid as i32, 0) } != 0 {
+                assert!(!st.terminal.claimed(), "the slot was given back too");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the shell outlived its socket");
+    }
+
+    /// `#813`: the slot reports what the config said, and off is the default.
+    ///
+    /// The point of the flag is that a pane nobody can see is not merely hidden: with it off the
+    /// header draws no button and the socket answers `4404`, so there is no shell to reach at all.
+    #[tokio::test]
+    async fn the_terminal_slot_reports_off_when_the_config_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |cfg: &eclipse_core::config::Config| {
+            let store = SessionStore::new(dir.path().join("sessions"));
+            AppState::new(
+                None,
+                store,
+                "m".into(),
+                None,
+                "token".into(),
+                Duration::from_secs(60),
+            )
+            .with_terminal(cfg, &eclipse_core::config::process_env)
+        };
+
+        let cfg = eclipse_core::config::Config::default();
+        assert!(!cfg.web.terminal, "the shipped default is off");
+        let st = build(&cfg);
+        assert!(!st.terminal.enabled, "and the slot says so");
+        assert!(
+            !st.terminal.claimed(),
+            "nothing was spawned for a pane that is off"
+        );
+        assert_eq!(st.terminal.pid(), None);
+
+        let mut asked = eclipse_core::config::Config::default();
+        asked.web.terminal = true;
+        asked.tools.workspace_root = Some(dir.path().to_path_buf());
+        let st = build(&asked);
+        assert!(st.terminal.enabled, "the file asked for it");
+        assert_eq!(
+            st.terminal.cwd(),
+            dir.path(),
+            "in the workspace the agent uses"
+        );
+        assert!(!st.terminal.claimed(), "enabled is not running");
+    }
+
+    /// `#813`: the terminal's renderer is served, and served without a login.
+    ///
+    /// The page asks for these three with `defer`, which can beat any cookie the browser keeps;
+    /// a 401 there is a terminal that never opens and says nothing. Nothing in them is a secret —
+    /// they are `@xterm/xterm` 6.0.0 and `@xterm/addon-fit` 0.11.0 exactly as published.
+    #[tokio::test]
+    async fn the_terminal_assets_are_served_without_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+
+        for (path, kind, probe) in [
+            ("/static/terminal/xterm.js", "javascript", "!function"),
+            ("/static/terminal/addon-fit.js", "javascript", "!function"),
+            ("/static/terminal/xterm.css", "css", "xterm"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(anon("GET", path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            let ct = r.headers()["content-type"]
+                .to_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(ct.starts_with(&format!("text/{kind}")), "{path}: {ct}");
+            assert_eq!(
+                r.headers()["cache-control"],
+                "public, max-age=31536000, immutable",
+                "{path}"
+            );
+            let body = text(r).await;
+            match kind {
+                // The two libraries are UMD bundles and open with the wrapper; the stylesheet
+                // opens with its own copyright, so it is only asked to name the library.
+                "javascript" => assert!(
+                    body.starts_with(probe),
+                    "{path} does not begin with {probe}, so it is not the library"
+                ),
+                _ => assert!(body.contains(probe), "{path} does not name xterm"),
+            }
+        }
+    }
+
     /// `#247`: the mark is served, its colours are the palette's, and the tab has an icon.
     ///
     /// The file on disk names four colours of its own. Serving it verbatim would make the dashboard
@@ -9724,7 +10354,10 @@ mod tests {
             "the mark, the icon and a message's picture are loadable: {csp}"
         );
         assert!(!csp.contains("img-src 'self' https:"), "{csp}");
-        assert!(csp.contains("script-src 'unsafe-inline';"), "{csp}");
+        // `#813` added `'self'` for the terminal's two vendored files; `'unsafe-inline'` is still
+        // there for the page's own script, and no remote host is named either way.
+        assert!(csp.contains("script-src 'self' 'unsafe-inline';"), "{csp}");
+        assert!(!csp.contains("https:"), "{csp}");
         assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
@@ -11426,6 +12059,12 @@ mod tests {
             assert_eq!(events[0].1["kind"], json!("refusal"), "{line}: {events:?}");
             let said = events[0].1["text"].as_str().unwrap();
             assert!(said.contains("terminal and nowhere else"), "{line}: {said}");
+            // `#813`: this state has no terminal drawn, so the sentence names the key that
+            // would give it one rather than a button that is not on the row.
+            assert!(
+                said.contains("web.terminal = true"),
+                "{line}: the key is named when no pane is drawn: {said}"
+            );
             // No run, no session, no provider: the stream is the refusal and the return to idle.
             assert_eq!(events[1].0, "done", "{line}: the composer returns to idle");
             assert!(
@@ -12493,6 +13132,143 @@ mod tests {
         assert!(
             INDEX_HTML.contains("'delete the transcript, its title and its memory', 'danger'"),
             "delete is still the only irreversible row"
+        );
+    }
+
+    /// `#813`: the terminal is a drawer at the bottom of the chat column, behind a button beside the
+    /// folder's.
+    ///
+    /// Three things are the issue rather than decoration and each is asserted here: the button is
+    /// the row's last control and sits immediately after the workspace pane's; the pane is the chat
+    /// column's last child, so opening it *moves* the composer up instead of covering it; and closed
+    /// it is zero height, which is the layout the page had before this issue to the pixel.
+    #[test]
+    fn the_terminal_is_a_drawer_below_the_composer() {
+        let files = INDEX_HTML
+            .find("id=\"filesbtn\"")
+            .expect("the folder button");
+        let term = INDEX_HTML
+            .find("id=\"termbtn\"")
+            .expect("the terminal button");
+        assert!(term > files, "the terminal's button is after the folder's");
+        for (attr, why) in [
+            ("aria-controls=\"terminal\"", "it names the pane it opens"),
+            ("aria-expanded=\"false\"", "the first paint is closed"),
+            ("aria-label=\"the terminal\"", "a glyph needs a name"),
+        ] {
+            let button = &INDEX_HTML[term..INDEX_HTML.len().min(term + 400)];
+            assert!(
+                button.contains(attr),
+                "the terminal button has no {why}: {button:.200}"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("your shell in the workspace (Ctrl+Shift+`)"),
+            "the shortcut left the title"
+        );
+
+        // The pane is main's last child: after the composer, so it takes height from the transcript
+        // and the chat and composer move up rather than being covered.
+        let pane = INDEX_HTML
+            .find("id=\"terminal\"")
+            .expect("the terminal pane is on the page");
+        let form = INDEX_HTML.rfind("</form>").expect("the composer closes");
+        let main = INDEX_HTML.rfind("</main>").expect("main closes");
+        assert!(pane > form, "the pane is below the composer");
+        assert!(pane < main, "the pane is inside the chat column");
+
+        // Closed is nothing at all; open is half the column, and it slides.
+        assert!(
+            INDEX_HTML.contains("#terminal { flex:0 0 auto; height:0;"),
+            "a closed terminal must take no height, or the page is not the page it was"
+        );
+        assert!(
+            INDEX_HTML.contains("#terminal.open { height:50%; }"),
+            "the drawer is the chat column's half, not a window of its own"
+        );
+        assert!(
+            INDEX_HTML.contains("transition:height .18s ease"),
+            "it slides up rather than snapping"
+        );
+
+        // The renderer is vendored and deferred: the page's own script is inline and runs while the
+        // document parses, so `Terminal` may only be touched from a handler.
+        assert!(
+            INDEX_HTML.contains("<script defer src=\"/static/terminal/xterm.js\"></script>")
+                && INDEX_HTML
+                    .contains("<script defer src=\"/static/terminal/addon-fit.js\"></script>"),
+            "the renderer is not loaded the way the page needs it"
+        );
+        assert!(
+            INDEX_HTML.contains("href=\"/static/terminal/xterm.css\""),
+            "the emulator's own stylesheet is missing"
+        );
+    }
+
+    /// `#1010`: the workspace toggle is the row's last control, and it is the rail toggle's shape.
+    ///
+    /// It sat between `effort` and the model, so a pane switch read as a third setting in a row of
+    /// settings, and it was the one control on that row the browser drew itself: a raw user-agent
+    /// button, a word wide, a hair taller than the pills beside it.
+    #[test]
+    fn the_workspace_toggle_is_the_rows_last_control_and_is_drawn_like_the_rails() {
+        let files = INDEX_HTML
+            .find("id=\"filesbtn\"")
+            .expect("the workspace toggle is on the page");
+        for after in ["id=\"model\"", "id=\"models\""] {
+            assert!(
+                files > INDEX_HTML.find(after).unwrap(),
+                "the pane toggle comes before {after}: a switch between the settings"
+            );
+        }
+        // A glyph has no words, so the words move: an accessible name, and the shortcut in the title.
+        assert!(
+            !INDEX_HTML.contains(">files</button>"),
+            "the button still carries a text node"
+        );
+        assert!(
+            INDEX_HTML.contains("aria-label=\"the workspace pane\""),
+            "a glyph with no accessible name is a button a screen reader cannot describe"
+        );
+        assert!(
+            INDEX_HTML.contains("the workspace the agent writes into (Ctrl+Shift+F)"),
+            "the shortcut left the title"
+        );
+        // An explicit fill would freeze the glyph's colour; `currentColor` lets the one
+        // `[aria-expanded="true"]` rule turn it accent with no second rule.
+        assert!(INDEX_HTML.contains("fill=\"none\""), "the glyph has a fill");
+        assert!(
+            INDEX_HTML.contains("stroke=\"currentColor\""),
+            "the glyph does not take the button's colour"
+        );
+        assert!(
+            INDEX_HTML
+                .contains("#filesbtn[aria-expanded=\"true\"], #termbtn[aria-expanded=\"true\"] {"),
+            "both pane toggles take the accent while their pane is open"
+        );
+        assert!(
+            INDEX_HTML.contains("{ color:var(--accent); }"),
+            "the open pane is no longer the accent colour"
+        );
+        // The pane toggles are one control in three places — `#813` put the terminal's beside the
+        // folder's — so one rule, one height, one colour, and the same accent while open.
+        assert!(
+            INDEX_HTML.contains("#railtoggle, #filesbtn, #termbtn {"),
+            "the pane toggles no longer share a rule, so they can drift apart"
+        );
+        // The menu belongs to the pill, not to the row's edge.
+        assert!(
+            !INDEX_HTML.contains("#models { position:absolute; right:20px"),
+            "the menu is still anchored to the row's right edge, which is the toggle's now"
+        );
+        assert!(
+            INDEX_HTML.contains("#modelwrap { position:relative;"),
+            "nothing carries the position the menu hangs from"
+        );
+        // The row itself is unchanged in every other way.
+        assert!(
+            INDEX_HTML.contains("#statsrow #stats { flex:1;"),
+            "the stats column stopped taking the free space"
         );
     }
 

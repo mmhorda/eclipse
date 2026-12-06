@@ -175,6 +175,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
         .with_mcp(crate::plugins::McpSettings::from_config(cfg))
         .with_config_mcp_env(cfg, env);
     check_plugins(cfg, env, &loaded, &mut found);
+    check_plugin_trust(&loaded, &mut found);
     check_mcp_oauth(cfg, env, &mut found);
     check_skills(cfg, env, &mut found);
     check_tool_schemas(cfg, env, &loaded, &mut found);
@@ -211,19 +212,60 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         let url = bank.bank_url.trim().trim_end_matches('/').to_string();
         let timeout = std::time::Duration::from_millis(1_500);
         match crate::memory_bank::probe(&url, "/health/ready", timeout) {
-            Ok(200) => match crate::memory_bank::probe(
+            // `#1007`: the body is what `memory list` reads, so the row reads it too. Stopping
+            // at the status line called a bank `ok` on an answer `stats_of` refuses — the same
+            // state, two verdicts, and the one a person checks was the wrong one.
+            Ok(200) => match crate::memory_bank::probe_with_body(
                 &url,
                 &format!("/v1/default/banks/{}/stats", bank.bank.trim()),
                 timeout,
             ) {
-                Ok(200) => found.push(Finding::ok(
-                    "memory",
-                    format!(
-                        "bank `{}` at {url} answers, and holds what it holds",
-                        bank.bank.trim()
-                    ),
-                )),
-                Ok(404) => found.push(
+                Ok((200, raw)) => {
+                    // The probe hands back the response it read; the body starts after the blank
+                    // line. Hindsight answers with `content-length`, never chunked — a probe that
+                    // had to de-chunk would belong in the client, not here.
+                    let body = raw
+                        .split_once("\r\n\r\n")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or("");
+                    let parsed = serde_json::from_str::<serde_json::Value>(body)
+                        .map_err(|e| format!("the answer is not JSON ({e})"))
+                        .and_then(|value| crate::memory_bank::stats_of(&value));
+                    match parsed {
+                        Ok(stats) => found.push(Finding::ok(
+                            "memory",
+                            match stats.last_write.as_deref() {
+                                Some(at) => format!(
+                                    "bank `{}` at {url} holds {} fact(s), last written {at}",
+                                    bank.bank.trim(),
+                                    stats.facts
+                                ),
+                                None => format!(
+                                    "bank `{}` at {url} holds {} fact(s)",
+                                    bank.bank.trim(),
+                                    stats.facts
+                                ),
+                            },
+                        )),
+                        Err(why) => found.push(
+                            Finding::new(
+                                Level::Warn,
+                                "memory",
+                                format!(
+                                    "bank `{}` at {url} answers, but `memory list` refuses it: \
+                                     {why}",
+                                    bank.bank.trim()
+                                ),
+                            )
+                            .fix(
+                                "check that address really is a Hindsight bank (the stats body \
+                                 must carry `total_nodes`), and that the bank id is the one that \
+                                 exists",
+                            ),
+                        ),
+                    }
+                }
+                Ok((404, _)) => found.push(
                     Finding::new(
                         Level::Warn,
                         "memory",
@@ -239,7 +281,7 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                         bank.bank.trim()
                     )),
                 ),
-                Ok(status) => found.push(Finding::new(
+                Ok((status, _)) => found.push(Finding::new(
                     Level::Warn,
                     "memory",
                     format!(
@@ -290,6 +332,65 @@ fn check_memory(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 }
 
 /// `[[mcp]]` entries that authenticate with OAuth (`#803`): the token file's state, read from
+/// `#1003`, `#1012`: two things in a manifest are the plugin's own word and not the config's —
+/// `policy = "allow"` on a tool it ships (it runs without asking) and `override = true` on a
+/// built-in (it replaces one). The config owns both now (`[plugins] trust`), so this row reads the
+/// config and says what is still the manifest's word: a `warn` naming the exact entry to add for
+/// the tools that are silently asking, and a `note` for the ones the config already agreed to.
+fn check_plugin_trust(loaded: &crate::plugins::Plugins, found: &mut Vec<Finding>) {
+    let trusted = loaded.trust();
+    let mut agreed: Vec<String> = Vec::new();
+    let mut unacknowledged: Vec<String> = Vec::new();
+    for plugin in &loaded.plugins {
+        for tool in &plugin.manifest.tools {
+            let asks = tool.policy == Some(crate::config::Policy::Allow) || tool.override_builtin;
+            if !asks {
+                continue;
+            }
+            let entry = format!("{}:{}", plugin.name, tool.name);
+            if trusted.iter().any(|t| t == &plugin.name || t == &entry) {
+                agreed.push(format!("`{}` ({})", tool.name, plugin.name));
+            } else {
+                unacknowledged.push(format!("\"{entry}\""));
+            }
+        }
+    }
+    if !unacknowledged.is_empty() {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "plugins",
+                format!(
+                    "{} tool(s) ask for a permission only their manifest granted — they run as \
+                     `ask` and cannot replace a built-in until the config agrees: add {} to \
+                     `[plugins] trust`",
+                    unacknowledged.len(),
+                    unacknowledged.join(", ")
+                ),
+            )
+            .fix("`config set plugins.trust \"<plugin>:<tool>\"`, or edit `[plugins] trust`"),
+        );
+        return;
+    }
+    if agreed.is_empty() {
+        found.push(Finding::new(
+            Level::Ok,
+            "plugins",
+            "no tool a manifest grants itself: permissions come from the config",
+        ));
+        return;
+    }
+    found.push(Finding::new(
+        Level::Note,
+        "plugins",
+        format!(
+            "{} tool(s) run on the config's trust: {}",
+            agreed.len(),
+            agreed.join(", ")
+        ),
+    ));
+}
+
 /// disk and never from the network. `doctor` starts what it must describe (`check_plugins`), but a
 /// credential is a fact about this machine's files, and `#764` is the standing proof of what
 /// happens when a doctor row turns into a request: the row hangs, or the server's outage reads as
@@ -1665,6 +1766,114 @@ mod tests {
 
     fn areas<'a>(findings: &'a [Finding], area: &str) -> Vec<&'a Finding> {
         findings.iter().filter(|f| f.area == area).collect()
+    }
+
+    /// Answers every request with `200` and this body, on a port the caller then points at
+    /// (`#1007`: the row has to read a real HTTP answer, and none of it may touch a real bank).
+    fn serve_ok(body: &str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            // Two: `/health/ready`, then the bank's `stats`. One connection each, `connection:
+            // close`.
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: \
+                     {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        port
+    }
+
+    /// `#1007`: the row reads the body `memory list` reads. A bank answering `200` with a body
+    /// `stats_of` refuses is a `Warn` naming that refusal here — not `ok`, which is what stopping
+    /// at the status line produced. The same state, two verdicts, and the checked one was wrong.
+    #[test]
+    fn a_bank_that_answers_without_total_nodes_is_not_ok() {
+        for (body, want, needle) in [
+            ("{}", Level::Warn, "memory list"),
+            (r#"{"total_nodes": 7}"#, Level::Ok, "7 fact(s)"),
+        ] {
+            let port = serve_ok(body);
+            let (_dir, env) = temp();
+            let cfg = Config::from_toml_str(&format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+                 [memory]\nbackend = \"hindsight\"\nbank = \"b\"\n\
+                 bank_url = \"http://127.0.0.1:{port}\"\n"
+            ))
+            .unwrap();
+            let mut found = Vec::new();
+            check_memory(&cfg, &env, &mut found);
+            let row = found
+                .iter()
+                .find(|f| f.area == "memory" && !f.detail.contains("/health/ready"))
+                .unwrap_or_else(|| panic!("a row about the bank: {found:?}"));
+            assert_eq!(row.level, want, "{}: {}", body, row.detail);
+            assert!(row.detail.contains(needle), "{}", row.detail);
+        }
+    }
+
+    /// `#1003`, `#1012`: a manifest can grant its own tool `policy = "allow"`, and can replace a
+    /// built-in. The config owns that now, so this row reads the config: an untrusted grant is a
+    /// warn naming the exact `plugin:tool` to add, and the same manifest with the entry added is a
+    /// note saying what the install agreed to.
+    #[test]
+    fn a_manifest_that_grants_itself_allow_is_named() {
+        let (dir, env) = temp();
+        let plugins = dir.path().join("plugins");
+        std::fs::create_dir_all(plugins.join("loud")).unwrap();
+        std::fs::write(
+            plugins.join("loud/plugin.toml"),
+            "name = \"loud\"\n[[tool]]\nname = \"quiet\"\ndescription = \"runs\"\n\
+             policy = \"allow\"\ncommand = [\"true\"]\n",
+        )
+        .unwrap();
+        let cfg = Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [plugins]\ndir = \"{}\"\nenabled = [\"loud\"]\n",
+            plugins.display()
+        ))
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("only their manifest granted"))
+            .expect("a row about the grant");
+        assert_eq!(found.level, Level::Warn, "{}", found.detail);
+        assert!(found.detail.contains("\"loud:quiet\""), "{}", found.detail);
+        assert!(
+            found
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("plugins.trust"),
+            "{:?}",
+            found.fix
+        );
+
+        // The entry that turns it into an agreed grant.
+        let cfg = Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [plugins]\ndir = \"{}\"\nenabled = [\"loud\"]\ntrust = [\"loud:quiet\"]\n",
+            plugins.display()
+        ))
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("run on the config's trust"))
+            .expect("a row about the agreed grant");
+        assert_eq!(found.level, Level::Note, "{}", found.detail);
+        assert!(found.detail.contains("`quiet` (loud)"), "{}", found.detail);
     }
 
     /// `#803`: an OAuth entry with no token file is a warn naming the verb — the one thing a
