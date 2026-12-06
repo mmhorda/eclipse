@@ -2599,6 +2599,7 @@ fn mcp_spec_from_flags(
         env,
         cwd: eclipse_core::plugins::Cwd::default(),
         url,
+        auth: eclipse_core::mcp::AuthMode::Static,
         token_env,
         timeout_secs: timeout,
         policy,

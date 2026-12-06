@@ -3338,8 +3338,8 @@ mitigated and not tested.
   on `open` instead of reading as `EOF` — so the device made a hidden file fail to open, which
   breaks the programs the hide exists to starve (`git` for `~/.git-credentials`, `eclipse` itself
   for its `.env`) rather than leaving them with nothing (#903). `doctor` warns when a hide covers a
-  file the binary reads at startup, because that one costs the agent the tool that would describe
-  itself.
+  file the binary reads at startup, because an agent-run `eclipse` then starts without those values
+  and reports a missing key rather than a hidden file.
 - **Per-call cgroups v2 (`cgroup.rs`, `#242`)**: probed once at startup inside `Sandbox::new`
   (checking `/sys/fs/cgroup/cgroup.controllers`, `/proc/self/cgroup`, writable `cgroup.procs` at
   the LCA, delegated `memory` and `pids`, and a temporary leaf with writable `memory.max`,
@@ -3894,11 +3894,13 @@ asked for it. `Choice::{Auto, Off, List}` is the whole surface, one key rather t
 block: the question worth answering is "what is my model being told", and a list of booleans answers
 it badly. The gate is a case-insensitive substring of the model name because that is all a request
 knows before it is asked anything — safe here and not in `#245`, where the subject was a *host* and
-`contains("ollama")` matched `ollama.com`; a model name is not a URL. Three blocks carry an empty
-gate — `task-completion`, `parallel-tool-calls` and `tool-use-enforcement` — because they are rules
-about being an agent rather than about being a particular model, and a name no family matches is
-exactly the model nobody wrote a gate for (#904); the enforcement block's own scope names the agent
-itself next to the machine and the repository, and forbids handing back a lookup it could perform.
+`contains("ollama")` matched `ollama.com`; a model name is not a URL. Four blocks carry an empty
+gate — `task-completion`, `parallel-tool-calls`, `tool-use-enforcement` and `code-style` — because
+they are rules about being an agent rather than about being a particular model, and a name no
+family matches is exactly the model nobody wrote a gate for (#904); the style block keeps
+decorative emoji out of the code a reader copies while leaving prose alone (#917), and the
+enforcement block's own scope names the agent itself next to the machine and the repository, and
+forbids handing back a lookup it could perform.
 Resolution happens once, in
 `context_files::Context::with_guidance`, from `[provider] model`; `assemble` puts the text straight
 after the configured sentence and before the `AGENT.md` layers, so `off` leaves exactly the prompt

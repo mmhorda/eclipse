@@ -30,6 +30,7 @@ pub mod interpolate;
 pub mod judge;
 pub mod loops;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod md;
 pub mod memory;
 pub mod message;

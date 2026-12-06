@@ -269,6 +269,10 @@ pub struct Agent {
     /// route is in use, which is how "no routes configured" stays exactly the old behaviour:
     /// no router is built and the one provider is called directly.
     routes: Vec<AgentRoute>,
+    /// Declared routes that `[provider] fallback` does not name (`#920`): reachable, but not a hop
+    /// in any run's chain. The `/model` picker and `/route` offer them too — picking one pins the
+    /// run to it, the same way `--route <name>` does.
+    off_chain: Vec<crate::config::NamedRoute>,
     /// Where `routes` came from, for the readout ("pinned" is not "fell back").
     chain_source: crate::config::ChainSource,
     /// A model chosen for this agent after construction: `--model`, or `/model` in an
@@ -816,6 +820,7 @@ impl Agent {
         Self {
             provider_cfg: None,
             routes: Vec::new(),
+            off_chain: Vec::new(),
             chain_source: crate::config::ChainSource::Default,
             model_override: Arc::default(),
             route_override: Arc::default(),
@@ -1215,6 +1220,11 @@ impl Agent {
     /// Use a chain of routes. The first is the route this agent's model, `/model` and `models`
     /// listing refer to; with `Fallback` or `Pinned` a [`Router`](crate::router::Router) is
     /// built over the chain for each run. Called by [`Agent::from_config_with_env`].
+    pub fn with_off_chain(mut self, off_chain: Vec<crate::config::NamedRoute>) -> Self {
+        self.off_chain = off_chain;
+        self
+    }
+
     pub fn with_routes(
         mut self,
         routes: Vec<AgentRoute>,
@@ -1300,6 +1310,39 @@ impl Agent {
     /// identical answers to use.
     pub fn providers(&self) -> Vec<crate::router::ProviderInfo> {
         crate::router::providers(&self.route_infos())
+    }
+
+    /// Every route the picker may offer: the chain first, then the declared routes outside it
+    /// (`#920`). A row built from this still pins the run to the one chosen.
+    pub fn route_infos_all(&self) -> Vec<crate::router::RouteInfo> {
+        let mut infos = self.route_infos();
+        for r in &self.off_chain {
+            if infos.iter().any(|i| i.name == r.name) {
+                continue;
+            }
+            infos.push(crate::router::RouteInfo {
+                name: r.name.clone(),
+                label: r.label.clone(),
+                model: r.config.model.clone(),
+                endpoint: r.config.base_url.clone(),
+            });
+        }
+        // A pinned off-chain route is the one in force: lead with it, so the picker's "current"
+        // mark and the `/route` readout name the endpoint a run will actually use.
+        if let Some(name) = self.route_override.lock().ok().and_then(|r| r.clone()) {
+            if !self.routes.iter().any(|r| r.name == name) {
+                if let Some(pos) = infos.iter().position(|i| i.name == name) {
+                    let only = infos.remove(pos);
+                    infos.insert(0, only);
+                }
+            }
+        }
+        infos
+    }
+
+    /// [`route_infos_all`](Self::route_infos_all) grouped by endpoint: the picker's provider step.
+    pub fn providers_all(&self) -> Vec<crate::router::ProviderInfo> {
+        crate::router::providers(&self.route_infos_all())
     }
 
     /// The lane `/route` pinned this run to, or `None` while the next turn starts where the
@@ -1599,8 +1642,11 @@ impl Agent {
     /// The name is checked here, where the person is, so a typo does not wait for a turn to fail.
     pub fn set_route(&self, name: Option<&str>) -> Result<()> {
         if let Some(name) = name {
-            if !self.routes.iter().any(|r| r.name == name) {
-                let known: Vec<&str> = self.routes.iter().map(|r| r.name.as_str()).collect();
+            if !self.routes.iter().any(|r| r.name == name)
+                && !self.off_chain.iter().any(|r| r.name == name)
+            {
+                let mut known: Vec<&str> = self.routes.iter().map(|r| r.name.as_str()).collect();
+                known.extend(self.off_chain.iter().map(|r| r.name.as_str()));
                 return Err(Error::Config(if known.is_empty() {
                     format!("no route `{name}`: this agent has no route chain")
                 } else {
@@ -1624,12 +1670,15 @@ impl Agent {
     /// the provider step of `/model`: choosing where to look comes before choosing what.
     pub async fn list_models_for(&self, route: Option<&str>) -> Result<Vec<String>> {
         let cfg = match route {
-            Some(name) => self
-                .routes
-                .iter()
-                .find(|r| r.name == name)
-                .map(|r| r.config.clone())
-                .ok_or_else(|| Error::Config(format!("no route `{name}`")))?,
+            Some(name) => {
+                if let Some(r) = self.routes.iter().find(|r| r.name == name) {
+                    r.config.clone()
+                } else if let Some(r) = self.off_chain.iter().find(|r| r.name == name) {
+                    r.config.clone()
+                } else {
+                    return Err(Error::Config(format!("no route `{name}`")));
+                }
+            }
             None => self.effective_cfg().ok_or_else(|| {
                 Error::Config("this agent was not built from a provider configuration".into())
             })?,
@@ -1690,6 +1739,43 @@ impl Agent {
     /// chain is in use. Fresh per run, because the router's state is the run's record of which
     /// routes have already failed.
     fn provider_for_run(&self) -> Result<RunProvider> {
+        // `#920`: a pin to a declared route outside the fallback (`/route ovms`, or a `/model` row
+        // built from `route_infos_all`) runs on that one route — it is not a hop in a chain, so a
+        // failure there is a failure, exactly as `--route <name>` behaves on the command line.
+        if let Some(name) = self.route_override.lock().ok().and_then(|r| r.clone()) {
+            if !self.routes.iter().any(|r| r.name == name) {
+                if let Some(route) = self.off_chain.iter().find(|r| r.name == name) {
+                    let mut cfg = route.config.clone();
+                    if let Some(model) = self.model_override.lock().ok().and_then(|m| m.clone()) {
+                        cfg.model = model;
+                    }
+                    let dial: crate::reasoning::Shared = std::sync::Arc::new(
+                        crate::reasoning::Dial::new(route.config.reasoning_effort.clone()),
+                    );
+                    let provider: Arc<dyn ChatProvider> = Arc::new(
+                        OpenAiProvider::with_dial(
+                            &cfg,
+                            &self.plugins.provider_profiles(),
+                            Some(dial),
+                        )
+                        .map_err(|e| match e {
+                            Error::Config(m) => Error::Config(format!("route `{name}`: {m}")),
+                            e => e,
+                        })?,
+                    );
+                    let router = Arc::new(crate::router::Router::new(vec![
+                        crate::router::RouterEntry {
+                            name: route.name.clone(),
+                            provider: Arc::clone(&provider),
+                        },
+                    ])?);
+                    return self.wrap_with_cassette(RunProvider {
+                        provider: router.clone(),
+                        router: Some(router),
+                    });
+                }
+            }
+        }
         let chosen = self.selected_index();
         let first = match (
             self.model_override.lock().ok().and_then(|m| m.clone()),
@@ -1921,6 +2007,16 @@ impl Agent {
                 provider: Arc::new(provider),
             });
         }
+        // `#920`: a route declared beside `fallback` is not a hop in any chain, so nothing above
+        // built it. Keep it so the `/model` picker and `/route` can offer it; it is built only if
+        // chosen, so a dead off-chain route cannot stop the agent from starting.
+        let off_chain: Vec<crate::config::NamedRoute> = {
+            let outside = cfg.routes_outside_chain();
+            cfg.declared_routes()
+                .into_iter()
+                .filter(|r| outside.contains(&r.name))
+                .collect()
+        };
         // The dial `/reasoning` reports on and a rebuilt provider reads: the selected route's. Fixed
         // per route rather than one for the process, for the same reason as above.
         let reasoning = route_dials
@@ -2076,6 +2172,7 @@ impl Agent {
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_routes(routes, chain.source)
+        .with_off_chain(off_chain)
         .with_model_cell(model_cell)
         .with_delegate_route(chain.delegate.as_ref().map(|r| r.name.clone()))
         .with_hooks(loop_hooks)
@@ -2111,6 +2208,17 @@ impl Agent {
     /// belongs to the route in question — the selected one, falling back to the agent's own when a
     /// chain is not in use.
     pub fn reasoning(&self) -> crate::reasoning::Shared {
+        // `#920`: a pinned off-chain route has its own `reasoning_effort`, and `selected_index` only
+        // knows the chain — answer for the off-chain route here rather than the default's dial.
+        if let Some(name) = self.route_override.lock().ok().and_then(|r| r.clone()) {
+            if !self.routes.iter().any(|r| r.name == name) {
+                if let Some(route) = self.off_chain.iter().find(|r| r.name == name) {
+                    return std::sync::Arc::new(crate::reasoning::Dial::new(
+                        route.config.reasoning_effort.clone(),
+                    ));
+                }
+            }
+        }
         self.route_dials
             .get(self.selected_index())
             .cloned()

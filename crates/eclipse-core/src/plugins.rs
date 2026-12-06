@@ -372,11 +372,39 @@ pub struct McpServerState {
     /// Whether that variable resolves now — `none`, `env`, `.env` or `unset` — so a server that
     /// cannot authenticate says so *where it is listed*, not only when somebody presses *test*.
     pub token: crate::mcp::TokenSource,
+    /// How the entry carries its credential (`#803`): the static bearer `token_env` names, or an
+    /// OAuth token minted by `eclipse mcp auth`.
+    pub auth: crate::mcp::AuthMode,
+    /// Where an OAuth entry's token file lives — a path, never a value (`#539`).
+    pub token_path: Option<String>,
     /// What the server answered `initialize` with: the protocol version it speaks, and its own
     /// name and version. `None` when it never got that far.
     pub protocol: Option<String>,
     pub server_name: Option<String>,
     pub server_version: Option<String>,
+}
+
+/// The word an OAuth entry's credential resolves to (`#803`): `File` when the token file exists
+/// and parses, `Unset` when it does not — plus the path it lives at, so a listing says where a
+/// credential would be minted. Never the value: a listing prints where the credential is, not
+/// what it is (`#539`).
+fn oauth_token_word(
+    token_dir: Option<&Path>,
+    name: &str,
+) -> (crate::mcp::TokenSource, Option<String>) {
+    let Some(dir) = token_dir else {
+        return (crate::mcp::TokenSource::Unset, None);
+    };
+    let path = crate::mcp_oauth::token_path(dir, name);
+    let present = crate::mcp_oauth::read_token_file(&path).is_ok_and(|file| file.is_some());
+    (
+        if present {
+            crate::mcp::TokenSource::File
+        } else {
+            crate::mcp::TokenSource::Unset
+        },
+        Some(path.display().to_string()),
+    )
 }
 
 /// `command arg arg` for a stdio server, `http <url>` for one reached over HTTP — the shape of the
@@ -429,6 +457,9 @@ pub struct Plugins {
     /// resolves (`#516`). Carried beside `config_mcp` because it is only ever a server from
     /// `config.toml` that can point at that file.
     secrets: crate::mcp::Secrets,
+    /// Where an OAuth `[[mcp]]` entry's token file lives (`#803`), resolved once at
+    /// [`Plugins::with_config_mcp`] so every surface reaches the same path.
+    token_dir: Option<PathBuf>,
     /// MCP servers already started, by `plugin/server`. `tools()` is called more than once in a
     /// process (the startup warnings ask, then the registry asks), and starting a second copy of a
     /// server would double its processes and its memory for nothing.
@@ -459,6 +490,10 @@ impl Plugins {
     pub fn with_config_mcp(mut self, cfg: &crate::config::Config) -> Self {
         self.config_mcp = cfg.mcp.clone();
         self.secrets = cfg.dotenv.values.clone();
+        // `#803`: an OAuth entry's token file lives beside the state directory's other
+        // credentials. Resolved here so every caller — the agent, `mcp list`, the dashboard,
+        // doctor — reaches the same path without threading it through each one.
+        self.token_dir = cfg.state_dir(&crate::config::process_env).ok();
         self
     }
 
@@ -694,7 +729,19 @@ impl Plugins {
                     .unwrap_or(0),
                 disabled: server.spec.disabled,
                 token_env: server.spec.token_env.clone(),
-                token: server.spec.token_source(&self.secrets),
+                // `#803`: for an OAuth entry the question is not "does a variable resolve" but
+                // "does the token file exist" — read, never carried past this word.
+                token: if server.spec.auth == crate::mcp::AuthMode::OAuth {
+                    oauth_token_word(self.token_dir.as_deref(), &server.spec.name).0
+                } else {
+                    server.spec.token_source(&self.secrets)
+                },
+                auth: server.spec.auth,
+                token_path: if server.spec.auth == crate::mcp::AuthMode::OAuth {
+                    oauth_token_word(self.token_dir.as_deref(), &server.spec.name).1
+                } else {
+                    None
+                },
                 tools,
                 error,
                 protocol: field("protocolVersion"),
@@ -794,8 +841,15 @@ impl Plugins {
         cache
             .entry(key)
             .or_insert_with(|| {
-                crate::mcp::Server::start(spec, base, workspace, default_timeout, &self.secrets)
-                    .map_err(|e| format!("mcp `{}`: {e}", spec.name))
+                crate::mcp::Server::start(
+                    spec,
+                    base,
+                    workspace,
+                    default_timeout,
+                    &self.secrets,
+                    self.token_dir.as_deref(),
+                )
+                .map_err(|e| format!("mcp `{}`: {e}", spec.name))
             })
             .clone()
     }
@@ -1597,6 +1651,39 @@ pub fn discover_all(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#803`: the listing's word for an OAuth credential — `File` when the token file is there,
+    /// `Unset` when it is not, and the path either way. The value never leaves the file.
+    #[test]
+    fn the_oauth_word_reads_the_token_file_and_never_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = Plugins {
+            token_dir: Some(dir.path().to_path_buf()),
+            ..Plugins::default()
+        };
+        let (unset, path) = oauth_token_word(plugins.token_dir.as_deref(), "ha");
+        assert!(matches!(unset, crate::mcp::TokenSource::Unset));
+        let path = path.expect("the path is shown even before the file exists");
+        assert!(path.ends_with("mcp-tokens/ha.json"), "{path}");
+        let file = crate::mcp_oauth::TokenFile {
+            access_token: "do-not-read".into(),
+            refresh_token: None,
+            expires_at: None,
+            token_endpoint: "http://127.0.0.1:1/token".into(),
+            client_id: "dyn-client".into(),
+            client_secret: None,
+            scope: None,
+            issuer: None,
+            authorized_at: None,
+        };
+        crate::mcp_oauth::write_token_file(std::path::Path::new(&path), &file).unwrap();
+        let (present, _) = oauth_token_word(plugins.token_dir.as_deref(), "ha");
+        assert!(matches!(present, crate::mcp::TokenSource::File));
+        // No state directory: the entry says where it cannot look, and nothing else.
+        let (blind, nowhere) = oauth_token_word(None, "ha");
+        assert!(matches!(blind, crate::mcp::TokenSource::Unset));
+        assert!(nowhere.is_none());
+    }
 
     /// `#569`: a plugin that times out takes its process group with it. `process_group(0)` was
     /// already set and `kill_on_drop` was armed, but drop signals only the direct child — so a

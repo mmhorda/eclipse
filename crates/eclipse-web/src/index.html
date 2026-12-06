@@ -298,6 +298,29 @@
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  /* `#811`: the workspace pane. A right-hand column, collapsed by default, toggled from the stats
+     row. Fixed width like the left aside — the transcript keeps its gutter rather than reflowing —
+     and the open state is remembered per browser. Read-only: the tree comes from /api/fs/list. */
+  aside.files { width:300px; background:var(--panel); border-left:1px solid var(--line);
+    display:flex; flex-direction:column; min-height:0; }
+  aside.files[hidden] { display:none; }
+  aside.files header { display:flex; align-items:center; gap:8px; padding:12px 14px;
+    border-bottom:1px solid var(--line); }
+  aside.files header h2 { font-size:13px; margin:0; letter-spacing:.04em; text-transform:uppercase;
+    color:var(--dim); }
+  aside.files header .grow { flex:1; }
+  #filestree { flex:1; overflow:auto; padding:6px 6px 12px; font:13px/1.5 ui-monospace, monospace; }
+  #filestree ul { list-style:none; margin:0; padding-left:14px; }
+  #filestree ul.root { padding-left:0; }
+  #filestree button.entry { display:block; width:100%; text-align:left; background:transparent;
+    border:0; color:var(--fg); font:inherit; padding:2px 6px; border-radius:4px; cursor:pointer;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #filestree button.entry:hover { background:var(--rule); }
+  #filestree button.entry.dir::before { content:'\25B8 '; color:var(--dim); }
+  #filestree button.entry.dir.open::before { content:'\25BE '; }
+  #filestree .size { color:var(--faint); margin-left:6px; }
+  #filestree .err { color:var(--bad); padding:2px 6px; }
+  #filesbtn[aria-expanded="true"] { color:var(--accent); }
   /* The update badge: a standing line at the top of the transcript column, opposite the header's
      version, shown only while the install is behind. The page never checks for itself — the
      gateway's schedule writes the cache and this reads it. */
@@ -913,6 +936,11 @@
          (already `position:relative`) for the same reason the model menu does. -->
     <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
     <span id="effort" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
+    <!-- `#811`: the workspace pane's toggle. It sits on the same row as the model and effort —
+         the other things this session is doing — and the shortcut is in its title, because a pane
+         nobody can find is a pane nobody has. -->
+    <button id="filesbtn" type="button" aria-expanded="false" aria-controls="files"
+            title="the workspace the agent writes into (Ctrl+Shift+F)">files</button>
     <!-- The model is the most-changed setting in the app, so it sits in the row that already
          answers "what is this doing", not under the wordmark styled as a footnote (#238). -->
     <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
@@ -965,6 +993,14 @@
     </div>
   </form>
 </main>
+<aside id="files" class="files" hidden aria-label="workspace files">
+  <header>
+    <h2>workspace</h2>
+    <span class="grow"></span>
+    <button id="filesclose" type="button" aria-label="close the workspace pane">&times;</button>
+  </header>
+  <div id="filestree" role="tree" aria-label="the workspace the agent writes into"></div>
+</aside>
 <script>
 (() => {
   // Anything that changes something carries the session's CSRF token. The guard accepts a browser
@@ -1460,17 +1496,35 @@
       copy.className = 'copy';
       copy.textContent = 'copy';
       copy.setAttribute('aria-label', (lang.textContent || 'code') + ' block: copy');
+      const pre = document.createElement('pre');
+      // The button owns its block: the closure captures this `pre`, not the message's shared
+      // streaming state. `fence_end` nulls `st.pre`, so a handler that read it copied the
+      // empty string on every finished fence — and a message with two fences copied the last
+      // block from both buttons (#916).
       copy.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(st.pre ? st.pre.textContent.replace(/\n$/, '') : '');
-          copy.textContent = 'copied';
-        } catch (e) {
-          copy.textContent = 'no clipboard';
+        const text = pre.textContent.replace(/\n$/, '');
+        let ok = false;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { ok = false; }
         }
+        if (!ok) {
+          // `navigator.clipboard` is absent outside a secure context — an http:// origin on
+          // the LAN has none — so fall back to a hidden textarea and the legacy command.
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+          ta.remove();
+        }
+        // The label tells the truth: "copied" only once the write actually landed.
+        copy.textContent = ok ? 'copied' : 'no clipboard';
         setTimeout(() => { copy.textContent = 'copy'; }, 1200);
       });
       head.appendChild(copy);
-      const pre = document.createElement('pre');
       box.appendChild(head);
       box.appendChild(pre);
       el.appendChild(box);
@@ -5348,6 +5402,98 @@
   // `#505`: the count on the sidebar button, so a broken skill is visible without opening the
   // pane. Quiet: it must not put an error line on a dashboard that opened fine.
   loadProblems(true);
+})();
+</script>
+<script>
+// `#811`: the workspace pane. Read-only — the tree comes from /api/fs/list, one level at a time,
+// and a file downloads through the same read-only fs route the call cards use. The open state is
+// remembered per browser: a pane that forgets it is closed is a pane nobody reopens.
+(() => {
+  const pane = document.getElementById('files');
+  const btn = document.getElementById('filesbtn');
+  const tree = document.getElementById('filestree');
+  if (!pane || !btn || !tree) return;
+  const KEY = 'eclipse.workspace.open';
+  const join = (dir, name) => (dir === '.' || dir === '' ? name : dir.replace(/\/$/, '') + '/' + name);
+  const download = (path, name) => {
+    const a = document.createElement('a');
+    a.href = '/api/fs/download?path=' + encodeURIComponent(path);
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+  };
+  const setOpen = (open) => {
+    pane.hidden = !open;
+    btn.setAttribute('aria-expanded', String(open));
+    if (open && !tree.dataset.loaded) { tree.dataset.loaded = '1'; load('.', tree, true); }
+    try { localStorage.setItem(KEY, open ? '1' : '0'); } catch (e) {}
+  };
+  const toggle = () => setOpen(pane.hidden);
+  btn.addEventListener('click', toggle);
+  const close = document.getElementById('filesclose');
+  if (close) close.addEventListener('click', () => setOpen(false));
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === 'F' || e.key === 'f')) {
+      e.preventDefault();
+      toggle();
+    }
+  });
+  try { if (localStorage.getItem(KEY) === '1') setOpen(true); } catch (e) {}
+
+  async function load(path, container, isRoot) {
+    let listed = null;
+    try {
+      const r = await fetch('/api/fs/list?path=' + encodeURIComponent(path), { credentials: 'same-origin' });
+      if (r.ok) listed = await r.json();
+    } catch (e) { listed = null; }
+    if (!listed) {
+      const err = document.createElement('div');
+      err.className = 'err';
+      err.textContent = 'could not list ' + (isRoot ? 'the workspace' : path);
+      container.appendChild(err);
+      return;
+    }
+    const ul = document.createElement('ul');
+    if (isRoot) ul.className = 'root';
+    const entries = (listed.entries || []).slice().sort((a, b) => {
+      const ad = a.kind === 'dir' ? 0 : 1, bd = b.kind === 'dir' ? 0 : 1;
+      return ad !== bd ? ad - bd : a.name.localeCompare(b.name);
+    });
+    for (const entry of entries) {
+      const li = document.createElement('li');
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'entry ' + (entry.kind === 'dir' ? 'dir' : 'file');
+      row.textContent = entry.name;
+      if (entry.kind === 'dir') {
+        row.addEventListener('click', () => {
+          row.classList.toggle('open');
+          let child = li.querySelector('ul');
+          if (child) { child.hidden = !child.hidden; return; }
+          child = document.createElement('ul');
+          li.appendChild(child);
+          load(join(path, entry.name), child, false);
+        });
+      } else {
+        const size = document.createElement('span');
+        size.className = 'size';
+        size.textContent = entry.size != null ? entry.size + ' B' : '';
+        row.appendChild(size);
+        row.title = 'download ' + join(path, entry.name);
+        row.addEventListener('click', () => download(join(path, entry.name), entry.name));
+      }
+      li.appendChild(row);
+      ul.appendChild(li);
+    }
+    if (listed.truncated) {
+      const more = document.createElement('li');
+      const note = document.createElement('div');
+      note.className = 'err';
+      note.textContent = '\u2026 ' + listed.more + ' more not shown';
+      more.appendChild(note);
+      ul.appendChild(more);
+    }
+    container.appendChild(ul);
+  }
 })();
 </script>
 </body>

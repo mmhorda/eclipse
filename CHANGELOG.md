@@ -6,6 +6,39 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-12-06
+
+An OAuth-protected MCP server can now be reached, and the dashboard and model picker each gain the
+surface that was missing. Also: a route declared outside `fallback` is selectable, and a reply's
+code fence keeps its bar on every wrapped row.
+
+### Added
+
+- **An HTTP MCP server behind OAuth can be reached** (`#803`). The only credential the client knew
+  was a static bearer token from `token_env`. `eclipse mcp auth` drives the authorization-code + PKCE
+  flow — browser redirect, loopback callback, token exchange — and writes an owner-only token file;
+  a 401 whose challenge names `invalid_token` refreshes exactly once and replays the refused request
+  exactly once, keeping the rotated token for the next call. `eclipse mcp doctor` reports a missing
+  credential before connecting. `config_version` 9 (`mcp.<server>.auth`: `oauth` vs `token_env`).
+
+- **A declared route outside `fallback` is now selectable** (`#920`). `/model` and `/route` enumerate
+  `cfg.chain()`, so a route declared beside `fallback` never appeared and could not be chosen. Both
+  now list it and pin the run to it, built on demand and run alone the way `--route <name>` does. The
+  `/v3` base path the issue blamed was a red herring: `eclipse models --route ovms` worked because it
+  reads `declared_routes()`.
+
+- **A workspace pane on the dashboard** (`#811`). The page was two columns with the workspace on
+  neither. A fixed-width right-hand column now shows the workspace as a tree, one level at a time from
+  `/api/fs/list`, toggled from the stats row or Ctrl+Shift+F, its open state remembered per browser.
+
+### Fixed
+
+- **A reply's code fence keeps its bar on every wrapped row** (`#918`). The `│ ` edge was part of the
+  wrapped content, so a wrapped code line's overflow — a lone `)` from `print(probe(ep))` on a narrow
+  terminal — landed with no bar and read as a stray fragment; separately, the wrap dropped the
+  paragraph's indentation from a line's width, so an indented line overflowed its cells. The bar now
+  draws on every row, and the indent counts.
+
 ## [0.21.0] — 2026-12-06
 
 The browser becomes a place where the work can actually be read: the page can open what the agent

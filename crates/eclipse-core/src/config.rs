@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 8;
+pub const CONFIG_VERSION: u32 = 9;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -3689,6 +3689,9 @@ fn render_mcp_entry(entry: &crate::mcp::Spec) -> String {
     if let Some(var) = &entry.token_env {
         out.push_str(&format!("token_env = {}\n", quote(var)));
     }
+    if entry.auth == crate::mcp::AuthMode::OAuth {
+        out.push_str("auth = \"oauth\"\n");
+    }
     if entry.cwd != crate::plugins::Cwd::default() {
         let cwd = match entry.cwd {
             crate::plugins::Cwd::Workspace => "workspace",
@@ -4859,6 +4862,30 @@ timeout_secs = 900
         let back: crate::mcp::Spec = toml::from_str(&body).unwrap();
         assert_eq!(back.policies.get("a.b"), Some(&Policy::Allow));
         assert_eq!(back.policies.get("read text"), Some(&Policy::Deny));
+    }
+
+    /// `#803`: `auth = "oauth"` renders, reads back, and the default stays quiet — a static entry
+    /// prints no word, so every file written before this build reads the same after it.
+    #[test]
+    fn an_oauth_entry_renders_its_auth_word_and_reads_back() {
+        let spec: crate::mcp::Spec = toml::from_str(
+            "name = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\nauth = \"oauth\"\n",
+        )
+        .unwrap();
+        assert_eq!(spec.auth, crate::mcp::AuthMode::OAuth);
+        let out = render_mcp_entry(&spec);
+        assert!(out.contains("auth = \"oauth\""), "{out}");
+        let mut quiet = spec.clone();
+        quiet.auth = crate::mcp::AuthMode::Static;
+        let quiet_out = render_mcp_entry(&quiet);
+        assert!(
+            !quiet_out.contains("auth"),
+            "the default is not printed: {quiet_out}"
+        );
+        // The point of the round trip: the block the file gets is the entry the loader reads.
+        let body = out.lines().skip(1).collect::<Vec<_>>().join("\n");
+        let back: crate::mcp::Spec = toml::from_str(&body).unwrap();
+        assert_eq!(back.auth, crate::mcp::AuthMode::OAuth);
     }
 
     use super::*;

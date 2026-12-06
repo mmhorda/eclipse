@@ -173,6 +173,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
         .with_mcp(crate::plugins::McpSettings::from_config(cfg))
         .with_config_mcp(cfg);
     check_plugins(cfg, env, &loaded, &mut found);
+    check_mcp_oauth(cfg, env, &mut found);
     check_skills(cfg, env, &mut found);
     check_tool_schemas(cfg, env, &loaded, &mut found);
     check_vision(cfg, env, &mut found);
@@ -186,6 +187,90 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_dashboard_auth(cfg, env, &mut found);
     check_config_version(cfg, env, &mut found);
     found
+}
+
+/// `[[mcp]]` entries that authenticate with OAuth (`#803`): the token file's state, read from
+/// disk and never from the network. `doctor` starts what it must describe (`check_plugins`), but a
+/// credential is a fact about this machine's files, and `#764` is the standing proof of what
+/// happens when a doctor row turns into a request: the row hangs, or the server's outage reads as
+/// the credential's problem. Two sentences, then: the file is there (with or without a refresh
+/// token, expiring or not), or the flow that writes it has never been run.
+fn check_mcp_oauth(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let entries: Vec<&crate::mcp::Spec> = cfg
+        .mcp
+        .iter()
+        .filter(|entry| entry.auth == crate::mcp::AuthMode::OAuth)
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let Ok(dir) = cfg.state_dir(env) else {
+        found.push(Finding::new(
+            Level::Note,
+            "plugins",
+            "an `[[mcp]]` entry asks for OAuth but the state directory cannot be determined, so its token file cannot be located",
+        ));
+        return;
+    };
+    for entry in entries {
+        let path = crate::mcp_oauth::token_path(&dir, &entry.name);
+        match crate::mcp_oauth::read_token_file(&path) {
+            Err(why) => found.push(
+                Finding::new(
+                    Level::Warn,
+                    "plugins",
+                    format!("mcp `{}`: {}", entry.name, why),
+                )
+                .fix(format!("run `eclipse mcp auth {}`", entry.name)),
+            ),
+            Ok(None) => found.push(
+                Finding::new(
+                    Level::Warn,
+                    "plugins",
+                    format!(
+                        "mcp `{}` authenticates with OAuth but has no credential at {}",
+                        entry.name,
+                        path.display()
+                    ),
+                )
+                .fix(format!("run `eclipse mcp auth {}`", entry.name)),
+            ),
+            Ok(Some(file)) => {
+                let expired = file
+                    .expires_at
+                    .is_some_and(|ts| ts < crate::mcp_oauth::now_unix());
+                let (level, detail) = match (&file.refresh_token, expired) {
+                    (Some(_), false) => (
+                        Level::Ok,
+                        format!(
+                            "mcp `{}`: OAuth credential at {}, valid until unix second {} and refreshable",
+                            entry.name,
+                            path.display(),
+                            file.expires_at.unwrap_or(0)
+                        ),
+                    ),
+                    (Some(_), true) => (
+                        Level::Note,
+                        format!(
+                            "mcp `{}`: OAuth credential at {} is past its recorded expiry — the next call refreshes it",
+                            entry.name,
+                            path.display()
+                        ),
+                    ),
+                    (None, _) => (
+                        Level::Note,
+                        format!(
+                            "mcp `{}`: OAuth credential at {} carries no refresh token — run `eclipse mcp auth {}` when it expires",
+                            entry.name,
+                            path.display(),
+                            entry.name
+                        ),
+                    ),
+                };
+                found.push(Finding::new(level, "plugins", detail));
+            }
+        }
+    }
 }
 
 /// The file's `config_version`, against the one this build writes.
@@ -1345,11 +1430,13 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             );
         }
 
-        // `#903`: a hide that covers a file eclipse itself reads *before it can do anything* is
-        // not a leak, it is a broken tool. Config load reads the `.env` chain for every subcommand
-        // (`Dotenv::load`), and a hidden file is bound over with something empty that a program can
-        // read — so hiding this one used to make `eclipse <verb>` die with `EACCES` from inside the
-        // agent's own shell, which reads like a permission problem rather than a setting.
+        // `#903`: a hide that covers a file eclipse itself reads *before it can do anything* is not
+        // a leak, it is a trap. Config load reads the `.env` chain for every subcommand
+        // (`Dotenv::load`), and a hidden file reads as empty — so hiding this one means an agent-run
+        // `eclipse` starts without those values and reports whatever needs them as missing, from a
+        // setting that looks like it is only about shell commands. (Before #903 the hidden file
+        // failed to open instead, so every `eclipse <verb>` died with `Permission denied`; this row
+        // used to say that, which stopped being true the moment the hide started working.)
         let home = env("HOME").map(PathBuf::from);
         // `~`-expanded, then canonical, so a hide written as `~/.eclipse/.env` and a `.env` the
         // loader reached by absolute path compare equal even through a symlinked home.
@@ -1375,14 +1462,15 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     "shell",
                     format!(
                         "shell_isolate_hide hides {}, which eclipse reads at startup: every \
-                         `eclipse` command the agent runs fails with `Permission denied`",
+                         `eclipse` command the agent runs starts without those values, and one \
+                         that needs them reports it as missing",
                         breaking.join(", ")
                     ),
                 )
                 .fix(
-                    "drop it from shell_isolate_hide: the file is hidden from the command's \
-                     environment already, and hiding it from the agent's own binary costs it the \
-                     only tool that could describe itself",
+                    "drop it from shell_isolate_hide if an agent-run `eclipse` should use those \
+                     values; keep it and expect a subcommand that needs one to say it is missing \
+                     rather than that the file is hidden",
                 ),
             );
         }
@@ -1406,6 +1494,143 @@ mod tests {
 
     fn areas<'a>(findings: &'a [Finding], area: &str) -> Vec<&'a Finding> {
         findings.iter().filter(|f| f.area == area).collect()
+    }
+
+    /// `#803`: an OAuth entry with no token file is a warn naming the verb — the one thing a
+    /// person can act on. The row reads the file; it never touches the network (`#764`).
+    #[test]
+    fn an_oauth_entry_without_its_token_file_is_a_warn_naming_the_verb() {
+        let (_dir, env) = temp();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\nauth = \"oauth\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("authenticates with OAuth"))
+            .expect("a row about the credential");
+        assert_eq!(found.level, Level::Warn, "{}", found.detail);
+        let fix = found.fix.as_deref().expect("a fix");
+        assert!(fix.contains("eclipse mcp auth ha"), "{fix}");
+    }
+
+    /// `#803`: a live, refreshable credential is an ok row — and the row prints the path, never
+    /// the value (`#539`).
+    #[test]
+    fn an_oauth_entry_with_a_live_credential_is_an_ok_row() {
+        let (dir, env) = temp();
+        let tokens = dir.path().join(".eclipse").join("state").join("mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let now = crate::mcp_oauth::now_unix();
+        crate::mcp_oauth::write_token_file(
+            &tokens.join("ha.json"),
+            &crate::mcp_oauth::TokenFile {
+                access_token: "do-not-read".into(),
+                refresh_token: Some("do-not-read-either".into()),
+                expires_at: Some(now + 3600),
+                token_endpoint: "http://127.0.0.1:1/token".into(),
+                client_id: "dyn-client".into(),
+                client_secret: None,
+                scope: None,
+                issuer: None,
+                authorized_at: Some(now),
+            },
+        )
+        .unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\nauth = \"oauth\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("refreshable"))
+            .expect("an ok row about the credential");
+        assert_eq!(found.level, Level::Ok, "{}", found.detail);
+        assert!(
+            !found.detail.contains("do-not-read"),
+            "a row is not a place for a value"
+        );
+    }
+
+    /// `#803`: a credential past its recorded expiry is a note, not a warn — the next call
+    /// refreshes it, and that is the design.
+    #[test]
+    fn an_expired_credential_is_a_note_that_the_next_call_refreshes_it() {
+        let (dir, env) = temp();
+        let tokens = dir.path().join(".eclipse").join("state").join("mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let now = crate::mcp_oauth::now_unix();
+        crate::mcp_oauth::write_token_file(
+            &tokens.join("ha.json"),
+            &crate::mcp_oauth::TokenFile {
+                access_token: "do-not-read".into(),
+                refresh_token: Some("do-not-read-either".into()),
+                expires_at: Some(now - 100),
+                token_endpoint: "http://127.0.0.1:1/token".into(),
+                client_id: "dyn-client".into(),
+                client_secret: None,
+                scope: None,
+                issuer: None,
+                authorized_at: Some(now - 3700),
+            },
+        )
+        .unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\nauth = \"oauth\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("past its recorded expiry"))
+            .expect("a note about the credential");
+        assert_eq!(found.level, Level::Note, "{}", found.detail);
+    }
+
+    /// `#803`: a credential with no refresh token cannot be renewed by the request path; the row
+    /// says so and names the verb, instead of letting the first expiry surprise somebody.
+    #[test]
+    fn a_credential_without_a_refresh_token_says_so_in_the_row() {
+        let (dir, env) = temp();
+        let tokens = dir.path().join(".eclipse").join("state").join("mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let now = crate::mcp_oauth::now_unix();
+        crate::mcp_oauth::write_token_file(
+            &tokens.join("ha.json"),
+            &crate::mcp_oauth::TokenFile {
+                access_token: "do-not-read".into(),
+                refresh_token: None,
+                expires_at: Some(now + 3600),
+                token_endpoint: "http://127.0.0.1:1/token".into(),
+                client_id: "dyn-client".into(),
+                client_secret: None,
+                scope: None,
+                issuer: None,
+                authorized_at: Some(now),
+            },
+        )
+        .unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\nauth = \"oauth\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "plugins")
+            .into_iter()
+            .find(|f| f.detail.contains("carries no refresh token"))
+            .expect("a note about the credential");
+        assert_eq!(found.level, Level::Note, "{}", found.detail);
+        assert!(
+            found.detail.contains("eclipse mcp auth"),
+            "the row names the verb: {}",
+            found.detail
+        );
     }
 
     /// #346: `native` is a promise that the turn's model can see. A config that makes it and has
@@ -2070,6 +2295,11 @@ model = "m"
             .unwrap_or_else(|| panic!("{findings:#?}"));
         assert_eq!(warned.level, Level::Warn);
         assert!(warned.detail.contains(".env"), "{:?}", warned.detail);
+        assert!(
+            warned.detail.contains("starts without those values"),
+            "the row says what the hide costs now that a hidden file reads as empty: {:?}",
+            warned.detail
+        );
         assert!(
             warned
                 .fix

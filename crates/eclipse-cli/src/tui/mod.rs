@@ -826,7 +826,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         });
                     }
                     Action::PickModel(name, route) => {
-                        let route = route_to_pin(&l.agent.route_infos(), route);
+                        let route = route_to_pin(&l.agent.route_infos_all(), route);
                         // The old name, so "did it change" is a real question: `apply_model`
                         // updates both copies on success.
                         let before = app.model.clone();
@@ -1291,7 +1291,7 @@ fn pin_route(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
 /// One readout for `/route`, built from the same role table `/status` and `config show` print, so
 /// the three cannot disagree about which lane a job goes to.
 fn route_line(agent: &eclipse_core::runtime::Agent) -> Option<String> {
-    let infos = agent.route_infos();
+    let infos = agent.route_infos_all();
     let first = infos.first()?;
     let mut line = format!(
         "route: {} — {} · model {}",
@@ -1321,7 +1321,7 @@ fn route_line(agent: &eclipse_core::runtime::Agent) -> Option<String> {
 /// to that lane. One endpoint, or one endpoint with two lanes on it, goes straight to the list.
 fn ask_models(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
     if arg.is_empty() {
-        let infos = l.agent.route_infos();
+        let infos = l.agent.route_infos_all();
         let providers = eclipse_core::router::providers(&infos);
         // `current` follows the pin, not a model name: with two lanes on one endpoint and the same
         // model on both, whichever row came first would wear the word.

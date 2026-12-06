@@ -3100,6 +3100,37 @@ mod tests {
         );
     }
 
+    /// The Done-when for `#803`: the token file an OAuth entry mints — a credential beside the
+    /// state directory, outside any workspace — is refused by the read path like every other path
+    /// that leaves the workspace, and the refusal never carries the value.
+    #[tokio::test]
+    async fn read_file_refuses_the_oauth_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let tokens = dir.path().join("state").join("mcp-tokens");
+        std::fs::create_dir_all(&tokens).unwrap();
+        let secret = tokens.join("ha.json");
+        std::fs::write(&secret, "{\"access_token\": \"***\"}").unwrap();
+        let r = builtin(&ws, |_| {});
+        let out = r
+            .dispatch(
+                "read_file",
+                &json!({"path": secret.display().to_string()}).to_string(),
+                &DenyAll,
+            )
+            .await;
+        assert!(
+            out.is_error && out.output.contains("outside"),
+            "{}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("do-not-read"),
+            "a refusal is not a place for a value"
+        );
+    }
+
     #[tokio::test]
     async fn file_tools_round_trip_and_confine() {
         let dir = tempfile::tempdir().unwrap();

@@ -45,6 +45,7 @@ pub const MAX_CHARS: usize = 4_000;
 const UNIVERSAL_TASK: &str = "task-completion";
 const UNIVERSAL_BATCH: &str = "parallel-tool-calls";
 const UNIVERSAL_ENFORCE: &str = "tool-use-enforcement";
+const UNIVERSAL_CODE_STYLE: &str = "code-style";
 
 /// The library, in the order the blocks appear in the prompt.
 pub const BLOCKS: &[Block] = &[
@@ -75,6 +76,14 @@ without reading it, and do not propose a feature, or answer whether one exists, 
 help output that settles it. When the user asks for a change, the tool call is the answer. When the \
 check is one call away, make it: a lookup you can do yourself is not a question for the user, and \
 \"I haven't checked\" is not an answer.",
+    },
+    Block {
+        name: UNIVERSAL_CODE_STYLE,
+        families: &[],
+        body: "Decorate prose, never code: emoji in the text around a fenced block read as \
+voice and stay, but a fenced code block carries no decorative emoji — code is copied and run, \
+and an emoji inside a string is a character the reader must delete before pasting. Emoji the \
+reader explicitly asks for inside a program's output are content, and stay.",
     },
     Block {
         name: "execution-guidance",
@@ -277,6 +286,7 @@ mod tests {
                 "task-completion",
                 "parallel-tool-calls",
                 "tool-use-enforcement",
+                "code-style",
                 "execution-guidance"
             ]
         );
@@ -286,6 +296,7 @@ mod tests {
                 "task-completion",
                 "parallel-tool-calls",
                 "tool-use-enforcement",
+                "code-style",
                 "google-operational"
             ],
             "Gemma gets the operational block instead of the execution one"
@@ -295,7 +306,8 @@ mod tests {
             vec![
                 "task-completion",
                 "parallel-tool-calls",
-                "tool-use-enforcement"
+                "tool-use-enforcement",
+                "code-style"
             ],
             "a family nothing claims still gets the rules that hold for every reader (#904)"
         );
@@ -304,6 +316,24 @@ mod tests {
             auto.names_for("deepseek-v4.1-flash"),
             "the gate is case-insensitive"
         );
+    }
+
+    /// #917: decorative emoji inside a fence are characters the reader must delete before
+    /// pasting — the rule ships to every model, and says outright that prose may wear emoji,
+    /// so it is not read as "no emoji anywhere".
+    #[test]
+    fn the_style_block_bans_decoration_in_fences_and_nowhere_else() {
+        let body = text(&["code-style"]);
+        assert!(body.contains("fenced code block"), "{body}");
+        assert!(body.contains("decorative emoji"), "{body}");
+        assert!(body.contains("content, and stay"), "{body}");
+        let auto = Choice::Auto;
+        for model in ["gpt-oss:120b", "mmnuc/gemma-4-12b-it-qat", "inkling-2-mini"] {
+            assert!(
+                auto.names_for(model).contains(&"code-style"),
+                "{model} gets the style rule: any model decorates code sometimes"
+            );
+        }
     }
 
     /// The gate must be able to fail: an unknown name gets neither *family* block, in either
