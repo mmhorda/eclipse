@@ -273,6 +273,16 @@ impl Approver for Judge<'_> {
     async fn decide(&self, call: &Pending) -> Decision {
         self.answer(call).await.decision
     }
+
+    /// `#962`: forwarded, and never consulted.
+    ///
+    /// A judge rules on *may this run*; a question is the person's own, and a judge answering it
+    /// would be inventing the words the model reads back as somebody's choice. It is not even a
+    /// question the judge could get wrong: `ask` carries no `Pending`, so there is nothing here
+    /// about a call to rule on — only a menu that belongs to whoever is sitting in front of it.
+    async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
+        self.inner.ask(asked).await
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +296,79 @@ mod tests {
             "run `ls`".to_string(),
             r#"{"command":"ls"}"#.into(),
         )
+    }
+
+    /// `#962`: a judge rules on *may this run*; a question is the person's own.
+    ///
+    /// Answering one would be inventing the words the model reads back as somebody's choice, and
+    /// consulting the aux route to decide that it will not answer is a request spent to learn
+    /// nothing. So this forwards — and the provider counts how often it was asked, which must be
+    /// zero.
+    #[tokio::test]
+    async fn a_judge_forwards_a_question_and_spends_no_ruling_on_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Unconsulted(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl crate::provider::ChatProvider for Unconsulted {
+            async fn chat(
+                &self,
+                _: &[crate::message::Message],
+                _: &[crate::tools::ToolSpec],
+            ) -> crate::error::Result<crate::message::Message> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(crate::error::Error::Provider(
+                    "a question is not the judge's to rule on".into(),
+                ))
+            }
+        }
+
+        struct Front;
+
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for Front {
+            async fn decide(&self, _: &Pending) -> Decision {
+                Decision::Allow
+            }
+
+            async fn ask(&self, _: &crate::question::Asked) -> crate::question::Answer {
+                crate::question::Answer::answered(["ship it".to_string()])
+            }
+        }
+
+        let consulted = std::sync::Arc::new(Unconsulted(AtomicUsize::new(0)));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = consulted.clone();
+        let judge = Judge::new(
+            &aux,
+            "the user's ask",
+            std::time::Duration::from_secs(5),
+            &Front,
+        );
+        let asked = crate::question::Asked {
+            question: "Ship it?".into(),
+            options: vec![
+                crate::question::Offered {
+                    label: "ship it".into(),
+                    description: None,
+                },
+                crate::question::Offered {
+                    label: "wait".into(),
+                    description: None,
+                },
+            ],
+            multi: false,
+        };
+        let answered = crate::tools::Approver::ask(&judge, &asked).await;
+        assert!(
+            matches!(&answered, crate::question::Answer::Answered(w) if w == &["ship it".to_string()]),
+            "{answered:?}"
+        );
+        assert_eq!(
+            consulted.0.load(Ordering::Relaxed),
+            0,
+            "the judge spent a ruling on a question"
+        );
     }
 
     /// `#551`: the allow arm ignored everything after a separator and the separator list included a

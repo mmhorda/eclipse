@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Questions
+
+- A question raised by a run reached no front at all: the wrappers the loop puts around the run's
+  approver — `SerialApprover`, `Logging`, and the `smart` judge — all left `Approver::ask` at its
+  default, so every surface, however capable, answered the model with the unattended sentence
+  (#962). All three forward now, and a subagent's question is refused in a sentence that names the
+  subagent rather than the run.
+
 ### Routes
 
 - `/api/providers` listed the fallback chain alone, so a route declared beside `fallback` was

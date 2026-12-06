@@ -98,6 +98,20 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `diff` | `#656`: one parse of a unified diff into rows (`parse`), the pair of counts (`change`), the words a row carries (`label`, `+A −B`), the rows a tool result should be drawn as (`of_tool`), and a surface-sized `preview`. Three renderers consume it and none re-reads the text: the TUI's tool block, the REPL's stderr printer, and the dashboard's `calls::change`. |
 | `md` | The parse of an assistant reply (`#901`): one `Line` per source line, each a `LineKind` (`body`, `heading`, `fence`, `code`, `fence_end`) and a list of spans (`plain`, `strong`, `em`, `code`, `link`, `image`, `bullet`, `bar`, and the token kinds `keyword`, `str`, `comment`, `number`, `func`, `type`). Line-oriented because a reply streams: `parse_range` slices a character range but always parses from the top, so a chunk that begins inside a fence is still code. Token colour comes from a small table per language, never a grammar, and an unknown language is one colour. |
 
+**A wrapper owes `ask` too** (`#962`). The loop hands the tool a chain — `SerialApprover` around
+`Logging` around the front, with `Judge` inside it when `approval = "smart"` — and `ask` is a
+*defaulted* trait method, so a wrapper written without it compiles and silently replaces every
+front's menu with the trait's unattended sentence. That is what happened between `#714` and
+`#962`: three fronts could draw a question and none of them was ever called. All three forward now,
+each for its own reason: `Serial` holds its gate first, because two menus open at once is the same
+bug as two approval cards; `Logging` forwards without writing, because an answer is words and its
+column holds verdicts; `Judge` forwards without consulting the aux route at all, because a ruling
+on a menu would be inventing the words the model reads back as somebody's choice — and `ask` carries
+no `Pending`, so there is no call here to rule on. `ChildApprover` is the one deliberate refusal: a
+subagent's turn has nowhere to wait for an answer, and its sentence names the child rather than
+blaming the run for being unattended. Any future wrapper owes `decide`, `answer`, `can_ask` **and**
+`ask`.
+
 ### `eclipse-cli` modules
 
 | Module | Purpose |
