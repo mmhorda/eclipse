@@ -1590,6 +1590,24 @@
   // `#812`: the file a call produced, drawn from the path the server put beside the result. The
   // card answers "was this written" from the tool row rather than from a sentence in the answer,
   // and both verbs go through the read-only fs routes — the page never names a path of its own.
+  // `#1033`: what a browser can draw, by extension. The list is the page's, not the server's — the
+  // streaming route serves whatever is asked and the element is the one that decides whether it can
+  // play it, so the card only has to guess which element to build.
+  const MEDIA_KINDS = {
+    audio: ['wav', 'mp3', 'm4a', 'flac', 'ogg', 'opus', 'weba'],
+    video: ['mp4', 'm4v', 'webm', 'mkv', 'mov', 'avi'],
+    image: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'],
+  };
+
+  function mediaKind(file) {
+    const base = String(file || '').split(/[\\/]/).pop() || '';
+    const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1).toLowerCase() : '';
+    for (const [kind, list] of Object.entries(MEDIA_KINDS)) {
+      if (list.includes(ext)) return kind;
+    }
+    return 'file';
+  }
+
   function fileBox(file) {
     if (!file) return document.createElement('div');
     const box = document.createElement('div');

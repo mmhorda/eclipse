@@ -345,6 +345,46 @@ fn media_type(name: &str) -> &'static str {
     }
 }
 
+/// What the bytes are, when they say so. The name is a claim the sender typed, not a fact: the
+/// local speech endpoint this repository's own `[audio] speak` route talks to answers PCM in a WAV
+/// container whatever `response_format` asked for, so a tool writes `speech-ab12.mp3` that is RIFF
+/// inside — and a browser told `audio/mpeg` refuses it outright rather than guessing (`nosniff`, and
+/// rightly). Sniffing the header is what makes a player work on the file the tool actually wrote.
+fn sniff_media(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"RIFF") && bytes.len() > 11 && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.starts_with(b"ID3") || bytes.first() == Some(&0xFF) {
+        return Some("audio/mpeg");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("video/webm");
+    }
+    if bytes.len() > 11 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand.starts_with(b"M4A") {
+            return Some("audio/mp4");
+        }
+        return Some("video/mp4");
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    None
+}
+
 /// One chunk per response. A media element that asks for no range would otherwise pull a whole
 /// gigabyte into memory to draw six seconds of it, and the same bound is what makes `bytes=0-`
 /// (which is what Chrome sends first) answerable at all.
@@ -407,10 +447,17 @@ pub async fn stream(
         }
     };
     let partial = asked_range.is_some() || end.saturating_add(1) < len;
+    // The first chunk carries the header, and the header is the better witness. A range deeper into
+    // the file falls back to the name, which is all that is left.
+    let sniffed = if start == 0 {
+        sniff_media(&bytes)
+    } else {
+        None
+    };
     let mut out = HeaderMap::new();
     out.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(media_type(&name)),
+        HeaderValue::from_static(sniffed.unwrap_or_else(|| media_type(&name))),
     );
     out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     out.insert(
