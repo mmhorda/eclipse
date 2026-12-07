@@ -193,6 +193,15 @@ pub struct Release {
     pub page: Option<String>,
 }
 
+/// One asset name is one path component. The name comes from the release JSON, which is written
+/// by whoever holds the account the answer came from — a compromised account or a hostile
+/// `[update] releases` mirror — so it is data from an untrusted side: `Path::join` with `../x` or
+/// an absolute path leaves the work dir, and the fetch truncates that path *before* the checksum
+/// is read (`#1061`). Refused at parse time, and again in the downloader.
+pub fn is_one_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
+}
+
 /// Read a release answer. The assets are the API's, not a URL built from a template: a tag can
 /// be republished, an asset name can change with the platform rule, and a mirror answers the
 /// same shape with its own URLs.
@@ -227,6 +236,13 @@ pub fn parse_release(body: &str) -> std::result::Result<Release, String> {
             asset_names(assets)
         )
     })?;
+    // `#1061`: the name is joined onto the work dir and the fetch creates that path, so a name
+    // that is not one plain file name is a release this machine will not install from.
+    if !is_one_file_name(&tarball_name) {
+        return Err(format!(
+            "{tag} names its tarball {tarball_name:?}, which is not one file name; refusing it"
+        ));
+    }
     let sums_url = find(&|n| n == SUMS_NAME)
         .map(|(_, url)| url)
         .ok_or_else(|| {
@@ -1199,6 +1215,32 @@ mod tests {
         // A tag that is not a version at all is refused by name, not parsed into nonsense.
         let bad_tag = parse_release(r#"{"tag_name":"nightly","assets":[]}"#).unwrap_err();
         assert!(bad_tag.contains("nightly"), "{bad_tag}");
+    }
+
+    /// `#1061`: the asset name is joined onto the work dir, and the download truncates that path
+    /// before the SHA256SUMS digest is read. A name that escapes the dir is refused at parse time.
+    #[test]
+    fn a_release_whose_tarball_name_leaves_the_work_dir_is_refused() {
+        for name in [
+            "../eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+            "sub/eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+            "/tmp/eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+        ] {
+            let body = format!(
+                r#"{{"tag_name":"v0.3.0","assets":[
+                    {{"name":"{name}","browser_download_url":"https://x/linux"}},
+                    {{"name":"{SUMS_NAME}","browser_download_url":"https://x/sums"}}]}}"#
+            );
+            let refused = parse_release(&body).unwrap_err();
+            assert!(
+                refused.contains("not one file name"),
+                "expected a refusal for {name:?}, got {refused}"
+            );
+        }
+        assert!(is_one_file_name("eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz"));
+        for name in ["", ".", "..", "../x", "a/b", "a\\b"] {
+            assert!(!is_one_file_name(name), "{name:?} is not one file name");
+        }
     }
 
     /// A state directory holding a release marker, and a config whose release question points at
