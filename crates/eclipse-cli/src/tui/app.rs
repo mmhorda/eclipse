@@ -483,6 +483,10 @@ pub struct App {
     /// Cards that arrived while another dialog was up. A gate that is overwritten is a gate
     /// nobody saw, reported as if the person had refused it (#997).
     pub pending_approvals: std::collections::VecDeque<Approval>,
+    /// `#1067`: the same queue for the model's questions. A question that arrived while an
+    /// approval was up used to overwrite it, and the approval's reply sender went with it — a call
+    /// nobody answered, resolved as though the person had. Held here until the frame is free.
+    pub pending_questions: std::collections::VecDeque<Asking>,
     /// The next frame clears the terminal first: `/clear` and `^L` drop what is in the scrollback,
     /// not just the blocks that produced it (`#870`).
     pub wipe: bool,
@@ -964,6 +968,7 @@ impl App {
             config_path: None,
             pastes: Vec::new(),
             pending_approvals: std::collections::VecDeque::new(),
+            pending_questions: std::collections::VecDeque::new(),
             next_paste: 1,
             wipe: false,
             update: None,
@@ -1704,13 +1709,41 @@ impl App {
         self.show_next_card();
     }
 
+    /// Put a card on the frame, or hold it until the frame is free (`#997`, `#1067`).
+    ///
+    /// One card at a time — the approval, the question, never both — because each of them owns
+    /// the keyboard. A card queued here keeps its reply sender alive, so the gate it belongs to
+    /// keeps waiting for a person instead of being resolved by a dropped channel.
+    pub fn offer_approval(&mut self, card: Approval) {
+        if self.approval.is_none() && self.asking.is_none() {
+            self.approval = Some(card);
+        } else {
+            self.pending_approvals.push_back(card);
+        }
+    }
+
+    /// The same for a model's question (`#1067`).
+    pub fn offer_question(&mut self, asking: Asking) {
+        if self.approval.is_none() && self.asking.is_none() {
+            self.asking = Some(asking);
+        } else {
+            self.pending_questions.push_back(asking);
+        }
+    }
+
     /// Put the next queued card up, once the frame is free.
     pub fn show_next_card(&mut self) {
         if self.approval.is_some() || self.asking.is_some() {
             return;
         }
+        // Approvals go first: a call is waiting on that answer, and a question asked after it
+        // cannot make the call happen.
         if let Some(next) = self.pending_approvals.pop_front() {
             self.approval = Some(next);
+            return;
+        }
+        if let Some(next) = self.pending_questions.pop_front() {
+            self.asking = Some(next);
         }
     }
 
@@ -2100,6 +2133,73 @@ mod tests {
 
     fn app() -> App {
         App::new(Status::new("m", "h:1", 1000, "/w".into()), "m", "/w", None)
+    }
+
+    /// A question, as the loop hands one to the panel.
+    fn asked() -> eclipse_core::question::Asked {
+        eclipse_core::question::Asked {
+            question: "Which lane?".into(),
+            options: vec![eclipse_core::question::Offered {
+                label: "fast".into(),
+                description: None,
+            }],
+            multi: false,
+        }
+    }
+
+    /// `#1067`: a question that arrives while an approval is on the frame is queued, not pasted
+    /// over it — the approval's reply sender survives, so the call it gates is still the person's
+    /// to answer.
+    #[test]
+    fn a_question_waits_its_turn_behind_an_approval() {
+        let mut a = app();
+        let (approval_tx, mut approval_rx) = tokio::sync::oneshot::channel();
+        let mut card = Approval::new("shell".into(), "rm -rf /".into(), approval_tx);
+        card.backdate();
+        a.offer_approval(card);
+        let (question_tx, _question_rx) = tokio::sync::oneshot::channel();
+        a.offer_question(Asking::new(asked(), question_tx));
+
+        assert!(
+            a.asking.is_none(),
+            "the question is queued, not drawn over the approval"
+        );
+        assert_eq!(a.pending_questions.len(), 1);
+        assert!(a.approval.is_some(), "the approval is still the card up");
+
+        a.answer_approval(Choice::Once);
+        assert_eq!(
+            approval_rx.try_recv().expect("the approval was answered"),
+            Choice::Once
+        );
+        assert!(a.approval.is_none());
+        assert!(a.asking.is_some(), "the queued question takes the frame");
+        assert!(a.pending_questions.is_empty());
+    }
+
+    /// `#1067` the other way round: an approval that arrives while a question is up waits, and is
+    /// put up once the question is answered.
+    #[test]
+    fn an_approval_waits_behind_an_open_question() {
+        let mut a = app();
+        let (question_tx, _question_rx) = tokio::sync::oneshot::channel();
+        a.offer_question(Asking::new(asked(), question_tx));
+        let (approval_tx, mut approval_rx) = tokio::sync::oneshot::channel();
+        let mut card = Approval::new("shell".into(), "rm -rf /".into(), approval_tx);
+        card.backdate();
+        a.offer_approval(card);
+
+        assert!(a.approval.is_none(), "the approval is queued");
+        assert_eq!(a.pending_approvals.len(), 1);
+
+        a.answer_asking(eclipse_core::question::Answer::Declined("not now".into()));
+        assert!(a.asking.is_none());
+        assert!(a.approval.is_some(), "the queued approval takes the frame");
+        assert!(a.pending_approvals.is_empty());
+        assert!(
+            approval_rx.try_recv().is_err(),
+            "the card it put up has not been answered yet"
+        );
     }
 
     /// `#858`: a note that arrives mid-stream sits between the reply's parts. The deltas that

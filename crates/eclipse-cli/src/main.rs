@@ -21,6 +21,7 @@ mod settings_cli;
 mod setup;
 mod skills_cli;
 mod status;
+mod term;
 mod tui;
 mod ui;
 mod upgrade;

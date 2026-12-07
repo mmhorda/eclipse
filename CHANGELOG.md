@@ -6,6 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### CLI
+
+- **A piped answer to an approval was thrown away, and the prompt then blocked on `/dev/tty`**
+  (#1059). `answer_line` opened the terminal before it looked at stdin whenever stdin was not a
+  tty, so `echo y | eclipse run "…"` and every `printf 's\n' | …` script waited for a keystroke the
+  script would never make, and with no terminal at all the read returned nothing and the answer was
+  a refusal nobody gave. stdin is read first; `/dev/tty` is the fallback only when that read came
+  back empty, which is the `eclipse run -` case the fallback exists for (`#594`).
+- **`eclipse setup` echoed the API key and the Ollama Cloud token as they were typed** (#1062).
+  The wizard read them through the plain prompt with terminal echo on, so the secret sat in the
+  scrollback, in any recording and on any shared screen. The two secret prompts now read with
+  `ECHO` off through one guard (`crate::term::EchoOff`, shared with `eclipse web passwd`), which
+  restores the attributes on `Drop` and from a handler that re-raises the signal, so Ctrl-C cannot
+  leave a shell typing invisibly. A piped answer is unchanged: with no terminal the guard is inert.
+
+### TUI
+
+- **A question card overwrote an approval card, and a dropped card was reported as a timeout**
+  (#1067). A `question` arriving while an approval was up assigned `app.asking` over the frame, and
+  the approval's reply sender went with it — the gate then resolved through `UiApprover`, as if a
+  person had answered. Questions now queue in `pending_questions` beside `pending_approvals`, go up
+  through the same `show_next_card`, and an approval queued first is shown first. Separately, a card
+  whose channel was dropped was answered `Answered::timed_out()` — the policy's "nobody answered
+  before the clock ran out" — even when the clock never ran; only an actual expiry says that now,
+  and a dropped card is `Decision::Defer`.
+
 ## [0.24.5] — 2026-12-07
 
 ### Core

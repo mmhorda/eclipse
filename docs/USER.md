@@ -340,7 +340,7 @@ order:
 | Question | What it sets |
 |---|---|
 | Where the model lives | a preset: `server` (type the URL), `ollama` (a local Ollama at `127.0.0.1:11434/v1`) or `ollama-cloud`. A preset writes the address and the wire profile for you; only `server` asks for a URL |
-| API key | written to `.env` as `ECLIPSE_API_KEY` — or `OLLAMA_API_KEY` for the Ollama Cloud preset, so a second provider's key cannot overwrite it. The config only names the variable. Empty for a local server that wants none, and a probe that fails is reported, never a reason to write nothing |
+| API key | written to `.env` as `ECLIPSE_API_KEY` — or `OLLAMA_API_KEY` for the Ollama Cloud preset, so a second provider's key cannot overwrite it. The config only names the variable. Empty for a local server that wants none, and a probe that fails is reported, never a reason to write nothing. Typed with terminal echo off, so the key is not printed and stays out of the scrollback |
 | Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
 | Wire profile | `provider.profile` — `openai` for almost everything, `custom` for any local OpenAI-compatible server (llama.cpp, llama-swap, vLLM). It was called `llamacpp` before 0.19.0 and that spelling still works. A preset fills this in and does not ask |
 | Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the four policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Picking a preset writes all four |
@@ -3334,6 +3334,11 @@ session asks again.
 Through a pipe, a script or `-y`, there is no menu and no arrow keys: the prompt is
 `? Allow <tool>: <summary> [y/s/N]`, where `y` is once, `s` is the session and anything
 else (including end of input) declines, and the model is told the user declined.
+
+The answer is read from stdin, so `echo y | eclipse run "…"` and a scripted `printf 's\n' |`
+approve without a terminal. The terminal is only asked when stdin was already read to its end —
+the `eclipse run -` case, where the task itself came from stdin and there is nothing left in it to
+answer with.
 
 `-y/--yes` approves every `ask` tool automatically: use it only for prompts and
 workspaces you trust, because that includes arbitrary `shell` commands. `-y` does not
