@@ -62,6 +62,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   swallows it (`/status` on a bot called `status`), a forum topic gets its answer in the
   topic, and a reply whose markdown Telegram refuses to parse is sent plain instead of lost.
 
+### Dashboard
+- **A slow session read can no longer paint over a newer click** (#1102). Two clicks are two
+  fetches, and the slower answer used to win the pane — the older request could land last and
+  repaint the transcript with a session the person had already left. The load takes a sequence
+  number before its first `await` and every paint point asks whether it still owns the pane.
+- **Image cards draw an image** (#1103). `createElement('image')` builds an `HTMLUnknownElement`
+  that holds no picture, so a card for a `.png` drew an empty box and its preview had no source.
+  The drawn element is now named by tag (`img`, `video`), not by media kind.
+- **The stream reader frames events by the wire format** (#1104). The page split the buffer on a
+  blank line and welded `data:` lines together with `.trim()`, so a payload that arrived as more
+  than one `data:` line was torn; `\r\n` framing was not recognised at all. `nextSseFrame` joins
+  a frame's data lines with a newline, skips comments such as the keep-alive, and hands back the
+  unconsumed tail so a chunk that ends mid-frame is finished by the next one.
+- **Deleting the session a live turn is writing into is refused** (#1106). The row menu deleted it
+  without the guard `loadSession` has, so the store took the write and the run went on writing an
+  id that no longer resolved. The refusal comes before the confirmation, and another session stays
+  deletable while a run is in flight.
+- **The transcript is a window, and emptying it stops its players** (#1105). `#log` was never
+  pruned, so a long run accumulated every message, call and diff for as long as it ran; it now
+  keeps the newest 600 rows (`LOG_MAX_ROWS`) and drops the oldest down to 500 when the reader is
+  following along. `clearLog` pauses each `<audio>`/`<video>`, drops its `src` and reloads it,
+  because a detached player keeps its stream and keeps playing.
 ### Tools
 - **A `#!` the model wrote is honoured when the tool runs that language** (#1110). `execute_code`
   resolved the interpreter from `language` alone and then stripped the shebang it was given, so a
