@@ -5125,8 +5125,9 @@ page, and opening the session again from the store draws exactly the same thing.
 
 A turn that produces a file — a rendered clip, a picture, a document — hands it over by naming it:
 one line in the reply reading `MEDIA:` followed by the absolute path, and nothing else on that line.
-The dashboard turns that line into a card: audio and video get a player you can scrub, a picture is
-shown, and any other file keeps a preview and a download. The line itself is not part of what you
+The dashboard turns that line into a card: audio gets a player of the page's own — an accent button,
+a hairline you can drag to scrub — video a player with the browser's controls, a picture is shown, and
+any other file keeps a preview and a download. The line itself is not part of what you
 read; the sentence around it is where the model says what the file is. A tool that names the file it
 wrote (the speech tool does) gets the same card on its own row, and reopening the session draws the
 cards again, from the same parse.
