@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -434,6 +435,14 @@ fn run_lane_thread(
     );
 
     rt.block_on(async move {
+        // Before the first poll: the "/" menu is what makes a command discoverable (`#1095`).
+        match set_my_commands(&client, &lane.api_base, &lane.token, timings.send_timeout).await {
+            Ok(n) => eprintln!("[telegram] lane ({label}): {n} command(s) published to the menu"),
+            Err(err) => {
+                let clean = sanitize(&err, &lane.token);
+                eprintln!("[telegram] lane ({label}): no command menu: {clean}");
+            }
+        }
         let mut offset: i64 = 0;
         let mut backoff = timings.initial_backoff;
         // Chats already reported as not allowed, so a stranger messaging in a loop is one line.
@@ -565,15 +574,60 @@ fn run_lane_thread(
                     });
                     continue;
                 }
+                // An edit is not a new question: re-running it would spend a turn and leave two
+                // answers to one message. Saying so is one line and closes the loop (`#1095`).
+                if let Some(edited) = update.edited_message {
+                    let Some(words) = edited.words() else {
+                        continue;
+                    };
+                    let Some((bot_name, _)) = select_lead(&lane.bots, words) else {
+                        continue;
+                    };
+                    let allowed = lane
+                        .allowed
+                        .get(&bot_name)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if !allowed.contains(&edited.chat.id) {
+                        continue;
+                    }
+                    let edit_client = client.clone();
+                    let edit_base = lane.api_base.clone();
+                    let edit_token = lane.token.clone();
+                    let edit_label = label.to_string();
+                    let edit_timeout = timings.send_timeout;
+                    let chat = edited.chat.id;
+                    let message_id = edited.message_id;
+                    main_handle.spawn(async move {
+                        let said = "an edit is not a new message — send it again if the ask changed";
+                        if let Err(err) = send_message(
+                            &edit_client,
+                            &edit_base,
+                            &edit_token,
+                            chat,
+                            Reply::answer(said, Some(message_id), None),
+                            edit_timeout,
+                        )
+                        .await
+                        {
+                            let clean = sanitize(&err, &edit_token);
+                            eprintln!(
+                                "[telegram] lane ({edit_label}): could not answer an edit: {clean}"
+                            );
+                        }
+                    });
+                    continue;
+                }
                 let Some(message) = update.message else {
                     continue;
                 };
                 if message.from.as_ref().is_some_and(|u| u.is_bot) {
                     continue;
                 }
-                let Some(words) = message.words() else {
-                    continue;
-                };
+                // `#1095`: the words are optional now. A photo with no caption, a voice note, a
+                // forwarded file — the message is what it carried, and dropping it because there
+                // is no sentence was the lane answering a question nobody asked.
+                let words = message.words().unwrap_or("(no text — the message is the attachment)");
                 let Some((bot_name, prompt)) = select_lead(&lane.bots, words) else {
                     continue;
                 };
@@ -600,12 +654,30 @@ fn run_lane_thread(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                // After the allow check, never before: an unlisted chat does not get to make
+                // this box download bytes. Before the turn, because the prompt is what the turn
+                // reads — and a voice note that arrives as a path is a question with no words.
+                let got = ingest(
+                    &state,
+                    &client,
+                    &lane.api_base,
+                    &lane.token,
+                    &message,
+                    timings.send_timeout,
+                )
+                .await;
+                let prompt = if got.notes.is_empty() {
+                    prompt
+                } else {
+                    format!("{}\n\n{prompt}", got.notes.join("\n"))
+                };
                 // `#868`: the turn gets its own task and the poll loop keeps reading. Awaiting the
                 // reply inline froze `getUpdates` for every other chat and every other bot on this
                 // token until the slowest tool run finished, with the offset sitting still and the
                 // updates piling up at Telegram. Two turns in one chat still serialise on the
                 // session lock, which is where that rule already lives.
                 let turn_rx = shutdown_rx.clone();
+                let got_images = got.images;
                 let turn_state = state.clone();
                 let turn_bot = bot_name.clone();
                 let turn_status = Arc::clone(&status);
@@ -622,11 +694,28 @@ fn run_lane_thread(
                     // task and before the agent can see it. `/help` used to be a prompt — the
                     // model answered what it thought the word meant — and `/stop` could not stop
                     // the turn it was sent to stop.
+                    let turn_lane = Lane {
+                        client: turn_client.clone(),
+                        api_base: turn_base.clone(),
+                        token: turn_token.clone(),
+                        bot: turn_bot.clone(),
+                        chat_id,
+                        thread,
+                        timeout: send_timeout,
+                        gate: Duration::from_secs(GATE_SECS),
+                    };
                     let outcome = match lane_command(turn_state.clone(), &turn_bot, &prompt).await {
                         Some(answer) => Ok(answer),
-                        None => run_bot_turn(turn_state, turn_bot.clone(), prompt, turn_rx)
-                            .await
-                            .map(LaneAnswer::Text),
+                        None => run_bot_turn(
+                            turn_state,
+                            turn_bot.clone(),
+                            prompt,
+                            got_images,
+                            turn_lane,
+                            turn_rx,
+                        )
+                        .await
+                        .map(LaneAnswer::Text),
                     };
                     let answer = match outcome {
                         Ok(answer) => answer,
@@ -643,21 +732,57 @@ fn run_lane_thread(
                             LaneAnswer::Text(format!("I could not answer that turn: {clean}"))
                         }
                     };
-                    let chunks: Vec<&str> = match &answer {
+                    // `#1095`: a reply hands files over the way every Eclipse surface does — a
+                    // `MEDIA:/path` line — and the words that explain them stay in the prose. This
+                    // is the lane's half of `deliver`; the web's half already existed.
+                    if let LaneAnswer::Text(text) = &answer {
+                        for path in eclipse_core::deliver::files(text) {
+                            if let Err(err) = send_file(
+                                &turn_client,
+                                &turn_base,
+                                &turn_token,
+                                chat_id,
+                                thread,
+                                &path,
+                            )
+                            .await
+                            {
+                                let clean = sanitize(&err, &turn_token);
+                                eprintln!(
+                                    "[telegram] lane ({turn_label}): could not deliver {path}: {clean}"
+                                );
+                                let said = format!("could not deliver `{path}`: {clean}");
+                                let _ = send_message(
+                                    &turn_client,
+                                    &turn_base,
+                                    &turn_token,
+                                    chat_id,
+                                    Reply::answer(&said, Some(reply_to), thread),
+                                    send_timeout,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    let chunks: Vec<String> = match &answer {
                         LaneAnswer::Text(text) => {
-                            if text.trim().is_empty() {
+                            let shown = eclipse_core::deliver::strip(text);
+                            if shown.trim().is_empty() {
                                 return;
                             }
-                            split_telegram_chunks(text, TELEGRAM_MAX_MESSAGE_CHARS)
+                            split_telegram_chunks(&shown, TELEGRAM_MAX_MESSAGE_CHARS)
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect()
                         }
                         // A card is one message: its chunks would each need the buttons.
-                        LaneAnswer::Card { text, .. } => vec![text.as_str()],
+                        LaneAnswer::Card { text, .. } => vec![text.clone()],
                     };
                     for chunk in chunks {
                         let reply = match &answer {
-                            LaneAnswer::Text(_) => Reply::answer(chunk, Some(reply_to), thread),
+                            LaneAnswer::Text(_) => Reply::answer(&chunk, Some(reply_to), thread),
                             LaneAnswer::Card { markup, .. } => {
-                                Reply::card(chunk, Some(reply_to), thread, markup)
+                                Reply::card(&chunk, Some(reply_to), thread, markup)
                             }
                         };
                         let sent = send_message(
@@ -736,6 +861,11 @@ struct Update {
     /// be pressed at all.
     #[serde(default)]
     callback_query: Option<CallbackQuery>,
+    /// An edited message (`#1095`). Subscribing to it is the difference between "nobody
+    /// answered" and "the model answered the typo": an edit is a *second* message in Telegram's
+    /// model, and re-running it would double-answer, so the lane says which it is.
+    #[serde(default)]
+    edited_message: Option<TelegramMessage>,
 }
 
 /// The half of a button Telegram sends when someone presses it.
@@ -753,6 +883,30 @@ struct CallbackQuery {
     /// The card itself, so a press can rewrite the message it came from.
     #[serde(default)]
     message: Option<TelegramMessage>,
+}
+
+/// One size of a picture (`#1095`). Telegram sends several and the largest is the only one
+/// worth carrying: the rest are the client's thumbnails.
+#[derive(Debug, Clone, Deserialize)]
+struct PhotoSize {
+    file_id: String,
+    #[serde(default)]
+    file_size: Option<u64>,
+}
+
+/// A file someone attached (`#1095`). Telegram's `document`, `video`, `audio` and `voice`
+/// differ only in which of these fields are filled, so one struct reads all four.
+#[derive(Debug, Clone, Deserialize)]
+struct SentFile {
+    file_id: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    /// Seconds of speech or video, when Telegram says (`#1095`): a voice note's length is
+    /// part of what the model is being told, and the byte count the download reports is not.
+    #[serde(default)]
+    duration: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -773,6 +927,16 @@ struct TelegramMessage {
     /// may itself be a reply and the shape is recursive; only one level of it is ever read.
     #[serde(default)]
     reply_to_message: Option<Box<TelegramMessage>>,
+    #[serde(default)]
+    photo: Option<Vec<PhotoSize>>,
+    #[serde(default)]
+    document: Option<SentFile>,
+    #[serde(default)]
+    voice: Option<SentFile>,
+    #[serde(default)]
+    audio: Option<SentFile>,
+    #[serde(default)]
+    video: Option<SentFile>,
 }
 
 /// How much of a quoted message travels along as context: enough to know what "fix that" meant,
@@ -933,7 +1097,7 @@ async fn poll_updates(
     timings: PollTimings,
 ) -> Result<Vec<Update>, PollError> {
     let mut url = format!(
-        "{}/bot{}/getUpdates?timeout={}&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D",
+        "{}/bot{}/getUpdates?timeout={}&allowed_updates=%5B%22message%22%2C%22edited_message%22%2C%22callback_query%22%5D",
         lane.api_base, lane.token, timings.poll_timeout_secs
     );
     if offset > 0 {
@@ -995,7 +1159,7 @@ async fn send_message(
     chat_id: i64,
     reply: Reply<'_>,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<i64, String> {
     let url = format!("{api_base}/bot{token}/sendMessage");
     let mut reply_to = reply.reply_to;
     // One unbalanced `*` in a model's answer is Telegram's `400 can't parse entities` — and a
@@ -1020,7 +1184,12 @@ async fn send_message(
             .send()
             .await;
         let (wait, said) = match sent {
-            Ok(resp) if resp.status().is_success() => return Ok(()),
+            Ok(resp) if resp.status().is_success() => {
+                // The message id is what a card needs to rewrite itself (`#1095`); `0` when
+                // the answer is a shape this lane has never seen, which costs only the edit.
+                let sent = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                return Ok(sent["result"]["message_id"].as_i64().unwrap_or(0));
+            }
             Ok(resp) => {
                 let status = resp.status();
                 let retry_after = resp
@@ -1060,6 +1229,399 @@ async fn send_message(
         }
         tokio::time::sleep(wait).await;
     }
+}
+
+/// A picture bigger than this is refused as a picture, not as a turn: the model's window is
+/// the binding constraint, and a 40 MB scan is a file to open, not an image to look at.
+const MAX_PICTURE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// What a message carried besides words (`#1095`).
+#[derive(Default)]
+struct Ingested {
+    /// Lines for the prompt: where a file landed, and what a voice note said.
+    notes: Vec<String>,
+    /// Pictures, as the runtime's own part — the model sees the bytes, not a path.
+    images: Vec<eclipse_core::message::ImagePart>,
+}
+
+impl TelegramMessage {
+    /// The one file-shaped thing this message carries, if any.
+    fn attached(&self) -> Option<(&SentFile, &'static str)> {
+        if let Some(f) = self.document.as_ref() {
+            return Some((f, "file"));
+        }
+        if let Some(f) = self.video.as_ref() {
+            return Some((f, "video"));
+        }
+        if let Some(f) = self.audio.as_ref() {
+            return Some((f, "audio"));
+        }
+        if let Some(f) = self.voice.as_ref() {
+            return Some((f, "voice note"));
+        }
+        None
+    }
+
+    /// Whether this is speech, whichever of the two shapes Telegram chose.
+    fn spoken(&self) -> bool {
+        self.voice.is_some() || self.audio.is_some()
+    }
+}
+
+/// A name a file system and a prompt both accept: no separators, nothing exotic, and short.
+fn safe_name(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+/// Where an attachment lands: one directory per chat, under the platform's temp root.
+///
+/// Ephemeral on purpose. What the transcript keeps is the path, and a re-run of an old turn
+/// that needs the file again is a turn whose answer said so.
+fn inbox(chat: i64) -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join("eclipse-telegram")
+        .join(chat.to_string())
+}
+
+#[derive(Deserialize)]
+struct FileRef {
+    #[serde(default)]
+    file_path: Option<String>,
+}
+
+/// Fetch a file's bytes through the Bot API (`#1095`): `getFile` names a path and the same
+/// server serves it back at `/file/bot<token>/<path>`. The public API and a local `--local`
+/// server spell it the same way, which is why the lane needs no second base URL.
+async fn fetch_file(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    file_id: &str,
+    timeout: Duration,
+) -> Result<(String, Vec<u8>), String> {
+    let named: ApiResponse<FileRef> = client
+        .post(format!("{api_base}/bot{token}/getFile"))
+        .timeout(timeout)
+        .json(&serde_json::json!({ "file_id": file_id }))
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?
+        .json()
+        .await
+        .map_err(|e| format!("getFile answered something that is not an answer: {e}"))?;
+    if !named.ok {
+        return Err(named
+            .description
+            .unwrap_or_else(|| "getFile refused".to_string()));
+    }
+    let path = named
+        .result
+        .and_then(|f| f.file_path)
+        .ok_or_else(|| "getFile named no path".to_string())?;
+    // A download is not a poll: the poll's ceiling is a liveness bound, and a 50 MB video is a
+    // transfer that takes minutes on a phone line.
+    let bytes = client
+        .get(format!("{api_base}/file/bot{token}/{path}"))
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?
+        .bytes()
+        .await
+        .map_err(|e| format!("the download failed: {e}"))?
+        .to_vec();
+    if bytes.is_empty() {
+        return Err("the file arrived empty".to_string());
+    }
+    Ok((path, bytes))
+}
+
+/// Keep the bytes and answer with the path the prompt names.
+fn keep_bytes(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Turn whatever the message carried into prompt lines and pictures (`#1095`).
+///
+/// Never fails the turn: a download that dies becomes a line saying so, because a photo that
+/// could not be fetched is not a reason to ignore the person who sent it.
+async fn ingest(
+    state: &Shared,
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    message: &TelegramMessage,
+    timeout: Duration,
+) -> Ingested {
+    let mut got = Ingested::default();
+    let dir = inbox(message.chat.id);
+    let mention = |what: &str,
+                   name: &str,
+                   size: usize,
+                   path: Option<&std::path::Path>,
+                   said: Option<&str>| {
+        let mb = size as f64 / (1024.0 * 1024.0);
+        let mut line = match path {
+            Some(p) => format!(
+                "the user sent a {what}: `{name}` ({mb:.1} MB) — it is on disk at {}",
+                p.display()
+            ),
+            None => format!("the user sent a {what}: `{name}` ({mb:.1} MB)"),
+        };
+        if let Some(text) = said {
+            line.push_str(&format!("\nwhat it says, transcribed: {text}"));
+        }
+        line
+    };
+
+    // A picture: the biggest size Telegram offers, carried as bytes the model can look at.
+    if let Some(biggest) = message
+        .photo
+        .as_ref()
+        .and_then(|sizes| sizes.iter().max_by_key(|p| p.file_size.unwrap_or(0)))
+    {
+        match fetch_file(client, api_base, token, &biggest.file_id, timeout).await {
+            Ok((_, bytes)) if bytes.len() as u64 <= MAX_PICTURE_BYTES => {
+                use base64::Engine as _;
+                let url = format!(
+                    "data:image/jpeg;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                );
+                match eclipse_core::message::ImagePart::from_data_url("photo.jpg", &url) {
+                    Ok(part) => got.images.push(part),
+                    Err(why) => got.notes.push(format!(
+                        "(a picture arrived and could not be carried: {why})"
+                    )),
+                }
+            }
+            Ok((_, bytes)) => got.notes.push(format!(
+                "(a picture arrived but is {:.1} MB, past the {} MB a turn can carry — ask for it \
+                 as a file instead)",
+                bytes.len() as f64 / (1024.0 * 1024.0),
+                MAX_PICTURE_BYTES / (1024 * 1024)
+            )),
+            Err(why) => got.notes.push(format!(
+                "(a picture arrived and could not be fetched: {why})"
+            )),
+        }
+    }
+
+    // A file, a video, or speech. Kept on disk; the prompt says where.
+    if let Some((file, what)) = message.attached() {
+        let name = safe_name(
+            file.file_name.as_deref().unwrap_or(match what {
+                "video" => "video.mp4",
+                "voice note" => "voice.ogg",
+                "audio" => "audio.mp3",
+                _ => "file.bin",
+            }),
+            "file.bin",
+        );
+        // Two files with the same name in one chat would overwrite each other: the message id is
+        // the only thing in an update that is unique per chat.
+        let stored = format!("{}-{name}", message.message_id);
+        match fetch_file(client, api_base, token, &file.file_id, timeout).await {
+            Ok((_, bytes)) => {
+                let bytes_len = bytes.len();
+                match keep_bytes(&dir, &stored, &bytes) {
+                    Ok(path) => {
+                        // Speech is transcribed when a route is configured: a voice note is a
+                        // question, and a path is not an answer to it.
+                        let said = if message.spoken() {
+                            transcribe(state, &name, &bytes).await
+                        } else {
+                            None
+                        };
+                        let mut line =
+                            mention(what, &name, bytes_len, Some(&path), said.as_deref());
+                        if let Some(secs) = file.duration {
+                            line.push_str(&format!("\n(it runs {secs} seconds)"));
+                        }
+                        got.notes.push(line);
+                        // A picture sent as a file is still a picture the model can look at.
+                        if let Some(mime) = file.mime_type.as_deref() {
+                            if mime.starts_with("image/") && bytes_len as u64 <= MAX_PICTURE_BYTES {
+                                use base64::Engine as _;
+                                let url = format!(
+                                    "data:{mime};base64,{}",
+                                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                                );
+                                if let Ok(part) =
+                                    eclipse_core::message::ImagePart::from_data_url(&name, &url)
+                                {
+                                    got.images.push(part);
+                                }
+                            }
+                        }
+                    }
+                    Err(why) => got
+                        .notes
+                        .push(format!("(a {what} arrived but could not be kept: {why})")),
+                }
+            }
+            Err(why) => got.notes.push(format!(
+                "(a {what} arrived and could not be fetched: {why})"
+            )),
+        }
+    }
+
+    got
+}
+
+/// A voice note, as words — when this install has a transcription route (`#1095`).
+///
+/// `None` is not a failure of the message: an install with no `[audio] transcribe` keeps the
+/// file and says where it is, and the model can still answer about it.
+async fn transcribe(state: &Shared, name: &str, bytes: &[u8]) -> Option<String> {
+    let _ = state;
+    // The lane has no request to inherit a config from: it reads the same file the daemon read.
+    let cfg = eclipse_core::config::Config::load(None).ok()?;
+    let route = eclipse_core::audio::AudioRoute::transcribe_from(&cfg)?;
+    match eclipse_core::audio::transcribe_bytes(
+        &route,
+        name,
+        bytes,
+        None,
+        eclipse_core::audio::MAX_AUDIO_BYTES,
+        // The lane's own ceiling: a chat message that takes five minutes to understand is a
+        // message somebody sent by mistake.
+        300,
+        cfg.tools.max_output_bytes,
+    )
+    .await
+    {
+        Ok(heard) => Some(heard.text),
+        Err(why) => {
+            eprintln!("[telegram] could not transcribe {name}: {why}");
+            None
+        }
+    }
+}
+
+/// Hand a file to the chat (`#1095`).
+///
+/// A picture the client can draw goes as a picture and everything else as a document: `sendVideo`
+/// re-encodes on some clients, and a chat is a delivery, not a preview.
+async fn send_file(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    chat_id: i64,
+    thread: Option<i64>,
+    path: &str,
+) -> Result<(), String> {
+    let file = std::path::Path::new(path);
+    let bytes = std::fs::read(file).map_err(|e| format!("{path}: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("{path} is empty"));
+    }
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let picture = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp")
+        && bytes.len() <= MAX_PICTURE_BYTES as usize;
+    let (method, field) = if picture {
+        ("sendPhoto", "photo")
+    } else {
+        ("sendDocument", "document")
+    };
+    let mut form = reqwest::multipart::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .part(
+            field.to_string(),
+            reqwest::multipart::Part::bytes(bytes).file_name(name),
+        );
+    if let Some(thread) = thread {
+        form = form.text("message_thread_id", thread.to_string());
+    }
+    let sent = client
+        .post(format!("{api_base}/bot{token}/{method}"))
+        .timeout(Duration::from_secs(300))
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+    let status = sent.status();
+    let answer: ApiResponse<serde_json::Value> = sent.json().await.unwrap_or(ApiResponse {
+        ok: status.is_success(),
+        result: None,
+        description: None,
+    });
+    if !answer.ok {
+        return Err(answer
+            .description
+            .unwrap_or_else(|| format!("{method} refused the file")));
+    }
+    Ok(())
+}
+
+/// Publish the lane's commands to the client (`#1095`).
+///
+/// Without this the "/" menu is empty and the whole surface is undiscoverable: a person has to
+/// guess that `/help` exists before it can tell them what exists. Sent once per lane, before the
+/// first poll; a refusal is logged and the lane carries on, because a menu is not a turn.
+async fn set_my_commands(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<usize, String> {
+    #[derive(Serialize)]
+    struct Row {
+        command: String,
+        description: String,
+    }
+    // Telegram's own spelling: the word without its slash, lowercase, and a description well
+    // inside its 256-character cap — the table's lines are one sentence each.
+    let rows: Vec<Row> = commands::COMMANDS
+        .iter()
+        .filter(|c| c.serves(Front::Telegram))
+        .map(|c| Row {
+            command: c.name.trim_start_matches('/').to_string(),
+            description: c.help.to_string(),
+        })
+        .collect();
+    let sent = client
+        .post(format!("{api_base}/bot{token}/setMyCommands"))
+        .timeout(timeout)
+        .json(&serde_json::json!({ "commands": rows }))
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+    let status = sent.status();
+    if !status.is_success() {
+        return Err(format!("setMyCommands answered HTTP {}", status.as_u16()));
+    }
+    Ok(rows.len())
 }
 
 /// Acknowledge a button press (`#1095`).
@@ -1227,6 +1789,12 @@ enum CardKind {
         /// Whether a `‹ routes` button was drawn under them.
         back: bool,
     },
+    /// A gate (`#1095`): something in the run is *waiting* on this press. `done[i]` is what the
+    /// card says once button `i` is pressed, and `reply` is where the choice goes.
+    Gate {
+        done: Vec<String>,
+        reply: Option<tokio::sync::oneshot::Sender<usize>>,
+    },
 }
 
 static CARDS: OnceLock<Mutex<HashMap<String, PendingCard>>> = OnceLock::new();
@@ -1286,29 +1854,39 @@ async fn model_card(state: &Shared, bot_name: &str) -> LaneAnswer {
         None => return LaneAnswer::Text(format!("bot `{bot_name}` is not declared")),
     };
     let current = agent.model().unwrap_or_else(|| "(none)".to_string());
-    let routes = eclipse_web::verb::route_names(state);
+    // One row per endpoint, with the lanes that share it named in the row (`#718`, `#959`) —
+    // `aux` and `pc1` sit on the endpoint `default` already serves, so they are a detail of
+    // that row, not two more providers with the same model list under each.
+    let providers = eclipse_web::verb::providers_on(agent);
     let Some(token) = card_token() else {
         return LaneAnswer::Text("could not draw a picker: no token".to_string());
     };
-    if routes.len() > 1 {
+    if providers.len() > 1 {
+        let ids: Vec<String> = providers.iter().map(|(id, _)| id.clone()).collect();
+        let buttons: Vec<(String, String)> = providers
+            .iter()
+            .enumerate()
+            .map(|(i, (_, label))| (label.clone(), format!("{token}:{i}")))
+            .collect();
         remember(
             &token,
             PendingCard {
                 bot: bot_name.to_string(),
-                kind: CardKind::Routes {
-                    options: routes.clone(),
-                },
+                kind: CardKind::Routes { options: ids },
             },
         );
         return LaneAnswer::Card {
             text: format!(
-                "model: {current}\n{} routes declared — pick the provider:",
-                routes.len()
+                "model: {current}\n{} endpoint(s) — pick the provider:",
+                providers.len()
             ),
-            markup: keyboard(&buttons_for(&routes, &token)),
+            markup: keyboard(&buttons),
         };
     }
-    let route = routes.first().cloned();
+    // One endpoint is nothing to choose between: the route in force is the one that answers, so
+    // the pick does not pin one (`#718`). A pinned id that the agent does not know — a bare
+    // provider built without a chain — would also be a route it cannot list models for.
+    let route: Option<String> = None;
     let label = route.as_deref().unwrap_or("default");
     match eclipse_web::verb::models_on(agent, route.as_deref()).await {
         Ok(models) if models.is_empty() => LaneAnswer::Text(format!(
@@ -1378,6 +1956,18 @@ async fn press(state: Shared, data: &str) -> Pressed {
         (i < len).then_some(i)
     };
     match card.kind {
+        CardKind::Gate { done, reply } => {
+            let Some(i) = picked(done.len()) else {
+                return stale_press();
+            };
+            if let Some(reply) = reply {
+                let _ = reply.send(i);
+            }
+            Pressed {
+                toast: String::new(),
+                redraw: Some((done[i].clone(), no_keyboard())),
+            }
+        }
         CardKind::Routes { options } => {
             let Some(i) = picked(options.len()) else {
                 return stale_press();
@@ -1437,13 +2027,18 @@ async fn press(state: Shared, data: &str) -> Pressed {
                 let Some(token) = card_token() else {
                     return stale_press();
                 };
-                let routes = eclipse_web::verb::route_names(&state);
-                let buttons = buttons_for(&routes, &token);
+                let providers = eclipse_web::verb::providers_on(agent);
+                let ids: Vec<String> = providers.iter().map(|(id, _)| id.clone()).collect();
+                let buttons: Vec<(String, String)> = providers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, label))| (label.clone(), format!("{token}:{i}")))
+                    .collect();
                 remember(
                     &token,
                     PendingCard {
                         bot: card.bot.clone(),
-                        kind: CardKind::Routes { options: routes },
+                        kind: CardKind::Routes { options: ids },
                     },
                 );
                 return Pressed {
@@ -1565,6 +2160,8 @@ async fn run_bot_turn(
     state: Shared,
     bot_name: String,
     prompt: String,
+    images: Vec<eclipse_core::message::ImagePart>,
+    lane: Lane,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<String, String> {
     let bots = state.bots();
@@ -1597,16 +2194,39 @@ async fn run_bot_turn(
             }
         }
     });
+    // A turn can take minutes and a chat shows nothing for it; a typing action every few
+    // seconds is the smallest honest sign that something is happening (`#1095`).
+    let typing_stop = Arc::new(AtomicBool::new(false));
+    let typing = {
+        let lane = lane.clone();
+        let stop = Arc::clone(&typing_stop);
+        tokio::spawn(async move {
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = send_chat_action(&lane).await;
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        })
+    };
+    // `#1095`: the gate is a card in this chat, so the run gets the lane it came from.
+    let approver = TelegramApprover {
+        lane,
+        pressed: AtomicBool::new(false),
+    };
     let opts = RunOptions {
         resume: false,
         title: false,
+        // `#346` already carries pictures on a run; the lane simply never had any to give it.
+        images,
         ..RunOptions::default()
     };
     let result = agent
         .run_cancellable_with(
             Some(&session_id),
             &prompt,
-            &TelegramApprover,
+            &approver,
             &|_event: AgentEvent| {},
             &cancel,
             &opts,
@@ -1614,38 +2234,252 @@ async fn run_bot_turn(
         .await;
     watcher.abort();
     drop(registration);
+    typing_stop.store(true, Ordering::Relaxed);
+    typing.abort();
     result.map(|run| run.reply).map_err(|e| format!("{e:#}"))
 }
 
-/// Unattended approver for Telegram turns: a tool call that needs human approval is refused cleanly
-/// rather than parking forever without a browser card or terminal prompt.
-struct TelegramApprover;
+/// How long a gate card waits for a press (`#1095`). Long enough to read a refusal on a phone
+/// and answer it; short enough that a card someone walked away from cannot hold a turn all day.
+const GATE_SECS: u64 = 300;
+
+/// Where a run talks back to the chat it came from (`#1095`).
+///
+/// The approval gate, the question gate and the typing tick all need the same facts; one struct
+/// means a gate cannot answer in the wrong chat, and the bot's name travels with the card.
+#[derive(Clone)]
+struct Lane {
+    client: reqwest::Client,
+    api_base: String,
+    token: String,
+    bot: String,
+    chat_id: i64,
+    thread: Option<i64>,
+    timeout: Duration,
+    /// How long a gate card waits for a press (`#1095`). A field rather than a constant so a
+    /// test can spend a second on the deadline instead of five minutes of wall clock.
+    gate: Duration,
+}
+
+impl Lane {
+    /// Draw a card whose button `i` means `done[i]`, and wait for the press.
+    ///
+    /// `None` is "nobody pressed": the deadline passed, the card stopped being live in the same
+    /// breath — a press after this point must not answer a question the run has given up on — and
+    /// the card is rewritten to say so.
+    async fn gate(
+        &self,
+        text: &str,
+        labels: &[String],
+        done: &[String],
+        expired: &str,
+    ) -> Option<usize> {
+        let token = card_token()?;
+        let buttons: Vec<(String, String)> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| (label.clone(), format!("{token}:{i}")))
+            .collect();
+        let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
+        remember(
+            &token,
+            PendingCard {
+                bot: self.bot.clone(),
+                kind: CardKind::Gate {
+                    done: done.to_vec(),
+                    reply: Some(tx),
+                },
+            },
+        );
+        let sent = send_message(
+            &self.client,
+            &self.api_base,
+            &self.token,
+            self.chat_id,
+            Reply::card(text, None, self.thread, &keyboard(&buttons)),
+            self.timeout,
+        )
+        .await;
+        let message_id = match sent {
+            Ok(id) => id,
+            Err(_) => {
+                cards()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&token);
+                return None;
+            }
+        };
+        match tokio::time::timeout(self.gate, rx).await {
+            Ok(Ok(index)) => Some(index),
+            _ => {
+                cards()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&token);
+                let _ = edit_message_text(
+                    &self.client,
+                    &self.api_base,
+                    &self.token,
+                    self.chat_id,
+                    message_id,
+                    Reply::redraw(expired, &no_keyboard()),
+                    self.timeout,
+                )
+                .await;
+                None
+            }
+        }
+    }
+}
+
+/// `text` at most `n` characters on one line: a card is read on a phone, and a tool's arguments
+/// run to paragraphs.
+fn clip(text: &str, n: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &flat[..i]),
+        None => flat,
+    }
+}
+
+/// Tell the chat that something is happening (`#1095`). Best effort: a refused typing action is
+/// not a reason to fail a turn.
+async fn send_chat_action(lane: &Lane) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Payload {
+        chat_id: i64,
+        action: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message_thread_id: Option<i64>,
+    }
+    let url = format!("{}/bot{}/sendChatAction", lane.api_base, lane.token);
+    let sent = lane
+        .client
+        .post(&url)
+        .timeout(lane.timeout)
+        .json(&Payload {
+            chat_id: lane.chat_id,
+            action: "typing",
+            message_thread_id: lane.thread,
+        })
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), &lane.token))?;
+    let status = sent.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("sendChatAction answered HTTP {}", status.as_u16()))
+    }
+}
+
+/// The two gates on a chat lane (`#1095`): a card with buttons, and a wait for the press.
+struct TelegramApprover {
+    lane: Lane,
+    /// Whether the last gate was answered by a person or by the clock. `#848` was the bug of
+    /// recording a policy refusal as the user's; the log keeps that distinction now that this
+    /// lane really does ask somebody.
+    pressed: AtomicBool,
+}
 
 #[async_trait::async_trait]
 impl Approver for TelegramApprover {
-    async fn decide(&self, _call: &Pending) -> Decision {
-        Decision::Deny(
-            "this turn arrived from Telegram, where there is no approval prompt; calls whose \
-             policy is `ask` are refused on unattended lanes"
-                .to_string(),
-        )
-    }
-
-    /// `#848`: a Telegram turn is an unattended lane, so a refusal here is the lane's rule and not
-    /// a person saying no. The trait default reported it as [`Decider::User`], which put the
-    /// refusal in a mouth that was never shown a card.
-    async fn answer(&self, call: &Pending) -> eclipse_core::approvals::Answered {
-        eclipse_core::approvals::Answered {
-            decision: self.decide(call).await,
-            by: Decider::Policy,
+    /// `#1095`: the gate is a card. `Allow` runs the call in this turn, `Deny` refuses it with a
+    /// reason the model can read, and a card nobody answers refuses it too — fail-closed, but said
+    /// in the chat rather than decided silently.
+    async fn decide(&self, call: &Pending) -> Decision {
+        let text = format!(
+            "`{}` wants to run\n\n{}\n\n{}",
+            call.tool,
+            call.summary,
+            clip(&call.args, 400)
+        );
+        let labels = ["Allow".to_string(), "Deny".to_string()];
+        let done = ["allowed — running it".to_string(), "denied".to_string()];
+        match self
+            .lane
+            .gate(
+                &text,
+                &labels,
+                &done,
+                "expired — nobody answered, so the call was refused",
+            )
+            .await
+        {
+            Some(0) => {
+                self.pressed.store(true, Ordering::Relaxed);
+                Decision::Allow
+            }
+            Some(_) => {
+                self.pressed.store(true, Ordering::Relaxed);
+                Decision::Deny("you refused this call in the chat".to_string())
+            }
+            None => {
+                self.pressed.store(false, Ordering::Relaxed);
+                Decision::Deny(
+                    "nobody answered the approval card in the chat, so this call was not run — \
+                     ask again if it is still wanted"
+                        .to_string(),
+                )
+            }
         }
     }
 
-    /// `#848`: nothing on this lane can put a call in front of a person, so a judge wrapped around
-    /// it (`[cli] approval = \"smart\"`) has nothing to escalate to — and its `allow` would overturn
-    /// the denial that keeps an unattended Telegram message from running `shell` or `write_file`.
+    /// Who gave the verdict: the person who pressed, or the lane's clock (`#1095`, `#848`).
+    async fn answer(&self, call: &Pending) -> eclipse_core::approvals::Answered {
+        let decision = self.decide(call).await;
+        let by = if self.pressed.load(Ordering::Relaxed) {
+            Decider::User
+        } else {
+            Decider::Policy
+        };
+        eclipse_core::approvals::Answered { decision, by }
+    }
+
+    /// A card is a person, so a judge wrapped around this gate has somewhere to escalate to.
     fn can_ask(&self) -> bool {
-        false
+        true
+    }
+
+    /// `#1095`: the question tool's menu, as one button per option. A `multi` question is
+    /// answered with one label — the chat has no way to collect several presses before the run
+    /// moves on — and the card says so rather than pretending to be a checklist.
+    async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
+        use eclipse_core::question::Answer;
+        let mut labels: Vec<String> = asked.options.iter().map(|o| o.label.clone()).collect();
+        labels.push("Decline".to_string());
+        let mut done: Vec<String> = asked
+            .options
+            .iter()
+            .map(|o| format!("chosen: {}", o.label))
+            .collect();
+        done.push("declined".to_string());
+        let text = format!(
+            "{}\n\n{}{} option(s)",
+            asked.question,
+            if asked.multi {
+                "this question allows more than one answer; this pick is one of them\n"
+            } else {
+                ""
+            },
+            asked.options.len()
+        );
+        match self
+            .lane
+            .gate(&text, &labels, &done, "expired — nobody answered")
+            .await
+        {
+            Some(i) if i < asked.options.len() => {
+                Answer::answered([asked.options[i].label.clone()])
+            }
+            Some(_) => Answer::Declined("you declined to choose in the chat".to_string()),
+            None => Answer::Declined(
+                "nobody answered the question in the chat — proceed on a stated assumption and \
+                 name it, or stop and say what you need"
+                    .to_string(),
+            ),
+        }
     }
 }
 
@@ -1723,6 +2557,12 @@ mod tests {
         reject_markdown: Arc<AtomicBool>,
         /// Every `editMessageText`, as `(message_id, text)` — a press that rewrites its card.
         edited: Arc<Mutex<Vec<(i64, String)>>>,
+        /// The command names the lane published with `setMyCommands`.
+        published: Arc<Mutex<Vec<String>>>,
+        /// Every upload, as `(method, file name)` — what a reply handed over (`#1095`).
+        uploaded: Arc<Mutex<Vec<(String, String)>>>,
+        /// What `/getFile` and the download answer: the bytes a message carried.
+        served: Arc<Mutex<Vec<u8>>>,
         /// The batches `getUpdates` still has to hand out, so a test can make an update
         /// arrive after it has read what the first one produced.
         queue: Arc<Mutex<VecDeque<serde_json::Value>>>,
@@ -1738,6 +2578,9 @@ mod tests {
             let answered = Arc::new(Mutex::new(Vec::<String>::new()));
             let reject_markdown = Arc::new(AtomicBool::new(false));
             let edited = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
+            let published = Arc::new(Mutex::new(Vec::<String>::new()));
+            let uploaded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let served = Arc::new(Mutex::new(Vec::<u8>::new()));
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
@@ -1745,6 +2588,9 @@ mod tests {
             let a = Arc::clone(&answered);
             let rej = Arc::clone(&reject_markdown);
             let e = Arc::clone(&edited);
+            let pubd = Arc::clone(&published);
+            let upd = Arc::clone(&uploaded);
+            let srv = Arc::clone(&served);
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let q = Arc::clone(&q);
@@ -1753,10 +2599,17 @@ mod tests {
                     let a = Arc::clone(&a);
                     let rej = Arc::clone(&rej);
                     let e = Arc::clone(&e);
+                    let pubd = Arc::clone(&pubd);
+                    let upd = Arc::clone(&upd);
+                    let srv = Arc::clone(&srv);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
                         let first_line = req.lines().next().unwrap_or("");
                         let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        // A download is bytes; every other answer is JSON. The two cannot share
+                        // one `String`, and a JPEG that went through `from_utf8_lossy` is not a
+                        // JPEG — which is exactly what `ImagePart` catches.
+                        let mut raw: Option<Vec<u8>> = None;
                         let (status, body) = if path.contains("/getUpdates") {
                             let offset = path.split_once('?').and_then(|(_, qs)| {
                                 qs.split('&').find_map(|pair| {
@@ -1802,6 +2655,43 @@ mod tests {
                                 }
                                 Err(_) => ("200 OK", ok),
                             }
+                        } else if path.contains("/getFile") {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"result":{"file_path":"in/b1.jpg"}}"#.to_string(),
+                            )
+                        } else if path.contains("/file/bot") {
+                            raw = Some(srv.lock().unwrap().clone());
+                            ("200 OK", String::new())
+                        } else if path.contains("/sendDocument") || path.contains("/sendPhoto") {
+                            let method = path.rsplit('/').next().unwrap_or("").to_string();
+                            let name = req
+                                .split("filename=\"")
+                                .nth(1)
+                                .and_then(|rest| rest.split('"').next())
+                                .unwrap_or("")
+                                .to_string();
+                            upd.lock().unwrap().push((method, name));
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"result":{"message_id":99}}"#.to_string(),
+                            )
+                        } else if path.contains("/setMyCommands") {
+                            let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
+                                let names: Vec<String> = v["commands"]
+                                    .as_array()
+                                    .map(|rows| {
+                                        rows.iter()
+                                            .filter_map(|r| {
+                                                r["command"].as_str().map(str::to_string)
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                pubd.lock().unwrap().extend(names);
+                            }
+                            ("200 OK", r#"{"ok":true,"result":true}"#.to_string())
                         } else if path.contains("/editMessageText") {
                             let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
@@ -1833,12 +2723,16 @@ mod tests {
                                 r#"{"ok":false,"description":"unknown method"}"#.to_string(),
                             )
                         };
-                        let resp = format!(
-                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
+                        let (content_type, payload) = match raw {
+                            Some(bytes) => ("application/octet-stream", bytes),
+                            None => ("application/json", body.into_bytes()),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            payload.len()
                         );
-                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&payload).await;
                     });
                 }
             });
@@ -1850,6 +2744,9 @@ mod tests {
                 answered,
                 reject_markdown,
                 edited,
+                published,
+                uploaded,
+                served,
                 queue,
             }
         }
@@ -2236,6 +3133,296 @@ mod tests {
             Some("small"),
             "the dashboard's agent is untouched by a chat"
         );
+    }
+
+    /// A message with one photo, as Telegram sends it.
+    fn a_photo(file_id: &str) -> TelegramMessage {
+        serde_json::from_value(serde_json::json!({
+            "message_id": 41,
+            "chat": { "id": 42, "type": "private" },
+            "from": { "id": 7, "is_bot": false },
+            "photo": [
+                { "file_id": "small", "file_size": 10 },
+                { "file_id": file_id, "file_size": 900 }
+            ]
+        }))
+        .expect("a photo message")
+    }
+
+    /// `#1095`: a picture is bytes the model can look at, not a path it has to guess about. The
+    /// largest size wins — the others are thumbnails the client drew.
+    #[tokio::test]
+    async fn a_picture_arrives_as_bytes_the_model_can_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![]);
+        let tg = FakeTelegram::start(vec![]).await;
+        // A real one-pixel JPEG: `ImagePart` checks the bytes are the picture the URL claims,
+        // which is the point — a photo that arrived as something else is refused, not carried.
+        use base64::Engine as _;
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(
+                "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a\
+                 HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAA\
+                 AAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+            )
+            .expect("a 1x1 JPEG");
+        *tg.served.lock().unwrap() = jpeg.clone();
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &a_photo("big"),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            got.images.len(),
+            1,
+            "the picture is a part, not a note; notes said {:?}",
+            got.notes
+        );
+        assert!(got.notes.is_empty(), "{:?}", got.notes);
+    }
+
+    /// `#1095`: everything that is not a picture lands on disk, and the prompt carries the path —
+    /// a model that has a file tool can open it, and the transcript keeps where it was.
+    #[tokio::test]
+    async fn a_document_arrives_on_disk_and_the_prompt_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![]);
+        let tg = FakeTelegram::start(vec![]).await;
+        *tg.served.lock().unwrap() = b"a,b\n1,2\n".to_vec();
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 77,
+            "chat": { "id": 42, "type": "private" },
+            "document": {
+                "file_id": "d1",
+                "file_name": "rows.csv",
+                "mime_type": "text/csv"
+            }
+        }))
+        .expect("a document message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(got.notes.len(), 1, "{:?}", got.notes);
+        assert!(got.notes[0].contains("77-rows.csv"), "{}", got.notes[0]);
+        assert!(
+            got.notes[0].contains("text/csv") || got.notes[0].contains("file"),
+            "{}",
+            got.notes[0]
+        );
+        let path = got.notes[0].rsplit("at ").next().unwrap_or("").trim();
+        assert!(
+            std::path::Path::new(path).exists(),
+            "the file is on disk at {path}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"a,b\n1,2\n");
+    }
+
+    /// `#1095`: a `MEDIA:` line a reply writes is a file handed to the chat. A picture goes as a
+    /// picture; anything else as a document, because `sendVideo` re-encodes on some clients.
+    #[tokio::test]
+    async fn a_file_a_reply_hands_over_is_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let png = dir.path().join("plate.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        send_file(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            None,
+            png.to_str().unwrap(),
+        )
+        .await
+        .expect("the upload is answered");
+
+        let uploaded = tg.uploaded.lock().unwrap().clone();
+        assert_eq!(uploaded.len(), 1, "{uploaded:?}");
+        assert_eq!(uploaded[0].0, "sendPhoto");
+        assert_eq!(uploaded[0].1, "plate.png");
+    }
+
+    /// `#1095`: the lane publishes what it serves, so the client's "/" menu is the table rather
+    /// than an empty list. A command the lane does not have must not be in it.
+    #[tokio::test]
+    async fn the_lane_publishes_its_commands_to_the_client_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tg.published.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no menu was published"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        adapters.shutdown();
+
+        let published = tg.published.lock().unwrap().clone();
+        assert!(published.contains(&"help".to_string()), "{published:?}");
+        assert!(published.contains(&"stop".to_string()), "{published:?}");
+        assert!(
+            !published.contains(&"resume".to_string()),
+            "a command the lane does not serve is not advertised: {published:?}"
+        );
+        assert!(
+            published.iter().all(|c| !c.starts_with('/')),
+            "Telegram spells the word without its slash: {published:?}"
+        );
+    }
+
+    /// `#1095`: an edit arrives as its own update. Re-running it would spend a turn and leave two
+    /// answers to one message, so the lane says which it is — in one line.
+    #[tokio::test]
+    async fn an_edited_message_is_answered_instead_of_silently_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 380,
+            "edited_message": {
+                "message_id": 41,
+                "chat": { "id": 42, "type": "private" },
+                "from": { "id": 7, "is_bot": false },
+                "text": "deploy the thing"
+            }
+        }])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "an edit is not a turn");
+        assert!(
+            sent[0].text.contains("an edit is not a new message"),
+            "{}",
+            sent[0].text
+        );
+    }
+
+    /// A gate on this lane, pointed at the stub, with a one-second deadline.
+    fn gate_on(tg: &FakeTelegram) -> Arc<TelegramApprover> {
+        Arc::new(TelegramApprover {
+            lane: Lane {
+                client: reqwest::Client::new(),
+                api_base: tg.base_url.clone(),
+                token: "111:test-secret".into(),
+                bot: "nox".into(),
+                chat_id: 42,
+                thread: None,
+                timeout: Duration::from_secs(2),
+                gate: Duration::from_secs(1),
+            },
+            pressed: AtomicBool::new(false),
+        })
+    }
+
+    /// `#1095`: the approval gate is a card. A press is the person's answer — and the log says
+    /// so — while a card nobody answers is refused by the lane's clock, which the log says
+    /// instead. That is `#848`'s distinction, kept while the lane gained a way to ask.
+    #[tokio::test]
+    async fn a_gate_press_allows_the_call_and_is_recorded_as_the_persons_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let pending = Pending::new("", "shell", "rm -rf /tmp/x".to_string(), String::new());
+
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let data = button_at(&sent[0], 0).expect("an Allow button");
+        let pressed = press(st.clone(), &data).await;
+        assert_eq!(
+            pressed.redraw.expect("the card is rewritten").0,
+            "allowed — running it"
+        );
+
+        let answered = asked.await.unwrap();
+        assert!(
+            matches!(answered.decision, Decision::Allow),
+            "a press allows: {:?}",
+            answered.decision
+        );
+        assert!(
+            matches!(answered.by, Decider::User),
+            "the press is the person's answer, not the lane's rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_card_nobody_answers_refuses_the_call_and_says_the_clock_did_it() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let pending = Pending::new("", "shell", "rm -rf /tmp/x".to_string(), String::new());
+
+        let answered = gate.answer(&pending).await;
+        assert!(
+            matches!(answered.decision, Decision::Deny(_)),
+            "a card nobody answers fails closed: {:?}",
+            answered.decision
+        );
+        assert!(
+            matches!(answered.by, Decider::Policy),
+            "nobody pressed, so it is the lane's rule and not the user's"
+        );
+        let edits = wait_for_edits(&tg, 1).await;
+        assert!(edits[0].1.contains("expired"), "{}", edits[0].1);
+    }
+
+    /// `#1095`: the question tool's menu as buttons. The answer is the *label*, which is what a
+    /// model can read — an index means nothing once the list is reordered.
+    #[tokio::test]
+    async fn a_question_draws_one_button_per_option_and_answers_with_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let asked: eclipse_core::question::Asked = serde_json::from_value(serde_json::json!({
+            "question": "which database?",
+            "options": [{ "label": "postgres" }, { "label": "sqlite" }]
+        }))
+        .expect("a well-formed question");
+
+        let waiting = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            let asked = asked.clone();
+            async move { gate.ask(&asked).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let data = button_at(&sent[0], 1).expect("a button for sqlite");
+        let _ = press(st, &data).await;
+
+        match waiting.await.unwrap() {
+            eclipse_core::question::Answer::Answered(words) => {
+                assert_eq!(words, vec!["sqlite".to_string()]);
+            }
+            other => panic!("expected the chosen label, got {other:?}"),
+        }
     }
 
     /// `#1095`: a press is an update of its own kind. It is not a message (it must never become a
@@ -2662,9 +3849,12 @@ allowed_chats = []
         adapters.shutdown();
 
         let sent = tg.sent.lock().unwrap().clone();
-        assert_eq!(
-            sent[0].text, "nox: why is this build red?",
-            "the caption is the message, not a reason to drop it"
+        // `#1095`: the prompt may now open with what the message carried; the caption is still
+        // the message, and the picture is still a picture.
+        assert!(
+            sent[0].text.contains("why is this build red?"),
+            "the caption is the message, not a reason to drop it: {}",
+            sent[0].text
         );
         assert_eq!(
             sent[1].text, "nox: [reply to Max: why is this build red?]\nfix that",
@@ -2680,12 +3870,17 @@ allowed_chats = []
             .filter(|r| r.message.role == eclipse_core::message::Role::User)
             .filter_map(|r| r.message.content.as_deref())
             .collect();
+        // `#1095`: a message that carried a picture now opens its prompt with what it carried —
+        // here, that the bytes could not be fetched, because this stub serves none. The caption
+        // is still the message, and the quote still travels.
+        assert_eq!(user_texts.len(), 2, "{user_texts:?}");
+        assert!(
+            user_texts[0].ends_with("why is this build red?"),
+            "{user_texts:?}"
+        );
         assert_eq!(
-            user_texts,
-            vec![
-                "why is this build red?",
-                "[reply to Max: why is this build red?]\nfix that"
-            ]
+            user_texts[1],
+            "[reply to Max: why is this build red?]\nfix that"
         );
     }
 
@@ -3016,39 +4211,5 @@ allowed_chats = []
         }
         adapters.shutdown();
         server.abort();
-    }
-}
-
-/// `#848`: the Telegram gate denies `ask`-policy calls because nobody on that lane can be asked.
-/// A refusal that is the lane's rule must not be readable as the user's own, and a judge wrapped
-/// around it must not be able to spend one request turning a denial into consent.
-#[cfg(test)]
-mod telegram_approver_tests {
-    use super::*;
-    use eclipse_core::approvals::Decider;
-
-    #[tokio::test]
-    async fn a_telegram_turn_cannot_ask_a_person_so_smart_approval_cannot_overturn_it() {
-        let gate = TelegramApprover;
-        assert!(
-            !gate.can_ask(),
-            "a judge over the Telegram gate would turn an unattended denial into consent"
-        );
-        let answered = gate
-            .answer(&Pending::new(
-                "",
-                "shell",
-                "rm -rf /tmp/x".to_string(),
-                String::new(),
-            ))
-            .await;
-        assert!(
-            matches!(answered.decision, Decision::Deny(_)),
-            "an unattended Telegram call must be refused"
-        );
-        assert!(
-            matches!(answered.by, Decider::Policy),
-            "the refusal is the lane's rule, not the user's answer"
-        );
     }
 }

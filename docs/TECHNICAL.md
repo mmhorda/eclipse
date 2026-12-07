@@ -3973,6 +3973,38 @@ the transcript keeps what happened instead of a menu that no longer means anythi
 is the first user of all this, and it acts on the bot's agent (`Agent::model`) rather than the
 dashboard's — a chat changing the model it answers on, which `verb::serve` alone cannot express.
 
+**The gates are cards too (`#1095`).** `TelegramApprover` holds the run's `Lane` (client,
+token, chat, thread) and asks through the same `PendingCard` machinery the model picker uses:
+`CardKind::Gate` carries a `oneshot::Sender<usize>`, so the run *waits* rather than polling a
+store. `allow`/`deny` is a two-button card; `question` is one button per option plus `Decline`,
+and a `multi` question is answered with one label because a chat has no way to collect several
+presses before the loop moves on. `can_ask()` is `true` now, so a judge (`[cli] approval =
+"smart"`) has somewhere to escalate to; `answer()` reports `Decider::User` only when a press
+arrived, which is `#848`'s distinction kept while the lane gained a way to ask. The deadline is
+`GATE_SECS` (a field on `Lane`, so tests spend a second): on expiry the card is taken out of
+`CARDS`, rewritten to say it expired, and the verdict is a policy refusal — fail-closed, but
+said in the chat.
+
+**Attachments, both directions (`#1095`).** In: `TelegramMessage` reads `photo`, `document`,
+`video`, `audio` and `voice`; `fetch_file` does `getFile` and then GETs
+`<api_base>/file/bot<token>/<file_path>` — the same spelling for the public API and a local
+`--local` server, which is why the lane needs no second base URL. A picture goes through
+`ImagePart::from_data_url` (base64, and the constructor checks the bytes really are the type
+the URL claims) into `RunOptions::images`, which `#346` already carried for the dashboard —
+the lane simply never had a picture to give it. Everything else is written to
+`<temp>/eclipse-telegram/<chat>/<message_id>-<name>` (`message_id` is the only thing in an
+update that is unique per chat, so two files cannot collide). Ingest runs *after* the chat
+allow-check and never fails a turn: a dead download is one line in the prompt. Out:
+`deliver::files`/`deliver::strip` — the same rule the dashboard uses (`#1050`) — decide what
+is sent (`sendPhoto` for a picture under 10 MB, `sendDocument` otherwise, never `sendVideo`,
+which re-encodes on some clients) and what the prose says.
+
+**The lane announces itself (`#1095`).** `setMyCommands` publishes the table filtered to
+`Front::Telegram` once per lane, before the first poll; a typing action ticks every four
+seconds while a turn runs; `edited_message` is subscribed to and answered with one line rather
+than re-run, because an edit is a second message in Telegram's model and re-running it would
+double-answer.
+
 **The thread and timeout model — why a wedged poll cannot take the dashboard down.**
 
 1. **Dedicated OS thread + private runtime per lane.** `spawn_lanes` spawns one named OS thread
