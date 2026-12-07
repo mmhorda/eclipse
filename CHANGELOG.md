@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Gateway
+- **The Telegram lane answered no commands and could not receive a button press** (#1095).
+  A message starting with `/` went to the model as prose, so `/help` asked the model what the
+  word meant, `/stop` could not stop the turn it was sent to stop, and `/hep` became a
+  conversation. The lane now resolves a slash line against `Front::Telegram` — the same table
+  and the same `verb::serve` the dashboard uses — before the agent sees it, and refuses what
+  the table does not know instead of forwarding it. `getUpdates` subscribed only to `message`,
+  which is why nothing on the lane could be pressed; `callback_query` is now subscribed to and
+  acknowledged with `answerCallbackQuery`. A bot whose name is a command word no longer
+  swallows it (`/status` on a bot called `status`), a forum topic gets its answer in the
+  topic, and a reply whose markdown Telegram refuses to parse is sent plain instead of lost.
+
 ## [0.24.7] — 2026-12-07
 
 ### Security

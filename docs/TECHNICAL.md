@@ -3943,6 +3943,24 @@ construction for two bots on one lane to both answer a single message: a solo la
 messages to its lone bot, whereas a shared lane routes only when addressed (leading `/name`,
 `@name`, `name:`, `name,`, or earliest word-bounded inline `@name`) and stays silent otherwise.
 
+**Commands are answered, not prompted (`#1095`).** A line that names a row of
+`eclipse_core::commands` is resolved against `Front::Telegram` before the agent sees it
+(`lane_command`), and served by `eclipse_web::verb::serve` — the dashboard's own handler, so the
+two fronts cannot drift; the table's `Front::Telegram` marks are pinned to `Front::Web` by a
+test. `/help` answers `commands::help(Front::Telegram)`, a command the lane lacks answers
+`Command::unavailable_in`, and a slash line the table does not know is refused rather than
+forwarded (the dashboard made the same call in `#254`). `/new` acts on the conversation
+`bot_session` finds by filing it, because the lane holds no session id to drop. The address
+parser asks the table before it reads `/word` as a bot name, so a bot called `status` still
+serves `/status`, and `/help@bot_username` loses its target before it is parsed.
+
+**Buttons (`#1095`).** `getUpdates` subscribes to `message` and `callback_query`. A press is
+acknowledged with `answerCallbackQuery` — Telegram spins the client until it arrives — and is
+never treated as a prompt. `SendMessagePayload` carries `message_thread_id`, so a forum topic
+gets its answer in the topic, and `parse_mode = Markdown`, which is dropped and retried when
+Telegram answers `400 can't parse entities`: a parse failure costs the formatting, never the
+reply.
+
 **The thread and timeout model — why a wedged poll cannot take the dashboard down.**
 
 1. **Dedicated OS thread + private runtime per lane.** `spawn_lanes` spawns one named OS thread

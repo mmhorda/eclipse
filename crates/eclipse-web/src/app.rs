@@ -7522,7 +7522,8 @@ async fn chat(
                     return Err(error(StatusCode::BAD_REQUEST, e.to_string()));
                 }
             }
-            let answer = verb::serve(&st, command, arg, req.session_id.as_deref()).await;
+            let answer =
+                verb::serve(&st, Front::Web, command, arg, req.session_id.as_deref()).await;
             return Ok(notice_stream(answer));
         }
         Parsed::Elsewhere(command) => {
@@ -18418,6 +18419,7 @@ adapter = "telegram"
         // refusing or compacting the human's context.
         let answered = crate::verb::serve(
             &st,
+            Front::Web,
             eclipse_core::commands::lookup("/compress").expect("the command is in the table"),
             "",
             Some(&id),

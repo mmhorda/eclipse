@@ -12,13 +12,19 @@
 //! 2. **A wedged long-poll cannot take the dashboard down.** Each lane runs on its own dedicated
 //!    OS thread with a private single-threaded Tokio runtime, bounded HTTP/connect timeouts,
 //!    `catch_unwind` isolation, and holds no `AppState` lock or chat slot while polling.
+//! 3. **A slash line is a command before it is a prompt** (`#1095`). The table in
+//!    `eclipse_core::commands` decides what exists, and this lane serves exactly what the
+//!    dashboard serves through the dashboard's own handler; the model never sees the line.
+//!    Buttons arrive as `callback_query`, not as messages, so `allowed_updates` names both.
 
 use eclipse_core::approvals::{Decider, Decision, Pending};
+use eclipse_core::commands::{self, Front, Parsed};
 use eclipse_core::config::{Config, EnvFn};
 use eclipse_core::runtime::{AgentEvent, RunOptions};
 use eclipse_core::tools::Approver;
 use eclipse_web::app::Shared;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -234,6 +240,19 @@ fn is_bot_ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
+/// Whether `word` — the identifier after a leading slash — names a row of the command table.
+///
+/// `#1095`: this is the one question the address parser has to ask before it reads `/word` as
+/// a bot. A lane whose bot is called `status` used to swallow `/status` whole — the address
+/// matched, what was left was empty, and the lane dropped the message — and `model`, `stop` or
+/// `help` are all names a bot can plausibly have.
+fn is_command_word(word: &str) -> bool {
+    let mut line = String::with_capacity(word.len() + 1);
+    line.push('/');
+    line.push_str(word);
+    commands::lookup(&line).is_some()
+}
+
 fn find_bot(bots: &[String], candidate: &str) -> Option<String> {
     bots.iter()
         .find(|name| name.eq_ignore_ascii_case(candidate))
@@ -248,6 +267,12 @@ fn match_leading_address(bots: &[String], text: &str) -> Option<(String, String)
             .unwrap_or(after_slash.len());
         let token = &after_slash[..token_end];
         let name_part = token.split('@').next().unwrap_or(token);
+        // A command word is a command, not an address (`#1095`). The address forms that still
+        // work for a bot named after one are `stop:`, `@stop`, and `/stop@bot_name` — the `@`
+        // split above leaves that last one as `/stop`, which is the point.
+        if is_command_word(name_part) {
+            return None;
+        }
         let bot = find_bot(bots, name_part)?;
         let rest = after_slash[token_end..].trim().to_string();
         return Some((bot, rest));
@@ -471,6 +496,38 @@ fn run_lane_thread(
 
             for update in updates {
                 offset = offset.max(update.update_id.saturating_add(1));
+                // `#1095`: a press is the other half of a card, and it is not a message — it
+                // must never become a prompt. It is still acknowledged: Telegram spins the
+                // client until `answerCallbackQuery` arrives, so one left unanswered is a card
+                // that looks stuck for ever. Nothing draws a button until the two gates do, so
+                // the only press that can arrive today is a stale one.
+                if let Some(press) = update.callback_query {
+                    let press_client = client.clone();
+                    let press_base = lane.api_base.clone();
+                    let press_token = lane.token.clone();
+                    let press_label = label.to_string();
+                    let press_timeout = timings.send_timeout;
+                    main_handle.spawn(async move {
+                        let said = "this card is no longer live — ask again and a fresh one appears";
+                        if let Err(err) = answer_callback_query(
+                            &press_client,
+                            &press_base,
+                            &press_token,
+                            &press.id,
+                            Some(said),
+                            press_timeout,
+                        )
+                        .await
+                        {
+                            let clean = sanitize(&err, &press_token);
+                            eprintln!(
+                                "[telegram] lane ({press_label}): answerCallbackQuery failed: \
+                                 {clean}"
+                            );
+                        }
+                    });
+                    continue;
+                }
                 let Some(message) = update.message else {
                     continue;
                 };
@@ -522,8 +579,16 @@ fn run_lane_thread(
                 let send_timeout = timings.send_timeout;
                 let chat_id = message.chat.id;
                 let reply_to = message.message_id;
+                let thread = message.message_thread_id;
                 main_handle.spawn(async move {
-                    let outcome = run_bot_turn(turn_state, turn_bot.clone(), prompt, turn_rx).await;
+                    // `#1095`: a line that names a command is answered by the table, in this
+                    // task and before the agent can see it. `/help` used to be a prompt — the
+                    // model answered what it thought the word meant — and `/stop` could not stop
+                    // the turn it was sent to stop.
+                    let outcome = match lane_command(turn_state.clone(), &turn_bot, &prompt).await {
+                        Some(answer) => Ok(answer),
+                        None => run_bot_turn(turn_state, turn_bot.clone(), prompt, turn_rx).await,
+                    };
                     let text = match outcome {
                         Ok(reply) => {
                             if reply.trim().is_empty() {
@@ -550,8 +615,7 @@ fn run_lane_thread(
                             &turn_base,
                             &turn_token,
                             chat_id,
-                            Some(reply_to),
-                            chunk,
+                            Reply::answer(chunk, Some(reply_to), thread),
                             send_timeout,
                         )
                         .await;
@@ -617,6 +681,21 @@ struct ApiResponse<T> {
 struct Update {
     update_id: i64,
     message: Option<TelegramMessage>,
+    /// A button press (`#1095`). Telegram delivers a press here and nowhere else, and only
+    /// when `allowed_updates` names `callback_query` — which is why nothing on this lane could
+    /// be pressed at all.
+    #[serde(default)]
+    callback_query: Option<CallbackQuery>,
+}
+
+/// The half of a button Telegram sends when someone presses it.
+///
+/// `id` is what `answerCallbackQuery` answers — until then the client shows a spinner. The
+/// card's own payload (`data`) is not read yet: nothing in this slice draws a button, and a
+/// field nobody reads is a field that rots.
+#[derive(Deserialize)]
+struct CallbackQuery {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -629,6 +708,10 @@ struct TelegramMessage {
     /// message whose words are here, not in `text`, and the lane dropped it for having none.
     #[serde(default)]
     caption: Option<String>,
+    /// The forum topic the message was sent in (`#1095`). The answer carries it back: without
+    /// it, a question asked in a topic is answered in General, away from the conversation.
+    #[serde(default)]
+    message_thread_id: Option<i64>,
     /// The message this one replies to, when the sender quoted one (`#1070`). Boxed because a reply
     /// may itself be a reply and the shape is recursive; only one level of it is ever read.
     #[serde(default)]
@@ -718,6 +801,38 @@ struct SendMessagePayload<'a> {
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to_message_id: Option<i64>,
+    /// The forum topic the message belongs to (`#1095`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_thread_id: Option<i64>,
+    /// `Markdown` for an answer the model wrote, so code and emphasis render instead of
+    /// arriving with their asterisks. Telegram's markdown is a parser, not a renderer, so this
+    /// is always retried without it — see `send_message`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parse_mode: Option<&'a str>,
+}
+
+/// One message on its way to a chat: the words, and where they belong (`#1095`).
+///
+/// A struct rather than three more parameters: `send_message` already takes six, and a call
+/// spelled `None, None, Some(..)` is a call nobody can read.
+struct Reply<'a> {
+    text: &'a str,
+    reply_to: Option<i64>,
+    thread: Option<i64>,
+    parse_mode: Option<&'a str>,
+}
+
+impl<'a> Reply<'a> {
+    /// The lane's ordinary message: a chunk of the answer, replying to the message that asked,
+    /// in the topic it was asked in, in the model's own markdown.
+    fn answer(text: &'a str, reply_to: Option<i64>, thread: Option<i64>) -> Self {
+        Self {
+            text,
+            reply_to,
+            thread,
+            parse_mode: Some("Markdown"),
+        }
+    }
 }
 
 async fn poll_updates(
@@ -727,7 +842,7 @@ async fn poll_updates(
     timings: PollTimings,
 ) -> Result<Vec<Update>, PollError> {
     let mut url = format!(
-        "{}/bot{}/getUpdates?timeout={}&allowed_updates=%5B%22message%22%5D",
+        "{}/bot{}/getUpdates?timeout={}&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D",
         lane.api_base, lane.token, timings.poll_timeout_secs
     );
     if offset > 0 {
@@ -787,19 +902,24 @@ async fn send_message(
     api_base: &str,
     token: &str,
     chat_id: i64,
-    reply_to_message_id: Option<i64>,
-    text: &str,
+    reply: Reply<'_>,
     timeout: Duration,
 ) -> Result<(), String> {
     let url = format!("{api_base}/bot{token}/sendMessage");
-    let mut reply_to = reply_to_message_id;
+    let mut reply_to = reply.reply_to;
+    // One unbalanced `*` in a model's answer is Telegram's `400 can't parse entities` — and a
+    // lost reply. The first attempt carries the markdown; every retry after a 400 drops it, so
+    // the answer arrives plain rather than not at all.
+    let mut parse_mode = reply.parse_mode;
     let mut attempt = 0u32;
     loop {
         attempt += 1;
         let payload = SendMessagePayload {
             chat_id,
-            text,
+            text: reply.text,
             reply_to_message_id: reply_to,
+            message_thread_id: reply.thread,
+            parse_mode,
         };
         let sent = client
             .post(&url)
@@ -823,7 +943,10 @@ async fn send_message(
                 } else {
                     format!("sendMessage answered HTTP {}: {detail}", status.as_u16())
                 };
-                if status.as_u16() == 400 && reply_to.is_some() {
+                if status.as_u16() == 400 && parse_mode.is_some() {
+                    parse_mode = None;
+                    (Duration::from_millis(200), said)
+                } else if status.as_u16() == 400 && reply_to.is_some() {
                     reply_to = None;
                     (Duration::from_millis(200), said)
                 } else if status.as_u16() == 429 || status.is_server_error() {
@@ -845,6 +968,48 @@ async fn send_message(
         }
         tokio::time::sleep(wait).await;
     }
+}
+
+/// Acknowledge a button press (`#1095`).
+///
+/// Telegram keeps the client's spinner up until this answers, so every press gets one —
+/// including a press on a card nobody in this process drew, which is the only kind this slice
+/// can receive.
+async fn answer_callback_query(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    query_id: &str,
+    text: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        callback_query_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<&'a str>,
+    }
+    let url = format!("{api_base}/bot{token}/answerCallbackQuery");
+    let sent = client
+        .post(&url)
+        .timeout(timeout)
+        .json(&Payload {
+            callback_query_id: query_id,
+            text,
+        })
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+    let status = sent.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let detail = sanitize(&sent.text().await.unwrap_or_default(), token);
+    Err(format!(
+        "answerCallbackQuery answered HTTP {}: {}",
+        status.as_u16(),
+        detail.trim().chars().take(300).collect::<String>()
+    ))
 }
 
 /// Split a reply into Telegram-sized chunks (<= `max_chars` Unicode scalar values), preferring
@@ -880,6 +1045,67 @@ fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<&str> {
 
 /// Run one Telegram message on the addressed bot's agent, reusing its `origin = "bot:<name>"`
 /// session and sharing the gateway's chat concurrency semaphore.
+/// The answer to a line that names a command, or `None` when the line is prose (`#1095`).
+///
+/// The table in `eclipse_core::commands` decides what exists and which fronts have it. This
+/// lane serves exactly what the dashboard serves, because it answers with the dashboard's own
+/// `verb::serve` — one implementation, so `/model` in a chat and `/model` in the browser cannot
+/// drift. A chat has no composer to return to, so every outcome here is one message: the
+/// answer, a refusal, or the sentence that says where a command lives.
+async fn lane_command(state: Shared, bot_name: &str, prompt: &str) -> Option<String> {
+    if !prompt.trim_start().starts_with('/') {
+        return None;
+    }
+    let line = without_target(prompt);
+    // The bot's conversation is the row `bot_session` finds, so a command acts on the
+    // transcript the person is actually reading — the rule `/compress` follows in the
+    // dashboard (`#573`).
+    let session = state.store.bot_session(bot_name).ok();
+    match commands::parse(&line, Front::Telegram) {
+        Parsed::Run(command, arg) => {
+            let answer =
+                eclipse_web::verb::serve(&state, Front::Telegram, command, arg, session.as_deref())
+                    .await;
+            if answer.clear_session {
+                // The lane holds no session id to drop — `bot_session` looks one up on every
+                // message — so starting a new conversation means filing the old row. That is
+                // what the Bots tab's clear does, and what `Answer::clear_session` describes.
+                if let Some(id) = session.as_deref() {
+                    if let Err(why) = state.store.set_archived(id, true) {
+                        return Some(format!("could not start a new session: {why}"));
+                    }
+                }
+            }
+            Some(answer.text)
+        }
+        Parsed::Elsewhere(command) => Some(command.unavailable_in(Front::Telegram)),
+        // A slash line the table does not know is not prose: answering it as a prompt is how
+        // `/hep` becomes a question about help. The dashboard made the same call (`#254`).
+        Parsed::Unknown(_) => {
+            Some("unknown command — /help lists what this lane serves".to_string())
+        }
+    }
+}
+
+/// `prompt` with Telegram's group spelling of a command (`/help@bot_username`) reduced to the
+/// word the table knows.
+///
+/// Only the first word: an `@` later in the line is a handle the person typed, and rewriting
+/// their sentence to answer it would be an edit, not an answer.
+fn without_target(prompt: &str) -> Cow<'_, str> {
+    let trimmed = prompt.trim();
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    match trimmed[..end].split_once('@') {
+        Some((word, _)) if word.len() > 1 => {
+            let mut out = String::with_capacity(trimmed.len());
+            out.push_str(word);
+            out.push_str(&trimmed[end..]);
+            Cow::Owned(out)
+        }
+        _ => Cow::Borrowed(trimmed),
+    }
+}
+
 async fn run_bot_turn(
     state: Shared,
     bot_name: String,
@@ -983,7 +1209,7 @@ mod tests {
     use eclipse_core::tools::{ToolRegistry, ToolSpec};
     use eclipse_web::app::AppState;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tower::ServiceExt;
@@ -1023,6 +1249,8 @@ mod tests {
     struct RecordedSend {
         chat_id: i64,
         text: String,
+        thread: Option<i64>,
+        parse_mode: Option<String>,
     }
 
     /// Minimal loopback Telegram Bot API stub: serves queued `getUpdates` batches and records
@@ -1031,6 +1259,11 @@ mod tests {
         base_url: String,
         sent: Arc<Mutex<Vec<RecordedSend>>>,
         offsets: Arc<Mutex<Vec<Option<i64>>>>,
+        /// Every `answerCallbackQuery` this stub was handed, by query id.
+        answered: Arc<Mutex<Vec<String>>>,
+        /// When set, the next `sendMessage` carrying `parse_mode` is refused the way Telegram
+        /// refuses unbalanced markdown.
+        reject_markdown: Arc<AtomicBool>,
     }
 
     impl FakeTelegram {
@@ -1040,20 +1273,26 @@ mod tests {
             let queue = Arc::new(Mutex::new(VecDeque::from(batches)));
             let sent = Arc::new(Mutex::new(Vec::<RecordedSend>::new()));
             let offsets = Arc::new(Mutex::new(Vec::<Option<i64>>::new()));
+            let answered = Arc::new(Mutex::new(Vec::<String>::new()));
+            let reject_markdown = Arc::new(AtomicBool::new(false));
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
             let o = Arc::clone(&offsets);
+            let a = Arc::clone(&answered);
+            let rej = Arc::clone(&reject_markdown);
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let q = Arc::clone(&q);
                     let s = Arc::clone(&s);
                     let o = Arc::clone(&o);
+                    let a = Arc::clone(&a);
+                    let rej = Arc::clone(&rej);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
                         let first_line = req.lines().next().unwrap_or("");
                         let path = first_line.split_whitespace().nth(1).unwrap_or("");
-                        let body = if path.contains("/getUpdates") {
+                        let (status, body) = if path.contains("/getUpdates") {
                             let offset = path.split_once('?').and_then(|(_, qs)| {
                                 qs.split('&').find_map(|pair| {
                                     pair.strip_prefix("offset=")
@@ -1066,21 +1305,51 @@ mod tests {
                                 .unwrap()
                                 .pop_front()
                                 .unwrap_or_else(|| serde_json::json!([]));
-                            serde_json::json!({ "ok": true, "result": batch }).to_string()
+                            (
+                                "200 OK",
+                                serde_json::json!({ "ok": true, "result": batch }).to_string(),
+                            )
                         } else if path.contains("/sendMessage") {
                             let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
-                                s.lock().unwrap().push(RecordedSend {
-                                    chat_id: v["chat_id"].as_i64().unwrap_or(0),
-                                    text: v["text"].as_str().unwrap_or("").to_string(),
-                                });
+                            let ok = r#"{"ok":true,"result":{"message_id":99}}"#.to_string();
+                            match serde_json::from_str::<serde_json::Value>(raw_body) {
+                                Ok(v) => {
+                                    let parse_mode = v["parse_mode"].as_str().map(str::to_string);
+                                    if parse_mode.is_some() && rej.swap(false, Ordering::SeqCst) {
+                                        // Telegram's own answer to unbalanced markdown.
+                                        (
+                                            "400 Bad Request",
+                                            r#"{"ok":false,"description":"Bad Request: can't parse entities"}"#
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        s.lock().unwrap().push(RecordedSend {
+                                            chat_id: v["chat_id"].as_i64().unwrap_or(0),
+                                            text: v["text"].as_str().unwrap_or("").to_string(),
+                                            thread: v["message_thread_id"].as_i64(),
+                                            parse_mode,
+                                        });
+                                        ("200 OK", ok)
+                                    }
+                                }
+                                Err(_) => ("200 OK", ok),
                             }
-                            r#"{"ok":true,"result":{"message_id":99}}"#.to_string()
+                        } else if path.contains("/answerCallbackQuery") {
+                            let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
+                                a.lock().unwrap().push(
+                                    v["callback_query_id"].as_str().unwrap_or("").to_string(),
+                                );
+                            }
+                            ("200 OK", r#"{"ok":true,"result":true}"#.to_string())
                         } else {
-                            r#"{"ok":false,"description":"unknown method"}"#.to_string()
+                            (
+                                "200 OK",
+                                r#"{"ok":false,"description":"unknown method"}"#.to_string(),
+                            )
                         };
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                             body.len(),
                             body
                         );
@@ -1093,7 +1362,15 @@ mod tests {
                 base_url: format!("http://{addr}"),
                 sent,
                 offsets,
+                answered,
+                reject_markdown,
             }
+        }
+
+        /// Make the next `sendMessage` that carries `parse_mode` fail the way Telegram fails
+        /// unbalanced markdown, so the plain-text retry can be proved.
+        fn reject_markdown_next(&self) {
+            self.reject_markdown.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1175,6 +1452,241 @@ mod tests {
             st.register_bot(name, bot_cfg, Ok(bot_agent));
         }
         Arc::new(st)
+    }
+
+    /// One stubbed update carrying a text message, optionally in a forum topic.
+    fn update_text(id: i64, text: &str, thread: Option<i64>) -> serde_json::Value {
+        let mut message = serde_json::json!({
+            "message_id": id,
+            "chat": { "id": 42, "type": "private" },
+            "from": { "id": 7, "is_bot": false },
+            "text": text,
+        });
+        if let Some(thread) = thread {
+            message["message_thread_id"] = serde_json::json!(thread);
+        }
+        serde_json::json!({ "update_id": id, "message": message })
+    }
+
+    /// Spawn one lane against the stub, for the bots named.
+    fn spawn_test_lane(st: Shared, tg: &FakeTelegram, bots: &[&str]) -> TelegramAdapters {
+        spawn_lanes(
+            st,
+            vec![LaneSpec {
+                api_base: tg.base_url.clone(),
+                token: "111:test-secret".into(),
+                bots: bots.iter().map(|b| b.to_string()).collect(),
+                allowed: bots
+                    .iter()
+                    .map(|b| (b.to_string(), vec![42, -1001]))
+                    .collect(),
+            }],
+            fast_timings(),
+        )
+    }
+
+    /// Wait for `n` replies and hand back everything that was sent.
+    async fn wait_for_sends(tg: &FakeTelegram, n: usize) -> Vec<RecordedSend> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tg.sent.lock().unwrap().len() < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {n} replies; got {:?}",
+                tg.sent.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        tg.sent.lock().unwrap().clone()
+    }
+
+    /// `#1095`: a slash line is a command, not a prompt. `/help` used to reach the model, which
+    /// answered a question about the word instead of listing what the lane serves; `/stop` could
+    /// not stop the turn it was sent to stop; and `/hep` became a conversation.
+    #[tokio::test]
+    async fn a_command_is_answered_from_the_table_and_costs_no_model_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([
+            update_text(300, "/help", None),
+            update_text(301, "/help@nox", None),
+            update_text(302, "/stop", None),
+            update_text(303, "/nope", None),
+            update_text(304, "/resume", None),
+        ])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 5).await;
+        adapters.shutdown();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a command may not spend a turn"
+        );
+        let texts: Vec<&str> = sent.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|t| t.contains("/set <key> <value>"))
+                .count(),
+            2,
+            "`/help` and `/help@nox` both list the lane's table: {texts:?}"
+        );
+        assert!(
+            texts.contains(&"nothing is running"),
+            "`/stop` answers through the dashboard's own handler: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("unknown command")),
+            "an unknown slash line is refused, not asked about: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("full-screen interface")),
+            "a command the lane does not have says where it lives: {texts:?}"
+        );
+    }
+
+    /// `#1095`: the address strip reads `/word` as a bot name, so a bot called `status` swallowed
+    /// `/status` whole — the address matched, nothing was left, and the message was dropped.
+    #[tokio::test]
+    async fn a_bot_named_after_a_command_does_not_swallow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("status", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([
+            update_text(310, "/status", None,)
+        ])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["status"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "`/status` is a command");
+        assert!(
+            sent[0].text.contains("model:"),
+            "the command ran: {}",
+            sent[0].text
+        );
+    }
+
+    /// `#1095`: `/new` on the lane files the bot's conversation — the row `bot_session` finds —
+    /// so the next message opens a new one. That is the move the Bots tab's clear makes, and the
+    /// only one available to a front with no session id to drop.
+    #[tokio::test]
+    async fn new_on_the_lane_files_the_bot_conversation_and_opens_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let before = st.store.bot_session("nox").unwrap();
+
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(320, "/new", None,)])]).await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown();
+
+        assert!(sent[0].text.contains("a new session"), "{}", sent[0].text);
+        let after = st.store.bot_session("nox").unwrap();
+        assert_ne!(
+            before, after,
+            "`/new` must file the old conversation and open another"
+        );
+    }
+
+    /// `#1095`: a press is an update of its own kind. It is not a message (it must never become a
+    /// prompt) and it must be acknowledged — Telegram spins the client until it is.
+    #[tokio::test]
+    async fn a_button_press_is_acknowledged_and_is_not_a_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 330,
+            "callback_query": {
+                "id": "press-1",
+                "from": { "id": 7, "is_bot": false },
+                "data": "a1b2:allow"
+            }
+        }])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tg.answered.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a press must be answered or the client spins for ever"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        adapters.shutdown();
+
+        assert_eq!(
+            tg.answered.lock().unwrap().clone(),
+            vec!["press-1".to_string()]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a press is not a message");
+        assert!(
+            tg.sent.lock().unwrap().is_empty(),
+            "nothing is said in the chat for a press: {:?}",
+            tg.sent.lock().unwrap()
+        );
+    }
+
+    /// `#1095`: an answer to a question asked in a forum topic belongs in that topic. Without
+    /// `message_thread_id` on the reply it lands in General, away from the conversation.
+    #[tokio::test]
+    async fn a_reply_in_a_forum_topic_stays_in_its_topic() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(
+            340,
+            "hello",
+            Some(77),
+        )])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown();
+
+        assert_eq!(sent[0].thread, Some(77));
+        assert_eq!(sent[0].parse_mode.as_deref(), Some("Markdown"));
+    }
+
+    /// `#1095`: Telegram's markdown is a parser, not a renderer — one unbalanced `*` is a 400 and
+    /// a lost answer. The retry drops the mode so the words still arrive.
+    #[tokio::test]
+    async fn a_reply_whose_markdown_does_not_parse_is_sent_plain_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(350, "hello", None,)])]).await;
+        tg.reject_markdown_next();
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown();
+
+        assert_eq!(sent.len(), 1, "the refused attempt is not a delivery");
+        assert_eq!(
+            sent[0].parse_mode, None,
+            "the plain retry is what reached the chat"
+        );
+        assert!(sent[0].text.contains("hello"), "{}", sent[0].text);
     }
 
     #[test]

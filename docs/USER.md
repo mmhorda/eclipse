@@ -3570,6 +3570,22 @@ Every Telegram message routed to `<name>` runs on that bot's agent and reuses it
 approval prompt on Telegram, tools with policy `ask` are refused cleanly rather than waiting
 forever.
 
+**Commands are answered in the chat.** A message that starts with `/` is resolved against the
+same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`, `/id`, `/set`,
+`/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive` — and
+acted on the bot's own `bot:<name>` conversation. The line never reaches the model, so nothing
+is spent on it: `/help` lists what the lane serves, `/stop` stops the turn it was sent to stop,
+and `/new` files the conversation the Bots tab shows and opens a new one. A command the lane
+does not have says where it lives (`/resume` needs the full-screen interface), and a word the
+table does not know answers `unknown command — /help lists what this lane serves` rather than
+becoming a question about it. On a lane with two or more bots, address a command like any other
+line (`@nox /help`).
+
+**Replies keep their place and their formatting.** A message sent in a forum topic is answered
+in that topic, and the answer goes out as Telegram markdown; if Telegram refuses to parse it,
+the same words are sent plain rather than lost. A button pressed on a card that is no longer
+live is acknowledged in the client instead of spinning.
+
 **The single-lead rule.** Bots whose `token_env` resolves to the same Telegram token share one lane
 (one poller and one `getUpdates` offset). The single-lead rule belongs to the **lane**:
 
