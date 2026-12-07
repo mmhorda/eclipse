@@ -2364,6 +2364,8 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                         return stale_press();
                     };
                     let back = rows.len() > 1;
+                    // The model list closes as well as climbs (`#1124`); `Back` is not a way out
+                    // of the picker, only of that step of it.
                     let mut buttons = buttons_for(&models, &token);
                     if back {
                         // A word, not a glyph: `‹ routes` read as decoration (`#1123`).
@@ -2385,7 +2387,9 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                         toast: String::new(),
                         redraw: Some((
                             format!("route: `{route}`\npick the model:"),
-                            keyboard(&buttons),
+                            // `Back` and `Close` together (`#1124`): a step with a step above it
+                            // needs a way up, and a step at all needs a way out.
+                            picker_keyboard(&buttons, &token),
                         )),
                     }
                 }
@@ -3628,6 +3632,33 @@ mod tests {
         assert!(flat.contains("small") && flat.contains("big"), "{flat}");
         assert!(sent[0].text.contains("pick the model"), "{}", sent[0].text);
         assert!(markup.contains(':'), "the payload names the card: {markup}");
+    }
+
+    /// `#1124`: the model step has a way out as well as a way up — `Back` climbs to the provider
+    /// step, `✖ Close` leaves the picker, and a card with three endpoints is worth closing without
+    /// going back first.
+    #[test]
+    fn the_model_step_offers_close_beside_back() {
+        let rows = vec![RouteRow {
+            id: "default".into(),
+            label: "default · pc1, aux".into(),
+            models: Some(3),
+        }];
+        let mut buttons = vec![("small".to_string(), "tok:0".to_string())];
+        buttons.push(("Back".to_string(), "tok:b".to_string()));
+        let json = picker_keyboard(&buttons, "tok").to_string();
+        assert!(json.contains("Back"), "{json}");
+        assert!(json.contains("\"tok:b\""), "Back climbs: {json}");
+        assert!(json.contains("✖ Close"), "and Close is there too: {json}");
+        assert!(json.contains("\"tok:x\""), "Close leaves: {json}");
+        assert!(
+            json.find("Back").unwrap() < json.find("Close").unwrap(),
+            "the way up sits above the way out: {json}"
+        );
+        // The provider step still carries the rows it was drawn from.
+        assert!(routes_card(&rows, "tok", Some("m"))
+            .0
+            .contains("endpoint(s)"));
     }
 
     /// `#1123`: the provider row says how many models the endpoint serves, because that is the
