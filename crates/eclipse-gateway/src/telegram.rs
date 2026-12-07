@@ -531,7 +531,13 @@ fn run_lane_thread(
                             .await;
                             return;
                         };
-                        let pressed = press(press_state, data).await;
+                        let transport = Transport {
+                            client: press_client.clone(),
+                            api_base: press_base.clone(),
+                            token: press_token.clone(),
+                            timeout: press_timeout,
+                        };
+                        let pressed = press(press_state, Some(transport), data).await;
                         let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
                         if let Err(err) = answer_callback_query(
                             &press_client,
@@ -704,7 +710,8 @@ fn run_lane_thread(
                         timeout: send_timeout,
                         gate: Duration::from_secs(GATE_SECS),
                     };
-                    let outcome = match lane_command(turn_state.clone(), &turn_bot, &prompt).await {
+                    let outcome =
+                        match lane_command(turn_state.clone(), &turn_bot, chat_id, &prompt).await {
                         Some(answer) => Ok(answer),
                         None => run_bot_turn(
                             turn_state,
@@ -778,30 +785,103 @@ fn run_lane_thread(
                         // A card is one message: its chunks would each need the buttons.
                         LaneAnswer::Card { text, .. } => vec![text.clone()],
                     };
-                    for chunk in chunks {
-                        let reply = match &answer {
-                            LaneAnswer::Text(_) => Reply::answer(&chunk, Some(reply_to), thread),
-                            LaneAnswer::Card { markup, .. } => {
-                                Reply::card(&chunk, Some(reply_to), thread, markup)
+                    // `#1095`: a picker takes the place of the picker before it. `/model` run
+                    // twice used to leave two cards in the chat and two live tokens behind them;
+                    // one prompt that is redrawn is what a shell does, and what a chat should.
+                    let previous = match &answer {
+                        LaneAnswer::Card { slot: Some(slot), .. } => card_slots()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&(
+                                slot.key.0.clone(),
+                                slot.key.1.clone(),
+                                turn_base.clone(),
+                            )),
+                        _ => None,
+                    };
+                    if let Some((old_token, _)) = &previous {
+                        cards()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(old_token);
+                    }
+                    let mut drawn: Option<i64> = None;
+                    for (i, chunk) in chunks.iter().enumerate() {
+                        let sent = match (&answer, previous.as_ref().filter(|_| i == 0)) {
+                            // The card this replaces: redraw it, buttons and all.
+                            (LaneAnswer::Card { markup, .. }, Some((_, old_id))) => {
+                                let edited = edit_message_text(
+                                    &turn_client,
+                                    &turn_base,
+                                    &turn_token,
+                                    chat_id,
+                                    *old_id,
+                                    Reply::redraw(chunk, markup),
+                                    send_timeout,
+                                )
+                                .await;
+                                match edited {
+                                    Ok(()) => Ok(*old_id),
+                                    // Too old to edit, or deleted by hand: a fresh card beats
+                                    // none, and the old one is already out of the registry.
+                                    Err(_) => {
+                                        send_message(
+                                            &turn_client,
+                                            &turn_base,
+                                            &turn_token,
+                                            chat_id,
+                                            Reply::card(chunk, Some(reply_to), thread, markup),
+                                            send_timeout,
+                                        )
+                                        .await
+                                    }
+                                }
                             }
+                            (LaneAnswer::Card { markup, .. }, None) => send_message(
+                                &turn_client,
+                                &turn_base,
+                                &turn_token,
+                                chat_id,
+                                Reply::card(chunk, Some(reply_to), thread, markup),
+                                send_timeout,
+                            )
+                            .await,
+                            (LaneAnswer::Text(_), _) => send_message(
+                                &turn_client,
+                                &turn_base,
+                                &turn_token,
+                                chat_id,
+                                Reply::answer(chunk, Some(reply_to), thread),
+                                send_timeout,
+                            )
+                            .await,
                         };
-                        let sent = send_message(
-                            &turn_client,
-                            &turn_base,
-                            &turn_token,
-                            chat_id,
-                            reply,
-                            send_timeout,
-                        )
-                        .await;
-                        if let Err(err) = sent {
-                            let clean = sanitize(&err, &turn_token);
-                            eprintln!(
-                                "[telegram] lane ({turn_label}): sendMessage for `{turn_bot}` \
-                                 failed: {clean}"
-                            );
-                            record_error(&turn_status, clean, false);
+                        match sent {
+                            Ok(id) => {
+                                if drawn.is_none() {
+                                    drawn = Some(id);
+                                }
+                            }
+                            Err(err) => {
+                                let clean = sanitize(&err, &turn_token);
+                                eprintln!(
+                                    "[telegram] lane ({turn_label}): sendMessage for `{turn_bot}` \
+                                     failed: {clean}"
+                                );
+                                record_error(&turn_status, clean, false);
+                            }
                         }
+                    }
+                    // The card is in the chat now, so the slot knows which message to redraw next
+                    // time — and which to delete if it is closed (`#1095`).
+                    if let (Some(id), LaneAnswer::Card { slot: Some(slot), .. }) = (drawn, &answer) {
+                        card_slots()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(
+                                (slot.key.0.clone(), slot.key.1.clone(), turn_base.clone()),
+                                (slot.token.clone(), id),
+                            );
                     }
                 });
             }
@@ -1624,6 +1704,30 @@ async fn set_my_commands(
     Ok(rows.len())
 }
 
+/// Take a message away (`#1095`): how a closed card stops being furniture.
+async fn delete_message(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    chat_id: i64,
+    message_id: i64,
+    timeout: Duration,
+) -> Result<(), String> {
+    let sent = client
+        .post(format!("{api_base}/bot{token}/deleteMessage"))
+        .timeout(timeout)
+        .json(&serde_json::json!({ "chat_id": chat_id, "message_id": message_id }))
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+    let status = sent.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("deleteMessage answered HTTP {}", status.as_u16()))
+    }
+}
+
 /// Acknowledge a button press (`#1095`).
 ///
 /// Telegram keeps the client's spinner up until this answers, so every press gets one —
@@ -1765,7 +1869,31 @@ enum LaneAnswer {
     Card {
         text: String,
         markup: serde_json::Value,
+        /// Where this card lives, when the next one should take its place (`#1095`): a picker
+        /// is a prompt, and running `/model` twice should redraw one prompt, not leave two.
+        slot: Option<CardSlot>,
     },
+}
+
+/// The place a picker card occupies: one per conversation (`#1095`).
+#[derive(Clone)]
+struct CardSlot {
+    /// `(bot, chat)` — a conversation has one prompt open at a time.
+    key: (String, String),
+    /// This card's own token, and its message once it exists, so the slot can tell one card
+    /// from the next.
+    token: String,
+}
+
+/// The live picker per conversation: `(bot, chat)` → `(token, message id, api_base)` (`#1095`).
+///
+/// The lane that drew the card travels with it: an edit goes to the server that has the message,
+/// and a card in a chat is only replaced by the bot serving that chat.
+type Slots = std::sync::Mutex<std::collections::HashMap<(String, String, String), (String, i64)>>;
+
+fn card_slots() -> &'static Slots {
+    static SLOTS: std::sync::OnceLock<Slots> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// A card whose buttons are still live (`#1095`).
@@ -1840,17 +1968,12 @@ fn card_token() -> Option<String> {
     eclipse_core::token::random_hex(6).ok()
 }
 
-/// The models, with the one in force marked: a list where every row looks identical is a list
-/// you have to read twice (`#1095`).
-fn model_buttons(models: &[String], current: &str, token: &str) -> Vec<(String, String)> {
-    models
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let face = if name == current { "✅" } else { "▫️" };
-            (format!("{face} {name}"), format!("{token}:{i}"))
-        })
-        .collect()
+/// A picker's keyboard: one row per name, and the way out on the last row (`#1095`).
+fn picker_keyboard(buttons: &[(String, String)], token: &str) -> serde_json::Value {
+    let mut rows: Vec<Vec<(String, String)>> =
+        buttons.iter().map(|button| vec![button.clone()]).collect();
+    rows.push(vec![("✖ Close".to_string(), format!("{token}:x"))]);
+    keyboard_rows(&rows)
 }
 
 fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
@@ -1869,7 +1992,9 @@ fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
 ///
 /// The agent is the *bot's*, not the dashboard's: `/model` in a chat must change the model the
 /// chat answers on.
-async fn model_card(state: &Shared, bot_name: &str) -> LaneAnswer {
+/// `chat` is the conversation the card belongs to: a picker takes the place of the one before
+/// it, and a place is a conversation (`#1095`).
+async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
     let bots = state.bots();
     let agent = match bots.agent(bot_name) {
         Some(Ok(agent)) => agent,
@@ -1905,7 +2030,11 @@ async fn model_card(state: &Shared, bot_name: &str) -> LaneAnswer {
                 "🤖 model: {current}\n📡 {} endpoint(s) — pick the provider:",
                 providers.len()
             ),
-            markup: keyboard(&buttons),
+            markup: picker_keyboard(&buttons, &token),
+            slot: Some(CardSlot {
+                key: (bot_name.to_string(), chat.to_string()),
+                token: token.clone(),
+            }),
         };
     }
     // One endpoint is nothing to choose between: the route in force is the one that answers, so
@@ -1931,13 +2060,35 @@ async fn model_card(state: &Shared, bot_name: &str) -> LaneAnswer {
             );
             LaneAnswer::Card {
                 text: format!("🤖 model: {current}\n🧩 pick the model for `{label}`:"),
-                markup: keyboard(&model_buttons(&models, &current, &token)),
+                markup: picker_keyboard(&buttons_for(&models, &token), &token),
+                slot: Some(CardSlot {
+                    key: (bot_name.to_string(), chat.to_string()),
+                    token,
+                }),
             }
         }
         Err(why) => LaneAnswer::Text(format!(
             "the endpoint on `{label}` would not list its models: {why}"
         )),
     }
+}
+
+/// The token a callback payload names, for a card that has to find its own message (`#1095`).
+fn card_token_of(data: &str) -> String {
+    data.split_once(':')
+        .map(|(token, _)| token)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// What a press needs to answer in the chat it came from (`#1095`): closing a card deletes it,
+/// and only the bot's own client and token can do that.
+#[derive(Clone)]
+struct Transport {
+    client: reqwest::Client,
+    api_base: String,
+    token: String,
+    timeout: Duration,
 }
 
 /// What one press did: the sentence the client shows, and the card it rewrote.
@@ -1954,7 +2105,7 @@ fn stale_press() -> Pressed {
 }
 
 /// One press on one card (`#1095`): a route chosen, a model chosen, back, or nothing.
-async fn press(state: Shared, data: &str) -> Pressed {
+async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Pressed {
     let Some((token, choice)) = data.split_once(':') else {
         return stale_press();
     };
@@ -1976,6 +2127,38 @@ async fn press(state: Shared, data: &str) -> Pressed {
         }
         None => return stale_press(),
     };
+    // `✖ Close` (`#1095`): the card goes away, and so does the right to press it. A prompt you
+    // have finished with should not sit in the chat with live buttons under it.
+    if choice == "x" {
+        let dropped = card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, (token, _))| token == &card_token_of(data))
+            .map(|(key, value)| (key.clone(), value.clone()));
+        if let Some((key, (_, message_id))) = dropped {
+            card_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if let Some(transport) = transport {
+                let _ = delete_message(
+                    &transport.client,
+                    &transport.api_base,
+                    &transport.token,
+                    // The key is `(bot, chat)`; the chat is what Telegram needs.
+                    key.1.parse().unwrap_or_default(),
+                    message_id,
+                    transport.timeout,
+                )
+                .await;
+            }
+        }
+        return Pressed {
+            toast: "closed".to_string(),
+            redraw: None,
+        };
+    }
     let picked = |len: usize| -> Option<usize> {
         let i: usize = choice.parse().ok()?;
         (i < len).then_some(i)
@@ -2096,7 +2279,12 @@ async fn press(state: Shared, data: &str) -> Pressed {
 /// `verb::serve` — one implementation, so `/model` in a chat and `/model` in the browser cannot
 /// drift. A chat has no composer to return to, so every outcome here is one message: the
 /// answer, a refusal, or the sentence that says where a command lives.
-async fn lane_command(state: Shared, bot_name: &str, prompt: &str) -> Option<LaneAnswer> {
+async fn lane_command(
+    state: Shared,
+    bot_name: &str,
+    chat: i64,
+    prompt: &str,
+) -> Option<LaneAnswer> {
     if !prompt.trim_start().starts_with('/') {
         return None;
     }
@@ -2111,7 +2299,7 @@ async fn lane_command(state: Shared, bot_name: &str, prompt: &str) -> Option<Lan
         // move the dashboard's agent — the model a chat answers on is the bot's.
         Parsed::Run(command, arg) if command.name == "/model" => {
             if arg.trim().is_empty() {
-                return Some(model_card(&state, bot_name).await);
+                return Some(model_card(&state, bot_name, chat).await);
             }
             let bots = state.bots();
             let agent = match bots.agent(bot_name) {
@@ -2663,6 +2851,8 @@ mod tests {
         published: Arc<Mutex<Vec<String>>>,
         /// Every upload, as `(method, file name)` — what a reply handed over (`#1095`).
         uploaded: Arc<Mutex<Vec<(String, String)>>>,
+        /// Every `deleteMessage`, by id — how a closed card leaves the chat (`#1095`).
+        deleted: Arc<Mutex<Vec<i64>>>,
         /// What `/getFile` and the download answer: the bytes a message carried.
         served: Arc<Mutex<Vec<u8>>>,
         /// The batches `getUpdates` still has to hand out, so a test can make an update
@@ -2682,6 +2872,7 @@ mod tests {
             let edited = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
             let published = Arc::new(Mutex::new(Vec::<String>::new()));
             let uploaded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let deleted = Arc::new(Mutex::new(Vec::<i64>::new()));
             let served = Arc::new(Mutex::new(Vec::<u8>::new()));
 
             let q = Arc::clone(&queue);
@@ -2692,6 +2883,7 @@ mod tests {
             let e = Arc::clone(&edited);
             let pubd = Arc::clone(&published);
             let upd = Arc::clone(&uploaded);
+            let del = Arc::clone(&deleted);
             let srv = Arc::clone(&served);
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
@@ -2703,6 +2895,7 @@ mod tests {
                     let e = Arc::clone(&e);
                     let pubd = Arc::clone(&pubd);
                     let upd = Arc::clone(&upd);
+                    let del = Arc::clone(&del);
                     let srv = Arc::clone(&srv);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
@@ -2757,6 +2950,18 @@ mod tests {
                                 }
                                 Err(_) => ("200 OK", ok),
                             }
+                        } else if path.contains("/deleteMessage") {
+                            if let Some(id) = req.split("\"message_id\":").nth(1).and_then(|rest| {
+                                let digits: String = rest
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(char::is_ascii_digit)
+                                    .collect();
+                                digits.parse::<i64>().ok()
+                            }) {
+                                del.lock().unwrap().push(id);
+                            }
+                            ("200 OK", r#"{"ok":true,"result":true}"#.to_string())
                         } else if path.contains("/getFile") {
                             (
                                 "200 OK",
@@ -2848,6 +3053,7 @@ mod tests {
                 edited,
                 published,
                 uploaded,
+                deleted,
                 served,
                 queue,
             }
@@ -3190,6 +3396,68 @@ mod tests {
         assert!(markup.contains(':'), "the payload names the card: {markup}");
     }
 
+    /// `#1095`: `/model` twice redraws one card instead of leaving two live ones in the chat. A
+    /// picker is a prompt, and a conversation has one prompt open at a time.
+    #[tokio::test]
+    async fn a_second_model_command_redraws_the_card_instead_of_stacking_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(380, "/model", None)])]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let first = wait_for_sends(&tg, 1).await;
+        assert_eq!(first.len(), 1);
+        // A second `/model`, typed after the first card exists — which is what a person does.
+        tg.push(serde_json::json!([update_text(381, "/model", None)]));
+
+        // The second card is an edit of the first, not a second message.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tg.edited.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the second /model never redrew the card: {:?}",
+                tg.sent.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        adapters.shutdown();
+
+        assert_eq!(tg.sent.lock().unwrap().len(), 1, "one card, not two");
+        let edited = tg.edited.lock().unwrap().clone();
+        assert!(edited[0].1.contains("pick the model"), "{edited:?}");
+    }
+
+    /// `#1095`: `✖ Close` takes the card out of the chat and the token out of the registry — a
+    /// prompt you have finished with should not sit there with live buttons under it.
+    #[tokio::test]
+    async fn the_close_button_deletes_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(390, "/model", None)])]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        let close = button_in(&sent[0], 2, 0).expect("a close button on the last row");
+
+        let transport = Transport {
+            client: reqwest::Client::new(),
+            api_base: tg.base_url.clone(),
+            token: "111:test-secret".into(),
+            timeout: Duration::from_secs(2),
+        };
+        let pressed = press(st.clone(), Some(transport), &close).await;
+        adapters.shutdown();
+
+        assert_eq!(pressed.toast, "closed");
+        assert!(
+            !tg.deleted.lock().unwrap().is_empty(),
+            "the card is deleted from the chat"
+        );
+        // And it is dead: a second press finds nothing.
+        let again = press(st, None, &close).await;
+        assert!(again.toast.contains("no longer live"), "{}", again.toast);
+    }
+
     /// `#1095`: the press is what makes the card a picker rather than a picture — it switches the
     /// *bot's* model, answers the client, and rewrites the card into what happened.
     #[tokio::test]
@@ -3468,7 +3736,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_at(&sent[0], 0).expect("an Allow button");
-        let pressed = press(st.clone(), &data).await;
+        let pressed = press(st.clone(), None, &data).await;
         assert_eq!(
             pressed.redraw.expect("the card is rewritten").0,
             "✅ allowed — running it"
@@ -3511,7 +3779,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_in(&sent[0], 0, 1).expect("an 'allow for this session' button");
-        let _ = press(st.clone(), &data).await;
+        let _ = press(st.clone(), None, &data).await;
         assert!(matches!(asked.await.unwrap(), Decision::Allow));
 
         // The same tool, the same session: no card, still a yes.
@@ -3593,7 +3861,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_at(&sent[0], 1).expect("a button for sqlite");
-        let _ = press(st, &data).await;
+        let _ = press(st, None, &data).await;
 
         match waiting.await.unwrap() {
             eclipse_core::question::Answer::Answered(words) => {

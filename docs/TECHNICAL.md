@@ -3999,6 +3999,15 @@ allow-check and never fails a turn: a dead download is one line in the prompt. O
 is sent (`sendPhoto` for a picture under 10 MB, `sendDocument` otherwise, never `sendVideo`,
 which re-encodes on some clients) and what the prose says.
 
+**One picker per conversation (`#1095`).** A card that carries a `CardSlot` — the pickers, not the
+gates or the questions — is drawn through `card_slots()`, keyed `(bot, chat, api_base)`: the next
+`/model` in that chat takes the previous card's message id, drops its token out of `CARDS`, and
+`editMessageText`s the same message instead of sending a second one. If the edit fails (older than
+48 hours, or deleted by hand) it sends a fresh card rather than nothing. `✖ Close` carries
+`<token>:x`, and a press on it deletes the message through `deleteMessage` and takes the slot and
+token with it. The `api_base` in the key is what keeps two lanes in one chat — and two tests in one
+process — from redrawing each other's cards.
+
 **Standing grants (`#1095`).** The gate offers three choices in one row (`keyboard_rows`,
 because a decision reads as one row while a list of names has to stay one per row). The
 second, `Allow for this session`, writes `(session_id, tool)` into `session_grants()` — a

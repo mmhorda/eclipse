@@ -7,6 +7,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 
 ### Gateway
+- **`/model` no longer litters the chat with dead pickers** (#1095). A second `/model` redraws the
+  first card in place — same message, fresh buttons, old token retired — instead of stacking another
+  live card, and every picker has `✖ Close` on its last row, which deletes the message and retires
+  its buttons. Model rows lost their emoji: a list of names reads better as names, and the card's
+  first line already says which model is in force.
 - **A card in the chat now offers a third answer, and looks like a card** (#1095). `Allow for
   this session` is a standing yes for that tool in that conversation — no card again until the
   session ends, and another session still asks. The three choices sit on one row with faces

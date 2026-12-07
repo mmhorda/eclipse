@@ -3613,10 +3613,12 @@ Same marker as every other Eclipse surface, so a model that learned it in the te
 needs no second habit here. A file that cannot be sent is reported in the chat instead of
 disappearing.
 
-**`/model` in a chat draws a card, and every row has a face.** `📡` marks an endpoint row,
-`🤖` the model the lane is on now, and `✅` the row that is the model in force — so a pick
-is never a guess about the current state. `/model` changes the *bot's* model, not the
-dashboard's: a chat answers on the model it was told to use.
+**`/model` in a chat draws a card.** `📡` marks an endpoint row and the card's first line says
+which model the lane is on, so a pick is never a guess about the current state; the model rows are
+plain names. `/model` changes the *bot's* model, not the dashboard's: a chat answers on the model it
+was told to use. Running `/model` twice does **not** stack cards — the second one redraws the first
+in place, the way a prompt is redrawn in a shell — and `✖ Close` (on every picker's last row) deletes
+the card and retires its buttons.
 
 **The lane says it is working.** A typing action goes out while a turn runs, and the
 client's "/" menu is filled with the commands this lane serves, so they can be discovered
