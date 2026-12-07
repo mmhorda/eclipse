@@ -103,7 +103,12 @@ pub fn danger(command: &str) -> Option<&'static str> {
 
     // Then the programs themselves. A pipeline runs every segment, so `cat x | dd of=y` counts:
     // each segment's first word is checked, not just the command's first word.
-    for word in programs(&lower) {
+    //
+    // The original text, not `lower`: a wrapper's flags are case-sensitive — `xargs -I` takes a
+    // value and `-i` does not — and folding the case before the wrapper table is read made the two
+    // spellings one, which is how `env -i rm` lost its program (#1056). Only the extracted name is
+    // normalised, in `programs_into`.
+    for word in programs(command) {
         if let Some(why) = program_danger(&word) {
             return Some(why);
         }
@@ -115,7 +120,9 @@ pub fn danger(command: &str) -> Option<&'static str> {
 ///
 /// Leading `VAR=value` assignments and wrappers (`nohup`, `time`, `command`, `nice`, `env`) are
 /// skipped because they are not the program doing the work; a path is stripped to its last
-/// component, so `/bin/rm` is `rm`.
+/// component, so `/bin/rm` is `rm`, and the name is lowercased — `RM` is the same word to a
+/// classifier as `rm`, and the case of a command name is an accident of the typist. A flag is not
+/// lowercased: the wrapper tables below distinguish `-I` from `-i`.
 ///
 /// A shell is followed into its `-c` argument: `bash -c "rm -rf ./target"` deletes the directory
 /// exactly as the bare command does, and is the spelling a model reaches for as soon as there is a
@@ -145,9 +152,9 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
         // matched nothing, so the two spellings ran unremarked.
         let unquoted = words[at].trim_matches(|c: char| c == '\'' || c == '"');
         let bare = unquoted.trim_start_matches('\\');
-        let name = bare.rsplit('/').next().unwrap_or(bare);
-        out.push(name.to_string());
-        if depth < SHELL_DEPTH && SHELLS.contains(&name) {
+        let name = bare.rsplit('/').next().unwrap_or(bare).to_lowercase();
+        out.push(name.clone());
+        if depth < SHELL_DEPTH && SHELLS.contains(&name.as_str()) {
             if let Some(payload) = shell_payload(&words[at + 1..]) {
                 programs_into(&payload, out, depth + 1);
             }
@@ -162,11 +169,6 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
 /// the segment after the `;` starts with `do`, so `rm` was never looked at — and a loop over `rm` is
 /// ordinary model output under a policy whose default word is `Dangerous`.
 fn program_position(words: &[&str]) -> Option<usize> {
-    // Flags whose next word is a value, not the program: `xargs -n 1 rm`, `nice -n 10 rm -rf x`.
-    // Without this the value (`1`, `10`, `{}`) is taken for the program and matches nothing.
-    const VALUE_FLAGS: &[&str] = &[
-        "-n", "-i", "-I", "-P", "-L", "-s", "-S", "-E", "-d", "-a", "-u", "-p", "-e",
-    ];
     const WRAPPERS: &[&str] = &["nohup", "time", "command", "exec", "env", "nice", "xargs"];
     let mut i = 0;
     while i < words.len() {
@@ -185,7 +187,7 @@ fn program_position(words: &[&str]) -> Option<usize> {
             // A wrapper carries its own flags, and some of those take a value.
             while i < words.len() {
                 let next = words[i];
-                if VALUE_FLAGS.contains(&next) {
+                if value_flags(word).contains(&next) {
                     i += 2;
                     continue;
                 }
@@ -204,6 +206,29 @@ fn program_position(words: &[&str]) -> Option<usize> {
         return Some(i);
     }
     None
+}
+
+/// The flags of one wrapper whose next word is a value, not the program: `xargs -n 1 rm`,
+/// `nice -n 10 rm -rf x`.
+///
+/// `#1056`: the list used to be one constant shared by every wrapper, so `-i` — a *boolean* for
+/// `env` (`-i` means ignore-environment) and `xargs`'s replacement string — was read as a
+/// value-taking flag everywhere. On `env -i rm -rf build` the skip consumed `rm` as `-i`'s value,
+/// the program was read as `build`, and the `rm` behind the wrapper was never classified: the
+/// command ran with no approval card and no checkpoint. A wrapper that has no value flag reads
+/// the next word as the program, which is what the shell does.
+fn value_flags(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        // `-i` is absent on purpose: GNU `xargs -i cmd` runs `cmd`, with the replacement string
+        // attached to the flag when one is wanted (`-i{}`).
+        "xargs" => &["-n", "-I", "-P", "-L", "-s", "-E", "-d", "-a", "-e"],
+        "nice" => &["-n"],
+        // `-u NAME`, `-C DIR`, `-S STRING` take a value; `-i` and `-0` do not.
+        "env" => &["-u", "-C", "-S"],
+        "exec" => &["-a"],
+        "time" => &["-f", "-o"],
+        _ => &[],
+    }
 }
 
 /// The command line a shell was told to run: what follows a `-c`-style flag.
@@ -413,6 +438,27 @@ mod tests {
         // Still quiet when nothing dangerous is being run.
         assert_eq!(danger("xargs -n 1 echo"), None);
         assert_eq!(danger("nice -n 10 make"), None);
+    }
+
+    /// A wrapper's own boolean flag is not a value flag: `env -i` means ignore-environment, so
+    /// `rm` after it is the program. One shared list of value flags consumed `rm` as `-i`'s value
+    /// and read the program as `build`, leaving a destructive command unclassified (#1056).
+    #[test]
+    fn a_wrappers_boolean_flag_does_not_swallow_the_program() {
+        assert_eq!(danger("env -i rm -rf build"), Some("deletes files"));
+        assert_eq!(danger("env FOO=bar rm -rf build"), Some("deletes files"));
+        assert_eq!(
+            danger("env -i PATH=/usr/bin rm -rf build"),
+            Some("deletes files")
+        );
+        assert_eq!(danger("xargs -i rm -rf build"), Some("deletes files"));
+        // Value flags stay values, and a name in a value is not a program.
+        assert_eq!(danger("env -u HOME rm -rf build"), Some("deletes files"));
+        assert_eq!(danger("env -C build rm -rf dist"), Some("deletes files"));
+        // The same wrappers over ordinary work are still quiet.
+        assert_eq!(danger("env -i cargo build"), None);
+        assert_eq!(danger("env -u HOME make"), None);
+        assert_eq!(danger("xargs -i echo {}"), None);
     }
 
     /// `bash -o pipefail -c '…'` used to end the search at `pipefail`, so the payload was never
