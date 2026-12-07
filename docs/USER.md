@@ -2162,6 +2162,11 @@ After every turn the judge (on the `aux` route: `[provider] aux`) answers one of
 
 - **A "done" that a gate contradicts is not done.** With `--gate <cmd>`, the command must exit 0;
   if it does not, the goal stays open and the note says the gate failed.
+- **A gate that would destroy something asks first.** The gate runs as an ordinary `shell` call,
+  so under `shell = "dangerous"` the default — a `--gate "rm -rf build"` needs approval like any
+  other destructive command: the terminal prompts, the dashboard shows its approval card. Where
+  nobody can be asked (a `/loop` tick in the gateway, a cron job) the gate is refused and the goal
+  stays open rather than the command running unattended.
 - **A judge that answers something other than those three words is not read as success.** One bad
   answer is tolerated as "continue"; the second stops the goal as `blocked`.
 - **The budget is out loud.** The last turn it allows ends the goal with a note saying the budget

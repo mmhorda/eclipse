@@ -2245,8 +2245,10 @@ agent changes, and nothing about it lives in the runtime's loop: **the goal is a
   and the gateway cannot disagree: one aux call per judged turn, carrying the goal's sentence and
   the reply (redacted, head and tail of it bounded) — not the transcript.
 - **`done` is checked against the gate**, when the goal has one: the command runs through the same
-  `shell` tool the run has (same policy, same sandbox) and a non-zero exit turns the verdict back
-  into `continue`, with a note saying so. A gate is a command, not an opinion.
+  `shell` tool the run has — same policy, same sandbox, and the run's own approver, so a gate that
+  would destroy something asks whoever is driving the front and is refused where nobody can be
+  asked (`#1058`) — and a non-zero exit turns the verdict back into `continue`, with a note saying
+  so. A gate is a command, not an opinion.
 - **Garbage is continue once, then a stop** — never "done". A judge that answers what it likes
   costs one turn and then `blocked`s the goal, which is the safe direction for an unattended loop.
 - **The budget ends it out loud**: the last allowed turn writes `budget ran out after N turn(s)`.
