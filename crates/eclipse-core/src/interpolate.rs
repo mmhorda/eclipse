@@ -16,8 +16,11 @@
 //! - `${NAME:-fallback}` — the value, or `fallback` when `NAME` is unset *or empty* (the
 //!   shell's meaning of `:-`).
 //!
-//! `$$` escapes a literal `$`, so `$${X}` stays `${X}`. There is no recursion — the result
-//! of a substitution is never itself substituted — and no command substitution. Anything
+//! `$$` escapes a literal `$`, so `$${X}` stays `${X}`. The *result* of a substitution is never
+//! itself substituted, but a default may hold a reference of its own (`${A:-${B}}`), and that
+//! nesting is capped at `MAX_DEPTH`: a default that refers back to itself has no fixed point and
+//! must be refused, not resolved until the stack overflows (#1068). There is no command
+//! substitution. Anything
 //! else starting with `$` is left alone, which keeps prices, `$HOME`-looking prose in a
 //! prompt, and regex fragments working.
 //!
@@ -27,6 +30,11 @@
 
 use crate::error::{Error, Result};
 use std::path::Path;
+
+/// How deep a default may nest (`${A:-${B:-...}}`) before the config is refused. A dozen is far
+/// past any real file and still small enough that a self-referential default fails in
+/// microseconds with a line number instead of aborting the process (#1068).
+const MAX_DEPTH: usize = 12;
 
 /// Substitute `${...}` in every string inside `value`, in place.
 ///
@@ -82,6 +90,17 @@ pub fn substitute(
     file: &Path,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<String> {
+    substitute_at(text, path, file, lookup, 0)
+}
+
+/// The body of `substitute`, carrying how many defaults deep this string already is.
+fn substitute_at(
+    text: &str,
+    path: &str,
+    file: &Path,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    depth: usize,
+) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
@@ -128,7 +147,17 @@ pub fn substitute(
         match (found, default) {
             (Some(v), _) => out.push_str(&v),
             // `:-` covers empty as well as unset, which is what a shell user expects.
-            (None, Some(d)) => out.push_str(&substitute(&d, path, file, lookup)?),
+            (None, Some(d)) => {
+                if depth >= MAX_DEPTH {
+                    return Err(Error::Config(format!(
+                        "{}: {}: the default for {name} nests more than {MAX_DEPTH} references \
+                         deep, so it never resolves: a default that refers back to itself cannot",
+                        file.display(),
+                        label(path)
+                    )));
+                }
+                out.push_str(&substitute_at(&d, path, file, lookup, depth + 1)?);
+            }
             (None, None) => {
                 return Err(Error::Config(format!(
                     "{}: {}: {name} is not set (referenced as ${{{name}}})",
@@ -205,6 +234,28 @@ mod tests {
     fn a_plain_string_is_untouched() {
         assert_eq!(sub("hello", &[]).unwrap(), "hello");
         assert_eq!(sub("", &[]).unwrap(), "");
+    }
+
+    #[test]
+    fn a_deeply_nested_default_is_refused_by_depth_instead_of_overflowing_the_stack() {
+        // A default is substituted recursively with no bound, so a config whose defaults nest
+        // recursed until the stack overflowed and every verb died at load with no line number
+        // (#1068). Twelve levels is past anything a real file writes.
+        let nest = |n: usize| format!("{}x{}", "${A:-".repeat(n), "}".repeat(n));
+        assert_eq!(
+            sub(&nest(12), &[]).unwrap(),
+            "x",
+            "twelve levels is not a loop"
+        );
+        let err = sub(&nest(40), &[]).unwrap_err().to_string();
+        assert!(err.contains("provider.api_key"), "{err}");
+        assert!(err.contains("config.toml"), "{err}");
+        assert!(err.contains("A"), "{err}");
+        assert!(err.contains("never resolves"), "{err}");
+        // The ordinary self-reference is refused too, with the same line number.
+        let err = sub("${A:-${A}}", &[]).unwrap_err().to_string();
+        assert!(err.contains("provider.api_key"), "{err}");
+        assert!(err.contains("A"), "{err}");
     }
 
     #[test]

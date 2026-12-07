@@ -5,8 +5,8 @@
 //! is the whole point of the module: a key catalogue with three readers and three opinions is a
 //! key catalogue nobody can trust.
 
-use eclipse_core::config::{self, Config};
-use std::path::Path;
+use eclipse_core::config::{self, Config, EnvFn, Where};
+use std::path::{Path, PathBuf};
 
 /// Every key this build reads, with the value in effect and whether it is the file's answer or the
 /// default. `None` for the profile means the base config.
@@ -89,6 +89,84 @@ pub fn set_one(
     ))
 }
 
+/// The reply with the file named on the line that carries the value, the way `config set` names
+/// it: under a profile, which file received the write is the fact that changed (`#1063`).
+fn with_path(said: String, path: &Path) -> String {
+    match said.split_once('\n') {
+        Some((head, rest)) => format!("{head} in {}\n{rest}", path.display()),
+        None => format!("{} in {}", said, path.display()),
+    }
+}
+
+/// The text of a file that may not be there yet — an overlay is brought into existence by the
+/// first write that uses it.
+fn read_or_empty(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Write one key where `config set` would write it, and say what the file now holds (`#1063`).
+///
+/// `/set` used to write [`Where::config`] — the base file every profile shares — and then prove
+/// the edit with the profile's overlay layered on top. Inside a profile that changed every
+/// profile's base file, and when the overlay already pinned the key the value printed back was the
+/// overlay's, so the edit looked like it had done nothing while the shared file changed underneath.
+///
+/// An overlay is a file of its own, so it is proved the way `config set --profile` proves one
+/// (`#1008`): the edited overlay over the base it sits on. The parent directory is created here,
+/// because the writer opens the file and does not build the directory for it.
+pub fn set_one_in(place: &Where, key: &str, value: &str, env: EnvFn) -> Result<String, String> {
+    let base = place
+        .config
+        .as_deref()
+        .ok_or_else(|| "this session was started without a config file".to_string())?;
+    let target: PathBuf =
+        place
+            .write_target(env)
+            .ok_or_else(|| match place.profile.as_deref() {
+                Some(name) => format!("cannot find the directory for the profile `{name}`"),
+                None => "cannot determine config path: HOME is not set".to_string(),
+            })?;
+    if target == base {
+        let said = set_one(base, place.profile.as_deref(), key, value)?;
+        return Ok(with_path(said, &target));
+    }
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let overlay = read_or_empty(&target)?;
+    let base_text =
+        std::fs::read_to_string(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let typed = config::parse_value(value);
+    let (edited, cfg) = config::set_and_prove(&overlay, key, Some(&typed), |edited| {
+        Config::load_with_text(
+            Some(base),
+            place.profile.as_deref(),
+            &base_text,
+            Some(edited),
+            env,
+        )
+    })?;
+    config::save_config_text(&target, &edited).map_err(|e| e.to_string())?;
+    // The overlay wins the merge, so the row that answers is the one just written — and it is
+    // read from the file that holds it, which is what made the old echo a lie.
+    let setting = cfg
+        .setting(key)
+        .ok_or_else(|| format!("`{key}` was written but nothing in this build reads it"))?;
+    Ok(with_path(
+        format!(
+            "{} = {}\n{}",
+            setting.path(),
+            shown(&setting),
+            setting.applies.as_str()
+        ),
+        &target,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +211,79 @@ mod tests {
                 .unwrap()
                 .contains("model = \"other-model\""),
             "the file holds it"
+        );
+    }
+
+    /// `#1063`: inside a profile session `/set` wrote the base file every profile shares. It now
+    /// writes the overlay `config set --profile` writes, and creates it when the profile has none.
+    #[test]
+    fn a_set_in_a_profile_session_writes_the_overlay_and_leaves_the_base_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".eclipse");
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.join("config.toml");
+        std::fs::write(&base, "[provider]\nmodel = \"base-model\"\n").unwrap();
+        let place = Where {
+            profile: Some("work".to_string()),
+            config: Some(base.clone()),
+            overlay: None,
+            home: Some(root.clone()),
+            sessions: None,
+        };
+        let env = |k: &str| (k == "HOME").then(|| dir.path().display().to_string());
+
+        let said = set_one_in(&place, "provider.model", "profile-model", &env).unwrap();
+        let overlay = root.join("profiles/work/config.toml");
+        assert!(
+            std::fs::read_to_string(&overlay)
+                .unwrap()
+                .contains("model = \"profile-model\""),
+            "the overlay was created and holds the edit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&base).unwrap(),
+            "[provider]\nmodel = \"base-model\"\n",
+            "the shared base file is untouched"
+        );
+        assert!(said.contains("profile-model"), "{said}");
+    }
+
+    /// The shape the bug was reported in: the overlay already pins the key, so the old echo printed
+    /// the overlay's value back and the edit read as a no-op while the base file changed.
+    #[test]
+    fn a_set_in_a_profile_session_reports_the_value_it_wrote_not_the_one_it_shadowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".eclipse");
+        std::fs::create_dir_all(root.join("profiles/work")).unwrap();
+        let base = root.join("config.toml");
+        std::fs::write(&base, "[provider]\nmodel = \"base-model\"\n").unwrap();
+        let overlay = root.join("profiles/work/config.toml");
+        std::fs::write(&overlay, "[provider]\nmodel = \"old-model\"\n").unwrap();
+        let place = Where {
+            profile: Some("work".to_string()),
+            config: Some(base.clone()),
+            overlay: Some(overlay.clone()),
+            home: Some(root),
+            sessions: None,
+        };
+        let env = |k: &str| (k == "HOME").then(|| dir.path().display().to_string());
+
+        let said = set_one_in(&place, "provider.model", "new-model", &env).unwrap();
+        assert!(
+            said.contains("new-model"),
+            "the echo is the value written: {said}"
+        );
+        assert!(
+            std::fs::read_to_string(&overlay)
+                .unwrap()
+                .contains("model = \"new-model\""),
+            "the overlay holds it"
+        );
+        assert!(
+            std::fs::read_to_string(&base)
+                .unwrap()
+                .contains("model = \"base-model\""),
+            "the base file still says what it said"
         );
     }
 }
