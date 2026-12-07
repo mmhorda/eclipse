@@ -1183,6 +1183,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/fs/list", get(crate::fs::list))
         .route("/api/fs/read-text", get(crate::fs::read_text))
         .route("/api/fs/download", get(crate::fs::download))
+        .route("/api/fs/stream", get(crate::fs::stream))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -1857,6 +1858,12 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // image cannot execute script, and `script-src` is untouched: still no remote host, so
             // a transcript that renders a URL cannot phone home.
             //
+            // `media-src 'self'` is what makes a player possible at all: `default-src 'none'` is a
+            // blank refusal, so an `<audio>`/`<video>` source was blocked before it was fetched —
+            // the element sat at 0:00 with no error a page could see, and Chrome reported only a
+            // CSP violation. `'self'` is the streaming route of this same origin: still no remote
+            // host, and no `blob:` either, because the bytes are served, not assembled in the page.
+            //
             // `'self'` in `script-src` and `style-src` is `#813`: the terminal's renderer and its
             // stylesheet are files of this origin (`/static/terminal/xterm.js` and friends), not
             // inline code, and `'unsafe-inline'` alone blocked them. `'self'` is this page's own
@@ -1864,8 +1871,8 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // directives still make.
             "default-src 'none'; script-src 'self' 'unsafe-inline'; \
              style-src 'self' 'unsafe-inline'; \
-             img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; \
-             frame-ancestors 'none'",
+             img-src 'self' data:; media-src 'self'; connect-src 'self'; base-uri 'none'; \
+             form-action 'self'; frame-ancestors 'none'",
         ),
     );
     h.insert(
@@ -3917,7 +3924,13 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                     // answer is a fence, not a row of backticks.
                     if m.role == eclipse_core::message::Role::Assistant {
                         if let Some(text) = m.content.as_deref() {
-                            v["md"] = serde_json::to_value(md::parse(text))
+                            // `#1033`: a reload draws the same cards a live run drew, from the
+                            // same parse — the files travel with the message they were handed
+                            // over in, and the marker line is not painted as prose either time.
+                            let shown = eclipse_core::deliver::strip(text);
+                            v["md"] = serde_json::to_value(md::parse(&shown))
+                                .unwrap_or(serde_json::Value::Null);
+                            v["files"] = serde_json::to_value(eclipse_core::deliver::files(text))
                                 .unwrap_or(serde_json::Value::Null);
                         }
                     }
@@ -7741,10 +7754,16 @@ async fn chat(
                         // `#812`: the file this call produced, when it produced one and the call
                         // worked. A failed write offers nothing: "here is your file" over a
                         // refusal is a lie told with confidence.
+                        // `#1033`: a tool that *names* the file it wrote (`speak` writes
+                        // `speech-ab12.mp3` and says so) delivers it as surely as a `write_file`
+                        // whose argument was the path.
                         "file": if is_error {
                             None
                         } else {
-                            files.get(&call_id).cloned()
+                            files
+                                .get(&call_id)
+                                .cloned()
+                                .or_else(|| calls::written(&output))
                         },
                         "output": output,
                         "is_error": is_error,
@@ -7770,7 +7789,15 @@ async fn chat(
                     sse("tool_call_delta", json!({"index": index, "json": json}))
                 }
                 Out::Event(AgentEvent::Message(text)) => {
-                    sse("message", json!({ "text": text, "md": md::parse(&text) }))
+                    // `#1033`: a file is handed over by name, so the reply's text carries the
+                    // marker and the page draws the card. The marker line leaves the prose the
+                    // reader sees — the card is the path, said better.
+                    let files = eclipse_core::deliver::files(&text);
+                    let shown = eclipse_core::deliver::strip(&text);
+                    sse(
+                        "message",
+                        json!({ "text": text, "md": md::parse(&shown), "files": files }),
+                    )
                 }
                 Out::Event(AgentEvent::TurnStats {
                     usage,
@@ -12207,6 +12234,12 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
+        // A player cannot load under `default-src 'none'`: `media-src` is the permission, and
+        // `'self'` is the streaming route, not a remote host.
+        assert!(
+            csp.contains("media-src 'self'"),
+            "media is allowed, from this origin"
+        );
         // The mark and the tab's icon arrive from this origin; a message's picture arrives as a
         // `data:` URL, and `data:` is the half that was missing — every replayed screenshot was a
         // broken-image box (`#365`). `script-src` is what keeps this from being a hole, so the
@@ -12425,6 +12458,65 @@ mod tests {
         assert!(
             body.contains("\"md\":[{\"kind\":\"body\""),
             "the reply's parse travels with it: {body}"
+        );
+    }
+
+    /// `#1033`: a file a turn hands over is a card, and what a browser can play, it plays. The
+    /// marker is parsed on the server so the live run and a reload draw the same card, and the
+    /// source is the streaming route because a media element seeks — seeking is a `Range` request,
+    /// which the download route does not answer.
+    #[test]
+    fn a_delivered_file_is_a_card_with_a_player() {
+        assert!(INDEX_HTML.contains("function fileBox("), "one card builder");
+        assert!(
+            INDEX_HTML.contains("drawFiles(box, data.files)"),
+            "a reply's files are drawn as it lands"
+        );
+        assert!(
+            INDEX_HTML.contains("drawFiles(replyBubble(m), m.files)"),
+            "and a reload draws them from the stored message"
+        );
+        assert!(
+            INDEX_HTML.contains("/api/fs/stream?path="),
+            "a player reads the streaming route, not the attachment"
+        );
+        assert!(
+            INDEX_HTML.contains("draw.controls = true"),
+            "video is a player, not a link"
+        );
+        assert!(
+            INDEX_HTML.contains("box.appendChild(audioPlayer(source))"),
+            "audio is the page's own player, not the browser's chrome"
+        );
+        assert!(
+            INDEX_HTML.contains("function audioPlayer(source)"),
+            "and it drives the element that does the work"
+        );
+    }
+
+    /// `#1028`: commentary beside a tool call is a segment of its own. Core emits `Message`
+    /// only for a reply with no tool calls, so that text arrives as `md`/`delta` frames and never
+    /// as a message of its own. The page used to keep one bubble live across the call, so the next
+    /// segment appended to it and the final answer repainted the same box — the commentary showed
+    /// for a moment and was gone, while the terminal printed it and a reload drew it.
+    #[test]
+    fn commentary_beside_a_tool_call_keeps_its_own_row() {
+        assert!(
+            INDEX_HTML.contains("function sealLive()"),
+            "one place that ends a streamed segment"
+        );
+        // The definition plus both call boundaries: arguments that arrive as deltas, and a call
+        // that lands whole. Missing either one is the bug back on half the providers.
+        assert_eq!(
+            INDEX_HTML.matches("sealLive()").count(),
+            3,
+            "the definition and the two call boundaries"
+        );
+        // The sealed bubble keeps its unfinished line: the tail is text, not a cursor, so the seal
+        // drops its ownership rather than the span.
+        assert!(
+            INDEX_HTML.contains("mdTailSpan = null;\n    live = null;"),
+            "the tail stays in the segment it belongs to"
         );
     }
 

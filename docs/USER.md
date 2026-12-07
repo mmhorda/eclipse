@@ -5115,6 +5115,23 @@ whole paragraph appearing at once, and it is why the dashboard streams the way t
 Inside a code fence the unfinished line wears the code font from the start, so it does not change
 shape when the closing marker arrives.
 
+A turn that uses tools also *says* something before most of them — "let me read the config first" — and
+that sentence is its own line in the transcript, the way the terminal prints it. It is not part of the
+reply: the reply is what the model writes after the last tool, and it never repaints the lines above
+it. A turn with three tool calls therefore reads as commentary, call, commentary, call, reply down the
+page, and opening the session again from the store draws exactly the same thing.
+
+### A file the turn hands over
+
+A turn that produces a file — a rendered clip, a picture, a document — hands it over by naming it:
+one line in the reply reading `MEDIA:` followed by the absolute path, and nothing else on that line.
+The dashboard turns that line into a card: audio gets a player of the page's own — an accent button,
+a hairline you can drag to scrub — video a player with the browser's controls, a picture is shown, and
+any other file keeps a preview and a download. The line itself is not part of what you
+read; the sentence around it is where the model says what the file is. A tool that names the file it
+wrote (the speech tool does) gets the same card on its own row, and reopening the session draws the
+cards again, from the same parse.
+
 The state is the page's, not the server's, and it is decided per read: open a stored session and it
 lands at its end; send a prompt and it follows, unless you have scrolled away.
 

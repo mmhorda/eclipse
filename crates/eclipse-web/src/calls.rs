@@ -183,6 +183,20 @@ pub fn deliverable(name: &str, arguments: &str) -> Option<String> {
     }
 }
 
+/// The file a tool's own words say it wrote: ``wrote `out/voice-reply.mp3` (565580 bytes, 11.8s)``.
+///
+/// `deliverable` reads the *arguments* of the two tools whose argument is a path. A tool that was
+/// given no path and still produced a file — `speak` is the one that matters — says which file in
+/// its result, and that is the only place the page can learn it. The shape is deliberately narrow:
+/// a backticked token right after `wrote`, which is what the tools that write say.
+pub fn written(result: &str) -> Option<String> {
+    let at = result.find("wrote `")?;
+    let rest = &result[at + "wrote `".len()..];
+    let end = rest.find('`')?;
+    let path = rest[..end].trim();
+    (!path.is_empty()).then(|| path.to_string())
+}
+
 /// `label` is the count the row carries, built here rather than formatted in JavaScript.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Change {

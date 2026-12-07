@@ -6,6 +6,34 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.4] — 2026-12-07
+
+### Dashboard
+
+- **A player could not load, and now looks like this page.** `default-src 'none'` in the one policy
+  every response carries had no `media-src`, so the browser refused the `<audio>` source before
+  fetching it: the element sat at 0:00 with no error a page could see, and only a CSP violation said
+  why. `media-src 'self'` is the permission — this origin's streaming route, no remote host, no
+  `blob:`. And the audio card no longer borrows the browser's chrome (a rounded slab with a volume
+  slider and a three-dot menu, in Chrome's own palette): an accent play button, a hairline scrub and
+  the clock, drawn in the page's colours. Video keeps the native controls, where fullscreen and
+  volume are worth more than the match.
+- **A file a turn hands over is a card you can play, look at or download.** The transcript knew one
+  kind of file — the `write_file` argument of a call that worked — and drew it as a name, a text
+  preview and a download; an audio clip was a filename in a sentence, and a tool that said which
+  file it wrote (`speak`) produced no card at all. A reply now hands a file over by naming it,
+  `MEDIA:/absolute/path` on a line of its own, the marker Hermes' surfaces already use: the server
+  parses it exactly as it parses markdown, the line leaves the prose, and the card plays audio and
+  video through a new `GET /api/fs/stream` (Range-honouring, so a clip can be scrubbed), shows
+  pictures inline, and keeps the preview and the download for everything else. A tool's result that
+  names the file it wrote is delivered the same way, and reopening the session draws the same cards.
+- **The commentary beside a tool call keeps its line.** A model that says what it is about to do before
+  asking for a tool had those sentences erased from the transcript the moment the answer arrived: the
+  page kept one streaming bubble across the call, so a later segment appended to it and the final
+  message repainted that same box, and a short segment that never closed a line lost its whole text
+  with the streaming state. A tool call now seals the segment it follows — the words stay where they
+  were written, the answer is its own row, and a live run reads like a reload of the same session.
+
 ## [0.24.2] — 2026-12-06
 
 ### Dashboard

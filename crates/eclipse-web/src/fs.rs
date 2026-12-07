@@ -316,6 +316,257 @@ pub async fn download(State(st): State<Shared>, Query(ask): Query<Ask>) -> Respo
     (headers, bytes).into_response()
 }
 
+/// What a media source is served as. Never `text/html`: the page and the bytes it draws share one
+/// origin, so a stored `.html` served as HTML is a script wearing the dashboard's cookie. Anything
+/// this list does not name falls back to the download route's answer, which is text or opaque.
+fn media_type(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        "weba" => "audio/webm",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => content_type(name),
+    }
+}
+
+/// What the bytes are, when they say so. The name is a claim the sender typed, not a fact: the
+/// local speech endpoint this repository's own `[audio] speak` route talks to answers PCM in a WAV
+/// container whatever `response_format` asked for, so a tool writes `speech-ab12.mp3` that is RIFF
+/// inside — and a browser told `audio/mpeg` refuses it outright rather than guessing (`nosniff`, and
+/// rightly). Sniffing the header is what makes a player work on the file the tool actually wrote.
+fn sniff_media(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"RIFF") && bytes.len() > 11 && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.starts_with(b"ID3") || bytes.first() == Some(&0xFF) {
+        return Some("audio/mpeg");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("video/webm");
+    }
+    if bytes.len() > 11 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand.starts_with(b"M4A") {
+            return Some("audio/mp4");
+        }
+        return Some("video/mp4");
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    None
+}
+
+/// One chunk per response. A media element that asks for no range would otherwise pull a whole
+/// gigabyte into memory to draw six seconds of it, and the same bound is what makes `bytes=0-`
+/// (which is what Chrome sends first) answerable at all.
+const STREAM_CHUNK: u64 = 8 * 1024 * 1024;
+
+/// A window of one file, for a player. `Range` is honoured so a clip can be scrubbed; the rules
+/// about *which* file are the download route's, because a second rule is how one surface comes to
+/// allow what another refuses.
+pub async fn stream(
+    State(st): State<Shared>,
+    Query(ask): Query<Ask>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(scope) = scope(&st) else {
+        return no_workspace();
+    };
+    let asked = ask.path.unwrap_or_default();
+    let wanted = asked.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        let path = resolve(&scope, &wanted)?;
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("`{wanted}` cannot be read: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("`{wanted}` is not a regular file"));
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        // The type comes from the head of the *file*, never from the slice being served: a player
+        // probes with two bytes (`bytes=0-1`), which is nowhere near enough to recognise a
+        // container, and a decoder that is told `audio/mpeg` on one response and `audio/wav` on the
+        // next reports `MEDIA_ERR_DECODE` while the clock still runs. One reading, one type, for
+        // every response about this file.
+        let mime = std::fs::File::open(&path)
+            .and_then(|mut file| {
+                let mut head = [0u8; 16];
+                let read = std::io::Read::read(&mut file, &mut head)?;
+                Ok(head[..read].to_vec())
+            })
+            .ok()
+            .and_then(|head| sniff_media(&head))
+            .unwrap_or_else(|| media_type(&name));
+        Ok((path, meta.len(), mime))
+    })
+    .await;
+    let (path, len, mime) = match opened {
+        Ok(Ok(three)) => three,
+        Ok(Err(sentence)) => return error(StatusCode::BAD_REQUEST, sentence),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "the read did not finish"),
+    };
+    let asked_range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let (start, end) = match parse_range(asked_range.as_deref(), len) {
+        Ok(window) => window,
+        Err(sentence) => {
+            // `416` answers with the total length (`bytes */len`) so a player learns where the file
+            // ends instead of guessing at the tail (RFC 9110 §14.4).
+            let mut resp = error(StatusCode::RANGE_NOT_SATISFIABLE, sentence);
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{len}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            return resp;
+        }
+    };
+    let bytes = if len == 0 {
+        Vec::new()
+    } else {
+        let path = path.clone();
+        let slice = tokio::task::spawn_blocking(move || read_slice(&path, start, end)).await;
+        match slice {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("`{asked}` could not be read: {e}"),
+                )
+            }
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "the read did not finish"),
+        }
+    };
+    let partial = asked_range.is_some() || end.saturating_add(1) < len;
+    // The first chunk carries the header, and the header is the better witness. A range deeper into
+    // the file falls back to the name, which is all that is left.
+    let mut out = HeaderMap::new();
+    out.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
+    out.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    if partial {
+        out.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{len}"))
+                .unwrap_or_else(|_| HeaderValue::from_static("bytes 0-0/0")),
+        );
+    }
+    out.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&bytes.len().to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+    );
+    let status = if partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    (status, out, bytes).into_response()
+}
+
+/// The window a `Range` header asks for, clamped to the file and to one chunk. No header is the
+/// whole file when it fits in a chunk, its first chunk when it does not.
+fn parse_range(asked: Option<&str>, len: u64) -> Result<(u64, u64), String> {
+    if len == 0 {
+        return Ok((0, 0));
+    }
+    let last = len - 1;
+    let Some(text) = asked else {
+        return Ok((0, last.min(STREAM_CHUNK - 1)));
+    };
+    let window = text
+        .strip_prefix("bytes=")
+        .and_then(|rest| rest.split(',').next())
+        .ok_or_else(|| format!("`{text}` is not a byte range"))?;
+    let (from, to) = window
+        .split_once('-')
+        .ok_or_else(|| format!("`{text}` is not a byte range"))?;
+    let (from, to) = (from.trim(), to.trim());
+    // `bytes=-N` is the *last* N bytes, not the first N: a player asks for the tail of a file with
+    // exactly this form, to check where it ends, and answering with the head of the file is a lie a
+    // decoder notices (`MEDIA_ERR_DECODE`) long after the clock has started moving.
+    if from.is_empty() {
+        let want = to
+            .parse::<u64>()
+            .map_err(|_| format!("`{text}` names no byte position"))?;
+        if want == 0 {
+            return Err(format!("`{text}` asks for nothing", text = text));
+        }
+        let start = len.saturating_sub(want).min(last);
+        return Ok((start, last.min(start + STREAM_CHUNK - 1)));
+    }
+    let start = from
+        .parse::<u64>()
+        .map_err(|_| format!("`{text}` names no byte position"))?;
+    // A range that begins at or past the end is unsatisfiable, and the answer is `416` with the
+    // length, not a one-byte body from the last byte: a player that asks "does anything follow this
+    // point" gets the truth and stops asking.
+    if start > last {
+        return Err(format!(
+            "`{text}` begins past the end of {len} bytes",
+            len = len
+        ));
+    }
+    let end = match to {
+        "" => (start + STREAM_CHUNK - 1).min(last),
+        number => number
+            .parse::<u64>()
+            .map_err(|_| format!("`{text}` names no byte position"))?
+            .min(last),
+    };
+    if end < start {
+        return Err(format!("`{text}` ends before it starts"));
+    }
+    Ok((start, end.min(start + STREAM_CHUNK - 1)))
+}
+
+fn read_slice(path: &Path, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; (end - start + 1) as usize];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 fn file_of(scope: &Scope, asked: &str) -> Result<(String, Vec<u8>), String> {
     let path = resolve(scope, asked)?;
     let meta =
@@ -563,6 +814,42 @@ mod tests {
             bytes.len(),
             1025,
             "the cap, plus the one byte that proves there was more"
+        );
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::parse_range;
+
+    /// `#1033`: a player asks three questions of a file — where does it start (`bytes=0-`), where
+    /// does it end (`bytes=-N`), and is there anything past this point (`bytes=len-`). The third is
+    /// why a range past the end is unsatisfiable: answering with the last byte of the file is a
+    /// claim that something is there, and a decoder that believes it reports `MEDIA_ERR_DECODE`
+    /// while the clock runs on. The second is a suffix: the *tail* of the file, not its head.
+    #[test]
+    fn a_suffix_is_the_tail_and_past_the_end_is_unsatisfiable() {
+        assert_eq!(parse_range(Some("bytes=-100"), 1000), Ok((900, 999)));
+        assert_eq!(parse_range(Some("bytes=0-"), 1000), Ok((0, 999)));
+        assert_eq!(parse_range(Some("bytes=100-199"), 1000), Ok((100, 199)));
+        assert_eq!(
+            parse_range(None, 1000),
+            Ok((0, 999)),
+            "no range is the head"
+        );
+        assert!(
+            parse_range(Some("bytes=1000-"), 1000).is_err(),
+            "one past the end asks a question the file can answer with `416`"
+        );
+        assert!(parse_range(Some("bytes=999999-"), 1000).is_err());
+        assert!(
+            parse_range(Some("bytes=-0"), 1000).is_err(),
+            "nothing asked"
+        );
+        assert_eq!(
+            parse_range(Some("bytes=0-"), 40_000_000).map(|(s, e)| (s, e - s + 1)),
+            Ok((0, 8 * 1024 * 1024)),
+            "and a response is still one bounded chunk"
         );
     }
 }
