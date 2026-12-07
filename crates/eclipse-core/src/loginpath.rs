@@ -103,23 +103,36 @@ fn resolve_with(shell: &OsStr, timeout: Duration) -> Option<OsString> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Drain as it arrives. Reading *after* the child exits deadlocks the moment its output is
+    // larger than the pipe buffer: `env` on a runner with a big environment blocks on write, never
+    // exits, and the ask ends at the deadline with the answer sitting in the pipe (CI measured the
+    // whole three seconds and a backgrounded command looked like it held the composer).
+    let mut pipe = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = pipe.read_to_string(&mut out);
+        out
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let out = reader.join().unwrap_or_default();
                 if !status.success() {
                     return None;
                 }
-                let mut out = String::new();
-                child.stdout.take()?.read_to_string(&mut out).ok()?;
                 return parse_env(&out);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     // A shell that is waiting for a terminal will not answer; stop it rather than
-                    // leave a process behind for the rest of the run.
+                    // leave a process behind for the rest of the run. The reader is *not* joined: a
+                    // shell killed mid-run can leave a grandchild holding the write end, and
+                    // waiting for that would put the hang straight back into the deadline. The
+                    // thread ends when the pipe finally closes.
                     let _ = child.kill();
                     let _ = child.wait();
+                    drop(reader);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -127,6 +140,7 @@ fn resolve_with(shell: &OsStr, timeout: Duration) -> Option<OsString> {
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(reader);
                 return None;
             }
         }
@@ -231,6 +245,32 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "the ask must return, not wait for the shell: {:?}",
             started.elapsed()
+        );
+    }
+
+    /// CI's failure, in one test: an answer bigger than a pipe buffer must still be read. Before
+    /// the reader thread this waited out the whole timeout and returned `None`, so every tool call
+    /// on a host with a large environment paid three seconds and got the inherited PATH anyway.
+    #[test]
+    fn a_shell_whose_answer_fills_the_pipe_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // ~200 KiB of filler, then the line that matters: well past any pipe buffer.
+        let shell = fake_shell(
+            dir.path(),
+            "i=0; while [ $i -lt 2000 ]; do echo \"PAD_$i=$(printf '%0100d' 0)\"; \
+             i=$((i+1)); done; echo PATH=/big/env/bin:/usr/bin",
+        );
+        let started = Instant::now();
+        let asked = resolve_with(shell.as_os_str(), Duration::from_secs(3));
+        let took = started.elapsed();
+        assert_eq!(
+            asked.as_deref().map(|p| p.to_string_lossy().to_string()),
+            Some("/big/env/bin:/usr/bin".to_string()),
+            "the PATH came after {took:?} of output"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "a large answer is read, not timed out on: {took:?}"
         );
     }
 

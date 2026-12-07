@@ -7,7 +7,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 
 ### Shell
-- **A program the person has is no longer invisible to an agent's shell** (#1109). `PATH` was
+- **A large `env` is read while the login shell runs** (#1109 follow-up). The first cut asked for the
+  login `PATH` and read its answer only after the shell exited, so on a host whose environment is
+  larger than a pipe buffer the child blocked on write, never exited, and the ask ended at its
+  deadline: a CI run measured 3.01 s for a command that returns in milliseconds, and every tool call
+  paid it. The answer is now drained as it arrives.
+- **The child `PATH` to an agent's shell** (#1109). `PATH` was
   inherited from whatever started Eclipse, so under a systemd unit it was the systemd default and
   `~/.local/bin` (node, npm, pipx), `~/.cargo/bin` and `~/.npm-global/bin` were missing — a live
   run asked `which node`, got nothing and told the person the box had no JavaScript runtime while
