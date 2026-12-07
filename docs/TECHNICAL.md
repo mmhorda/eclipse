@@ -3961,6 +3961,18 @@ gets its answer in the topic, and `parse_mode = Markdown`, which is dropped and 
 Telegram answers `400 can't parse entities`: a parse failure costs the formatting, never the
 reply.
 
+**Cards and presses (`#1095`).** A reply is a `LaneAnswer`: words, or words with an inline
+keyboard. A card that expects a press registers a `PendingCard` under a short random token
+(`CARDS`, one map for the process) holding the bot it belongs to and what its buttons mean —
+the route names, or the model list *as it was drawn*, because re-reading the endpoint between
+the card and the press could renumber what the person is looking at. A press carries
+`"<token>:<choice>"` in `callback_data` (well inside Telegram's 64-byte cap), takes the entry,
+and is then either applied or stale: a second tap finds nothing, which is what a double tap
+in a chat looks like. The card is rewritten with `editMessageText` and its keyboard emptied, so
+the transcript keeps what happened instead of a menu that no longer means anything. `/model`
+is the first user of all this, and it acts on the bot's agent (`Agent::model`) rather than the
+dashboard's — a chat changing the model it answers on, which `verb::serve` alone cannot express.
+
 **The thread and timeout model — why a wedged poll cannot take the dashboard down.**
 
 1. **Dedicated OS thread + private runtime per lane.** `spawn_lanes` spawns one named OS thread

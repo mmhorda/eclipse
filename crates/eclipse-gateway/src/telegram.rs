@@ -25,8 +25,9 @@ use eclipse_core::tools::Approver;
 use eclipse_web::app::Shared;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -501,28 +502,64 @@ fn run_lane_thread(
                 // client until `answerCallbackQuery` arrives, so one left unanswered is a card
                 // that looks stuck for ever. Nothing draws a button until the two gates do, so
                 // the only press that can arrive today is a stale one.
-                if let Some(press) = update.callback_query {
+                if let Some(query) = update.callback_query {
+                    let press_state = state.clone();
                     let press_client = client.clone();
                     let press_base = lane.api_base.clone();
                     let press_token = lane.token.clone();
                     let press_label = label.to_string();
                     let press_timeout = timings.send_timeout;
                     main_handle.spawn(async move {
-                        let said = "this card is no longer live — ask again and a fresh one appears";
+                        let Some(data) = query.data.as_deref() else {
+                            let _ = answer_callback_query(
+                                &press_client,
+                                &press_base,
+                                &press_token,
+                                &query.id,
+                                Some("this card is no longer live"),
+                                press_timeout,
+                            )
+                            .await;
+                            return;
+                        };
+                        let pressed = press(press_state, data).await;
+                        let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
                         if let Err(err) = answer_callback_query(
                             &press_client,
                             &press_base,
                             &press_token,
-                            &press.id,
-                            Some(said),
+                            &query.id,
+                            toast,
                             press_timeout,
                         )
                         .await
                         {
                             let clean = sanitize(&err, &press_token);
                             eprintln!(
-                                "[telegram] lane ({press_label}): answerCallbackQuery failed: \
-                                 {clean}"
+                                "[telegram] lane ({press_label}): answerCallbackQuery failed: {clean}"
+                            );
+                        }
+                        // The card becomes the answer: what was chosen, or why nothing was.
+                        let Some((text, markup)) = pressed.redraw else {
+                            return;
+                        };
+                        let Some(card) = query.message.as_ref() else {
+                            return;
+                        };
+                        if let Err(err) = edit_message_text(
+                            &press_client,
+                            &press_base,
+                            &press_token,
+                            card.chat.id,
+                            card.message_id,
+                            Reply::redraw(&text, &markup),
+                            press_timeout,
+                        )
+                        .await
+                        {
+                            let clean = sanitize(&err, &press_token);
+                            eprintln!(
+                                "[telegram] lane ({press_label}): editMessageText failed: {clean}"
                             );
                         }
                     });
@@ -587,15 +624,12 @@ fn run_lane_thread(
                     // the turn it was sent to stop.
                     let outcome = match lane_command(turn_state.clone(), &turn_bot, &prompt).await {
                         Some(answer) => Ok(answer),
-                        None => run_bot_turn(turn_state, turn_bot.clone(), prompt, turn_rx).await,
+                        None => run_bot_turn(turn_state, turn_bot.clone(), prompt, turn_rx)
+                            .await
+                            .map(LaneAnswer::Text),
                     };
-                    let text = match outcome {
-                        Ok(reply) => {
-                            if reply.trim().is_empty() {
-                                return;
-                            }
-                            reply
-                        }
+                    let answer = match outcome {
+                        Ok(answer) => answer,
                         // The offset has already moved past this update, so Telegram will not
                         // redeliver it: a silent failure lost the message and left the lane reading
                         // healthy (#753). Say it in the chat — in chunks, because an error longer
@@ -606,16 +640,32 @@ fn run_lane_thread(
                             eprintln!(
                                 "[telegram] lane ({turn_label}): bot `{turn_bot}` turn failed: {clean}"
                             );
-                            format!("I could not answer that turn: {clean}")
+                            LaneAnswer::Text(format!("I could not answer that turn: {clean}"))
                         }
                     };
-                    for chunk in split_telegram_chunks(&text, TELEGRAM_MAX_MESSAGE_CHARS) {
+                    let chunks: Vec<&str> = match &answer {
+                        LaneAnswer::Text(text) => {
+                            if text.trim().is_empty() {
+                                return;
+                            }
+                            split_telegram_chunks(text, TELEGRAM_MAX_MESSAGE_CHARS)
+                        }
+                        // A card is one message: its chunks would each need the buttons.
+                        LaneAnswer::Card { text, .. } => vec![text.as_str()],
+                    };
+                    for chunk in chunks {
+                        let reply = match &answer {
+                            LaneAnswer::Text(_) => Reply::answer(chunk, Some(reply_to), thread),
+                            LaneAnswer::Card { markup, .. } => {
+                                Reply::card(chunk, Some(reply_to), thread, markup)
+                            }
+                        };
                         let sent = send_message(
                             &turn_client,
                             &turn_base,
                             &turn_token,
                             chat_id,
-                            Reply::answer(chunk, Some(reply_to), thread),
+                            reply,
                             send_timeout,
                         )
                         .await;
@@ -696,6 +746,13 @@ struct Update {
 #[derive(Deserialize)]
 struct CallbackQuery {
     id: String,
+    /// The card's payload — `"<token>:<choice>"`, where the token names the entry in
+    /// `CARDS` and the choice says which button (`#1095`).
+    #[serde(default)]
+    data: Option<String>,
+    /// The card itself, so a press can rewrite the message it came from.
+    #[serde(default)]
+    message: Option<TelegramMessage>,
 }
 
 #[derive(Deserialize)]
@@ -809,6 +866,10 @@ struct SendMessagePayload<'a> {
     /// is always retried without it — see `send_message`.
     #[serde(skip_serializing_if = "Option::is_none")]
     parse_mode: Option<&'a str>,
+    /// Inline keyboards (`#1095`): the buttons under a card, and the empty keyboard that
+    /// removes them once the card has been answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_markup: Option<&'a serde_json::Value>,
 }
 
 /// One message on its way to a chat: the words, and where they belong (`#1095`).
@@ -820,6 +881,7 @@ struct Reply<'a> {
     reply_to: Option<i64>,
     thread: Option<i64>,
     parse_mode: Option<&'a str>,
+    markup: Option<&'a serde_json::Value>,
 }
 
 impl<'a> Reply<'a> {
@@ -831,6 +893,35 @@ impl<'a> Reply<'a> {
             reply_to,
             thread,
             parse_mode: Some("Markdown"),
+            markup: None,
+        }
+    }
+
+    /// A card: words with buttons attached (`#1095`).
+    fn card(
+        text: &'a str,
+        reply_to: Option<i64>,
+        thread: Option<i64>,
+        markup: &'a serde_json::Value,
+    ) -> Self {
+        Self {
+            text,
+            reply_to,
+            thread,
+            parse_mode: Some("Markdown"),
+            markup: Some(markup),
+        }
+    }
+
+    /// A card rewritten in place: no reply, no topic, because the message already sits where
+    /// it belongs.
+    fn redraw(text: &'a str, markup: &'a serde_json::Value) -> Self {
+        Self {
+            text,
+            reply_to: None,
+            thread: None,
+            parse_mode: Some("Markdown"),
+            markup: Some(markup),
         }
     }
 }
@@ -920,6 +1011,7 @@ async fn send_message(
             reply_to_message_id: reply_to,
             message_thread_id: reply.thread,
             parse_mode,
+            reply_markup: reply.markup,
         };
         let sent = client
             .post(&url)
@@ -1012,6 +1104,66 @@ async fn answer_callback_query(
     ))
 }
 
+/// Rewrite the message a card was drawn on (`#1095`): the card becomes the outcome, and its
+/// buttons are removed, so nothing is left to press twice.
+async fn edit_message_text(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    chat_id: i64,
+    message_id: i64,
+    reply: Reply<'_>,
+    timeout: Duration,
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        chat_id: i64,
+        message_id: i64,
+        text: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parse_mode: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_markup: Option<&'a serde_json::Value>,
+    }
+    let url = format!("{api_base}/bot{token}/editMessageText");
+    let mut parse_mode = reply.parse_mode;
+    loop {
+        let payload = Payload {
+            chat_id,
+            message_id,
+            text: reply.text,
+            parse_mode,
+            reply_markup: reply.markup,
+        };
+        let sent = client
+            .post(&url)
+            .timeout(timeout)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+        let status = sent.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let detail = sanitize(&sent.text().await.unwrap_or_default(), token);
+        // A press that rewrites a card into what it already says is not a failure: Telegram
+        // refuses the no-op edit, and the card is right either way.
+        if detail.contains("message is not modified") {
+            return Ok(());
+        }
+        if status.as_u16() == 400 && parse_mode.is_some() {
+            parse_mode = None;
+            continue;
+        }
+        return Err(format!(
+            "editMessageText answered HTTP {}: {}",
+            status.as_u16(),
+            detail.trim().chars().take(300).collect::<String>()
+        ));
+    }
+}
+
 /// Split a reply into Telegram-sized chunks (<= `max_chars` Unicode scalar values), preferring
 /// newline boundaries when available.
 fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<&str> {
@@ -1045,6 +1197,278 @@ fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<&str> {
 
 /// Run one Telegram message on the addressed bot's agent, reusing its `origin = "bot:<name>"`
 /// session and sharing the gateway's chat concurrency semaphore.
+/// The lane's answer to one line: words, or words with buttons attached (`#1095`).
+enum LaneAnswer {
+    Text(String),
+    Card {
+        text: String,
+        markup: serde_json::Value,
+    },
+}
+
+/// A card whose buttons are still live (`#1095`).
+///
+/// A press arrives as its own update on the same lane, so a card has to remember what its
+/// buttons mean: which bot it belongs to, which step of the picker it is, and the options in the
+/// order they were drawn. A press *takes* the entry, so a second tap on the same card is stale by
+/// construction — which is what a double tap in a chat looks like from here.
+struct PendingCard {
+    bot: String,
+    kind: CardKind,
+}
+
+enum CardKind {
+    /// The provider step: the routes the config declares, by name.
+    Routes { options: Vec<String> },
+    /// The model step: what that route's endpoint said it serves, as they were drawn.
+    Models {
+        route: Option<String>,
+        options: Vec<String>,
+        /// Whether a `‹ routes` button was drawn under them.
+        back: bool,
+    },
+}
+
+static CARDS: OnceLock<Mutex<HashMap<String, PendingCard>>> = OnceLock::new();
+
+fn cards() -> &'static Mutex<HashMap<String, PendingCard>> {
+    CARDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember(token: &str, card: PendingCard) {
+    let mut map = cards().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(token.to_string(), card);
+}
+
+/// One button per row: a model name is long, and two in a row turns both into ellipses. The
+/// payload is `"<token>:<choice>"` — Telegram caps `callback_data` at 64 bytes, and a token plus
+/// two digits is nowhere near it.
+fn keyboard(buttons: &[(String, String)]) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = buttons
+        .iter()
+        .map(|(label, data)| serde_json::json!([{ "text": label, "callback_data": data }]))
+        .collect();
+    serde_json::json!({ "inline_keyboard": rows })
+}
+
+/// The empty keyboard: what removes the buttons from a card that has been answered.
+fn no_keyboard() -> serde_json::Value {
+    serde_json::json!({ "inline_keyboard": [] })
+}
+
+fn card_token() -> Option<String> {
+    eclipse_core::token::random_hex(6).ok()
+}
+
+fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
+    options
+        .iter()
+        .enumerate()
+        .map(|(i, option)| (option.clone(), format!("{token}:{i}")))
+        .collect()
+}
+
+/// The `/model` card (`#1095`).
+///
+/// A model name is validated against the endpoint that will serve it, so where to look comes
+/// before what to look at (`#641`) — but only when there is more than one route to choose
+/// between, because with one a provider step is a click that decides nothing.
+///
+/// The agent is the *bot's*, not the dashboard's: `/model` in a chat must change the model the
+/// chat answers on.
+async fn model_card(state: &Shared, bot_name: &str) -> LaneAnswer {
+    let bots = state.bots();
+    let agent = match bots.agent(bot_name) {
+        Some(Ok(agent)) => agent,
+        Some(Err(why)) => {
+            return LaneAnswer::Text(format!("bot `{bot_name}` cannot run: {why}"));
+        }
+        None => return LaneAnswer::Text(format!("bot `{bot_name}` is not declared")),
+    };
+    let current = agent.model().unwrap_or_else(|| "(none)".to_string());
+    let routes = eclipse_web::verb::route_names(state);
+    let Some(token) = card_token() else {
+        return LaneAnswer::Text("could not draw a picker: no token".to_string());
+    };
+    if routes.len() > 1 {
+        remember(
+            &token,
+            PendingCard {
+                bot: bot_name.to_string(),
+                kind: CardKind::Routes {
+                    options: routes.clone(),
+                },
+            },
+        );
+        return LaneAnswer::Card {
+            text: format!(
+                "model: {current}\n{} routes declared — pick the provider:",
+                routes.len()
+            ),
+            markup: keyboard(&buttons_for(&routes, &token)),
+        };
+    }
+    let route = routes.first().cloned();
+    let label = route.as_deref().unwrap_or("default");
+    match eclipse_web::verb::models_on(agent, route.as_deref()).await {
+        Ok(models) if models.is_empty() => LaneAnswer::Text(format!(
+            "the endpoint on `{label}` lists no models — /model <name> still sets one"
+        )),
+        Ok(models) => {
+            remember(
+                &token,
+                PendingCard {
+                    bot: bot_name.to_string(),
+                    kind: CardKind::Models {
+                        route: route.clone(),
+                        options: models.clone(),
+                        back: false,
+                    },
+                },
+            );
+            LaneAnswer::Card {
+                text: format!("model: {current}\npick the model for `{label}`:"),
+                markup: keyboard(&buttons_for(&models, &token)),
+            }
+        }
+        Err(why) => LaneAnswer::Text(format!(
+            "the endpoint on `{label}` would not list its models: {why}"
+        )),
+    }
+}
+
+/// What one press did: the sentence the client shows, and the card it rewrote.
+struct Pressed {
+    toast: String,
+    redraw: Option<(String, serde_json::Value)>,
+}
+
+fn stale_press() -> Pressed {
+    Pressed {
+        toast: "this card is no longer live — /model draws a fresh one".to_string(),
+        redraw: None,
+    }
+}
+
+/// One press on one card (`#1095`): a route chosen, a model chosen, back, or nothing.
+async fn press(state: Shared, data: &str) -> Pressed {
+    let Some((token, choice)) = data.split_once(':') else {
+        return stale_press();
+    };
+    let card = cards()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(token);
+    let Some(card) = card else {
+        return stale_press();
+    };
+    let bots = state.bots();
+    let agent = match bots.agent(&card.bot) {
+        Some(Ok(agent)) => agent,
+        Some(Err(why)) => {
+            return Pressed {
+                toast: format!("bot `{}` cannot run: {why}", card.bot),
+                redraw: None,
+            };
+        }
+        None => return stale_press(),
+    };
+    let picked = |len: usize| -> Option<usize> {
+        let i: usize = choice.parse().ok()?;
+        (i < len).then_some(i)
+    };
+    match card.kind {
+        CardKind::Routes { options } => {
+            let Some(i) = picked(options.len()) else {
+                return stale_press();
+            };
+            let route = options[i].clone();
+            match eclipse_web::verb::models_on(agent, Some(&route)).await {
+                Ok(models) if models.is_empty() => Pressed {
+                    toast: format!("route `{route}` lists no models"),
+                    redraw: Some((
+                        format!("route `{route}` lists no models — /model <name> still sets one"),
+                        no_keyboard(),
+                    )),
+                },
+                Ok(models) => {
+                    let Some(token) = card_token() else {
+                        return stale_press();
+                    };
+                    let back = options.len() > 1;
+                    let mut buttons = buttons_for(&models, &token);
+                    if back {
+                        buttons.push(("‹ routes".to_string(), format!("{token}:b")));
+                    }
+                    remember(
+                        &token,
+                        PendingCard {
+                            bot: card.bot.clone(),
+                            kind: CardKind::Models {
+                                route: Some(route.clone()),
+                                options: models,
+                                back,
+                            },
+                        },
+                    );
+                    Pressed {
+                        toast: String::new(),
+                        redraw: Some((
+                            format!("route: `{route}`\npick the model:"),
+                            keyboard(&buttons),
+                        )),
+                    }
+                }
+                Err(why) => Pressed {
+                    toast: "the endpoint would not list its models".to_string(),
+                    redraw: Some((
+                        format!("the endpoint would not list its models on `{route}`: {why}"),
+                        no_keyboard(),
+                    )),
+                },
+            }
+        }
+        CardKind::Models {
+            route,
+            options,
+            back,
+        } => {
+            if choice == "b" && back {
+                let Some(token) = card_token() else {
+                    return stale_press();
+                };
+                let routes = eclipse_web::verb::route_names(&state);
+                let buttons = buttons_for(&routes, &token);
+                remember(
+                    &token,
+                    PendingCard {
+                        bot: card.bot.clone(),
+                        kind: CardKind::Routes { options: routes },
+                    },
+                );
+                return Pressed {
+                    toast: String::new(),
+                    redraw: Some(("pick the provider:".to_string(), keyboard(&buttons))),
+                };
+            }
+            let Some(i) = picked(options.len()) else {
+                return stale_press();
+            };
+            let model = options[i].clone();
+            match eclipse_web::verb::pick_model(agent, &model, route.as_deref()).await {
+                Ok(said) => Pressed {
+                    toast: "model switched".to_string(),
+                    redraw: Some((said, no_keyboard())),
+                },
+                Err(why) => Pressed {
+                    toast: why.clone(),
+                    redraw: Some((format!("could not switch: {why}"), no_keyboard())),
+                },
+            }
+        }
+    }
+}
+
 /// The answer to a line that names a command, or `None` when the line is prose (`#1095`).
 ///
 /// The table in `eclipse_core::commands` decides what exists and which fronts have it. This
@@ -1052,7 +1476,7 @@ fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<&str> {
 /// `verb::serve` — one implementation, so `/model` in a chat and `/model` in the browser cannot
 /// drift. A chat has no composer to return to, so every outcome here is one message: the
 /// answer, a refusal, or the sentence that says where a command lives.
-async fn lane_command(state: Shared, bot_name: &str, prompt: &str) -> Option<String> {
+async fn lane_command(state: Shared, bot_name: &str, prompt: &str) -> Option<LaneAnswer> {
     if !prompt.trim_start().starts_with('/') {
         return None;
     }
@@ -1062,6 +1486,33 @@ async fn lane_command(state: Shared, bot_name: &str, prompt: &str) -> Option<Str
     // dashboard (`#573`).
     let session = state.store.bot_session(bot_name).ok();
     match commands::parse(&line, Front::Telegram) {
+        // `/model` is the lane's own (`#1095`): it draws a picker, and it acts on the *bot's*
+        // agent. `verb::serve` would answer with the dashboard's read-out sentence and, worse,
+        // move the dashboard's agent — the model a chat answers on is the bot's.
+        Parsed::Run(command, arg) if command.name == "/model" => {
+            if arg.trim().is_empty() {
+                return Some(model_card(&state, bot_name).await);
+            }
+            let bots = state.bots();
+            let agent = match bots.agent(bot_name) {
+                Some(Ok(agent)) => agent,
+                Some(Err(why)) => {
+                    return Some(LaneAnswer::Text(format!(
+                        "bot `{bot_name}` cannot run: {why}"
+                    )));
+                }
+                None => {
+                    return Some(LaneAnswer::Text(format!(
+                        "bot `{bot_name}` is not declared"
+                    )))
+                }
+            };
+            let said = match eclipse_web::verb::pick_model(agent, arg, None).await {
+                Ok(said) => said,
+                Err(why) => format!("could not switch: {why}"),
+            };
+            Some(LaneAnswer::Text(said))
+        }
         Parsed::Run(command, arg) => {
             let answer =
                 eclipse_web::verb::serve(&state, Front::Telegram, command, arg, session.as_deref())
@@ -1072,18 +1523,22 @@ async fn lane_command(state: Shared, bot_name: &str, prompt: &str) -> Option<Str
                 // what the Bots tab's clear does, and what `Answer::clear_session` describes.
                 if let Some(id) = session.as_deref() {
                     if let Err(why) = state.store.set_archived(id, true) {
-                        return Some(format!("could not start a new session: {why}"));
+                        return Some(LaneAnswer::Text(format!(
+                            "could not start a new session: {why}"
+                        )));
                     }
                 }
             }
-            Some(answer.text)
+            Some(LaneAnswer::Text(answer.text))
         }
-        Parsed::Elsewhere(command) => Some(command.unavailable_in(Front::Telegram)),
+        Parsed::Elsewhere(command) => {
+            Some(LaneAnswer::Text(command.unavailable_in(Front::Telegram)))
+        }
         // A slash line the table does not know is not prose: answering it as a prompt is how
         // `/hep` becomes a question about help. The dashboard made the same call (`#254`).
-        Parsed::Unknown(_) => {
-            Some("unknown command — /help lists what this lane serves".to_string())
-        }
+        Parsed::Unknown(_) => Some(LaneAnswer::Text(
+            "unknown command — /help lists what this lane serves".to_string(),
+        )),
     }
 }
 
@@ -1251,6 +1706,8 @@ mod tests {
         text: String,
         thread: Option<i64>,
         parse_mode: Option<String>,
+        /// The keyboard under the message, when it was a card.
+        markup: Option<serde_json::Value>,
     }
 
     /// Minimal loopback Telegram Bot API stub: serves queued `getUpdates` batches and records
@@ -1264,6 +1721,11 @@ mod tests {
         /// When set, the next `sendMessage` carrying `parse_mode` is refused the way Telegram
         /// refuses unbalanced markdown.
         reject_markdown: Arc<AtomicBool>,
+        /// Every `editMessageText`, as `(message_id, text)` — a press that rewrites its card.
+        edited: Arc<Mutex<Vec<(i64, String)>>>,
+        /// The batches `getUpdates` still has to hand out, so a test can make an update
+        /// arrive after it has read what the first one produced.
+        queue: Arc<Mutex<VecDeque<serde_json::Value>>>,
     }
 
     impl FakeTelegram {
@@ -1275,12 +1737,14 @@ mod tests {
             let offsets = Arc::new(Mutex::new(Vec::<Option<i64>>::new()));
             let answered = Arc::new(Mutex::new(Vec::<String>::new()));
             let reject_markdown = Arc::new(AtomicBool::new(false));
+            let edited = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
             let o = Arc::clone(&offsets);
             let a = Arc::clone(&answered);
             let rej = Arc::clone(&reject_markdown);
+            let e = Arc::clone(&edited);
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let q = Arc::clone(&q);
@@ -1288,6 +1752,7 @@ mod tests {
                     let o = Arc::clone(&o);
                     let a = Arc::clone(&a);
                     let rej = Arc::clone(&rej);
+                    let e = Arc::clone(&e);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
                         let first_line = req.lines().next().unwrap_or("");
@@ -1315,6 +1780,8 @@ mod tests {
                             match serde_json::from_str::<serde_json::Value>(raw_body) {
                                 Ok(v) => {
                                     let parse_mode = v["parse_mode"].as_str().map(str::to_string);
+                                    let markup =
+                                        v.get("reply_markup").filter(|m| !m.is_null()).cloned();
                                     if parse_mode.is_some() && rej.swap(false, Ordering::SeqCst) {
                                         // Telegram's own answer to unbalanced markdown.
                                         (
@@ -1328,12 +1795,30 @@ mod tests {
                                             text: v["text"].as_str().unwrap_or("").to_string(),
                                             thread: v["message_thread_id"].as_i64(),
                                             parse_mode,
+                                            markup,
                                         });
                                         ("200 OK", ok)
                                     }
                                 }
                                 Err(_) => ("200 OK", ok),
                             }
+                        } else if path.contains("/editMessageText") {
+                            let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
+                                e.lock().unwrap().push((
+                                    v["message_id"].as_i64().unwrap_or(0),
+                                    v["text"].as_str().unwrap_or("").to_string(),
+                                ));
+                            }
+                            ("200 OK", r#"{"ok":true,"result":{}}"#.to_string())
+                        } else if path.contains("/models") {
+                            // The provider endpoint the picker asks, served by the same stub:
+                            // an OpenAI-shaped list is all `list_models_for` reads.
+                            (
+                                "200 OK",
+                                serde_json::json!({ "data": [{ "id": "small" }, { "id": "big" }] })
+                                    .to_string(),
+                            )
                         } else if path.contains("/answerCallbackQuery") {
                             let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
@@ -1364,6 +1849,8 @@ mod tests {
                 offsets,
                 answered,
                 reject_markdown,
+                edited,
+                queue,
             }
         }
 
@@ -1371,6 +1858,12 @@ mod tests {
         /// unbalanced markdown, so the plain-text retry can be proved.
         fn reject_markdown_next(&self) {
             self.reject_markdown.store(true, Ordering::SeqCst);
+        }
+
+        /// Hand the lane another update after a test has read what the last one produced — the
+        /// press a person makes on the card they were just shown.
+        fn push(&self, batch: serde_json::Value) {
+            self.queue.lock().unwrap().push_back(batch);
         }
     }
 
@@ -1597,6 +2090,151 @@ mod tests {
         assert_ne!(
             before, after,
             "`/new` must file the old conversation and open another"
+        );
+    }
+
+    /// The state, with the bot's agent built from a provider configuration pointing at
+    /// `base_url` — what `list_models_for` and `set_model` need before they can answer at all.
+    /// The dashboard's agent gets the same configuration, so a test can tell the two apart.
+    fn test_state_with_provider(dir: &std::path::Path, bot: &str, base_url: &str) -> Shared {
+        let store = SessionStore::new(dir.join("sessions"));
+        let provider = || eclipse_core::config::ProviderConfig {
+            base_url: base_url.to_string(),
+            model: "small".to_string(),
+            ..Default::default()
+        };
+        let main_agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_provider_config(provider()),
+        );
+        let st = AppState::new(
+            Some(main_agent),
+            store.clone(),
+            "small".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        );
+        let bot_agent = Arc::new(
+            Agent::new(
+                Arc::new(NamedEcho {
+                    name: bot.to_string(),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                format!("you are {bot}"),
+                3,
+            )
+            .with_provider_config(provider()),
+        );
+        let mut bot_cfg = BotConfig::default();
+        bot_cfg.adapter = Some("telegram".into());
+        bot_cfg.token_env = Some("TG_TOKEN".into());
+        st.register_bot(bot, bot_cfg, Ok(bot_agent));
+        Arc::new(st)
+    }
+
+    /// The `callback_data` of the `n`th button on a recorded card.
+    fn button_at(send: &RecordedSend, n: usize) -> Option<String> {
+        let markup = send.markup.as_ref()?;
+        let rows = markup["inline_keyboard"].as_array()?;
+        rows.get(n)?[0]["callback_data"]
+            .as_str()
+            .map(str::to_string)
+    }
+
+    /// Wait until the stub has recorded a card being rewritten, and hand back the edits.
+    async fn wait_for_edits(tg: &FakeTelegram, n: usize) -> Vec<(i64, String)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tg.edited.lock().unwrap().len() < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {n} card edit(s)"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tg.edited.lock().unwrap().clone()
+    }
+
+    /// `#1095`: `/model` on the lane answered with the dashboard's read-out — a sentence about a
+    /// picker the chat does not have. It draws the picker instead, from what the endpoint says it
+    /// serves, and spends no turn doing it.
+    #[tokio::test]
+    async fn a_model_command_draws_the_models_the_endpoint_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(360, "/model", None,)])]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown();
+
+        assert_eq!(sent.len(), 1, "one card: {sent:?}");
+        let markup = button_at(&sent[0], 0).expect("a button for the first model");
+        let flat = sent[0].markup.as_ref().expect("a keyboard").to_string();
+        assert!(flat.contains("small") && flat.contains("big"), "{flat}");
+        assert!(sent[0].text.contains("pick the model"), "{}", sent[0].text);
+        assert!(markup.contains(':'), "the payload names the card: {markup}");
+    }
+
+    /// `#1095`: the press is what makes the card a picker rather than a picture — it switches the
+    /// *bot's* model, answers the client, and rewrites the card into what happened.
+    #[tokio::test]
+    async fn a_pressed_model_choice_switches_the_bots_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(370, "/model", None,)])]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 1).await;
+        let data = button_at(&sent[0], 1).expect("a button for the second model");
+        tg.push(serde_json::json!([{
+            "update_id": 371,
+            "callback_query": {
+                "id": "press-model",
+                "from": { "id": 7, "is_bot": false },
+                "data": data,
+                "message": { "message_id": 99, "chat": { "id": 42, "type": "private" } }
+            }
+        }]));
+
+        let edits = wait_for_edits(&tg, 1).await;
+        adapters.shutdown();
+
+        assert!(
+            tg.answered
+                .lock()
+                .unwrap()
+                .contains(&"press-model".to_string()),
+            "the client was answered: {:?}",
+            tg.answered.lock().unwrap()
+        );
+        assert_eq!(
+            edits[0].0, 99,
+            "the card that was pressed is the one rewritten"
+        );
+        assert!(edits[0].1.contains("model: big"), "{}", edits[0].1);
+        let bots = st.bots();
+        let agent = bots.agent("nox").expect("declared");
+        let agent = agent.as_ref().expect("built");
+        assert_eq!(
+            agent.model().as_deref(),
+            Some("big"),
+            "the *bot's* model changed, not the dashboard's"
+        );
+        assert_eq!(
+            st.current_model().as_deref(),
+            Some("small"),
+            "the dashboard's agent is untouched by a chat"
         );
     }
 

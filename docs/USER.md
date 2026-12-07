@@ -3581,6 +3581,13 @@ table does not know answers `unknown command — /help lists what this lane serv
 becoming a question about it. On a lane with two or more bots, address a command like any other
 line (`@nox /help`).
 
+**`/model` is a picker, not a sentence.** With no argument it draws one button per model the
+route's endpoint serves, and a provider step first when the configuration declares more than
+one route — a model name is checked against the endpoint that will serve it, so where to look
+comes before what to look at. A press switches the model on the **bot's** conversation (the
+dashboard's agent is left alone), answers in the client, and rewrites the card into what
+happened. `/model <name>` still sets one by name on the same agent.
+
 **Replies keep their place and their formatting.** A message sent in a forum topic is answered
 in that topic, and the answer goes out as Telegram markdown; if Telegram refuses to parse it,
 the same words are sent plain rather than lost. A button pressed on a card that is no longer

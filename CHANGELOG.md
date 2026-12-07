@@ -14,7 +14,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   and the same `verb::serve` the dashboard uses — before the agent sees it, and refuses what
   the table does not know instead of forwarding it. `getUpdates` subscribed only to `message`,
   which is why nothing on the lane could be pressed; `callback_query` is now subscribed to and
-  acknowledged with `answerCallbackQuery`. A bot whose name is a command word no longer
+  acknowledged with `answerCallbackQuery`. `/model` with no argument now draws the picker —
+  one button per model the route's endpoint serves, a provider step first when more than one
+  route is declared — and a press switches the model on the bot's own agent instead of
+  answering with the dashboard's read-out sentence; it also used to move the *dashboard's*
+  agent, which a chat has no business touching. A bot whose name is a command word no longer
   swallows it (`/status` on a bot called `status`), a forum topic gets its answer in the
   topic, and a reply whose markdown Telegram refuses to parse is sent plain instead of lost.
 

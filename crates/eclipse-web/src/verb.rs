@@ -84,6 +84,54 @@ pub fn bang_refusal(line: &str, terminal: bool) -> Option<Answer> {
     )))
 }
 
+/// The routes the configuration declares, for a front that draws a `providers` step
+/// (`#1095`). The names, not the labels: a name is what `set_route` takes.
+pub fn route_names(st: &AppState) -> Vec<String> {
+    st.reload_config()
+        .map(|cfg| cfg.declared_routes().into_iter().map(|r| r.name).collect())
+        .unwrap_or_default()
+}
+
+/// What `route`'s endpoint says it serves, for a front drawing a `models` step (`#1095`).
+///
+/// `agent` rather than `st`: a bot lane changes the model of *its own* agent, never the
+/// dashboard's, and taking the agent as a parameter is what makes that impossible to get
+/// wrong (`/model` used to move the human's agent from a chat).
+pub async fn models_on(
+    agent: &eclipse_core::runtime::Agent,
+    route: Option<&str>,
+) -> Result<Vec<String>, String> {
+    agent
+        .list_models_for(route)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Choose `model` (and, before it, the route that will serve it) on `agent` (`#1095`).
+///
+/// The route goes first because a model name is validated against the endpoint that will
+/// serve it — `apply_model`'s order (`#641`), stated here for a front that draws the two
+/// steps itself.
+pub async fn pick_model(
+    agent: &eclipse_core::runtime::Agent,
+    model: &str,
+    route: Option<&str>,
+) -> Result<String, String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("model is empty".to_string());
+    }
+    if let Some(name) = route.filter(|n| !n.trim().is_empty()) {
+        agent.set_route(Some(name)).map_err(|e| e.to_string())?;
+    }
+    agent
+        .set_model(Some(model.to_string()))
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "model: {model} — the next turn uses it; config.toml is not touched"
+    ))
+}
+
 /// Run one command and answer it. `front` is what to call the interface in a sentence: the
 /// dashboard and the Telegram lane run this same function (`#1095`), and `/help` lists what the
 /// front that asked actually has. `arg` is the text after the word, trimmed, exactly as `parse`
