@@ -62,6 +62,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   swallows it (`/status` on a bot called `status`), a forum topic gets its answer in the
   topic, and a reply whose markdown Telegram refuses to parse is sent plain instead of lost.
 
+### Shell
+- **A program the person has is no longer invisible to an agent's shell** (#1109). `PATH` was
+  inherited from whatever started Eclipse, so under a systemd unit it was the systemd default and
+  `~/.local/bin` (node, npm, pipx), `~/.cargo/bin` and `~/.npm-global/bin` were missing — a live
+  run asked `which node`, got nothing and told the person the box had no JavaScript runtime while
+  `node` was right there. The child `PATH` is now the person's login `PATH` (asked of `$SHELL -lc
+  env` once per process, bounded, cached, falling back to the inherited value) widened by this
+  process's own, decided in one place (`childenv::scrub`) so `shell`, `script` and `execute_code`
+  cannot disagree; the allowlist is untouched, so a child still prints nothing of Eclipse's own. A
+  command that is missing now reports `exit 127` **and the `PATH` that call searched**, because
+  "not found" is not "not installed", and `doctor` warns when the `PATH` omits a home directory
+  that exists and holds programs.
+
 ### Dashboard
 - **A slow session read can no longer paint over a newer click** (#1102). Two clicks are two
   fetches, and the slower answer used to win the pane — the older request could land last and

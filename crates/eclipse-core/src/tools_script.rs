@@ -267,7 +267,8 @@ fn locate(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), String
     Ok((canonical, meta))
 }
 
-/// `dir` placed on the `PATH` this process has, so a script is a command — *last*.
+/// `dir` placed on the child `PATH` ([`crate::loginpath::path_floor`]), so a script is a
+/// command — *last*.
 ///
 /// `None` when there is no `PATH` to put it on, or the result could not be written down as one
 /// (a `:` inside `dir`). A process with no `PATH` finds commands in a system default that
@@ -279,7 +280,9 @@ fn locate(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), String
 /// knew what would run. A script now wins only where no command exists; to run one that shares a
 /// name with a real command, name it by path (`scripts/git`) or add a distinct name.
 pub fn path_with(dir: &Path) -> Option<OsString> {
-    let current = std::env::var_os("PATH")?;
+    // `#1109`: the base is the floor — the person's login `PATH` widened by this process's — so a
+    // program installed in `~/.local/bin` is found by a `shell` that a systemd unit started.
+    let current = crate::loginpath::path_floor()?;
     // The directory holding *this* `eclipse` first, so a program can reach the tool bridge with
     // `eclipse tool <name> '{json}'` even when it was started from `target/debug` or a path the
     // user's shell does not have; then the inherited `PATH`, so a real command wins over a script;

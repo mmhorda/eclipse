@@ -1747,6 +1747,9 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             );
         }
     }
+    // `#1109`: the third thing a user unit inherits nothing of, after the profile and the config —
+    // and the only one that decides whether the agent's own tools can find a program at all.
+    crate::loginpath::doctor_row(found);
 }
 
 #[cfg(test)]
