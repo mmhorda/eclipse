@@ -6,6 +6,24 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Shell
+- **A large `env` is read while the login shell runs** (#1109 follow-up). The first cut asked for the
+  login `PATH` and read its answer only after the shell exited, so on a host whose environment is
+  larger than a pipe buffer the child blocked on write, never exited, and the ask ended at its
+  deadline: a CI run measured 3.01 s for a command that returns in milliseconds, and every tool call
+  paid it. The answer is now drained as it arrives.
+- **The child `PATH` to an agent's shell** (#1109). `PATH` was
+  inherited from whatever started Eclipse, so under a systemd unit it was the systemd default and
+  `~/.local/bin` (node, npm, pipx), `~/.cargo/bin` and `~/.npm-global/bin` were missing — a live
+  run asked `which node`, got nothing and told the person the box had no JavaScript runtime while
+  `node` was right there. The child `PATH` is now the person's login `PATH` (asked of `$SHELL -lc
+  env` once per process, bounded, cached, falling back to the inherited value) widened by this
+  process's own, decided in one place (`childenv::scrub`) so `shell`, `script` and `execute_code`
+  cannot disagree; the allowlist is untouched, so a child still prints nothing of Eclipse's own. A
+  command that is missing now reports `exit 127` **and the `PATH` that call searched**, because
+  "not found" is not "not installed", and `doctor` warns when the `PATH` omits a home directory
+  that exists and holds programs.
+
 ### Judge
 - **A `deny` that contradicts what the filesystem says is now a question** (#1112). The `smart`
   judge was given the person's ask and the call and nothing else, so a ruling about whether a file

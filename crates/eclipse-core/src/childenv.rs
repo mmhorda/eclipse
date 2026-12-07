@@ -63,6 +63,21 @@ impl EnvSink for tokio::process::Command {
 pub fn scrub<C: EnvSink + ?Sized>(cmd: &mut C) {
     cmd.clear_env();
     for key in KEPT {
+        // `#1109`: `PATH` is the one entry whose *value* is decided here rather than copied.
+        // Inherited from this process it is whatever started Eclipse — under a systemd unit that
+        // is the systemd default, so `~/.local/bin`, `~/.cargo/bin` and `~/.npm-global/bin` were
+        // invisible to every child while being on the person's own `PATH`. The widened value comes
+        // from [`crate::loginpath::path_floor`], which is also what `path_with` builds on, so the
+        // three surfaces that run code (`shell`, `script`, `execute_code`) cannot disagree.
+        //
+        // The allowlist is unchanged: this widens what `PATH` *contains*, not which variables a
+        // child inherits, so `printenv` through a script still shows nothing of Eclipse's own.
+        if key == "PATH" {
+            if let Some(path) = crate::loginpath::path_floor() {
+                cmd.set_env(key, path);
+            }
+            continue;
+        }
         if let Ok(value) = std::env::var(key) {
             cmd.set_env(key, OsString::from(value));
         }
@@ -89,6 +104,24 @@ mod tests {
             );
         }
         assert!(KEPT.contains(&"PATH"), "a child that cannot find `ls`");
+    }
+
+    /// `#1109`: the child's `PATH` is the widened floor, and it is the same value `shell`,
+    /// `script` and `execute_code` build on — one function, so the three cannot drift.
+    #[tokio::test]
+    async fn a_child_searches_the_widened_path_not_the_service_one() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("printf %s \"$PATH\"");
+        scrub(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout).to_string();
+        let floor = crate::loginpath::path_floor()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert_eq!(
+            printed, floor,
+            "the child gets the floor, not this process's PATH"
+        );
     }
 
     /// The policy end to end, against a real child: what this process holds is not what the child

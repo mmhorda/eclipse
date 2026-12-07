@@ -2157,11 +2157,35 @@ impl Shell {
     /// letting someone discover it, and a missing bubblewrap or cgroup v2 hierarchy gets one
     /// sentence naming the missing mechanism.
     fn afterwards(&self, command: &str, out: String, cgroup_unavailable: Option<&str>) -> String {
-        match self
+        let out = match self
             .sandbox
             .afterwards_note(looks_backgrounded(command), cgroup_unavailable)
         {
             Some(note) => format!("{out}\n\n{note}"),
+            None => out,
+        };
+        self.note_missing_program(out)
+    }
+
+    /// `#1109`: a command the shell could not find says which `PATH` was searched.
+    ///
+    /// `sh: 1: node: not found` reads as "this box has no node" — an agent generalised from an
+    /// empty `which` to exactly that, out loud, while `node` sat in `~/.local/bin` — so the answer
+    /// now names the scope instead of leaving the generalisation to the reader. 127 is the shell's
+    /// own word for "no such command".
+    fn note_missing_program(&self, out: String) -> String {
+        if !out.starts_with("exit code: 127") {
+            return out;
+        }
+        let path = match (&self.scripts_dir, self.allowlist.is_empty()) {
+            (Some(dir), true) => crate::tools_script::path_with(dir),
+            _ => crate::loginpath::path_floor(),
+        };
+        match path {
+            Some(path) => format!(
+                "{out}\n[exit 127: the command is not on the PATH this call searched: {}]",
+                path.to_string_lossy()
+            ),
             None => out,
         }
     }
@@ -3635,6 +3659,28 @@ mod tests {
             .await;
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.starts_with("aaé"), "{}", out.output);
+    }
+
+    /// `#1109`: not found is not the same claim as not installed, and the answer says so.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_command_names_the_path_it_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |_| {});
+        let out = r
+            .dispatch(
+                "shell",
+                r#"{"command":"eclipse-no-such-command-anywhere"}"#,
+                &DenyAll,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("exit code: 127"), "{}", out.output);
+        assert!(
+            out.output.contains("is not on the PATH this call searched"),
+            "the scope is named: {}",
+            out.output
+        );
     }
 
     #[cfg(unix)]
