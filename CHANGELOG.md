@@ -7,6 +7,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 
 ### Gateway
+- **Audit fixes for the card work** (#1095). A press token is 16 bytes, not 6; a card whose
+  close could not reach Telegram says so instead of claiming it is gone; a tool the icon map
+  has never heard of is drawn by its family (`skill_*`, `hindsight_*`, `comfyui_*`,
+  `browser_*`, `ha_*`) rather than as a blank bullet; and the dashboard's glyph is its own
+  element, so a repainted row cannot lose it.
 - **`/model` no longer litters the chat with dead pickers** (#1095). A second `/model` redraws the
   first card in place — same message, fresh buttons, old token retired — instead of stacking another
   live card, and every picker has `✖ Close` on its last row, which deletes the message and retires

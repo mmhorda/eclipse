@@ -1964,8 +1964,11 @@ fn no_keyboard() -> serde_json::Value {
     serde_json::json!({ "inline_keyboard": [] })
 }
 
+/// The token that authorises a press (`#1095`). Six bytes was 48 bits — enough that guessing is
+/// hopeless but not enough to be comfortable with, given the token is the only thing standing
+/// between a stranger in a group chat and a button that runs a command. Sixteen bytes.
 fn card_token() -> Option<String> {
-    eclipse_core::token::random_hex(6).ok()
+    eclipse_core::token::random_hex(16).ok()
 }
 
 /// A picker's keyboard: one row per name, and the way out on the last row (`#1095`).
@@ -2142,16 +2145,25 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
             if let Some(transport) = transport {
-                let _ = delete_message(
+                let deleted = delete_message(
                     &transport.client,
                     &transport.api_base,
                     &transport.token,
-                    // The key is `(bot, chat)`; the chat is what Telegram needs.
+                    // The key is `(bot, chat, api_base)`; the chat is what Telegram needs.
                     key.1.parse().unwrap_or_default(),
                     message_id,
                     transport.timeout,
                 )
-                .await;
+                .await
+                .is_ok();
+                if !deleted {
+                    // Older than 48 hours, or not this bot's message: the buttons are already
+                    // gone, but the card is not, and saying "closed" would be a lie.
+                    return Pressed {
+                        toast: "closed — the message itself stays".to_string(),
+                        redraw: None,
+                    };
+                }
             }
         }
         return Pressed {

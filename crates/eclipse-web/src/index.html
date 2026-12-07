@@ -628,6 +628,7 @@
      verdict and the name; the margin and the padding were between them and the reader. */
   .msg.tool, details.msg.tool { margin:0; }
   details.tool > summary { overflow-wrap:anywhere; padding:2px 12px; }
+  details.tool > summary .face { opacity:.85; }
   /* The mark is the whole verdict — what the call printed belongs behind the row, not in the
      conversation, exactly as the terminal prints one line per call. */
   details.tool .mark { margin-right:6px; }
@@ -1539,9 +1540,19 @@
     const mark = document.createElement('span');
     mark.className = 'mark';
     // The same face the chat and the terminal put on a call (`#1095`): one glyph per kind of
-    // tool, so the reader can find the shell among the reads without reading the names.
-    const face = icon ? icon + ' ' : '';
-    line.append(mark, document.createTextNode('→ ' + face + (summary || (name + '(' + args + ')'))));
+    // tool, so the reader can find the shell among the reads without reading the names. Its own
+    // span, not text glued onto the summary: a repainted row rewrites the text and must not take
+    // the glyph with it, and a caller that has to read the row's words should not find a face in
+    // the middle of them.
+    const face = document.createElement('span');
+    face.className = 'face';
+    face.textContent = icon ? icon + '\u00a0' : '';
+    line.append(
+      mark,
+      document.createTextNode('→ '),
+      face,
+      document.createTextNode(summary || (name + '(' + args + ')')),
+    );
     const body = document.createElement('pre');
     body.className = 'args';
     body.textContent = args;
