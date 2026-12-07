@@ -4413,42 +4413,37 @@ async fn real_main() -> Result<()> {
                 //
                 // The loader takes the text, so a profile overlay is proved as base-plus-overlay
                 // instead of being saved and checked afterwards (`#1008`).
-                let proved = match cli.profile.as_deref() {
-                    // The base file: the profile's overlay, if any, still comes from disk, so the
-                    // proof is exactly what the next run loads.
-                    None | Some("default") => Some(
-                        prove_or_refuse(|| {
-                            let mut cfg = Config::load_with_text(
-                                Some(&path),
-                                cli.profile.as_deref(),
-                                &edited,
-                                None,
-                                &process_env,
-                            )?;
-                            cfg.pin_route(cli.route.as_deref(), &process_env)?;
-                            Ok(cfg)
-                        })
-                        .map_err(|e| anyhow::anyhow!("{e}"))?,
-                    ),
-                    // A profile's overlay: the overlay alone is not a configuration, so the base
-                    // text and the edited overlay go to the loader together.
-                    Some(name) => {
-                        let base = config_target(&cli)?;
-                        Some(
-                            prove_or_refuse(|| {
-                                let base_text = config_text_or_empty(&base)?;
-                                Ok(Config::load_with_text(
-                                    Some(&base),
-                                    Some(name),
-                                    &base_text,
-                                    Some(&edited),
-                                    &process_env,
-                                )?)
-                            })
-                            .map_err(|e| anyhow::anyhow!("{e}"))?,
-                        )
-                    }
-                };
+                // The loader takes the text, so a profile overlay is proved as base-plus-overlay
+                // instead of being saved and checked afterwards (`#1008`). An explicit `--config`
+                // is that file and nothing else (`#1044`), so there is no base beneath it: the
+                // edited text *is* the configuration, and proving the unedited file as the base
+                // let every key the edit removed survive into the proof.
+                let writes_overlay = cli.config.is_none()
+                    && matches!(cli.profile.as_deref(), Some(name) if name != "default");
+                let proved = Some(
+                    prove_or_refuse(|| {
+                        let (base, base_text, overlay) = if writes_overlay {
+                            let base = config_target(&cli)?;
+                            let text = config_text_or_empty(&base)?;
+                            (Some(base), text, Some(edited.clone()))
+                        } else {
+                            (Some(path.clone()), edited.clone(), None)
+                        };
+                        let mut cfg = Config::load_with_text(
+                            base.as_deref(),
+                            cli.profile.as_deref(),
+                            &base_text,
+                            overlay.as_deref(),
+                            &process_env,
+                        )?;
+                        // One rule on both arms (`#1045`): a `--route` (or `ECLIPSE_ROUTE`) this
+                        // file cannot satisfy is a refusal, not a saved file. The overlay arm
+                        // returned `Ok(cfg)` and saved the unresolvable pin.
+                        cfg.pin_route(cli.route.as_deref(), &process_env)?;
+                        Ok(cfg)
+                    })
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                );
                 let after = save_read_back(&path, &text, &edited, proved, || load_config(&cli))?;
                 println!(
                     "{} {} = {} in {}",
@@ -4473,38 +4468,37 @@ async fn real_main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 // Proved before it is written, like `set` above and for the same reason: commenting
                 // a line out can still leave a file the loader refuses.
-                let proved = match cli.profile.as_deref() {
-                    None | Some("default") => Some(
-                        prove_or_refuse(|| {
-                            let mut cfg = Config::load_with_text(
-                                Some(&path),
-                                cli.profile.as_deref(),
-                                &edited,
-                                None,
-                                &process_env,
-                            )?;
-                            cfg.pin_route(cli.route.as_deref(), &process_env)?;
-                            Ok(cfg)
-                        })
-                        .map_err(|e| anyhow::anyhow!("{e}"))?,
-                    ),
-                    Some(name) => {
-                        let base = config_target(&cli)?;
-                        Some(
-                            prove_or_refuse(|| {
-                                let base_text = config_text_or_empty(&base)?;
-                                Ok(Config::load_with_text(
-                                    Some(&base),
-                                    Some(name),
-                                    &base_text,
-                                    Some(&edited),
-                                    &process_env,
-                                )?)
-                            })
-                            .map_err(|e| anyhow::anyhow!("{e}"))?,
-                        )
-                    }
-                };
+                // The loader takes the text, so a profile overlay is proved as base-plus-overlay
+                // instead of being saved and checked afterwards (`#1008`). An explicit `--config`
+                // is that file and nothing else (`#1044`), so there is no base beneath it: the
+                // edited text *is* the configuration, and proving the unedited file as the base
+                // let every key the edit removed survive into the proof.
+                let writes_overlay = cli.config.is_none()
+                    && matches!(cli.profile.as_deref(), Some(name) if name != "default");
+                let proved = Some(
+                    prove_or_refuse(|| {
+                        let (base, base_text, overlay) = if writes_overlay {
+                            let base = config_target(&cli)?;
+                            let text = config_text_or_empty(&base)?;
+                            (Some(base), text, Some(edited.clone()))
+                        } else {
+                            (Some(path.clone()), edited.clone(), None)
+                        };
+                        let mut cfg = Config::load_with_text(
+                            base.as_deref(),
+                            cli.profile.as_deref(),
+                            &base_text,
+                            overlay.as_deref(),
+                            &process_env,
+                        )?;
+                        // One rule on both arms (`#1045`): a `--route` (or `ECLIPSE_ROUTE`) this
+                        // file cannot satisfy is a refusal, not a saved file. The overlay arm
+                        // returned `Ok(cfg)` and saved the unresolvable pin.
+                        cfg.pin_route(cli.route.as_deref(), &process_env)?;
+                        Ok(cfg)
+                    })
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                );
                 let after = save_read_back(&path, &text, &edited, proved, || load_config(&cli))?;
                 match after.setting(key) {
                     // `now the default` when the key has one this build stands behind, rather than

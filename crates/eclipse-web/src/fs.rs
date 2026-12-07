@@ -354,7 +354,13 @@ fn sniff_media(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"RIFF") && bytes.len() > 11 && &bytes[8..12] == b"WAVE" {
         return Some("audio/wav");
     }
-    if bytes.starts_with(b"ID3") || bytes.first() == Some(&0xFF) {
+    // A JPEG starts `FF D8 FF`, so the old MP3 arm — `bytes.first() == Some(&0xFF)` — matched
+    // every image and returned before the image arms below, which made them dead code and served a
+    // delivered `.jpg` as `audio/mpeg` under `nosniff` (`#1040`). A real MPEG frame sync is eleven
+    // set bits: `FF`, then the top three bits of the next byte.
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
+    {
         return Some("audio/mpeg");
     }
     if bytes.starts_with(b"OggS") {
@@ -506,7 +512,13 @@ pub async fn stream(
 /// whole file when it fits in a chunk, its first chunk when it does not.
 fn parse_range(asked: Option<&str>, len: u64) -> Result<(u64, u64), String> {
     if len == 0 {
-        return Ok((0, 0));
+        // `#1049`: a byte range of a file with no bytes cannot be satisfied, and `416` with
+        // `Content-Range: bytes */0` is the answer that says so. `206` with `bytes 0-0/0` claims a
+        // byte that is not there, and a player that probes an empty file learns a length of one.
+        return match asked {
+            Some(_) => Err("the file is empty, so no byte range can satisfy".to_string()),
+            None => Ok((0, 0)),
+        };
     }
     let last = len - 1;
     let Some(text) = asked else {
@@ -820,7 +832,52 @@ mod tests {
 
 #[cfg(test)]
 mod range_tests {
-    use super::parse_range;
+    use super::{parse_range, sniff_media};
+
+    /// `#1040`: the table, not one container. A `.jpg` is `FF D8 FF`, which matched an MP3 arm
+    /// whose whole test was "first byte is `FF`" — that arm returned before the image arms below it,
+    /// so `image/jpeg` was unreachable and a delivered JPEG was served as `audio/mpeg`.
+    #[test]
+    fn every_signature_the_sniff_claims_to_know_is_read_in_its_own_name() {
+        assert_eq!(
+            sniff_media(b"RIFF\x00\x00\x00\x00WAVEfmt "),
+            Some("audio/wav")
+        );
+        assert_eq!(sniff_media(b"ID3\x04\x00"), Some("audio/mpeg"));
+        assert_eq!(
+            sniff_media(&[0xFF, 0xFB, 0x90, 0x00]),
+            Some("audio/mpeg"),
+            "a frame sync: `FF`, then the top three bits of the next byte"
+        );
+        assert_eq!(sniff_media(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_media(b"\x89PNG\r\n\x1a\n"), Some("image/png"));
+        assert_eq!(sniff_media(b"GIF89a"), Some("image/gif"));
+        assert_eq!(sniff_media(b"OggS\x00\x02"), Some("audio/ogg"));
+        assert_eq!(sniff_media(b"fLaC\x00\x00"), Some("audio/flac"));
+        assert_eq!(sniff_media(b"\x1aE\xdf\xa3"), Some("video/webm"));
+        let mut mp4 = vec![0u8, 0, 0, 0x20];
+        mp4.extend_from_slice(b"ftypisom");
+        assert_eq!(sniff_media(&mp4), Some("video/mp4"));
+        let mut m4a = vec![0u8, 0, 0, 0x20];
+        m4a.extend_from_slice(b"ftypM4A ");
+        assert_eq!(sniff_media(&m4a), Some("audio/mp4"));
+        assert_eq!(sniff_media(b"just words"), None);
+    }
+
+    /// `#1049`: a range of an empty file is unsatisfiable; a plain GET of one is still `200`.
+    #[test]
+    fn an_empty_file_cannot_answer_a_byte_range() {
+        assert_eq!(
+            parse_range(None, 0),
+            Ok((0, 0)),
+            "no header: a `200` with no body, which is what the route sends"
+        );
+        assert!(
+            parse_range(Some("bytes=0-"), 0).is_err(),
+            "`206` with `bytes 0-0/0` claims a byte the file does not have"
+        );
+        assert!(parse_range(Some("bytes=-1"), 0).is_err());
+    }
 
     /// `#1033`: a player asks three questions of a file — where does it start (`bytes=0-`), where
     /// does it end (`bytes=-N`), and is there anything past this point (`bytes=len-`). The third is

@@ -3017,6 +3017,23 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
 /// `reachable` is a TCP connect with a short bound: the question is whether anything answers on
 /// that address, not whether the key is right, and a dead endpoint is a fact the picker should
 /// show before a turn finds it.
+/// One row of `GET /api/providers`. The address goes through `redact_url_userinfo` like every
+/// other `base_url` the page is handed (`#1039`): `ProviderInfo::endpoint` is "the address itself, as
+/// the configuration spells it", and the same value was masked by `/api/routes` and the route test's
+/// errors while this endpoint copied it whole — one handler careful, one not, is how a credential in
+/// a response body becomes a credential on screen with the next commit.
+fn provider_row(p: &eclipse_core::router::ProviderInfo, reachable: bool) -> serde_json::Value {
+    json!({
+        // `name` is what a click sends; `label` is what the row says (`#735`). They are the same
+        // word until `[provider] name` gives the first route another one.
+        "name": p.name,
+        "label": p.label,
+        "base_url": redact_url_userinfo(&p.endpoint),
+        "lanes": p.lanes,
+        "reachable": reachable,
+    })
+}
+
 async fn list_providers(State(st): State<Shared>) -> Response {
     let Some(agent) = st.agent() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
@@ -3028,15 +3045,7 @@ async fn list_providers(State(st): State<Shared>) -> Response {
         futures_util::future::join_all(listed.iter().map(|p| reachable(&p.endpoint))).await;
     let mut rows = Vec::with_capacity(listed.len());
     for (p, up) in listed.iter().zip(reached) {
-        rows.push(json!({
-            // `name` is what a click sends; `label` is what the row says (`#735`). They are the
-            // same word until `[provider] name` gives the first route another one.
-            "name": p.name,
-            "label": p.label,
-            "base_url": p.endpoint,
-            "lanes": p.lanes,
-            "reachable": up,
-        }));
+        rows.push(provider_row(p, up));
     }
     Json(json!({
         // The lane the next turn starts on — the pin, or the first route while nothing is pinned.
@@ -7705,6 +7714,10 @@ async fn chat(
                     name,
                     arguments,
                 }) => {
+                    // `#1041`: the segment ends here, where the page's `sealLive()` ends it. The
+                    // line with no newline yet was already painted in the bubble above the call;
+                    // carrying it into the next segment's first completed line drew it twice.
+                    turn.seal();
                     // The row the page draws is one line, and the line is decided here so it can be
                     // tested; `arguments` still travels whole for the toggle.
                     let summary = calls::statement(&name, &arguments);
@@ -7786,6 +7799,10 @@ async fn chat(
                     sse("reasoning", json!({"text": text}))
                 }
                 Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
+                    // The arguments stream before the call does, so the boundary is drawn here too:
+                    // a provider that emits commentary and then a partial call must not leave the
+                    // fragment in `pending` for the turn after it (`#1041`).
+                    turn.seal();
                     sse("tool_call_delta", json!({"index": index, "json": json}))
                 }
                 Out::Event(AgentEvent::Message(text)) => {
@@ -7942,6 +7959,14 @@ struct MdTurn {
 }
 
 impl MdTurn {
+    /// A segment ends where a tool call begins (`#1041`), the way the page's `sealLive()` ends it:
+    /// the unfinished line was painted already, so it must not ride into the next segment's first
+    /// completed line. The fence state goes with it, because the page resets its own count too.
+    fn seal(&mut self) {
+        self.parser.reset();
+        self.pending.clear();
+    }
+
     /// The lines completed by this chunk, parsed in order so a fence's state carries.
     fn delta(&mut self, text: &str) -> Vec<md::Line> {
         self.pending.push_str(text);
@@ -12491,6 +12516,164 @@ mod tests {
         assert!(
             INDEX_HTML.contains("function audioPlayer(source)"),
             "and it drives the element that does the work"
+        );
+    }
+
+    /// `#1039`: `/api/providers` handed the page the address as the configuration spells it while
+    /// `/api/routes` masked the same value. A route written with userinfo therefore left the
+    /// process in clear text on one endpoint and masked on the other.
+    #[test]
+    fn a_provider_row_redacts_its_address_the_way_a_route_row_does() {
+        let p = eclipse_core::router::ProviderInfo {
+            name: "default".into(),
+            label: "default".into(),
+            endpoint: "https://user:hunter2@host:1234/v1".into(),
+            lanes: vec!["default".into()],
+        };
+        let row = provider_row(&p, true);
+        let base = row["base_url"].as_str().expect("a string");
+        assert_eq!(base, redact_url_userinfo(&p.endpoint));
+        assert!(
+            !base.contains("hunter2"),
+            "the password is not in the answer: {base}"
+        );
+        assert!(base.ends_with("@host:1234/v1"), "{base}");
+    }
+
+    /// `#1043`: the drawer's resize observer outlived the terminal it fitted, so every close threw
+    /// `termfit.fit is not a function` and every reopen left another observer watching.
+    #[test]
+    fn the_terminal_drawer_lets_go_of_its_observer() {
+        assert!(
+            INDEX_HTML.contains("termresize.disconnect()"),
+            "the observer is disconnected on close, not left watching a disposed terminal"
+        );
+        assert!(
+            INDEX_HTML.contains("if (!term || !termfit) return;"),
+            "and its callback is guarded: the drawer is still sliding while `termfit` is null"
+        );
+        assert!(
+            INDEX_HTML.contains("termsock.onmessage = null;"),
+            "a frame queued behind `close()` writes into a disposed terminal otherwise"
+        );
+    }
+
+    /// `#1048`: a settings save that could not reach the running agent answered 200 with
+    /// `reload_error` in the body, and the row said `written` over an agent still on the old
+    /// configuration. The settings window is the writer that stayed silent: the route form and
+    /// `verb.rs` both read it.
+    #[test]
+    fn a_settings_save_that_could_not_reload_says_so_where_the_person_is_looking() {
+        let send = INDEX_HTML
+            .split("const send = async value => {")
+            .nth(1)
+            .and_then(|rest| {
+                rest.split("if (row.kind === 'bool' && row.optional)")
+                    .next()
+            })
+            .expect("the settings row's own writer");
+        assert!(
+            send.contains("data.reload_error"),
+            "the settings save reports a rebuild it could not do: {send}"
+        );
+    }
+
+    /// `#1041`: commentary with no trailing newline before a tool call. The page keeps the painted
+    /// fragment inside the sealed bubble, so the server has to start the next segment at the call —
+    /// otherwise the fragment is the first line of the answer, drawn a second time.
+    struct CommentaryThenCall {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChatProvider for CommentaryThenCall {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            unreachable!("the dashboard streams")
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            on_delta: eclipse_core::stream::DeltaFn<'_>,
+        ) -> CoreResult<Message> {
+            use eclipse_core::message::{FunctionCall, ToolCall};
+            use eclipse_core::stream::Delta;
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                on_delta(Delta::Text("Let me look at that file —".into()));
+                return Ok(Message::assistant_tool_calls(
+                    Some("Let me look at that file —".into()),
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"nope.txt"}"#.into(),
+                        },
+                    }],
+                ));
+            }
+            on_delta(Delta::Text("Here it is.\n".into()));
+            Ok(Message::assistant("Here it is."))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_unfinished_line_before_a_tool_call_is_not_printed_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(CommentaryThenCall {
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                }),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                4,
+            )
+            .with_judgement(false, std::time::Duration::from_secs(5)),
+        );
+        let st = Arc::new(authed(Some(agent), store, "test-<model>", None));
+        let body = text(
+            router(st)
+                .oneshot(chat_req(json!({ "message": "hi" })))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        let mut lines: Vec<String> = Vec::new();
+        for frame in body.split("\n\n") {
+            if !frame.lines().any(|l| l == "event: md") {
+                continue;
+            }
+            let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data: ")) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+                continue;
+            };
+            for line in v["lines"].as_array().cloned().unwrap_or_default() {
+                let said: String = line["spans"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|s| s["text"].as_str())
+                    .collect();
+                lines.push(said);
+            }
+        }
+        assert!(
+            lines.iter().any(|l| l == "Here it is."),
+            "the answer's line arrives: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("Let me look at that file —")),
+            "the fragment closed no line, so no parsed line carries it — the next segment began \
+             with it before the fix: {lines:?}"
         );
     }
 
