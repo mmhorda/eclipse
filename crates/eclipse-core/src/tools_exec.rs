@@ -35,8 +35,80 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("python3", "#!/usr/bin/env python3"),
 ];
 
-/// The default when `language` is not given: the one interpreter a Unix host is certain to have.
+/// The default when `language` is not given and the code names no language of its own: the one
+/// interpreter a Unix host is certain to have.
 const DEFAULT_LANGUAGE: &str = "sh";
+
+/// The names this tool runs, as one sentence for a refusal.
+fn language_list() -> String {
+    LANGUAGES
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The interpreter a program's `#!` line names, if it carries one.
+///
+/// Only a *name* is read from the line — never a path and never a flag set — because the one guess
+/// this tool must not make is "run this file with whatever it says" ([`LANGUAGES`] is a closed list
+/// for exactly that reason). `#!/usr/bin/env python3`, `#!/usr/bin/python3 -u` and
+/// `#!/usr/bin/env -S python3 -u` all answer `python3`.
+fn shebang_program(code: &str) -> Option<String> {
+    let first = code.trim_start_matches('\u{feff}').lines().next()?.trim();
+    let rest = first.strip_prefix("#!")?.trim();
+    let mut words = rest.split_whitespace();
+    let mut program = words.next()?;
+    if program.rsplit('/').next() == Some("env") {
+        program = words.find(|w| !w.starts_with('-'))?;
+    }
+    Some(program.rsplit('/').next().unwrap_or(program).to_string())
+}
+
+/// The `LANGUAGES` name an interpreter maps to, if this tool runs it.
+fn approved_language(program: &str) -> Option<&'static str> {
+    LANGUAGES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(program))
+        .map(|(name, _)| *name)
+}
+
+/// The language a call runs under (#1110): `language` when the caller names one, else the shebang
+/// the code carries when it names a language this tool runs, else the default.
+///
+/// An explicit `language` still wins, as it always did — the caller naming one has stated its
+/// intent. A shebang naming something outside the list is a refusal rather than a silent fall back
+/// to `sh`: the caller declared an interpreter, and running the program under a different one is
+/// how `import: not found` became a false claim about the machine.
+fn language_for<'a>(language: Option<&'a str>, code: &'a str) -> Result<&'a str, ToolError> {
+    if let Some(name) = language {
+        return Ok(name);
+    }
+    match shebang_program(code) {
+        Some(program) => approved_language(&program).ok_or_else(|| {
+            ToolError::InvalidArgs(format!(
+                "the shebang names {program:?}, which this tool does not run; it runs {}. Name \
+                 `language` to pick one",
+                language_list()
+            ))
+        }),
+        None => Ok(DEFAULT_LANGUAGE),
+    }
+}
+
+/// The shebang line a language runs under.
+fn shebang_of(language: &str) -> Result<&'static str, ToolError> {
+    LANGUAGES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(language))
+        .map(|(_, shebang)| *shebang)
+        .ok_or_else(|| {
+            ToolError::InvalidArgs(format!(
+                "unknown language {language:?}; this tool runs {}",
+                language_list()
+            ))
+        })
+}
 
 /// The largest program this tool will write out. The code is a tool argument that stays in the
 /// conversation, and a file that big is a job for `script`; without a ceiling the write was bounded
@@ -108,20 +180,7 @@ impl ExecuteCode {
 
 /// The file to run: the shebang for `language`, then the code, ending in a newline.
 fn script_text(language: &str, code: &str) -> Result<String, ToolError> {
-    let shebang = LANGUAGES
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(language))
-        .map(|(_, shebang)| *shebang)
-        .ok_or_else(|| {
-            ToolError::InvalidArgs(format!(
-                "unknown language {language:?}; this tool runs {}",
-                LANGUAGES
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        })?;
+    let shebang = shebang_of(language)?;
     let mut text = String::with_capacity(shebang.len() + code.len() + 2);
     text.push_str(shebang);
     text.push('\n');
@@ -192,7 +251,10 @@ impl Tool for ExecuteCode {
 
     fn describe_call(&self, args: &Value) -> String {
         let code = args["code"].as_str().unwrap_or("");
-        let language = args["language"].as_str().unwrap_or(DEFAULT_LANGUAGE);
+        // The card names the interpreter that will actually run, which is the shebang's when the
+        // caller did not name a language (#1110). A shebang this tool refuses still reads as the
+        // default here — `call_scoped` is where the refusal belongs, with its list.
+        let language = language_for(args["language"].as_str(), code).unwrap_or(DEFAULT_LANGUAGE);
         let lines = code.lines().count();
         let chars = code.chars().count();
         // The program, not its first line (#866): `import os` followed by forty lines of anything
@@ -227,7 +289,7 @@ impl Tool for ExecuteCode {
                 code.len()
             )));
         }
-        let language = args["language"].as_str().unwrap_or(DEFAULT_LANGUAGE);
+        let language = language_for(args["language"].as_str(), code)?;
         // A wrong type is refused, not dropped: `{"args": ["a", 7]}` used to run with only `["a"]`
         // and `{"args": "x"}` with none, and both reported success. Every other field in this file
         // refuses the same way.
@@ -248,6 +310,7 @@ impl Tool for ExecuteCode {
             }
         };
         let text = script_text(language, code)?;
+        let shebang = shebang_of(language)?;
 
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| ToolError::Failed(format!("cannot create {}: {e}", self.dir.display())))?;
@@ -279,7 +342,7 @@ impl Tool for ExecuteCode {
         let plan = plan?;
         // Built inside the closure, not before it: a start refused with `ETXTBSY` is retried, and
         // the retry needs a fresh `Command` (#740).
-        crate::tools_bridge::run_with_bridge(
+        let out = crate::tools_bridge::run_with_bridge(
             || {
                 let mut cmd = tokio::process::Command::new(&plan.program);
                 cmd.args(&plan.args);
@@ -294,7 +357,12 @@ impl Tool for ExecuteCode {
             &self.sandbox,
             scope,
         )
-        .await
+        .await?;
+        // `#1110`: the result names the interpreter that ran. A program started under one it did
+        // not expect fails in that language's terms (`import: not found`), and the reader — often
+        // the model, not the person who saw the card — has no other way to tell that from a broken
+        // program. One line, and the ambiguity is gone.
+        Ok(format!("ran under {shebang}\n{out}"))
     }
 }
 
@@ -356,8 +424,10 @@ mod tests {
         }
     }
 
+    /// `#1110`: an explicit `language` still wins — the caller has stated its intent, and the
+    /// `#!` it wrote is not repeated because the shebang above is the one that runs.
     #[test]
-    fn the_shebang_comes_from_the_language_not_from_the_code() {
+    fn an_explicit_language_wins_over_the_code_shebang() {
         assert_eq!(
             script_text("sh", "echo hi").unwrap(),
             "#!/bin/sh\necho hi\n"
@@ -366,11 +436,74 @@ mod tests {
             script_text("python", "print(1)").unwrap(),
             "#!/usr/bin/env python3\nprint(1)\n"
         );
-        // A shebang the caller wrote is not repeated: one interpreter, the one we chose.
         assert_eq!(
             script_text("sh", "#!/bin/bash\necho hi").unwrap(),
             "#!/bin/sh\necho hi\n"
         );
+        assert_eq!(
+            language_for(Some("sh"), "#!/usr/bin/env python3\nprint(1)").unwrap(),
+            "sh"
+        );
+    }
+
+    /// `#1110`: the other half of that rule. With no `language`, a shebang the tool runs *is* the
+    /// declaration — today it was stripped and the program ran under `sh` anyway.
+    #[test]
+    fn a_shebang_names_the_language_when_the_caller_does_not() {
+        for (code, want) in [
+            ("#!/usr/bin/env python3\nprint(1)", "python3"),
+            ("#!/usr/bin/python3 -u\nprint(1)", "python3"),
+            ("#!/usr/bin/env -S python3 -u\nprint(1)", "python3"),
+            ("#!/usr/bin/python\nprint(1)", "python"),
+            ("#!/bin/bash -eu\necho hi", "bash"),
+            ("#!/bin/sh\necho hi", "sh"),
+            ("\u{feff}#!/usr/bin/env python3\nprint(1)", "python3"),
+            // No shebang and no language: the default the constant was chosen for.
+            ("echo hi", "sh"),
+        ] {
+            assert_eq!(language_for(None, code).unwrap(), want, "for {code:?}");
+        }
+    }
+
+    /// `#1110`: a shebang outside the list is refused with the list. The security property is the
+    /// same one `LANGUAGES` exists for — "run this file with whatever it says" is the guess that
+    /// would be an escalation — so the refusal names what it does run and asks for `language`.
+    #[test]
+    fn an_unapproved_shebang_is_refused_with_the_list_rather_than_run_as_sh() {
+        let e = language_for(None, "#!/usr/bin/perl\nprint 1")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("perl") && e.contains("does not run"), "{e}");
+        assert!(e.contains("python3"), "the list is the fix: {e}");
+    }
+
+    /// `#1110`: and it really runs under the interpreter the shebang named, with the result saying
+    /// which one that was.
+    #[tokio::test]
+    async fn a_shebang_runs_and_the_result_names_the_interpreter() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let out = tool(dir.path())
+            .call_scoped(
+                json!({"code": "#!/usr/bin/env python3\nprint('python ran')"}),
+                &s,
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("ran under #!/usr/bin/env python3"), "{out}");
+        assert!(
+            out.contains("python ran"),
+            "the program ran under python: {out}"
+        );
+        // The default is unchanged for the case it was chosen for: no shebang, no language.
+        let out = tool(dir.path())
+            .call_scoped(json!({"code": "echo shell ran"}), &s)
+            .await
+            .unwrap();
+        assert!(out.contains("ran under #!/bin/sh"), "{out}");
+        assert!(out.contains("shell ran"), "{out}");
     }
 
     #[test]
