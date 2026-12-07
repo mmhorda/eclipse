@@ -1183,6 +1183,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/fs/list", get(crate::fs::list))
         .route("/api/fs/read-text", get(crate::fs::read_text))
         .route("/api/fs/download", get(crate::fs::download))
+        .route("/api/fs/stream", get(crate::fs::stream))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -3917,7 +3918,13 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                     // answer is a fence, not a row of backticks.
                     if m.role == eclipse_core::message::Role::Assistant {
                         if let Some(text) = m.content.as_deref() {
-                            v["md"] = serde_json::to_value(md::parse(text))
+                            // `#1033`: a reload draws the same cards a live run drew, from the
+                            // same parse — the files travel with the message they were handed
+                            // over in, and the marker line is not painted as prose either time.
+                            let shown = eclipse_core::deliver::strip(text);
+                            v["md"] = serde_json::to_value(md::parse(&shown))
+                                .unwrap_or(serde_json::Value::Null);
+                            v["files"] = serde_json::to_value(eclipse_core::deliver::files(text))
                                 .unwrap_or(serde_json::Value::Null);
                         }
                     }
@@ -7741,10 +7748,16 @@ async fn chat(
                         // `#812`: the file this call produced, when it produced one and the call
                         // worked. A failed write offers nothing: "here is your file" over a
                         // refusal is a lie told with confidence.
+                        // `#1033`: a tool that *names* the file it wrote (`speak` writes
+                        // `speech-ab12.mp3` and says so) delivers it as surely as a `write_file`
+                        // whose argument was the path.
                         "file": if is_error {
                             None
                         } else {
-                            files.get(&call_id).cloned()
+                            files
+                                .get(&call_id)
+                                .cloned()
+                                .or_else(|| calls::written(&output))
                         },
                         "output": output,
                         "is_error": is_error,
@@ -7770,7 +7783,15 @@ async fn chat(
                     sse("tool_call_delta", json!({"index": index, "json": json}))
                 }
                 Out::Event(AgentEvent::Message(text)) => {
-                    sse("message", json!({ "text": text, "md": md::parse(&text) }))
+                    // `#1033`: a file is handed over by name, so the reply's text carries the
+                    // marker and the page draws the card. The marker line leaves the prose the
+                    // reader sees — the card is the path, said better.
+                    let files = eclipse_core::deliver::files(&text);
+                    let shown = eclipse_core::deliver::strip(&text);
+                    sse(
+                        "message",
+                        json!({ "text": text, "md": md::parse(&shown), "files": files }),
+                    )
                 }
                 Out::Event(AgentEvent::TurnStats {
                     usage,
@@ -12425,6 +12446,31 @@ mod tests {
         assert!(
             body.contains("\"md\":[{\"kind\":\"body\""),
             "the reply's parse travels with it: {body}"
+        );
+    }
+
+    /// `#1033`: a file a turn hands over is a card, and what a browser can play, it plays. The
+    /// marker is parsed on the server so the live run and a reload draw the same card, and the
+    /// source is the streaming route because a media element seeks — seeking is a `Range` request,
+    /// which the download route does not answer.
+    #[test]
+    fn a_delivered_file_is_a_card_with_a_player() {
+        assert!(INDEX_HTML.contains("function fileBox("), "one card builder");
+        assert!(
+            INDEX_HTML.contains("drawFiles(box, data.files)"),
+            "a reply's files are drawn as it lands"
+        );
+        assert!(
+            INDEX_HTML.contains("drawFiles(replyBubble(m), m.files)"),
+            "and a reload draws them from the stored message"
+        );
+        assert!(
+            INDEX_HTML.contains("/api/fs/stream?path="),
+            "a player reads the streaming route, not the attachment"
+        );
+        assert!(
+            INDEX_HTML.contains("draw.controls = true"),
+            "audio and video are players, not links"
         );
     }
 

@@ -8,6 +8,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Dashboard
 
+- **A file a turn hands over is a card you can play, look at or download.** The transcript knew one
+  kind of file — the `write_file` argument of a call that worked — and drew it as a name, a text
+  preview and a download; an audio clip was a filename in a sentence, and a tool that said which
+  file it wrote (`speak`) produced no card at all. A reply now hands a file over by naming it,
+  `MEDIA:/absolute/path` on a line of its own, the marker Hermes' surfaces already use: the server
+  parses it exactly as it parses markdown, the line leaves the prose, and the card plays audio and
+  video through a new `GET /api/fs/stream` (Range-honouring, so a clip can be scrubbed), shows
+  pictures inline, and keeps the preview and the download for everything else. A tool's result that
+  names the file it wrote is delivered the same way, and reopening the session draws the same cards.
 - **The commentary beside a tool call keeps its line.** A model that says what it is about to do before
   asking for a tool had those sentences erased from the transcript the moment the answer arrived: the
   page kept one streaming bubble across the call, so a later segment appended to it and the final
