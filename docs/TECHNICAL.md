@@ -4458,6 +4458,17 @@ appears exactly once in the page, and that each of the three switches calls it. 
 fails it (checked by mutation). It cannot see a *future* switch forgetting the call, which is what the
 helper is for; a browser run is the only thing that would.
 
+**One reader owns the pane (#1102, #1105, #1106).** Opening a session is two clicks that can
+overlap, so `loadSession` takes a sequence number before its first `await` and every paint point
+asks whether it still owns the pane; a slower read that lands after a newer click returns without
+drawing, and only the owner writes the URL. The transcript is a window rather than a ledger:
+`follow()` prunes when a row arrives and the reader is at the bottom, dropping the oldest rows down
+to `LOG_KEEP_ROWS` once `LOG_MAX_ROWS` is passed and never dropping the newest one, which is the row
+a live delta is filling. `clearLog()` stops the players it is about to detach — `pause`, drop `src`,
+`load` — because a detached `<audio>` keeps its stream and plays on with nothing on screen to stop
+it. Deleting the session a live turn is writing into is refused before the confirmation: the store
+would take the write and leave the run writing an id that no longer resolves.
+
 **Cron in the dashboard (#167).** One store, two front ends, and the boundary is `cron::Draft`:
 the page's form and `cron add` both fill it in and both call `to_job()`, so "what a job is" is
 decided once — name alphabet, a schedule `Schedule::parse` accepts, a non-empty prompt, a `workdir`
@@ -4653,7 +4664,11 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 | `done` | `{}` |
 
 Keep-alives use axum's default SSE keep-alive. The page consumes the stream with
-`fetch` + a stream reader because `EventSource` cannot POST.
+`fetch` + a stream reader because `EventSource` cannot POST, and reads it with `nextSseFrame`,
+which frames on the wire format rather than on a blank line in a string: a blank line ends a
+frame, several `data:` lines are joined with a newline (the format's rule, not a concatenation),
+a `:` line is a comment, and `\r\n` is a line ending. An incomplete frame returns `null` and is
+finished by the next chunk, so a read that lands mid-event cannot tear a payload.
 
 **Approval flow**: for an `ask` tool the web approver generates a 32-hex-char id,
 **registers the pending entry first**, then emits `approval_request` (so a fast answer
