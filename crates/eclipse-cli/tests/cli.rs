@@ -8654,3 +8654,98 @@ fn config_show_and_check_cover_audio_routes_and_refuse_unapproved_cloud_routes()
     let err = stderr(&check);
     assert!(err.contains("allow_cloud = true"), "{err}");
 }
+
+/// `#1044`: with `--config` the file that is written *is* the base, so the proof has to load the
+/// text about to be written. Proving the old text as the base with the edit laid over it kept every
+/// key the edit removed, so an `unset` that fixes a broken file was refused as if it broke it.
+#[test]
+fn config_unset_with_config_and_profile_proves_the_file_it_writes() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let path = home.path().join("scratch.toml");
+    // A file the loader refuses, whose refusal is the key the edit removes.
+    std::fs::write(&path, "[provider]\nmodel = \"m\"\nfallback = [\"nope\"]\n").unwrap();
+    let refuse = run(
+        home.path(),
+        &["--config", path.to_str().unwrap(), "config", "show"],
+    );
+    assert!(
+        !refuse.status.success(),
+        "the file has to be one the loader rejects for the test to mean anything: {refuse:?}"
+    );
+
+    let out = run(
+        home.path(),
+        &[
+            "--config",
+            path.to_str().unwrap(),
+            "--profile",
+            "work",
+            "config",
+            "unset",
+            "provider.fallback",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after.contains("# fallback = [\"nope\"]"),
+        "the unset commented the key out, so the file no longer carries it: {after}"
+    );
+    assert!(
+        run(
+            home.path(),
+            &["--config", path.to_str().unwrap(), "config", "show"]
+        )
+        .status
+        .success(),
+        "and the file it wrote loads"
+    );
+}
+
+/// `#1045`: the overlay arm returned `Ok(cfg)` without `pin_route`, so `--profile work --route typo
+/// config set` wrote a file whose own pin does not resolve while the same command without
+/// `--profile` was refused.
+#[test]
+fn a_route_pin_that_does_not_resolve_is_refused_under_a_profile_too() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let overlay = home.path().join(".eclipse/profiles/work/config.toml");
+    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    std::fs::write(&overlay, "[provider]\nmodel = \"old\"\n").unwrap();
+    let before = std::fs::read_to_string(&overlay).unwrap();
+
+    for args in [
+        vec!["--route", "typo", "config", "set", "provider.model", "x"],
+        vec![
+            "--profile",
+            "work",
+            "--route",
+            "typo",
+            "config",
+            "set",
+            "provider.model",
+            "x",
+        ],
+        vec![
+            "--profile",
+            "work",
+            "--route",
+            "typo",
+            "config",
+            "unset",
+            "provider.model",
+        ],
+    ] {
+        let out = run(home.path(), &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} saved a pin the file cannot satisfy: {out:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&overlay).unwrap(),
+            before,
+            "{args:?} wrote the overlay anyway"
+        );
+    }
+}
