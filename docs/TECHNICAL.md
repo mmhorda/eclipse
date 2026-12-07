@@ -3644,7 +3644,10 @@ SSRF policy as the notice — `Reach::Public` for the built-in URL, `Reach::Anyw
 user wrote. `parse_release` reads `tag_name`, `html_url` and the assets, and picks the one whose
 name ends `-x86_64-unknown-linux-gnu.tar.gz` plus `SHA256SUMS`; the URLs come from the answer
 rather than from a template, which is what makes a mirror a mirror. A release with no Linux asset
-is refused with the asset names it does carry.
+is refused with the asset names it does carry, and so is one whose tarball name is not a single
+plain file name: the name is joined onto the work directory and the fetch creates that path before
+the digest is read, so `../`, a separator or an absolute path would write outside it (`#1061`).
+The check is `update::is_one_file_name`, asked at parse time and again in `release::download`.
 
 Then four checks, in this order, each of which leaves the install untouched when it fails:
 
@@ -3735,7 +3738,10 @@ the checkout with the user's credentials, and it does not go through this URL.
 **The badge** (`update::behind`, `update::Watch`). The notice is an event and `notified` is what
 keeps it to one line per answer; a badge is a comparison, so it is not gated by anything but
 `latest` vs `installed` — the same two rules (the ancestor check for `source`, `Version` ordering
-for `release`), factored out into `behind(marker, cache) -> Option<Behind>` so the CLI, the
+for `release`: build metadata after `+` is dropped from the whole tag before the `-` is read, so
+`0.24.5+build-1` is `0.24.5`, and a dot-separated candidate segment that is all digits compares as
+a number, so `rc.10` is after `rc.2` — `#1073`), factored out into `behind(marker, cache) ->
+Option<Behind>` so the CLI, the
 dashboard and the gateway cannot disagree. `Behind` carries both numbers as a reader would write
 them (`0.2.0` / `v0.3.0` for a release, two seven-character commits for a source install) and
 `line()` renders `↑ 0.3.0 available · eclipse upgrade`. `Watch` is the state directory plus the
