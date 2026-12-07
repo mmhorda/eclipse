@@ -2653,7 +2653,8 @@ impl Approver for TelegramApprover {
             return Decision::Allow;
         }
         let text = format!(
-            "🔐 `{}` wants to run\n\n{}\n\n{}",
+            "🔐 {} `{}` wants to run\n\n{}\n\n{}",
+            eclipse_core::tools::icon(&call.tool),
             call.tool,
             call.summary,
             clip(&call.args, 400)

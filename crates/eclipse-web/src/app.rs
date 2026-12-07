@@ -3954,6 +3954,7 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                             let mut row = serde_json::json!({
                                 "summary": calls::statement(&c.function.name, &c.function.arguments),
                                 "state": state.as_str(),
+                                "icon": eclipse_core::tools::icon(&c.function.name),
                             });
                             // `#656`: the parsed rows travel beside the stored output, so a
                             // reloaded edit draws the same rows as the live run and neither
@@ -7732,6 +7733,7 @@ async fn chat(
                             "name": name,
                             "arguments": arguments,
                             "summary": summary,
+                            "icon": eclipse_core::tools::icon(&name),
                         }),
                     )
                 }

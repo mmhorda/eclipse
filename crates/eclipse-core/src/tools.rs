@@ -2501,6 +2501,34 @@ impl Tool for Fetch {
     }
 }
 
+/// The face a tool wears on every surface (`#1095`).
+///
+/// One map, in core, because three surfaces draw tool calls — the dashboard, the chat and the
+/// terminal — and a reader who learned what `🖥` means in one of them should not have to learn a
+/// second vocabulary in the next. The fallback is a plain bullet rather than nothing: a tool this
+/// build does not know still has to line up with the others.
+pub fn icon(name: &str) -> &'static str {
+    match name {
+        "shell" | "script" => "🖥",
+        "execute_code" => "🐍",
+        "read_file" => "📄",
+        "write_file" => "📝",
+        "patch" => "🩹",
+        "search_files" => "🔍",
+        "list_dir" | "glob" => "📁",
+        "fetch" | "web_fetch" | "web_search" | "research" => "🌐",
+        "delegate" | "child" => "🧵",
+        "memory" | "recall" => "🧠",
+        "skill" | "skills" | "skill_view" => "📚",
+        "question" => "❓",
+        "plan" => "🗺",
+        "cron" => "⏰",
+        "flares" | "flare" => "🔥",
+        "approve" => "✋",
+        _ => "▫️",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
