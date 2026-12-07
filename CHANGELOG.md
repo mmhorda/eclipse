@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.5] — 2026-12-07
+
 ### Core
 
 - **A reply that carried both prose and a tool call reached no front-end when the provider did not
