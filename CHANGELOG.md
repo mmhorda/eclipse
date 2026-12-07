@@ -6,6 +6,67 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### CLI
+
+- **A piped answer to an approval was thrown away, and the prompt then blocked on `/dev/tty`**
+  (#1059). `answer_line` opened the terminal before it looked at stdin whenever stdin was not a
+  tty, so `echo y | eclipse run "…"` and every `printf 's\n' | …` script waited for a keystroke the
+  script would never make, and with no terminal at all the read returned nothing and the answer was
+  a refusal nobody gave. stdin is read first; `/dev/tty` is the fallback only when that read came
+  back empty, which is the `eclipse run -` case the fallback exists for (`#594`).
+- **`eclipse setup` echoed the API key and the Ollama Cloud token as they were typed** (#1062).
+  The wizard read them through the plain prompt with terminal echo on, so the secret sat in the
+  scrollback, in any recording and on any shared screen. The two secret prompts now read with
+  `ECHO` off through one guard (`crate::term::EchoOff`, shared with `eclipse web passwd`), which
+  restores the attributes on `Drop` and from a handler that re-raises the signal, so Ctrl-C cannot
+  leave a shell typing invisibly. A piped answer is unchanged: with no terminal the guard is inert.
+
+### TUI
+
+- **A question card overwrote an approval card, and a dropped card was reported as a timeout**
+  (#1067). A `question` arriving while an approval was up assigned `app.asking` over the frame, and
+  the approval's reply sender went with it — the gate then resolved through `UiApprover`, as if a
+  person had answered. Questions now queue in `pending_questions` beside `pending_approvals`, go up
+  through the same `show_next_card`, and an approval queued first is shown first. Separately, a card
+  whose channel was dropped was answered `Answered::timed_out()` — the policy's "nobody answered
+  before the clock ran out" — even when the clock never ran; only an actual expiry says that now,
+  and a dropped card is `Decision::Defer`.
+### Core
+
+- **`env -i <cmd>` dropped the program from the danger check, so a destructive command ran with no
+  approval card** (#1056). `program_position` skipped a wrapper's flags from one list shared by
+  every wrapper, so `-i` — `xargs`'s replacement string, but for `env` the *ignore-environment*
+  switch — consumed `rm` on `env -i rm -rf build`, the program was read as `build`, and the `rm`
+  was never classified: it ran unasked and uncheckpointed. The value flags are now per wrapper,
+  and `env -i`, `env -u NAME`, `env FOO=bar` and `xargs -i` all resolve to the program behind them.
+- **`/goal --gate` ran its command with `AllowAll`** (#1058). The gate goes through the `shell`
+  tool, but it was dispatched with a blanket allow on the theory that the person typed the command
+  themselves — while `/goal` is served on the dashboard too, and that front refuses a `!command`
+  line so a browser token cannot run a shell. A gate now takes the run's own approver: the
+  terminal asks, the dashboard draws its approval card, and a front that cannot ask (a `/loop` tick
+  in the gateway) refuses and says so. A harmless gate still runs unattended.
+
+### Plugins
+
+- **A manifest declaring `tool_call` took the deferral router's slot** (#1065). The three deferral
+  tools are registered after the plugin tools are matched, so their names were not in the set a
+  manifest is checked against: `tool_call` registered as plugin code without `override = true`,
+  and every deferred call the model made reached the plugin instead of the built-in router. The
+  three names are reserved before plugins load, so they carry the same rule as `shell`.
+
+### CLI
+
+- **`doctor --fix` dropped every online finding after a repair** (#1060). The re-check rebuilt the
+  finding list from the config and the local checks, so the `provider`, `search` and `audio` rows
+  went with the old vector — including a `Problem` saying the model endpoint could not be reached —
+  and the tally counted a healthy install and exited 0. The probe rows now survive the re-check, so
+  a stale lock can be cleared without the dead endpoint being reported as fine.
+- **`/set` inside a profile session edited the base config every profile shares** (#1063). It wrote
+  `Where::config` and then proved the edit with the overlay layered on top, so the shared file
+  changed while the value printed back was the overlay's — an edit that looked like it did nothing.
+  `/set` now resolves the same write target `config set` does (the profile's own `config.toml`,
+  created when the profile has none), in both the REPL and the interface.
+
 ## [0.24.5] — 2026-12-07
 
 ### Core

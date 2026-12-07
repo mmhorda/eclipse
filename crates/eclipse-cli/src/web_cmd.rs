@@ -144,56 +144,20 @@ fn is_tty() -> bool {
 
 /// Read a line with the terminal's echo turned off, and turn it back on even when the read fails.
 ///
-/// `libc` rather than a crate: the workspace has no password-prompt dependency that resolves
-/// offline, and this is thirty lines of `termios`. The guard is a struct so a `return` on an I/O
-/// error cannot leave the terminal in raw-echo-off — the failure mode that makes a shell look
-/// broken rather than a command look wrong.
+/// The guard is [`crate::term::EchoOff`], the same one `eclipse setup` uses for an API key: a
+/// struct, so a `return` on an I/O error cannot leave the terminal echoing nothing — the failure
+/// mode that makes a shell look broken rather than a command look wrong.
 fn prompt_quiet(what: &str) -> Result<String> {
     print!("{what}");
     std::io::stdout().flush().ok();
-    #[cfg(unix)]
-    let _guard = EchoOff::new();
+    // Restores the echo on `Drop`, and on the signals that end a foreground process (`#1062`).
+    let _guard = crate::term::EchoOff::new();
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
         .context("reading the password")?;
     println!();
     Ok(line.trim_end_matches(['\n', '\r']).to_string())
-}
-
-#[cfg(unix)]
-struct EchoOff {
-    saved: Option<libc::termios>,
-}
-
-#[cfg(unix)]
-impl EchoOff {
-    fn new() -> Self {
-        // SAFETY: `tcgetattr`/`tcsetattr` are called on stdin with a correctly sized `termios`,
-        // and the saved copy is restored in `Drop`.
-        unsafe {
-            let mut term: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut term) != 0 {
-                return Self { saved: None };
-            }
-            let saved = term;
-            term.c_lflag &= !libc::ECHO;
-            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &term);
-            Self { saved: Some(saved) }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for EchoOff {
-    fn drop(&mut self) {
-        if let Some(saved) = self.saved {
-            // SAFETY: restoring the exact attributes that were read a moment ago.
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &saved);
-            }
-        }
-    }
 }
 
 /// `KEY=value` in `.env` text, unquoted or quoted, without going through the strict parser: this

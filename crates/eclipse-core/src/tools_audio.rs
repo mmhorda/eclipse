@@ -424,8 +424,17 @@ impl Tool for SpeakTool {
             Some(secs) => format!("{secs:.1}s"),
             None => "duration unknown".to_string(),
         };
+        // Name the container the bytes actually are. The speech endpoint this repository's own
+        // route talks to answers WAV whatever `response_format` asked for, so a reply that only
+        // echoes the requested extension describes a file that is not on disk (#1071).
+        let container = crate::audio::container_of(&audio_bytes).unwrap_or("audio");
+        let container_note = if container.eq_ignore_ascii_case(&format) {
+            format!(", {container}")
+        } else {
+            format!(", {container} bytes rather than {format}")
+        };
         Ok(format!(
-            "wrote `{display_path}` ({} bytes, {duration_label})",
+            "wrote `{display_path}` ({} bytes, {duration_label}{container_note})",
             audio_bytes.len()
         ))
     }
@@ -821,6 +830,64 @@ mod tests {
         assert!(
             !escape_abs.exists(),
             "must not create file outside workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_refuses_a_200_ok_html_error_page_instead_of_writing_it_as_audio() {
+        let ws = tempfile::tempdir().unwrap();
+        let page = b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>".to_vec();
+        let (base, _req_rx) = mock_http("200 OK", "text/html; charset=utf-8", page).await;
+
+        let route = AudioRoute {
+            route_name: "tts".into(),
+            base_url: base,
+            model: "kokoro".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let tool = Arc::new(SpeakTool::new(route, ws.path().to_path_buf()));
+        let out = dispatch(tool, "speak", json!({"text": "hello world"})).await;
+
+        assert!(
+            out.is_error,
+            "a success status with an HTML body is not audio: {}",
+            out.output
+        );
+        assert!(out.output.contains("HTML"), "{}", out.output);
+        assert!(
+            !out.output.contains("wrote"),
+            "nothing may be reported as written: {}",
+            out.output
+        );
+        assert_eq!(
+            std::fs::read_dir(ws.path()).unwrap().count(),
+            0,
+            "no file may be left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_names_the_container_received_when_the_endpoint_ignores_the_requested_format() {
+        let ws = tempfile::tempdir().unwrap();
+        let wav = silent_wav_seconds(1);
+        let (base, _req_rx) = mock_http("200 OK", "audio/wav", wav).await;
+
+        let route = AudioRoute {
+            route_name: "tts".into(),
+            base_url: base,
+            model: "kokoro".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let tool = Arc::new(SpeakTool::new(route, ws.path().to_path_buf()));
+        let out = dispatch(tool, "speak", json!({"text": "hello", "format": "mp3"})).await;
+
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("WAV bytes rather than mp3"),
+            "the reply must name the container that arrived: {}",
+            out.output
         );
     }
 

@@ -12,7 +12,7 @@ use crate::ui::{self, Style};
 use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::tools::Approver;
 use std::collections::HashSet;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 
 /// Nobody to ask, and a run that must not answer on the user's behalf: every gated call is
@@ -246,26 +246,49 @@ fn read_answer(
     eclipse_core::question::Answer::answered([line.to_string()])
 }
 
-/// One line from the person, from the terminal they are actually at.
+/// One line from the person: the pipe they were fed, or the terminal they are at.
 ///
-/// `eclipse run -` reads the task from stdin to EOF, so the first gate after it reads an empty
-/// line and reports "declined at the prompt" — a refusal nobody made, told to the model as fact
-/// (`#594`). When stdin is not a terminal but the process has one, the question goes to `/dev/tty`
-/// and the answer comes from there. With no terminal at all the read returns nothing, which is a
-/// refusal for the right reason: nobody was asked.
+/// stdin comes first, always (`#1059`). `echo y | eclipse run "…"` and every `printf 's\n' | …`
+/// script supply the answer there, and asking `/dev/tty` first threw it away and waited for a
+/// keystroke the script would never make. `/dev/tty` is the fallback only when stdin gave nothing,
+/// which is exactly the `eclipse run -` case: the task consumed stdin to EOF, so the gate after it
+/// reads zero bytes while a person is still at a terminal (`#594`). With no terminal at all both
+/// reads return nothing, which is a refusal for the right reason: nobody was asked.
 fn answer_line() -> std::io::Result<Option<String>> {
-    let mut line = String::new();
-    if !std::io::stdin().is_terminal() {
-        if let Ok(tty) = std::fs::File::open("/dev/tty") {
-            let read = std::io::BufReader::new(tty).read_line(&mut line)?;
-            return Ok((read > 0).then_some(line));
-        }
+    let terminal = std::io::stdin().is_terminal();
+    let mut stdin = std::io::stdin().lock();
+    if terminal {
+        return answer_from(&mut stdin, None);
     }
-    let read = std::io::stdin().lock().read_line(&mut line)?;
+    match std::fs::File::open("/dev/tty") {
+        Ok(tty) => {
+            let mut tty = std::io::BufReader::new(tty);
+            answer_from(&mut stdin, Some(&mut tty))
+        }
+        Err(_) => answer_from(&mut stdin, None),
+    }
+}
+
+/// stdin first; the terminal only when stdin is already at its end.
+///
+/// Split out of `answer_line` so the order is a fact a test can hold without a PTY: the two readers
+/// are handed in, as the pipe and the terminal it stands in for.
+fn answer_from(
+    stdin: &mut dyn std::io::BufRead,
+    tty: Option<&mut dyn std::io::BufRead>,
+) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
     // `#869`: the end of the input is not an empty line. A pipe that closed, `/dev/null` and a
     // background task with no keyboard all read zero bytes, and reading that as "enter alone" told
     // the model a person had refused a call nobody was asked about.
-    Ok((read > 0).then_some(line))
+    if stdin.read_line(&mut line)? > 0 {
+        return Ok(Some(line));
+    }
+    let Some(tty) = tty else {
+        return Ok(None);
+    };
+    let mut typed = String::new();
+    Ok((tty.read_line(&mut typed)? > 0).then_some(typed))
 }
 
 /// The `[y/s/N]` question, for a pipe or a terminal without raw mode.
@@ -466,6 +489,37 @@ fn one_line(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#1059`: an answer on a pipe is the answer, even when the process also has a terminal.
+    #[test]
+    fn a_piped_answer_is_taken_before_the_terminal_is_asked() {
+        let mut piped: &[u8] = b"s\n";
+        let mut tty = std::io::Cursor::new(b"y\n".to_vec());
+        let terminal: &mut dyn std::io::BufRead = &mut tty;
+        assert_eq!(
+            answer_from(&mut piped, Some(terminal)).unwrap().as_deref(),
+            Some("s\n")
+        );
+        assert_eq!(tty.position(), 0, "the terminal was never read");
+    }
+
+    /// `#594`: `eclipse run -` has taken stdin to EOF, so the gate falls through to `/dev/tty`.
+    #[test]
+    fn an_empty_pipe_falls_through_to_the_terminal() {
+        let mut piped: &[u8] = b"";
+        let mut tty: &[u8] = b"y\n";
+        assert_eq!(
+            answer_from(&mut piped, Some(&mut tty)).unwrap().as_deref(),
+            Some("y\n")
+        );
+    }
+
+    /// `#869`: no pipe and no terminal is nobody, not a blank line read as "enter alone".
+    #[test]
+    fn no_input_and_no_terminal_reads_as_no_answer() {
+        let mut piped: &[u8] = b"";
+        assert_eq!(answer_from(&mut piped, None).unwrap(), None);
+    }
 
     #[test]
     fn the_plain_prompt_reads_the_three_answers_and_defaults_to_no() {
