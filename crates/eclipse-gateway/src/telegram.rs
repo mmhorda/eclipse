@@ -1808,15 +1808,27 @@ fn remember(token: &str, card: PendingCard) {
     map.insert(token.to_string(), card);
 }
 
-/// One button per row: a model name is long, and two in a row turns both into ellipses. The
-/// payload is `"<token>:<choice>"` — Telegram caps `callback_data` at 64 bytes, and a token plus
-/// two digits is nowhere near it.
-fn keyboard(buttons: &[(String, String)]) -> serde_json::Value {
-    let rows: Vec<serde_json::Value> = buttons
+/// The keyboard, laid out a row at a time. The payload is `"<token>:<choice>"` — Telegram caps
+/// `callback_data` at 64 bytes, and a token plus two digits is nowhere near it.
+fn keyboard_rows(rows: &[Vec<(String, String)>]) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = rows
         .iter()
-        .map(|(label, data)| serde_json::json!([{ "text": label, "callback_data": data }]))
+        .map(|row| {
+            let buttons: Vec<serde_json::Value> = row
+                .iter()
+                .map(|(label, data)| serde_json::json!({ "text": label, "callback_data": data }))
+                .collect();
+            serde_json::Value::Array(buttons)
+        })
         .collect();
     serde_json::json!({ "inline_keyboard": rows })
+}
+
+/// One button per row: a model name is long, and two in a row turns both into ellipses.
+fn keyboard(buttons: &[(String, String)]) -> serde_json::Value {
+    let rows: Vec<Vec<(String, String)>> =
+        buttons.iter().map(|button| vec![button.clone()]).collect();
+    keyboard_rows(&rows)
 }
 
 /// The empty keyboard: what removes the buttons from a card that has been answered.
@@ -1826,6 +1838,19 @@ fn no_keyboard() -> serde_json::Value {
 
 fn card_token() -> Option<String> {
     eclipse_core::token::random_hex(6).ok()
+}
+
+/// The models, with the one in force marked: a list where every row looks identical is a list
+/// you have to read twice (`#1095`).
+fn model_buttons(models: &[String], current: &str, token: &str) -> Vec<(String, String)> {
+    models
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let face = if name == current { "✅" } else { "▫️" };
+            (format!("{face} {name}"), format!("{token}:{i}"))
+        })
+        .collect()
 }
 
 fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
@@ -1866,7 +1891,7 @@ async fn model_card(state: &Shared, bot_name: &str) -> LaneAnswer {
         let buttons: Vec<(String, String)> = providers
             .iter()
             .enumerate()
-            .map(|(i, (_, label))| (label.clone(), format!("{token}:{i}")))
+            .map(|(i, (_, label))| (format!("📡 {label}"), format!("{token}:{i}")))
             .collect();
         remember(
             &token,
@@ -1877,7 +1902,7 @@ async fn model_card(state: &Shared, bot_name: &str) -> LaneAnswer {
         );
         return LaneAnswer::Card {
             text: format!(
-                "model: {current}\n{} endpoint(s) — pick the provider:",
+                "🤖 model: {current}\n📡 {} endpoint(s) — pick the provider:",
                 providers.len()
             ),
             markup: keyboard(&buttons),
@@ -1905,8 +1930,8 @@ async fn model_card(state: &Shared, bot_name: &str) -> LaneAnswer {
                 },
             );
             LaneAnswer::Card {
-                text: format!("model: {current}\npick the model for `{label}`:"),
-                markup: keyboard(&buttons_for(&models, &token)),
+                text: format!("🤖 model: {current}\n🧩 pick the model for `{label}`:"),
+                markup: keyboard(&model_buttons(&models, &current, &token)),
             }
         }
         Err(why) => LaneAnswer::Text(format!(
@@ -1923,7 +1948,7 @@ struct Pressed {
 
 fn stale_press() -> Pressed {
     Pressed {
-        toast: "this card is no longer live — /model draws a fresh one".to_string(),
+        toast: "⌛ this card is no longer live — /model draws a fresh one".to_string(),
         redraw: None,
     }
 }
@@ -2213,6 +2238,7 @@ async fn run_bot_turn(
     // `#1095`: the gate is a card in this chat, so the run gets the lane it came from.
     let approver = TelegramApprover {
         lane,
+        session: session_id.clone(),
         pressed: AtomicBool::new(false),
     };
     let opts = RunOptions {
@@ -2241,6 +2267,33 @@ async fn run_bot_turn(
 
 /// How long a gate card waits for a press (`#1095`). Long enough to read a refusal on a phone
 /// and answer it; short enough that a card someone walked away from cannot hold a turn all day.
+/// Standing "allow for this session" grants (`#1095`): which tool a person has already said
+/// yes to, per session.
+///
+/// In memory, keyed by the session whose transcript the grant belongs to. A restart is a fresh
+/// conversation, and a permission nobody remembers giving should not outlive the process that
+/// showed the card.
+fn session_grants() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), ()>> {
+    static GRANTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), ()>>,
+    > = std::sync::OnceLock::new();
+    GRANTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn grant_for_session(session: &str, tool: &str) {
+    session_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((session.to_string(), tool.to_string()), ());
+}
+
+fn session_granted(session: &str, tool: &str) -> bool {
+    session_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&(session.to_string(), tool.to_string()))
+}
+
 const GATE_SECS: u64 = 300;
 
 /// Where a run talks back to the chat it came from (`#1095`).
@@ -2267,12 +2320,15 @@ impl Lane {
     /// `None` is "nobody pressed": the deadline passed, the card stopped being live in the same
     /// breath — a press after this point must not answer a question the run has given up on — and
     /// the card is rewritten to say so.
+    /// `inline` puts every choice on one row — a yes/no/a-dozen-times question reads as one
+    /// decision, while a list of model names has to stay one per row to be legible.
     async fn gate(
         &self,
         text: &str,
         labels: &[String],
         done: &[String],
         expired: &str,
+        inline: bool,
     ) -> Option<usize> {
         let token = card_token()?;
         let buttons: Vec<(String, String)> = labels
@@ -2296,7 +2352,16 @@ impl Lane {
             &self.api_base,
             &self.token,
             self.chat_id,
-            Reply::card(text, None, self.thread, &keyboard(&buttons)),
+            Reply::card(
+                text,
+                None,
+                self.thread,
+                &if inline {
+                    keyboard_rows(std::slice::from_ref(&buttons))
+                } else {
+                    keyboard(&buttons)
+                },
+            ),
             self.timeout,
         )
         .await;
@@ -2377,6 +2442,9 @@ async fn send_chat_action(lane: &Lane) -> Result<(), String> {
 /// The two gates on a chat lane (`#1095`): a card with buttons, and a wait for the press.
 struct TelegramApprover {
     lane: Lane,
+    /// The session whose transcript this turn extends: the key a standing grant is kept under
+    /// (`#1095`).
+    session: String,
     /// Whether the last gate was answered by a person or by the clock. `#848` was the bug of
     /// recording a policy refusal as the user's; the log keeps that distinction now that this
     /// lane really does ask somebody.
@@ -2389,25 +2457,51 @@ impl Approver for TelegramApprover {
     /// reason the model can read, and a card nobody answers refuses it too — fail-closed, but said
     /// in the chat rather than decided silently.
     async fn decide(&self, call: &Pending) -> Decision {
+        // A standing yes from earlier in this conversation: the person already answered this
+        // question, and asking it again on every call of a long task is how a card becomes
+        // something to dismiss without reading (`#1095`).
+        if session_granted(&self.session, &call.tool) {
+            self.pressed.store(true, Ordering::Relaxed);
+            return Decision::Allow;
+        }
         let text = format!(
-            "`{}` wants to run\n\n{}\n\n{}",
+            "🔐 `{}` wants to run\n\n{}\n\n{}",
             call.tool,
             call.summary,
             clip(&call.args, 400)
         );
-        let labels = ["Allow".to_string(), "Deny".to_string()];
-        let done = ["allowed — running it".to_string(), "denied".to_string()];
+        let labels = [
+            "✅ Allow".to_string(),
+            "🟢 Allow for this session".to_string(),
+            "⛔ Deny".to_string(),
+        ];
+        let done = [
+            "✅ allowed — running it".to_string(),
+            format!(
+                "🟢 allowed — `{}` will not ask again this session",
+                call.tool
+            ),
+            "⛔ denied".to_string(),
+        ];
         match self
             .lane
             .gate(
                 &text,
                 &labels,
                 &done,
-                "expired — nobody answered, so the call was refused",
+                "⌛ expired — nobody answered, so the call was refused",
+                // One decision, one row: short labels, and a refusal beside the yes is what
+                // makes it a choice rather than a wall.
+                true,
             )
             .await
         {
             Some(0) => {
+                self.pressed.store(true, Ordering::Relaxed);
+                Decision::Allow
+            }
+            Some(1) => {
+                grant_for_session(&self.session, &call.tool);
                 self.pressed.store(true, Ordering::Relaxed);
                 Decision::Allow
             }
@@ -2447,16 +2541,24 @@ impl Approver for TelegramApprover {
     /// moves on — and the card says so rather than pretending to be a checklist.
     async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
         use eclipse_core::question::Answer;
-        let mut labels: Vec<String> = asked.options.iter().map(|o| o.label.clone()).collect();
-        labels.push("Decline".to_string());
+        // A number per option: the card is a menu, and a menu without numbers reads like a
+        // list of links (`#1095`).
+        const NUMBERS: [&str; 10] = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+        let mut labels: Vec<String> = asked
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| format!("{} {}", NUMBERS.get(i).copied().unwrap_or("▫️"), o.label))
+            .collect();
+        labels.push("🚫 Decline".to_string());
         let mut done: Vec<String> = asked
             .options
             .iter()
             .map(|o| format!("chosen: {}", o.label))
             .collect();
-        done.push("declined".to_string());
+        done.push("🚫 declined".to_string());
         let text = format!(
-            "{}\n\n{}{} option(s)",
+            "❓ {}\n\n{}{} option(s)",
             asked.question,
             if asked.multi {
                 "this question allows more than one answer; this pick is one of them\n"
@@ -2467,7 +2569,7 @@ impl Approver for TelegramApprover {
         );
         match self
             .lane
-            .gate(&text, &labels, &done, "expired — nobody answered")
+            .gate(&text, &labels, &done, "⌛ expired — nobody answered", false)
             .await
         {
             Some(i) if i < asked.options.len() => {
@@ -3040,9 +3142,15 @@ mod tests {
 
     /// The `callback_data` of the `n`th button on a recorded card.
     fn button_at(send: &RecordedSend, n: usize) -> Option<String> {
+        button_in(send, n, 0)
+    }
+
+    /// The payload of the `col`-th button of the `row`-th row (`#1095`): the gate is one row of
+    /// three, so a press on the second choice is not a press on the second row.
+    fn button_in(send: &RecordedSend, row: usize, col: usize) -> Option<String> {
         let markup = send.markup.as_ref()?;
         let rows = markup["inline_keyboard"].as_array()?;
-        rows.get(n)?[0]["callback_data"]
+        rows.get(row)?[col]["callback_data"]
             .as_str()
             .map(str::to_string)
     }
@@ -3322,7 +3430,12 @@ mod tests {
 
     /// A gate on this lane, pointed at the stub, with a one-second deadline.
     fn gate_on(tg: &FakeTelegram) -> Arc<TelegramApprover> {
+        gate_in_session(tg, "s-test")
+    }
+
+    fn gate_in_session(tg: &FakeTelegram, session: &str) -> Arc<TelegramApprover> {
         Arc::new(TelegramApprover {
+            session: session.to_string(),
             lane: Lane {
                 client: reqwest::Client::new(),
                 api_base: tg.base_url.clone(),
@@ -3358,7 +3471,7 @@ mod tests {
         let pressed = press(st.clone(), &data).await;
         assert_eq!(
             pressed.redraw.expect("the card is rewritten").0,
-            "allowed — running it"
+            "✅ allowed — running it"
         );
 
         let answered = asked.await.unwrap();
@@ -3370,6 +3483,71 @@ mod tests {
         assert!(
             matches!(answered.by, Decider::User),
             "the press is the person's answer, not the lane's rule"
+        );
+    }
+
+    /// `#1095`: "allow for this session" is a standing grant — the same tool in the same
+    /// session does not draw a card again, while another session still asks. A card on every
+    /// call of a long task is a card nobody reads.
+    #[tokio::test]
+    async fn allowing_for_the_session_stops_the_next_card_for_that_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_in_session(&tg, "session-with-a-grant");
+
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move {
+                gate.decide(&Pending::new(
+                    "",
+                    "shell",
+                    "rm -rf /tmp/x".to_string(),
+                    String::new(),
+                ))
+                .await
+            }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let data = button_in(&sent[0], 0, 1).expect("an 'allow for this session' button");
+        let _ = press(st.clone(), &data).await;
+        assert!(matches!(asked.await.unwrap(), Decision::Allow));
+
+        // The same tool, the same session: no card, still a yes.
+        let again = gate
+            .decide(&Pending::new(
+                "",
+                "shell",
+                "rm -rf /tmp/y".to_string(),
+                String::new(),
+            ))
+            .await;
+        assert!(matches!(again, Decision::Allow));
+        assert_eq!(
+            tg.sent.lock().unwrap().len(),
+            1,
+            "the second call drew no card"
+        );
+
+        // Another session gets its own card: a grant is about a conversation, not a process.
+        let other = gate_in_session(&tg, "another-session");
+        let elsewhere = other
+            .decide(&Pending::new(
+                "",
+                "shell",
+                "rm -rf /tmp/z".to_string(),
+                String::new(),
+            ))
+            .await;
+        assert!(
+            matches!(elsewhere, Decision::Deny(_)),
+            "nobody pressed there"
+        );
+        assert_eq!(
+            tg.sent.lock().unwrap().len(),
+            2,
+            "the other session was asked"
         );
     }
 

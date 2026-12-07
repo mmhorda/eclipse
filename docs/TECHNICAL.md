@@ -3999,6 +3999,15 @@ allow-check and never fails a turn: a dead download is one line in the prompt. O
 is sent (`sendPhoto` for a picture under 10 MB, `sendDocument` otherwise, never `sendVideo`,
 which re-encodes on some clients) and what the prose says.
 
+**Standing grants (`#1095`).** The gate offers three choices in one row (`keyboard_rows`,
+because a decision reads as one row while a list of names has to stay one per row). The
+second, `Allow for this session`, writes `(session_id, tool)` into `session_grants()` — a
+process-wide `Mutex<HashMap>` — and `decide` consults it before drawing anything, so the
+next call of that tool costs no card at all. The key is the session id, so a grant covers the
+conversation and not the bot or the tool everywhere; it is in memory, so a restart forgets
+it, which is the honest lifetime for a permission nobody will remember granting. `answer()`
+still reports `Decider::User` — a person did say yes, earlier.
+
 **The lane announces itself (`#1095`).** `setMyCommands` publishes the table filtered to
 `Front::Telegram` once per lane, before the first poll; a typing action ticks every four
 seconds while a turn runs; `edited_message` is subscribed to and answered with one line rather
