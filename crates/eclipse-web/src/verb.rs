@@ -84,14 +84,22 @@ pub fn bang_refusal(line: &str, terminal: bool) -> Option<Answer> {
     )))
 }
 
-/// Run one command and answer it. `arg` is the text after the word, trimmed, exactly as `parse`
-/// gives it; `session` is the session the composer is holding, if any.
-pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<&str>) -> Answer {
+/// Run one command and answer it. `front` is what to call the interface in a sentence: the
+/// dashboard and the Telegram lane run this same function (`#1095`), and `/help` lists what the
+/// front that asked actually has. `arg` is the text after the word, trimmed, exactly as `parse`
+/// gives it; `session` is the session the front is holding, if any.
+pub async fn serve(
+    st: &AppState,
+    front: Front,
+    command: &Command,
+    arg: &str,
+    session: Option<&str>,
+) -> Answer {
     let arg = arg.trim();
     match command.name {
         // The table's own words, for this front: no `!command` line, because the dashboard has no
         // bang.
-        "/help" => Answer::said(commands::help(Front::Web)),
+        "/help" => Answer::said(commands::help(front)),
         // The dashboard has no session until a message arrives, so this is a promise rather than a
         // switch: the page drops the id it holds and the next turn opens a new one.
         "/new" => Answer {
@@ -304,7 +312,8 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
         // with an arm above. Said plainly rather than invented, because a silent no is what this
         // change exists to remove.
         other => Answer::refused(format!(
-            "{other} has no implementation in the dashboard — that is a bug, not a refusal"
+            "{other} has no implementation in {} — that is a bug, not a refusal",
+            front.place()
         )),
     }
 }
