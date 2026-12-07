@@ -6,6 +6,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Telegram
+- **The lane hears when it is added to a chat, and says the id** (#1095). `allowed_updates` never
+  named `my_chat_member`, so a bot invited to a group sat there ignoring every message — the chat
+  id was not in `allowed_chats`, and nothing said so — and a bot kicked from one still looked
+  healthy. Both now become one log line naming the chat and whether it may be answered, which is
+  the same first-run problem `/id` answers from inside the chat.
+
 ### Shell
 - **A large `env` is read while the login shell runs** (#1109 follow-up). The first cut asked for the
   login `PATH` and read its answer only after the shell exited, so on a host whose environment is

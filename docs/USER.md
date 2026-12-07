@@ -3579,6 +3579,12 @@ waits for ever on a phone nobody is holding is a turn that has hung. The `questi
 one numbered button per option plus `🚫 Decline`, and the answer the model reads is the
 **label**, not a number.
 
+**Adding the bot to a group is announced.** The gateway log names the chat — `Family chat
+(-1001234567890)` — and says whether it is in `allowed_chats`: a bot that joins a group it may not
+answer otherwise sits there silently ignoring everything, which looks exactly like a bot that was
+never invited. Being removed or demoted is logged the same way, so a lane that stops answering
+leaves a reason behind.
+
 **Commands are answered in the chat.** A message that starts with `/` is resolved against the
 same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`, `/id`, `/set`,
 `/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive` — and

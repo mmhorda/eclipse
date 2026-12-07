@@ -3954,6 +3954,10 @@ forwarded (the dashboard made the same call in `#254`). `/new` acts on the conve
 parser asks the table before it reads `/word` as a bot name, so a bot called `status` still
 serves `/status`, and `/help@bot_username` loses its target before it is parsed.
 
+**Membership (`#1095`).** `getUpdates` also subscribes to `my_chat_member`, and every such
+update becomes one log line and never a turn: `membership_note` says whether the chat may be
+answered, because a chat id the allowlist lacks cannot be discovered from outside the chat.
+
 **Buttons (`#1095`).** `getUpdates` subscribes to `message` and `callback_query`. A press is
 acknowledged with `answerCallbackQuery` — Telegram spins the client until it arrives — and is
 never treated as a prompt. `SendMessagePayload` carries `message_thread_id`, so a forum topic
