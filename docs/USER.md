@@ -340,7 +340,7 @@ order:
 | Question | What it sets |
 |---|---|
 | Where the model lives | a preset: `server` (type the URL), `ollama` (a local Ollama at `127.0.0.1:11434/v1`) or `ollama-cloud`. A preset writes the address and the wire profile for you; only `server` asks for a URL |
-| API key | written to `.env` as `ECLIPSE_API_KEY` — or `OLLAMA_API_KEY` for the Ollama Cloud preset, so a second provider's key cannot overwrite it. The config only names the variable. Empty for a local server that wants none, and a probe that fails is reported, never a reason to write nothing |
+| API key | written to `.env` as `ECLIPSE_API_KEY` — or `OLLAMA_API_KEY` for the Ollama Cloud preset, so a second provider's key cannot overwrite it. The config only names the variable. Empty for a local server that wants none, and a probe that fails is reported, never a reason to write nothing. Typed with terminal echo off, so the key is not printed and stays out of the scrollback |
 | Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
 | Wire profile | `provider.profile` — `openai` for almost everything, `custom` for any local OpenAI-compatible server (llama.cpp, llama-swap, vLLM). It was called `llamacpp` before 0.19.0 and that spelling still works. A preset fills this in and does not ask |
 | Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the four policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Picking a preset writes all four |
@@ -569,7 +569,9 @@ Three things to know about a write:
 The same catalogue is behind `/settings` and `/set` in the interface — every key, its value, and
 `(default)` where the file does not say so — and behind the dashboard's settings panel. A secret
 shows as `(set)` or `(not set)`: printing a key onto a terminal that might be screenshared is a
-leak, and "is it set" is the question worth answering. Each key says when it applies:
+leak, and "is it set" is the question worth answering. `/set` writes the same file `config set`
+writes: under `--profile` that is the profile's own `config.toml`, so a session in a profile cannot
+change the base file the other profiles read. Each key says when it applies:
 
 ```
 provider.model = "qwen3-coder"
@@ -2160,6 +2162,11 @@ After every turn the judge (on the `aux` route: `[provider] aux`) answers one of
 
 - **A "done" that a gate contradicts is not done.** With `--gate <cmd>`, the command must exit 0;
   if it does not, the goal stays open and the note says the gate failed.
+- **A gate that would destroy something asks first.** The gate runs as an ordinary `shell` call,
+  so under `shell = "dangerous"` the default — a `--gate "rm -rf build"` needs approval like any
+  other destructive command: the terminal prompts, the dashboard shows its approval card. Where
+  nobody can be asked (a `/loop` tick in the gateway, a cron job) the gate is refused and the goal
+  stays open rather than the command running unattended.
 - **A judge that answers something other than those three words is not read as success.** One bad
   answer is tolerated as "continue"; the second stops the goal as `blocked`.
 - **The budget is out loud.** The last turn it allows ends the goal with a note saying the budget
@@ -3334,6 +3341,11 @@ session asks again.
 Through a pipe, a script or `-y`, there is no menu and no arrow keys: the prompt is
 `? Allow <tool>: <summary> [y/s/N]`, where `y` is once, `s` is the session and anything
 else (including end of input) declines, and the model is told the user declined.
+
+The answer is read from stdin, so `echo y | eclipse run "…"` and a scripted `printf 's\n' |`
+approve without a terminal. The terminal is only asked when stdin was already read to its end —
+the `eclipse run -` case, where the task itself came from stdin and there is nothing left in it to
+answer with.
 
 `-y/--yes` approves every `ask` tool automatically: use it only for prompts and
 workspaces you trust, because that includes arbitrary `shell` commands. `-y` does not

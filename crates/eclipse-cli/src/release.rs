@@ -306,6 +306,15 @@ fn fetch(asked: &str, cfg: &UpdateConfig) -> std::result::Result<Release, String
 /// Fetch the tarball and its digests into `work`. Both, or neither is used: a tarball with no
 /// `SHA256SUMS` cannot be checked and is not installed.
 fn download(latest: &Release, work: &Path) -> Result<(PathBuf, PathBuf)> {
+    // `#1061`, defence in depth beside `parse_release`'s refusal: the join is where the escape
+    // happens, and `http::download` creates and truncates whatever the join names before the
+    // digest is checked. A name that is not one plain file name never reaches it.
+    if !update::is_one_file_name(&latest.tarball_name) {
+        bail!(
+            "could not download {:?}: it is not one file name. Nothing was replaced",
+            latest.tarball_name
+        );
+    }
     let tarball = work.join(&latest.tarball_name);
     let sums = work.join(update::SUMS_NAME);
     let (want_tar, want_sums) = (tarball.clone(), sums.clone());
@@ -1008,6 +1017,34 @@ mod tests {
     /// `#412`: the check requires three binaries and the message named two, so a tarball missing
     /// only `eclipse-gateway` was described as though `eclipse` and `eclipse-web` were wrong — at
     /// the one moment when nothing has been replaced and the message is all the reader has.
+    /// `#1061`: the second line of defence. Even a `Release` built by hand (or by a future caller
+    /// that skips `parse_release`) cannot make the downloader write outside its work dir.
+    #[test]
+    fn a_tarball_name_that_leaves_the_work_dir_is_refused_before_the_fetch() {
+        let work = tempfile::tempdir().unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let leaf = format!("eclipse-batch-c-victim-{}-{stamp}", std::process::id());
+        let outside = work.path().parent().unwrap().join(&leaf);
+        std::fs::write(&outside, b"untouched").unwrap();
+        let latest = Release {
+            tag: "v0.3.0".into(),
+            version: Version::parse("0.3.0").unwrap(),
+            tarball_url: "https://example.invalid/linux".into(),
+            tarball_name: format!("../{leaf}"),
+            sums_url: "https://example.invalid/sums".into(),
+            page: None,
+        };
+        let refused = download(&latest, work.path())
+            .expect_err("an escaping name must be refused")
+            .to_string();
+        assert!(refused.contains("not one file name"), "{refused}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+        let _ = std::fs::remove_file(&outside);
+    }
+
     #[test]
     fn a_tarball_missing_one_binary_names_the_one_it_is_missing() {
         let dir = tempfile::tempdir().unwrap();

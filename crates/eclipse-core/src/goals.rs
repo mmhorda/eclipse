@@ -575,13 +575,27 @@ pub fn apply(goal: &mut Goal, verdict: Verdict, why: Option<String>, now_ms: i64
     // state, so an `Unreadable` turn that happened to be the last one the budget allowed left the
     // goal `Active` at `turns == budget`: no turn owed, and a read-out saying "active N/N" for the
     // rest of the session. One rule here covers every verdict.
-    if goal.state == State::Active && goal.turns >= goal.budget {
-        goal.state = State::Done;
-        goal.note = Some(format!(
-            "the turn budget ran out after {} turn(s); it did not finish",
-            goal.turns
-        ));
+    end_at_budget(goal);
+}
+
+/// The budget rule, in one place: a goal that has spent its turns ends, whatever ended the turn.
+///
+/// `wants_turn()` turns false at the budget, so a goal left `Active` there is owed no turn and is
+/// never advanced again — while `/goal status` reads `active N/N` and the gateway's sweeper keeps
+/// claiming the session every five seconds (#787). Returns whether it ended the goal.
+///
+/// Called from [`apply`] after a judge's verdict and from the gateway when a turn failed outright
+/// (#1072): two copies of this sentence would drift apart the way the state did.
+pub fn end_at_budget(goal: &mut Goal) -> bool {
+    if goal.state != State::Active || goal.turns < goal.budget {
+        return false;
     }
+    goal.state = State::Done;
+    goal.note = Some(format!(
+        "the turn budget ran out after {} turn(s); it did not finish",
+        goal.turns
+    ));
+    true
 }
 
 /// Split an answer into the word and the rest of the line, so a judge that adds a sentence still
@@ -737,6 +751,28 @@ mod tests {
             "{:?}",
             g.note
         );
+    }
+
+    /// `#1072`: the budget rule is a rule about `turns`, not about how a turn ended. A goal whose
+    /// turns all failed used to be counted by the gateway without being ended, so it sat `Active`
+    /// at `turns == budget`: `/goal status` read "active N/N" for the life of the store and the
+    /// sweeper kept claiming the session every five seconds.
+    #[test]
+    fn a_goal_that_spent_its_budget_on_failures_ends_too() {
+        let mut g = Goal::new("s1", "ship it", None, Some(2), 0);
+        g.turns = 2;
+        assert!(!g.wants_turn(), "nothing is owed at the budget");
+        assert!(end_at_budget(&mut g));
+        assert_eq!(g.state, State::Done);
+        assert!(!g.wants_turn());
+        assert!(g.note.as_deref().unwrap().contains("budget ran out"));
+
+        // Under the budget a failure leaves the goal alone: it still has turns to spend.
+        let mut g = Goal::new("s1", "ship it", None, Some(3), 0);
+        g.turns = 2;
+        assert!(!end_at_budget(&mut g));
+        assert_eq!(g.state, State::Active);
+        assert!(g.wants_turn());
     }
 
     /// #787: the gate is the line that was typed. Re-joining words collapsed a double space and

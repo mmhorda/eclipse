@@ -100,6 +100,17 @@ pub enum UiEvent {
     Tick,
 }
 
+/// A gate whose card was taken away before anyone answered it (`#1067`).
+///
+/// Not a refusal and not a timeout: the person was never given the card to answer, so the run
+/// stops with the call on record rather than reporting a decision nobody made.
+fn deferred() -> eclipse_core::approvals::Answered {
+    eclipse_core::approvals::Answered {
+        decision: Decision::Defer,
+        by: eclipse_core::approvals::Decider::User,
+    }
+}
+
 /// Asks the user, from inside a run, and parks until the modal answers.
 struct UiApprover {
     tx: Sender<UiEvent>,
@@ -139,24 +150,23 @@ impl Approver for UiApprover {
         {
             // The interface is gone and nobody can answer it here: the run stops with the call
             // on record rather than denying something the user never saw.
-            return Answered {
-                decision: Decision::Defer,
-                by: Decider::User,
-            };
+            return deferred();
         }
         let choice = match self.timeout {
             Some(limit) => match tokio::time::timeout(limit, rx).await {
                 Ok(Ok(choice)) => choice,
-                // The card was dropped: nobody answered it either.
-                Ok(Err(_)) => return Answered::timed_out(),
+                // `#1067`: the card was dropped — the interface is gone, or a cancel took it — and
+                // nobody answered it. That is not the clock running out, so it is not reported as
+                // one: `timed_out()` is the policy's refusal, and it belongs to an expiry only.
+                Ok(Err(_)) => return deferred(),
                 Err(_) => return Answered::timed_out(),
             },
             // `#997`: a card dropped without an answer (a second gate replaced it, or the run was
             // cancelled) is not the person declining it. `Deny(..)` said "declined in the panel"
-            // in their name.
+            // in their name, and a timeout said the clock refused it.
             None => match rx.await {
                 Ok(choice) => choice,
-                Err(_) => return Answered::timed_out(),
+                Err(_) => return deferred(),
             },
         };
         if choice == Choice::Session {
@@ -661,18 +671,16 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // picker left open over it hid the call while the keystroke granted it.
                 app.picker = None;
                 // `#997`: a second gate used to overwrite the first card, and the dropped card was
-                // answered for the person: `Deny("declined in the panel")`, by `User`. Queue it.
-                let card = Approval::new(tool, summary, reply);
-                if app.approval.is_none() && app.asking.is_none() {
-                    app.approval = Some(card);
-                } else {
-                    app.pending_approvals.push_back(card);
-                }
+                // answered for the person: `Deny("declined in the panel")`, by `User`. Queue it,
+                // and a question waiting behind it goes in the same place (`#1067`).
+                app.offer_approval(Approval::new(tool, summary, reply));
                 redraw = true;
             }
             Ok(UiEvent::Question { asked, reply }) => {
                 app.picker = None;
-                app.asking = Some(app::Asking::new(asked, reply));
+                // `#1067`: an approval on the frame is the card the keyboard belongs to. The
+                // question waits its turn instead of replacing it and dropping its reply sender.
+                app.offer_question(app::Asking::new(asked, reply));
                 redraw = true;
             }
             Ok(UiEvent::Models(route, Ok(models))) => {
@@ -2389,11 +2397,15 @@ fn settings_table(app: &App) -> String {
 }
 
 fn set_one(app: &App, key: &str, value: &str) -> Result<String, String> {
-    let path = app
-        .config_path
-        .clone()
+    // The same write `config set` makes, and the same one the plain REPL makes (`#1063`): under a
+    // profile that is the overlay, which is derived here rather than assumed to sit beside the
+    // base file.
+    let place = app
+        .place
+        .as_ref()
+        .filter(|p| p.config.is_some())
         .ok_or_else(|| "this interface was started without a config file".to_string())?;
-    crate::settings_cli::set_one(&path, app.profile.as_deref(), key, value)
+    crate::settings_cli::set_one_in(place, key, value, &eclipse_core::config::process_env)
 }
 
 /// The words come from `commands::COMMANDS`; the `match` stays a `match` because the handlers
@@ -3018,6 +3030,58 @@ mod tests {
 
     fn alt(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+
+    /// `#1067`: a card that was dropped before anyone answered it is a deferred call, not the
+    /// policy's timeout refusal — the clock never ran out.
+    #[tokio::test]
+    async fn a_dropped_card_is_deferred_rather_than_reported_as_a_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let approver = UiApprover {
+            tx,
+            allows: crate::approve::SessionAllows::new(),
+            timeout: Some(std::time::Duration::from_secs(60)),
+        };
+        let call = Pending::new("c1", "shell", "rm -rf /tmp/x".to_string(), "{}".to_string());
+        let answering = approver.decide(&call);
+        // The loop's side, on a thread of its own: `UiEvent` travels on a std channel because the
+        // loop drains it without an executor.
+        let dropping = async move {
+            let card = tokio::task::spawn_blocking(move || rx.recv())
+                .await
+                .expect("the card reader");
+            let Ok(UiEvent::Approval { reply, .. }) = card else {
+                panic!("expected an approval card on the channel");
+            };
+            drop(reply);
+        };
+        let (decision, ()) = tokio::join!(answering, dropping);
+        assert_eq!(decision, Decision::Defer);
+    }
+
+    /// ... and an expiry is still a timeout: the card stayed up and nobody typed.
+    #[tokio::test]
+    async fn an_expired_card_is_still_the_timeout_refusal() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let approver = UiApprover {
+            tx,
+            allows: crate::approve::SessionAllows::new(),
+            timeout: Some(std::time::Duration::from_millis(20)),
+        };
+        let call = Pending::new("c1", "shell", "rm -rf /tmp/x".to_string(), "{}".to_string());
+        let answering = approver.decide(&call);
+        let holding = async move {
+            let card = tokio::task::spawn_blocking(move || rx.recv())
+                .await
+                .expect("the card reader");
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            drop(card);
+        };
+        let (decision, ()) = tokio::join!(answering, holding);
+        assert_eq!(
+            decision,
+            eclipse_core::approvals::Answered::timed_out().decision
+        );
     }
 
     /// A question, as the panel is handed one.

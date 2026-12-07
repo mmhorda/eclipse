@@ -102,7 +102,9 @@ impl Channel {
 /// The suffix is kept rather than dropped (`#772`). `0.3.0-rc.1` parsed as `0.3.0`, so an install on
 /// the candidate was told it was current, and a mirror serving an rc tag looked like a full
 /// release. Build metadata after `+` is not a pre-release and is dropped: two builds of one version
-/// are the same version.
+/// are the same version. It is dropped from the whole tag *before* the `-` is read, because a
+/// metadata identifier may contain a hyphen (`0.24.5+build-1`) and that used to read as a
+/// pre-release called `1` (`#1073`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
     pub major: u64,
@@ -117,6 +119,11 @@ impl Version {
     pub fn parse(text: &str) -> Option<Version> {
         let text = text.trim();
         let text = text.strip_prefix('v').unwrap_or(text);
+        // `+build7` is metadata, not ordering: two builds of one version are the same version. It
+        // is cut from the *whole* tag before the `-` is read: a metadata identifier may carry a
+        // hyphen (`0.24.5+build-1`), and splitting on `-` first made that a pre-release called `1`
+        // which sorted below the release it builds (`#1073`).
+        let text = text.split('+').next().unwrap_or(text);
         // The suffix is cut off *before* the dots are read: `0.3.0-rc.1` has three dots and four
         // segments, and splitting first made every pre-release an unparsable version rather than a
         // candidate one (`#772`).
@@ -124,10 +131,8 @@ impl Version {
             Some((core, rest)) => (core, Some(rest)),
             None => (text, None),
         };
-        // `+build7` is metadata, not ordering: two builds of one version are the same version.
-        let core = core.split('+').next().unwrap_or(core);
         let pre = pre
-            .map(|rest| rest.split('+').next().unwrap_or(rest).trim().to_string())
+            .map(|rest| rest.trim().to_string())
             .filter(|rest| !rest.is_empty());
         let mut parts = core.split('.');
         let major = parts.next()?.parse().ok()?;
@@ -146,7 +151,9 @@ impl Version {
 }
 
 /// A pre-release sorts before the release it leads to, and two pre-releases of one version compare
-/// by their own text — `beta.2` before `rc.1`, which is the order the taggers use.
+/// segment by segment — `beta.2` before `rc.1`, which is the order the taggers use — with an
+/// all-digit segment compared as a number, so `rc.10` is after `rc.2` rather than before it
+/// (`#1073`).
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
@@ -158,8 +165,34 @@ impl Ord for Version {
                 (None, None) => Ordering::Equal,
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
-                (Some(a), Some(b)) => a.cmp(b),
+                (Some(a), Some(b)) => compare_pre(a, b),
             })
+    }
+}
+
+/// Pre-release order, semver-ish and deliberately small: split on `.`, compare two all-digit
+/// segments as numbers and everything else as text. Reading `rc.10` and `rc.2` as strings put the
+/// tenth candidate below the second, so an install on rc.2 was told rc.10 was the older build and
+/// the update check could offer a downgrade (`#1073`).
+fn compare_pre(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    _ => x.cmp(y),
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
     }
 }
 
@@ -191,6 +224,15 @@ pub struct Release {
     pub sums_url: String,
     /// The release page, for a message that has to say what a major jump contains.
     pub page: Option<String>,
+}
+
+/// One asset name is one path component. The name comes from the release JSON, which is written
+/// by whoever holds the account the answer came from — a compromised account or a hostile
+/// `[update] releases` mirror — so it is data from an untrusted side: `Path::join` with `../x` or
+/// an absolute path leaves the work dir, and the fetch truncates that path *before* the checksum
+/// is read (`#1061`). Refused at parse time, and again in the downloader.
+pub fn is_one_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
 }
 
 /// Read a release answer. The assets are the API's, not a URL built from a template: a tag can
@@ -227,6 +269,13 @@ pub fn parse_release(body: &str) -> std::result::Result<Release, String> {
             asset_names(assets)
         )
     })?;
+    // `#1061`: the name is joined onto the work dir and the fetch creates that path, so a name
+    // that is not one plain file name is a release this machine will not install from.
+    if !is_one_file_name(&tarball_name) {
+        return Err(format!(
+            "{tag} names its tarball {tarball_name:?}, which is not one file name; refusing it"
+        ));
+    }
     let sums_url = find(&|n| n == SUMS_NAME)
         .map(|(_, url)| url)
         .ok_or_else(|| {
@@ -1153,6 +1202,29 @@ mod tests {
             Version::parse("0.3.0").unwrap(),
             "build metadata is not a pre-release"
         );
+        // `#1073`: a hyphen inside build metadata is not a pre-release boundary. `0.24.5+build-1`
+        // read as pre-release `1` and sorted below the release it builds.
+        let built = Version::parse("0.24.5+build-1").unwrap();
+        assert_eq!(built, Version::parse("0.24.5").unwrap());
+        assert!(built >= Version::parse("0.24.5").unwrap());
+        assert_eq!(
+            Version::parse("0.24.5-rc.1+build-7").unwrap().to_string(),
+            "0.24.5-rc.1",
+            "metadata is stripped from the whole tag, after the candidate suffix is read"
+        );
+        // Two candidates of one version compare by segment, numbers as numbers: rc.10 is after
+        // rc.2, which string order got backwards.
+        let rc2 = Version::parse("0.24.5-rc.2").unwrap();
+        let rc10 = Version::parse("0.24.5-rc.10").unwrap();
+        assert!(rc10 > rc2, "rc.10 is the later candidate");
+        assert!(
+            Version::parse("0.24.5-rc.9").unwrap() < rc10,
+            "a two-digit segment is still a number"
+        );
+        assert!(
+            Version::parse("0.24.5-beta.2").unwrap() < Version::parse("0.24.5-rc.1").unwrap(),
+            "an alpha segment still compares as text"
+        );
         for bad in [
             "", "v", "1", "1.2", "1.2.3.4", "v1.two.3",
             "main",
@@ -1199,6 +1271,34 @@ mod tests {
         // A tag that is not a version at all is refused by name, not parsed into nonsense.
         let bad_tag = parse_release(r#"{"tag_name":"nightly","assets":[]}"#).unwrap_err();
         assert!(bad_tag.contains("nightly"), "{bad_tag}");
+    }
+
+    /// `#1061`: the asset name is joined onto the work dir, and the download truncates that path
+    /// before the SHA256SUMS digest is read. A name that escapes the dir is refused at parse time.
+    #[test]
+    fn a_release_whose_tarball_name_leaves_the_work_dir_is_refused() {
+        for name in [
+            "../eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+            "sub/eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+            "/tmp/eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz",
+        ] {
+            let body = format!(
+                r#"{{"tag_name":"v0.3.0","assets":[
+                    {{"name":"{name}","browser_download_url":"https://x/linux"}},
+                    {{"name":"{SUMS_NAME}","browser_download_url":"https://x/sums"}}]}}"#
+            );
+            let refused = parse_release(&body).unwrap_err();
+            assert!(
+                refused.contains("not one file name"),
+                "expected a refusal for {name:?}, got {refused}"
+            );
+        }
+        assert!(is_one_file_name(
+            "eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz"
+        ));
+        for name in ["", ".", "..", "../x", "a/b", "a\\b"] {
+            assert!(!is_one_file_name(name), "{name:?} is not one file name");
+        }
     }
 
     /// A state directory holding a release marker, and a config whose release question points at
