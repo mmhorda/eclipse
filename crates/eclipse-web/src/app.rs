@@ -19988,4 +19988,193 @@ model = \"small\"
             .unwrap();
         assert_eq!(r.status(), StatusCode::CONFLICT);
     }
+
+    /// `#1103`: a media kind is not a tag name. `createElement('image')` builds an
+    /// `HTMLUnknownElement`, which renders nothing and raises nothing — the failure was an empty
+    /// box, so the only thing that catches it is the element the card asks for.
+    #[test]
+    fn an_image_card_builds_an_img_and_never_an_unknown_element() {
+        let card = function_body(INDEX_HTML, "fileBox").expect("the one card builder");
+        assert!(
+            card.contains("createElement(kind === 'image' ? 'img' : 'video')"),
+            "the element is named by tag, not by kind: {card}"
+        );
+        // And no line anywhere may build an element out of the kind again.
+        let by_kind: Vec<&str> = INDEX_HTML
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains("createElement(kind)"))
+            .collect();
+        assert!(by_kind.is_empty(), "`kind` is not a tag name: {by_kind:?}");
+    }
+
+    /// `#1102`: two clicks are two fetches, and the slower answer used to win the pane. The guard
+    /// is structural because the page has no JS harness: the sequence is taken before the first
+    /// `await`, and every point that paints — the error row, the pane, the replay, the URL — is
+    /// behind it.
+    #[test]
+    fn a_slow_session_read_cannot_paint_over_a_newer_click() {
+        let loads = function_body(INDEX_HTML, "loadSession").expect("loadSession");
+        assert!(
+            loads.contains("const seq = ++sessionSeq;"),
+            "the load takes a sequence number: {loads}"
+        );
+        let seq_at = loads.find("const seq = ++sessionSeq;").unwrap();
+        let wait_at = loads
+            .find("await displayReady")
+            .expect("the display load is awaited");
+        assert!(
+            seq_at < wait_at,
+            "the sequence is taken before anything is awaited, or two clicks race the counter"
+        );
+        let guards = loads.matches("if (!owner()) return;").count();
+        assert!(
+            guards >= 4,
+            "each paint point asks who owns the pane (found {guards}): {loads}"
+        );
+        // The transcript is parsed once, before the guard, and the replay checks per message:
+        // a long replay is exactly the window a second click arrives in.
+        assert!(
+            loads.contains("const rows = await r.json();"),
+            "the body is parsed into rows: {loads}"
+        );
+        assert!(
+            !loads.contains("for (const m of await r.json())"),
+            "a body cannot be parsed twice: {loads}"
+        );
+        let replay = loads.find("for (const m of rows)").expect("the replay");
+        let painted = loads[replay..]
+            .find("addThinking(")
+            .expect("the replay draws thinking");
+        let guarded = loads[replay..]
+            .find("if (!owner()) return;")
+            .expect("the per-message check");
+        assert!(
+            guarded < painted,
+            "the check comes before the first paint in the loop: {loads}"
+        );
+        // `#643` still holds: the URL is written by the owner, after the replay.
+        let url_at = loads.find("writeUrl(id)").expect("the URL writer");
+        let last_guard = loads[..url_at]
+            .rfind("if (!owner()) return;")
+            .expect("a guard before it");
+        assert!(
+            last_guard > replay,
+            "the URL is behind the ownership check: {loads}"
+        );
+    }
+
+    /// `#1104`: the stream is read by the wire format, not by a blank line in a string. The old
+    /// shape split on `\n\n` and welded `data:` lines with `.trim()`, which tore a multi-line
+    /// payload in half and lost the JSON; `\r\n` never framed at all.
+    #[test]
+    fn the_stream_is_framed_by_the_wire_format_not_by_a_blank_line() {
+        let frame = function_body(INDEX_HTML, "nextSseFrame").expect("one frame reader");
+        for bit in [
+            "buf.indexOf('\\n', at)",
+            "line.endsWith('\\r')",
+            "data + '\\n' + piece",
+            "line.startsWith(':')",
+            "return null;",
+        ] {
+            assert!(frame.contains(bit), "the reader handles `{bit}`: {frame}");
+        }
+        assert!(
+            !INDEX_HTML.contains("buf.indexOf('\\n\\n')"),
+            "the blank-line split is gone"
+        );
+        assert!(
+            !INDEX_HTML.contains("data += line.slice(5).trim()"),
+            "and the welded join with it"
+        );
+        // `#391` still holds: one malformed frame is a row, not the end of the run.
+        assert!(
+            INDEX_HTML.contains("try { handle(event, JSON.parse(data)); }"),
+            "a bad frame stays contained where it happens"
+        );
+    }
+
+    /// `#1106`: the session a live turn is writing into is not the page's to delete. The guard is
+    /// before the confirmation — asking a question the page will then refuse is its own bug — and
+    /// the delete keeps clearing the URL when it does run.
+    #[test]
+    fn the_running_session_is_not_deleted_under_a_live_turn() {
+        let branch = INDEX_HTML
+            .split("if (act === 'delete')")
+            .nth(1)
+            .expect("the delete branch");
+        let guard = branch
+            .find("if (busy && id === sessionId)")
+            .expect("the running session is refused");
+        let confirm = branch.find("window.confirm").expect("the confirmation");
+        assert!(
+            guard < confirm,
+            "the refusal comes before the question: {branch}"
+        );
+        assert!(
+            branch.contains("stop it before deleting"),
+            "the refusal says what to do instead: {branch}"
+        );
+        assert!(
+            branch.contains("writeUrl(null)"),
+            "a deleted session still leaves the URL blank: {branch}"
+        );
+    }
+
+    /// `#1105`: the transcript is a window and emptying it stops its players. `#log` grew for as
+    /// long as a run did, and `clearLog` emptied the text without pausing the `<audio>`/`<video>`
+    /// it detached — so a player kept its stream and kept playing from a node nobody could see.
+    #[test]
+    fn the_transcript_is_a_window_and_media_stops_with_it() {
+        let stop = function_body(INDEX_HTML, "stopMedia").expect("one teardown");
+        for bit in ["el.pause()", "el.removeAttribute('src')", "el.load()"] {
+            assert!(stop.contains(bit), "teardown does `{bit}`: {stop}");
+        }
+        let clear = function_body(INDEX_HTML, "clearLog").expect("clearLog");
+        let at_stop = clear.find("stopMedia(log)").expect("the players stop");
+        let at_empty = clear
+            .find("log.textContent = ''")
+            .expect("the pane is emptied");
+        assert!(
+            at_stop < at_empty,
+            "the players are stopped while they are still in the document: {clear}"
+        );
+
+        // The window slides where the pane grows, and only while the reader is following along.
+        let follow = function_body(INDEX_HTML, "follow").expect("follow");
+        let prune_at = follow.find("pruneLog()").expect("growth prunes");
+        let pin_at = follow.find("pin()").expect("growth pins");
+        assert!(
+            prune_at < pin_at,
+            "the window slides before the pane is pinned: {follow}"
+        );
+        assert!(
+            follow.contains("if (pinned) pruneLog();"),
+            "and only when the reader is at the bottom: {follow}"
+        );
+
+        let prune = function_body(INDEX_HTML, "pruneLog").expect("pruneLog");
+        assert!(
+            prune.contains("LOG_MAX_ROWS") && prune.contains("LOG_KEEP_ROWS"),
+            "the cap and the batch are named: {prune}"
+        );
+        assert!(
+            prune.contains("log.children.length > 1"),
+            "the newest row is never dropped — a live delta is still filling it: {prune}"
+        );
+        assert!(
+            prune.contains("stopMedia(oldest)"),
+            "a dropped row's players stop with it: {prune}"
+        );
+        // The one-writer rule for the pane's scroll (`#339`) still holds: pruning does not move it.
+        assert!(
+            !prune.contains("log.scrollTop"),
+            "the window does not scroll the pane: {prune}"
+        );
+        assert!(
+            INDEX_HTML.contains("const LOG_MAX_ROWS = 600;")
+                && INDEX_HTML.contains("const LOG_KEEP_ROWS = 500;"),
+            "the window is a number, not a literal in the loop"
+        );
+    }
 }

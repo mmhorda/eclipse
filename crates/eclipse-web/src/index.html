@@ -1392,6 +1392,10 @@
 
   // Called once after anything that made the transcript taller. One rule, one place.
   function follow() {
+    // Every growth of the pane comes through here, so this is where the window slides — and only
+    // while the reader is following along, because dropping rows above a reader who is scrolled up
+    // would drag the page under them.
+    if (pinned) pruneLog();
     if (pinned) pin();
     else unseen += 1;
     paintJump();
@@ -1486,8 +1490,38 @@
     thinkBar.hidden = thinkingBlocks().length === 0;
   }
 
+  // `#1105`: a player is not part of the transcript's text, so emptying the pane used to leave
+  // every `<audio>`/`<video>` it held playing from a node that is no longer in the page — the
+  // sound went on with nothing on screen to stop it. Pausing and dropping the source is what ends
+  // the fetch: a detached element that keeps its `src` keeps its stream.
+  function stopMedia(root) {
+    for (const el of root.querySelectorAll('audio, video')) {
+      try { el.pause(); } catch (e) { /* never started */ }
+      el.removeAttribute('src');
+      try { el.load(); } catch (e) { /* the browser clears the stream on its own */ }
+    }
+  }
+
+  // `#1105`: the transcript is a window, not a ledger. A long run draws a row per message, per
+  // call and per diff, none of which anything removes, so the pane grew for as long as the run
+  // did. Rows are dropped from the oldest end in one batch when the cap is passed — never the
+  // newest one, which is the row a live delta is still filling.
+  const LOG_MAX_ROWS = 600;
+  const LOG_KEEP_ROWS = 500;
+
+  function pruneLog() {
+    if (log.children.length <= LOG_MAX_ROWS) return;
+    let drop = log.children.length - LOG_KEEP_ROWS;
+    while (drop-- > 0 && log.children.length > 1) {
+      const oldest = log.firstElementChild;
+      stopMedia(oldest);
+      oldest.remove();
+    }
+  }
+
   // Emptying the transcript also hides the control that acts on it.
   function clearLog() {
+    stopMedia(log);
     log.textContent = '';
     noteThinking();
     // An empty pane is one the reader is at the bottom of, whatever they were reading before.
@@ -1746,7 +1780,10 @@
     if (kind === 'audio') {
       box.appendChild(audioPlayer(source));
     } else if (kind === 'video' || kind === 'image') {
-      const draw = document.createElement(kind);
+      // `#1103`: `image` is what can be drawn, not a tag name. `createElement('image')` builds an
+      // `HTMLUnknownElement` that holds no picture, so the card drew an empty box and the preview
+      // sheet had no source to show. The element is `img`; `video` is a kind and a tag at once.
+      const draw = document.createElement(kind === 'image' ? 'img' : 'video');
       draw.className = 'media';
       draw.src = source;
       if (kind === 'image') draw.alt = base;
@@ -2519,14 +2556,27 @@
     await refreshSessions();
   }
 
+  // `#1102`: two clicks are two fetches, and the slower answer used to win the pane — the read is
+  // asynchronous, so the older request could land last and repaint the transcript with a session
+  // the person had already left. `sessionSeq` is taken before the first await and every paint
+  // point below asks whether it still owns the pane; a stale read returns without drawing, and
+  // the newer click's own load does the drawing.
+  let sessionSeq = 0;
+
   async function loadSession(id) {
     if (busy) return;
+    const seq = ++sessionSeq;
+    const owner = () => seq === sessionSeq;
     await displayReady;
+    if (!owner()) return;
     let r;
     try { r = await fetch('/api/sessions/' + encodeURIComponent(id)); }
-    catch (e) { return add('error', String(e)); }
+    catch (e) { if (owner()) add('error', String(e)); return; }
     if (r.status === 401) return location.reload();
+    if (!owner()) return;
     if (!r.ok) return add('error', 'Could not load session');
+    const rows = await r.json();
+    if (!owner()) return;
     // A stored transcript is the session view: the pane must not stay in front of it.
     setView('session');
     sessionId = id;
@@ -2545,7 +2595,10 @@
     // to the call above it, so it goes behind that row. A turn with three calls is three lines,
     // which is what the terminal prints and what this page is now matching.
     const byCall = new Map();
-    for (const m of await r.json()) {
+    for (const m of rows) {
+      // A newer click can land mid-replay, which is the whole window a long transcript gives it:
+      // stop before drawing a row for a session nobody is looking at any more.
+      if (!owner()) return;
       if (m.reasoning_content) addThinking(m.reasoning_content);
       const calls = m.calls || [];
       (m.tool_calls || []).forEach((c, i) => {
@@ -2583,6 +2636,7 @@
         else add(m.role, m.content);
       }
     }
+    if (!owner()) return;
     // `#643`: the session that is on screen is the URL's — the same session the next reload,
     // bookmark or second tab lands on. After the replay, so a URL that named a session that was
     // not replayed yet is never written.
@@ -2646,6 +2700,14 @@
       return;
     }
     if (act === 'delete') {
+      // `#1106`: the session a live turn is writing into is not this page's to delete. The store
+      // takes the write either way, so the run would go on writing into an id that no longer
+      // resolves — a transcript that disappears mid-turn and a turn that cannot be replayed.
+      // Another session stays deletable during a run: this guard is about the running one.
+      if (busy && id === sessionId) {
+        status.textContent = 'a run is writing into this session — stop it before deleting';
+        return;
+      }
       if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
       if (await sessionWrite(id, 'delete')) {
         if (sessionId === id) { sessionId = null; clearLog(); clearStats(); writeUrl(null); }
@@ -5576,6 +5638,35 @@
     }
   }
 
+  // `#1104`: one SSE frame, read the way the transport defines it. A blank line ends a frame; a
+  // frame may carry several `data:` lines, and those are joined with a newline — the format's own
+  // rule, so a payload the server split across lines arrives whole instead of welded together by
+  // a `.trim()` that also ate its leading whitespace. `\r\n` is a line ending too: the old split
+  // searched for `\n\n` alone, so a stream whose lines end in a carriage return never framed at
+  // all and its buffer grew without bound. A line starting with `:` is a comment (axum's
+  // keep-alive is one) and carries no payload. Returns `null` for an incomplete frame, so the
+  // next chunk finishes it.
+  function nextSseFrame(buf) {
+    let at = 0;
+    let event = 'message';
+    let data = null;
+    while (at < buf.length) {
+      const end = buf.indexOf('\n', at);
+      if (end < 0) return null;              // a partial line: wait for the rest of it
+      let line = buf.slice(at, end);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      at = end + 1;
+      if (line === '') return { event, data: data === null ? '' : data, rest: buf.slice(at) };
+      if (line.startsWith(':')) continue;
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) {
+        const piece = line.slice(5).replace(/^ /, '');   // one optional space, per the format
+        data = data === null ? piece : data + '\n' + piece;
+      }
+    }
+    return null;
+  }
+
   async function submit() {
     // The chips become text here, before anything is sent: the transcript and the model both see
     // what was pasted, and nothing else in the app has to know chips exist.
@@ -5663,14 +5754,11 @@
         const { done, value } = await reader.read();
         if (done) break;
         buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf('\n\n')) >= 0) {
-          const block = buf.slice(0, idx); buf = buf.slice(idx + 2);
-          let event = 'message', data = '';
-          for (const line of block.split('\n')) {
-            if (line.startsWith('event:')) event = line.slice(6).trim();
-            else if (line.startsWith('data:')) data += line.slice(5).trim();
-          }
+        // One frame per pass: `nextSseFrame` hands back what is left of the buffer, so a chunk
+        // that ends mid-frame keeps the fragment for the next read instead of tearing it.
+        for (let frame; (frame = nextSseFrame(buf)); ) {
+          buf = frame.rest;
+          const { event, data } = frame;
           if (event === 'done') finished = true;
           // `#391`: one malformed event must not end the run in the page's head. A throw here used
           // to land in the outer `catch`, which set `busy = false` and cleared `runId` while the
