@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Telegram
+- **The `/model` cards lost their icons, gained a model count, and come back whole** (#1123). The
+  provider step was built twice — the first `/model` drew `📡`-prefixed rows with `✖ Close`, and the
+  `Back` press rebuilt the same step bare, with no close button and a shorter header, so the card
+  changed shape depending on how a person arrived at it. One renderer now serves both, every row
+  says how many models its endpoint serves (`default · pc1, aux · 4 models`, and nothing when the
+  endpoint would not answer in time), and `‹ routes` is a `Back` button rather than a glyph that
+  read as decoration.
+
 ## [0.24.10] — 2026-12-07
 
 ### Telegram
