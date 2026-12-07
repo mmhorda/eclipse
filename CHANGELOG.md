@@ -7,6 +7,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 
 ### Gateway
+- **The approval card's verdict no longer races itself** (#1095). Whether a gate was answered
+  by a person or by the clock lived in a flag on the approver, so two cards in one turn could
+  overwrite each other and the log recorded a person's decision as a timeout. The answer now
+  travels with the decision that produced it.
 - **Audit fixes for the card work** (#1095). A press token is 16 bytes, not 6; a card whose
   close could not reach Telegram says so instead of claiming it is gone; a tool the icon map
   has never heard of is drawn by its family (`skill_*`, `hindsight_*`, `comfyui_*`,

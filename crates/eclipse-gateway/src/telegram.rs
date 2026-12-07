@@ -2439,7 +2439,7 @@ async fn run_bot_turn(
     let approver = TelegramApprover {
         lane,
         session: session_id.clone(),
-        pressed: AtomicBool::new(false),
+        last: std::sync::Mutex::new(None),
     };
     let opts = RunOptions {
         resume: false,
@@ -2645,10 +2645,17 @@ struct TelegramApprover {
     /// The session whose transcript this turn extends: the key a standing grant is kept under
     /// (`#1095`).
     session: String,
-    /// Whether the last gate was answered by a person or by the clock. `#848` was the bug of
-    /// recording a policy refusal as the user's; the log keeps that distinction now that this
-    /// lane really does ask somebody.
-    pressed: AtomicBool,
+    /// Which card a person last answered, as `(session, tool)`. A bare bool could not tell two
+    /// cards in one turn apart: one lane's timeout wrote `false` under another lane's yes, and the
+    /// log recorded a person's decision as the clock's — the very confusion `#848` was about. The
+    /// key makes the answer belong to the question.
+    last: std::sync::Mutex<Option<(String, String)>>,
+}
+
+/// Remember that this card was answered by a person, and which card it was.
+fn note(last: &std::sync::Mutex<Option<(String, String)>>, session: &str, call: &Pending) {
+    *last.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((session.to_string(), call.tool.clone()));
 }
 
 #[async_trait::async_trait]
@@ -2661,7 +2668,7 @@ impl Approver for TelegramApprover {
         // question, and asking it again on every call of a long task is how a card becomes
         // something to dismiss without reading (`#1095`).
         if session_granted(&self.session, &call.tool) {
-            self.pressed.store(true, Ordering::Relaxed);
+            note(&self.last, &self.session, call);
             return Decision::Allow;
         }
         let text = format!(
@@ -2698,20 +2705,20 @@ impl Approver for TelegramApprover {
             .await
         {
             Some(0) => {
-                self.pressed.store(true, Ordering::Relaxed);
+                note(&self.last, &self.session, call);
                 Decision::Allow
             }
             Some(1) => {
                 grant_for_session(&self.session, &call.tool);
-                self.pressed.store(true, Ordering::Relaxed);
+                note(&self.last, &self.session, call);
                 Decision::Allow
             }
             Some(_) => {
-                self.pressed.store(true, Ordering::Relaxed);
+                note(&self.last, &self.session, call);
                 Decision::Deny("you refused this call in the chat".to_string())
             }
             None => {
-                self.pressed.store(false, Ordering::Relaxed);
+                self.last.lock().unwrap_or_else(|e| e.into_inner()).take();
                 Decision::Deny(
                     "nobody answered the approval card in the chat, so this call was not run — \
                      ask again if it is still wanted"
@@ -2724,7 +2731,8 @@ impl Approver for TelegramApprover {
     /// Who gave the verdict: the person who pressed, or the lane's clock (`#1095`, `#848`).
     async fn answer(&self, call: &Pending) -> eclipse_core::approvals::Answered {
         let decision = self.decide(call).await;
-        let by = if self.pressed.load(Ordering::Relaxed) {
+        let mine = (self.session.clone(), call.tool.clone());
+        let by = if *self.last.lock().unwrap_or_else(|e| e.into_inner()) == Some(mine) {
             Decider::User
         } else {
             Decider::Policy
@@ -3727,7 +3735,7 @@ mod tests {
                 timeout: Duration::from_secs(2),
                 gate: Duration::from_secs(1),
             },
-            pressed: AtomicBool::new(false),
+            last: std::sync::Mutex::new(None),
         })
     }
 
