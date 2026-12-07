@@ -5331,10 +5331,6 @@ fn writing_the_empty_value_proves_itself_by_reading_back_as_unset() {
 
 #[cfg(test)]
 mod tests {
-    /// `#730`: `[provider] fallback` is the chain, so a route declared beside it is reachable only
-    /// by `--route NAME` — and nothing said so. A route a role names does reach a request, so it is
-    /// not this finding's business.
-
     /// An audio lane is a route like `aux` is, but a picker row is an offer to pin a *turn*
     /// there, and a transcribe or speak endpoint cannot answer one. It leaves the picker; a route
     /// that chats as well as transcribes stays, because that is a chat route with a second job.
@@ -5366,6 +5362,10 @@ mod tests {
             "the chain is not off-chain"
         );
     }
+
+    /// `#730`: `[provider] fallback` is the chain, so a route declared beside it is reachable only
+    /// by `--route NAME` — and nothing said so. A route a role names does reach a request, so it is
+    /// not this finding's business.
 
     #[test]
     fn a_declared_route_the_chain_does_not_name_is_reported() {
