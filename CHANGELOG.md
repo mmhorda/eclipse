@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.10] — 2026-12-07
+
 ### Telegram
 - **The lane hears when it is added to a chat, and says the id** (#1095). `allowed_updates` never
   named `my_chat_member`, so a bot invited to a group sat there ignoring every message — the chat
