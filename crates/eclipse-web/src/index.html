@@ -3222,7 +3222,11 @@
         if (setChanged.checked && data.is_default) paintSettings();
         else redrawSetting(data.key);
         paintSections();
-        setNote.textContent = data.key + ' = ' + setShown(data) + ' · written; ' + data.applies;
+        // `#1048`: the file was written but the running agent could not be rebuilt, so the row
+        // must not say only `written`. The handler answers 200 with `reload_error` in the body and
+        // this was the one writer that never read it.
+        setNote.textContent = data.key + ' = ' + setShown(data) + ' · written; ' + data.applies +
+          (data.reload_error ? ' · reload warning: ' + data.reload_error : '');
       } catch (e) { err.textContent = String(e); }
     };
 
@@ -7221,7 +7225,7 @@
   // a terminal Escape belongs to the shell — so there is deliberately no handler for it here.
   const termpane = document.getElementById('terminal');
   const termbtn = document.getElementById('termbtn');
-  let term = null, termsock = null, termfit = null;
+  let term = null, termsock = null, termfit = null, termresize = null;
   // The palette is the table's, not this page's: the custom properties the stylesheet draws with
   // are the ones the emulator paints with, so the pane and the page cannot drift apart.
   const tokenOf = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -7245,11 +7249,17 @@
       // measure nothing. The observer below fits as the height arrives.
       if (termpane.clientHeight > 8) termfit.fit();
       term.onData((d) => { if (termsock && termsock.readyState === 1) termsock.send(d); });
-      new ResizeObserver(() => {
+      // `#1043`: kept, so the close can let it go — and guarded, because the drawer spends 180 ms
+      // losing its height after `terminalClose()` has already nulled `termfit`: an unguarded
+      // callback threw `termfit.fit is not a function` on every single close, and every reopen
+      // built another observer on top of the last.
+      termresize = new ResizeObserver(() => {
+        if (!term || !termfit) return;
         termfit.fit();
         if (termsock && termsock.readyState === 1)
           termsock.send(JSON.stringify({ resize: [term.cols, term.rows] }));
-      }).observe(termpane);
+      });
+      termresize.observe(termpane);
       connectTerminal();
     }
     term.focus();
@@ -7259,7 +7269,9 @@
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     termsock = new WebSocket(`${proto}://${location.host}/api/ws/terminal`);
     termsock.binaryType = 'arraybuffer';
-    termsock.onmessage = (e) => term.write(new Uint8Array(e.data));
+    // A frame already on the wire when the drawer closes has to write nowhere: `term` is disposed
+    // a line later, and a write into a disposed terminal throws out of the socket callback.
+    termsock.onmessage = (e) => { if (term) term.write(new Uint8Array(e.data)); };
     termsock.onclose = (e) => {
       // Each gate closes with its own sentence in `reason`, and a shell that exited closes 1000.
       // Anything else is said in one dim line: a pane that goes blank is a pane that explains
@@ -7277,7 +7289,13 @@
     setTimeout(() => {
       if (!termpane.classList.contains('open')) termpane.hidden = true;
     }, 180);
-    if (termsock) { termsock.close(); termsock = null; }
+    if (termresize) { termresize.disconnect(); termresize = null; }
+    if (termsock) {
+      termsock.onmessage = null;
+      termsock.onclose = null;
+      termsock.close();
+      termsock = null;
+    }
     if (term) { term.dispose(); term = null; termfit = null; }
   };
 
