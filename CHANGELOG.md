@@ -25,6 +25,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   keeps its name and wears nothing: `▫️` in front of every unfamiliar tool is noise, and the tick
   already says how the call went. The face is measured in cells, so the truncation still stops at
   the edge of a wide row.
+- **`cronjob_manage` has an ⏰, and MCP and plugin tools have families** (#1124). The face map was
+  hand-written against a registry that is not: `cronjob_manage` was offered by the runtime and wore
+  the `▫️` placeholder on all three surfaces, and nothing said so because the fallback is a glyph
+  rather than an error. Every tool a default profile offers now has a face, `mcp*` tools get 🔌 and
+  `plugin*`/`tool_call` get 🧩 by family so a server or plugin added later is drawn without anyone
+  coming back, and a test walks the offered list plus the real registry — it fails naming the tool
+  when a face goes missing.
 
 ## [0.24.10] — 2026-12-07
 
