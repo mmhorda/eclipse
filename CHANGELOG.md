@@ -7,6 +7,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 
 ### Gateway
+- **The Telegram lane dropped everything that was not typed** (#1095). A photo now reaches
+  the model as bytes it can look at (largest size, 10 MB ceiling, `RunOptions::images`); a
+  document, video or audio file is saved under the temp inbox and its path goes into the
+  prompt; a voice note is transcribed when `[audio] transcribe` is configured and its path is
+  named when it is not. A caption-less photo is a turn instead of silence. And the other
+  direction: a reply that writes `MEDIA:/path` hands the file over (`sendPhoto` for pictures,
+  `sendDocument` for everything else) with the marker stripped from the prose, exactly as the
+  dashboard does.
 - **The Telegram lane could not ask a person anything, and its model picker offered routes**
   (#1095). Two halves. First: `/model` listed every declared route as a provider, so `aux` and
   `pc1` — two lanes on the endpoint `default` already serves — were rows with the same model

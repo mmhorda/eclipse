@@ -3593,6 +3593,22 @@ comes before what to look at. A press switches the model on the **bot's** conver
 dashboard's agent is left alone), answers in the client, and rewrites the card into what
 happened. `/model <name>` still sets one by name on the same agent.
 
+**What you send comes through.** A photo is carried to the model as bytes — it looks at
+the picture, not at a path. A document, a video or an audio file is saved under
+`<temp>/eclipse-telegram/<chat>/` and the prompt names the path, so the model can open it
+with its own tools and say where it was. A voice note is transcribed too when this install
+has an `[audio] transcribe` route (`eclipse doctor` says); with no route the file is kept
+and its path is named, which is still an answer. A photo with no caption is a turn — the
+attachment *is* the message — and a picture past 10 MB is refused as a picture with a line
+saying so, because the model's window is the binding limit.
+
+**Files it hands back.** A reply that writes `MEDIA:/absolute/path` on a line of its own
+hands that file to the chat: a picture goes as a picture, everything else as a document,
+and the line leaves the prose — the sentence above it is the explanation the reader sees.
+Same marker as every other Eclipse surface, so a model that learned it in the terminal
+needs no second habit here. A file that cannot be sent is reported in the chat instead of
+disappearing.
+
 **The lane says it is working.** A typing action goes out while a turn runs, and the
 client's "/" menu is filled with the commands this lane serves, so they can be discovered
 instead of guessed. An edited message is answered — "an edit is not a new message" — rather

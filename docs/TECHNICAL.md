@@ -3985,6 +3985,20 @@ arrived, which is `#848`'s distinction kept while the lane gained a way to ask. 
 `CARDS`, rewritten to say it expired, and the verdict is a policy refusal — fail-closed, but
 said in the chat.
 
+**Attachments, both directions (`#1095`).** In: `TelegramMessage` reads `photo`, `document`,
+`video`, `audio` and `voice`; `fetch_file` does `getFile` and then GETs
+`<api_base>/file/bot<token>/<file_path>` — the same spelling for the public API and a local
+`--local` server, which is why the lane needs no second base URL. A picture goes through
+`ImagePart::from_data_url` (base64, and the constructor checks the bytes really are the type
+the URL claims) into `RunOptions::images`, which `#346` already carried for the dashboard —
+the lane simply never had a picture to give it. Everything else is written to
+`<temp>/eclipse-telegram/<chat>/<message_id>-<name>` (`message_id` is the only thing in an
+update that is unique per chat, so two files cannot collide). Ingest runs *after* the chat
+allow-check and never fails a turn: a dead download is one line in the prompt. Out:
+`deliver::files`/`deliver::strip` — the same rule the dashboard uses (`#1050`) — decide what
+is sent (`sendPhoto` for a picture under 10 MB, `sendDocument` otherwise, never `sendVideo`,
+which re-encodes on some clients) and what the prose says.
+
 **The lane announces itself (`#1095`).** `setMyCommands` publishes the table filtered to
 `Front::Telegram` once per lane, before the first poll; a typing action ticks every four
 seconds while a turn runs; `edited_message` is subscribed to and answered with one line rather

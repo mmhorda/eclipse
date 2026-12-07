@@ -624,9 +624,10 @@ fn run_lane_thread(
                 if message.from.as_ref().is_some_and(|u| u.is_bot) {
                     continue;
                 }
-                let Some(words) = message.words() else {
-                    continue;
-                };
+                // `#1095`: the words are optional now. A photo with no caption, a voice note, a
+                // forwarded file — the message is what it carried, and dropping it because there
+                // is no sentence was the lane answering a question nobody asked.
+                let words = message.words().unwrap_or("(no text — the message is the attachment)");
                 let Some((bot_name, prompt)) = select_lead(&lane.bots, words) else {
                     continue;
                 };
@@ -653,12 +654,30 @@ fn run_lane_thread(
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                // After the allow check, never before: an unlisted chat does not get to make
+                // this box download bytes. Before the turn, because the prompt is what the turn
+                // reads — and a voice note that arrives as a path is a question with no words.
+                let got = ingest(
+                    &state,
+                    &client,
+                    &lane.api_base,
+                    &lane.token,
+                    &message,
+                    timings.send_timeout,
+                )
+                .await;
+                let prompt = if got.notes.is_empty() {
+                    prompt
+                } else {
+                    format!("{}\n\n{prompt}", got.notes.join("\n"))
+                };
                 // `#868`: the turn gets its own task and the poll loop keeps reading. Awaiting the
                 // reply inline froze `getUpdates` for every other chat and every other bot on this
                 // token until the slowest tool run finished, with the offset sitting still and the
                 // updates piling up at Telegram. Two turns in one chat still serialise on the
                 // session lock, which is where that rule already lives.
                 let turn_rx = shutdown_rx.clone();
+                let got_images = got.images;
                 let turn_state = state.clone();
                 let turn_bot = bot_name.clone();
                 let turn_status = Arc::clone(&status);
@@ -691,6 +710,7 @@ fn run_lane_thread(
                             turn_state,
                             turn_bot.clone(),
                             prompt,
+                            got_images,
                             turn_lane,
                             turn_rx,
                         )
@@ -712,21 +732,57 @@ fn run_lane_thread(
                             LaneAnswer::Text(format!("I could not answer that turn: {clean}"))
                         }
                     };
-                    let chunks: Vec<&str> = match &answer {
+                    // `#1095`: a reply hands files over the way every Eclipse surface does — a
+                    // `MEDIA:/path` line — and the words that explain them stay in the prose. This
+                    // is the lane's half of `deliver`; the web's half already existed.
+                    if let LaneAnswer::Text(text) = &answer {
+                        for path in eclipse_core::deliver::files(text) {
+                            if let Err(err) = send_file(
+                                &turn_client,
+                                &turn_base,
+                                &turn_token,
+                                chat_id,
+                                thread,
+                                &path,
+                            )
+                            .await
+                            {
+                                let clean = sanitize(&err, &turn_token);
+                                eprintln!(
+                                    "[telegram] lane ({turn_label}): could not deliver {path}: {clean}"
+                                );
+                                let said = format!("could not deliver `{path}`: {clean}");
+                                let _ = send_message(
+                                    &turn_client,
+                                    &turn_base,
+                                    &turn_token,
+                                    chat_id,
+                                    Reply::answer(&said, Some(reply_to), thread),
+                                    send_timeout,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    let chunks: Vec<String> = match &answer {
                         LaneAnswer::Text(text) => {
-                            if text.trim().is_empty() {
+                            let shown = eclipse_core::deliver::strip(text);
+                            if shown.trim().is_empty() {
                                 return;
                             }
-                            split_telegram_chunks(text, TELEGRAM_MAX_MESSAGE_CHARS)
+                            split_telegram_chunks(&shown, TELEGRAM_MAX_MESSAGE_CHARS)
+                                .into_iter()
+                                .map(str::to_string)
+                                .collect()
                         }
                         // A card is one message: its chunks would each need the buttons.
-                        LaneAnswer::Card { text, .. } => vec![text.as_str()],
+                        LaneAnswer::Card { text, .. } => vec![text.clone()],
                     };
                     for chunk in chunks {
                         let reply = match &answer {
-                            LaneAnswer::Text(_) => Reply::answer(chunk, Some(reply_to), thread),
+                            LaneAnswer::Text(_) => Reply::answer(&chunk, Some(reply_to), thread),
                             LaneAnswer::Card { markup, .. } => {
-                                Reply::card(chunk, Some(reply_to), thread, markup)
+                                Reply::card(&chunk, Some(reply_to), thread, markup)
                             }
                         };
                         let sent = send_message(
@@ -829,6 +885,30 @@ struct CallbackQuery {
     message: Option<TelegramMessage>,
 }
 
+/// One size of a picture (`#1095`). Telegram sends several and the largest is the only one
+/// worth carrying: the rest are the client's thumbnails.
+#[derive(Debug, Clone, Deserialize)]
+struct PhotoSize {
+    file_id: String,
+    #[serde(default)]
+    file_size: Option<u64>,
+}
+
+/// A file someone attached (`#1095`). Telegram's `document`, `video`, `audio` and `voice`
+/// differ only in which of these fields are filled, so one struct reads all four.
+#[derive(Debug, Clone, Deserialize)]
+struct SentFile {
+    file_id: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    /// Seconds of speech or video, when Telegram says (`#1095`): a voice note's length is
+    /// part of what the model is being told, and the byte count the download reports is not.
+    #[serde(default)]
+    duration: Option<u32>,
+}
+
 #[derive(Deserialize)]
 struct TelegramMessage {
     message_id: i64,
@@ -847,6 +927,16 @@ struct TelegramMessage {
     /// may itself be a reply and the shape is recursive; only one level of it is ever read.
     #[serde(default)]
     reply_to_message: Option<Box<TelegramMessage>>,
+    #[serde(default)]
+    photo: Option<Vec<PhotoSize>>,
+    #[serde(default)]
+    document: Option<SentFile>,
+    #[serde(default)]
+    voice: Option<SentFile>,
+    #[serde(default)]
+    audio: Option<SentFile>,
+    #[serde(default)]
+    video: Option<SentFile>,
 }
 
 /// How much of a quoted message travels along as context: enough to know what "fix that" meant,
@@ -1139,6 +1229,359 @@ async fn send_message(
         }
         tokio::time::sleep(wait).await;
     }
+}
+
+/// A picture bigger than this is refused as a picture, not as a turn: the model's window is
+/// the binding constraint, and a 40 MB scan is a file to open, not an image to look at.
+const MAX_PICTURE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// What a message carried besides words (`#1095`).
+#[derive(Default)]
+struct Ingested {
+    /// Lines for the prompt: where a file landed, and what a voice note said.
+    notes: Vec<String>,
+    /// Pictures, as the runtime's own part — the model sees the bytes, not a path.
+    images: Vec<eclipse_core::message::ImagePart>,
+}
+
+impl TelegramMessage {
+    /// The one file-shaped thing this message carries, if any.
+    fn attached(&self) -> Option<(&SentFile, &'static str)> {
+        if let Some(f) = self.document.as_ref() {
+            return Some((f, "file"));
+        }
+        if let Some(f) = self.video.as_ref() {
+            return Some((f, "video"));
+        }
+        if let Some(f) = self.audio.as_ref() {
+            return Some((f, "audio"));
+        }
+        if let Some(f) = self.voice.as_ref() {
+            return Some((f, "voice note"));
+        }
+        None
+    }
+
+    /// Whether this is speech, whichever of the two shapes Telegram chose.
+    fn spoken(&self) -> bool {
+        self.voice.is_some() || self.audio.is_some()
+    }
+}
+
+/// A name a file system and a prompt both accept: no separators, nothing exotic, and short.
+fn safe_name(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+/// Where an attachment lands: one directory per chat, under the platform's temp root.
+///
+/// Ephemeral on purpose. What the transcript keeps is the path, and a re-run of an old turn
+/// that needs the file again is a turn whose answer said so.
+fn inbox(chat: i64) -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join("eclipse-telegram")
+        .join(chat.to_string())
+}
+
+#[derive(Deserialize)]
+struct FileRef {
+    #[serde(default)]
+    file_path: Option<String>,
+}
+
+/// Fetch a file's bytes through the Bot API (`#1095`): `getFile` names a path and the same
+/// server serves it back at `/file/bot<token>/<path>`. The public API and a local `--local`
+/// server spell it the same way, which is why the lane needs no second base URL.
+async fn fetch_file(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    file_id: &str,
+    timeout: Duration,
+) -> Result<(String, Vec<u8>), String> {
+    let named: ApiResponse<FileRef> = client
+        .post(format!("{api_base}/bot{token}/getFile"))
+        .timeout(timeout)
+        .json(&serde_json::json!({ "file_id": file_id }))
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?
+        .json()
+        .await
+        .map_err(|e| format!("getFile answered something that is not an answer: {e}"))?;
+    if !named.ok {
+        return Err(named
+            .description
+            .unwrap_or_else(|| "getFile refused".to_string()));
+    }
+    let path = named
+        .result
+        .and_then(|f| f.file_path)
+        .ok_or_else(|| "getFile named no path".to_string())?;
+    // A download is not a poll: the poll's ceiling is a liveness bound, and a 50 MB video is a
+    // transfer that takes minutes on a phone line.
+    let bytes = client
+        .get(format!("{api_base}/file/bot{token}/{path}"))
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?
+        .bytes()
+        .await
+        .map_err(|e| format!("the download failed: {e}"))?
+        .to_vec();
+    if bytes.is_empty() {
+        return Err("the file arrived empty".to_string());
+    }
+    Ok((path, bytes))
+}
+
+/// Keep the bytes and answer with the path the prompt names.
+fn keep_bytes(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Turn whatever the message carried into prompt lines and pictures (`#1095`).
+///
+/// Never fails the turn: a download that dies becomes a line saying so, because a photo that
+/// could not be fetched is not a reason to ignore the person who sent it.
+async fn ingest(
+    state: &Shared,
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    message: &TelegramMessage,
+    timeout: Duration,
+) -> Ingested {
+    let mut got = Ingested::default();
+    let dir = inbox(message.chat.id);
+    let mention = |what: &str,
+                   name: &str,
+                   size: usize,
+                   path: Option<&std::path::Path>,
+                   said: Option<&str>| {
+        let mb = size as f64 / (1024.0 * 1024.0);
+        let mut line = match path {
+            Some(p) => format!(
+                "the user sent a {what}: `{name}` ({mb:.1} MB) — it is on disk at {}",
+                p.display()
+            ),
+            None => format!("the user sent a {what}: `{name}` ({mb:.1} MB)"),
+        };
+        if let Some(text) = said {
+            line.push_str(&format!("\nwhat it says, transcribed: {text}"));
+        }
+        line
+    };
+
+    // A picture: the biggest size Telegram offers, carried as bytes the model can look at.
+    if let Some(biggest) = message
+        .photo
+        .as_ref()
+        .and_then(|sizes| sizes.iter().max_by_key(|p| p.file_size.unwrap_or(0)))
+    {
+        match fetch_file(client, api_base, token, &biggest.file_id, timeout).await {
+            Ok((_, bytes)) if bytes.len() as u64 <= MAX_PICTURE_BYTES => {
+                use base64::Engine as _;
+                let url = format!(
+                    "data:image/jpeg;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                );
+                match eclipse_core::message::ImagePart::from_data_url("photo.jpg", &url) {
+                    Ok(part) => got.images.push(part),
+                    Err(why) => got.notes.push(format!(
+                        "(a picture arrived and could not be carried: {why})"
+                    )),
+                }
+            }
+            Ok((_, bytes)) => got.notes.push(format!(
+                "(a picture arrived but is {:.1} MB, past the {} MB a turn can carry — ask for it \
+                 as a file instead)",
+                bytes.len() as f64 / (1024.0 * 1024.0),
+                MAX_PICTURE_BYTES / (1024 * 1024)
+            )),
+            Err(why) => got.notes.push(format!(
+                "(a picture arrived and could not be fetched: {why})"
+            )),
+        }
+    }
+
+    // A file, a video, or speech. Kept on disk; the prompt says where.
+    if let Some((file, what)) = message.attached() {
+        let name = safe_name(
+            file.file_name.as_deref().unwrap_or(match what {
+                "video" => "video.mp4",
+                "voice note" => "voice.ogg",
+                "audio" => "audio.mp3",
+                _ => "file.bin",
+            }),
+            "file.bin",
+        );
+        // Two files with the same name in one chat would overwrite each other: the message id is
+        // the only thing in an update that is unique per chat.
+        let stored = format!("{}-{name}", message.message_id);
+        match fetch_file(client, api_base, token, &file.file_id, timeout).await {
+            Ok((_, bytes)) => {
+                let bytes_len = bytes.len();
+                match keep_bytes(&dir, &stored, &bytes) {
+                    Ok(path) => {
+                        // Speech is transcribed when a route is configured: a voice note is a
+                        // question, and a path is not an answer to it.
+                        let said = if message.spoken() {
+                            transcribe(state, &name, &bytes).await
+                        } else {
+                            None
+                        };
+                        let mut line =
+                            mention(what, &name, bytes_len, Some(&path), said.as_deref());
+                        if let Some(secs) = file.duration {
+                            line.push_str(&format!("\n(it runs {secs} seconds)"));
+                        }
+                        got.notes.push(line);
+                        // A picture sent as a file is still a picture the model can look at.
+                        if let Some(mime) = file.mime_type.as_deref() {
+                            if mime.starts_with("image/") && bytes_len as u64 <= MAX_PICTURE_BYTES {
+                                use base64::Engine as _;
+                                let url = format!(
+                                    "data:{mime};base64,{}",
+                                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                                );
+                                if let Ok(part) =
+                                    eclipse_core::message::ImagePart::from_data_url(&name, &url)
+                                {
+                                    got.images.push(part);
+                                }
+                            }
+                        }
+                    }
+                    Err(why) => got
+                        .notes
+                        .push(format!("(a {what} arrived but could not be kept: {why})")),
+                }
+            }
+            Err(why) => got.notes.push(format!(
+                "(a {what} arrived and could not be fetched: {why})"
+            )),
+        }
+    }
+
+    got
+}
+
+/// A voice note, as words — when this install has a transcription route (`#1095`).
+///
+/// `None` is not a failure of the message: an install with no `[audio] transcribe` keeps the
+/// file and says where it is, and the model can still answer about it.
+async fn transcribe(state: &Shared, name: &str, bytes: &[u8]) -> Option<String> {
+    let _ = state;
+    // The lane has no request to inherit a config from: it reads the same file the daemon read.
+    let cfg = eclipse_core::config::Config::load(None).ok()?;
+    let route = eclipse_core::audio::AudioRoute::transcribe_from(&cfg)?;
+    match eclipse_core::audio::transcribe_bytes(
+        &route,
+        name,
+        bytes,
+        None,
+        eclipse_core::audio::MAX_AUDIO_BYTES,
+        // The lane's own ceiling: a chat message that takes five minutes to understand is a
+        // message somebody sent by mistake.
+        300,
+        cfg.tools.max_output_bytes,
+    )
+    .await
+    {
+        Ok(heard) => Some(heard.text),
+        Err(why) => {
+            eprintln!("[telegram] could not transcribe {name}: {why}");
+            None
+        }
+    }
+}
+
+/// Hand a file to the chat (`#1095`).
+///
+/// A picture the client can draw goes as a picture and everything else as a document: `sendVideo`
+/// re-encodes on some clients, and a chat is a delivery, not a preview.
+async fn send_file(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+    chat_id: i64,
+    thread: Option<i64>,
+    path: &str,
+) -> Result<(), String> {
+    let file = std::path::Path::new(path);
+    let bytes = std::fs::read(file).map_err(|e| format!("{path}: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("{path} is empty"));
+    }
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let picture = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp")
+        && bytes.len() <= MAX_PICTURE_BYTES as usize;
+    let (method, field) = if picture {
+        ("sendPhoto", "photo")
+    } else {
+        ("sendDocument", "document")
+    };
+    let mut form = reqwest::multipart::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .part(
+            field.to_string(),
+            reqwest::multipart::Part::bytes(bytes).file_name(name),
+        );
+    if let Some(thread) = thread {
+        form = form.text("message_thread_id", thread.to_string());
+    }
+    let sent = client
+        .post(format!("{api_base}/bot{token}/{method}"))
+        .timeout(Duration::from_secs(300))
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+    let status = sent.status();
+    let answer: ApiResponse<serde_json::Value> = sent.json().await.unwrap_or(ApiResponse {
+        ok: status.is_success(),
+        result: None,
+        description: None,
+    });
+    if !answer.ok {
+        return Err(answer
+            .description
+            .unwrap_or_else(|| format!("{method} refused the file")));
+    }
+    Ok(())
 }
 
 /// Publish the lane's commands to the client (`#1095`).
@@ -1717,6 +2160,7 @@ async fn run_bot_turn(
     state: Shared,
     bot_name: String,
     prompt: String,
+    images: Vec<eclipse_core::message::ImagePart>,
     lane: Lane,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<String, String> {
@@ -1774,6 +2218,8 @@ async fn run_bot_turn(
     let opts = RunOptions {
         resume: false,
         title: false,
+        // `#346` already carries pictures on a run; the lane simply never had any to give it.
+        images,
         ..RunOptions::default()
     };
     let result = agent
@@ -2113,6 +2559,10 @@ mod tests {
         edited: Arc<Mutex<Vec<(i64, String)>>>,
         /// The command names the lane published with `setMyCommands`.
         published: Arc<Mutex<Vec<String>>>,
+        /// Every upload, as `(method, file name)` — what a reply handed over (`#1095`).
+        uploaded: Arc<Mutex<Vec<(String, String)>>>,
+        /// What `/getFile` and the download answer: the bytes a message carried.
+        served: Arc<Mutex<Vec<u8>>>,
         /// The batches `getUpdates` still has to hand out, so a test can make an update
         /// arrive after it has read what the first one produced.
         queue: Arc<Mutex<VecDeque<serde_json::Value>>>,
@@ -2129,6 +2579,8 @@ mod tests {
             let reject_markdown = Arc::new(AtomicBool::new(false));
             let edited = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
             let published = Arc::new(Mutex::new(Vec::<String>::new()));
+            let uploaded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let served = Arc::new(Mutex::new(Vec::<u8>::new()));
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
@@ -2137,6 +2589,8 @@ mod tests {
             let rej = Arc::clone(&reject_markdown);
             let e = Arc::clone(&edited);
             let pubd = Arc::clone(&published);
+            let upd = Arc::clone(&uploaded);
+            let srv = Arc::clone(&served);
             tokio::spawn(async move {
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let q = Arc::clone(&q);
@@ -2146,10 +2600,16 @@ mod tests {
                     let rej = Arc::clone(&rej);
                     let e = Arc::clone(&e);
                     let pubd = Arc::clone(&pubd);
+                    let upd = Arc::clone(&upd);
+                    let srv = Arc::clone(&srv);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
                         let first_line = req.lines().next().unwrap_or("");
                         let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        // A download is bytes; every other answer is JSON. The two cannot share
+                        // one `String`, and a JPEG that went through `from_utf8_lossy` is not a
+                        // JPEG — which is exactly what `ImagePart` catches.
+                        let mut raw: Option<Vec<u8>> = None;
                         let (status, body) = if path.contains("/getUpdates") {
                             let offset = path.split_once('?').and_then(|(_, qs)| {
                                 qs.split('&').find_map(|pair| {
@@ -2195,6 +2655,27 @@ mod tests {
                                 }
                                 Err(_) => ("200 OK", ok),
                             }
+                        } else if path.contains("/getFile") {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"result":{"file_path":"in/b1.jpg"}}"#.to_string(),
+                            )
+                        } else if path.contains("/file/bot") {
+                            raw = Some(srv.lock().unwrap().clone());
+                            ("200 OK", String::new())
+                        } else if path.contains("/sendDocument") || path.contains("/sendPhoto") {
+                            let method = path.rsplit('/').next().unwrap_or("").to_string();
+                            let name = req
+                                .split("filename=\"")
+                                .nth(1)
+                                .and_then(|rest| rest.split('"').next())
+                                .unwrap_or("")
+                                .to_string();
+                            upd.lock().unwrap().push((method, name));
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"result":{"message_id":99}}"#.to_string(),
+                            )
                         } else if path.contains("/setMyCommands") {
                             let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
@@ -2242,12 +2723,16 @@ mod tests {
                                 r#"{"ok":false,"description":"unknown method"}"#.to_string(),
                             )
                         };
-                        let resp = format!(
-                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
+                        let (content_type, payload) = match raw {
+                            Some(bytes) => ("application/octet-stream", bytes),
+                            None => ("application/json", body.into_bytes()),
+                        };
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            payload.len()
                         );
-                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(&payload).await;
                     });
                 }
             });
@@ -2260,6 +2745,8 @@ mod tests {
                 reject_markdown,
                 edited,
                 published,
+                uploaded,
+                served,
                 queue,
             }
         }
@@ -2646,6 +3133,128 @@ mod tests {
             Some("small"),
             "the dashboard's agent is untouched by a chat"
         );
+    }
+
+    /// A message with one photo, as Telegram sends it.
+    fn a_photo(file_id: &str) -> TelegramMessage {
+        serde_json::from_value(serde_json::json!({
+            "message_id": 41,
+            "chat": { "id": 42, "type": "private" },
+            "from": { "id": 7, "is_bot": false },
+            "photo": [
+                { "file_id": "small", "file_size": 10 },
+                { "file_id": file_id, "file_size": 900 }
+            ]
+        }))
+        .expect("a photo message")
+    }
+
+    /// `#1095`: a picture is bytes the model can look at, not a path it has to guess about. The
+    /// largest size wins — the others are thumbnails the client drew.
+    #[tokio::test]
+    async fn a_picture_arrives_as_bytes_the_model_can_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![]);
+        let tg = FakeTelegram::start(vec![]).await;
+        // A real one-pixel JPEG: `ImagePart` checks the bytes are the picture the URL claims,
+        // which is the point — a photo that arrived as something else is refused, not carried.
+        use base64::Engine as _;
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(
+                "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a\
+                 HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAA\
+                 AAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+            )
+            .expect("a 1x1 JPEG");
+        *tg.served.lock().unwrap() = jpeg.clone();
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &a_photo("big"),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            got.images.len(),
+            1,
+            "the picture is a part, not a note; notes said {:?}",
+            got.notes
+        );
+        assert!(got.notes.is_empty(), "{:?}", got.notes);
+    }
+
+    /// `#1095`: everything that is not a picture lands on disk, and the prompt carries the path —
+    /// a model that has a file tool can open it, and the transcript keeps where it was.
+    #[tokio::test]
+    async fn a_document_arrives_on_disk_and_the_prompt_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![]);
+        let tg = FakeTelegram::start(vec![]).await;
+        *tg.served.lock().unwrap() = b"a,b\n1,2\n".to_vec();
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 77,
+            "chat": { "id": 42, "type": "private" },
+            "document": {
+                "file_id": "d1",
+                "file_name": "rows.csv",
+                "mime_type": "text/csv"
+            }
+        }))
+        .expect("a document message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(got.notes.len(), 1, "{:?}", got.notes);
+        assert!(got.notes[0].contains("77-rows.csv"), "{}", got.notes[0]);
+        assert!(
+            got.notes[0].contains("text/csv") || got.notes[0].contains("file"),
+            "{}",
+            got.notes[0]
+        );
+        let path = got.notes[0].rsplit("at ").next().unwrap_or("").trim();
+        assert!(
+            std::path::Path::new(path).exists(),
+            "the file is on disk at {path}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"a,b\n1,2\n");
+    }
+
+    /// `#1095`: a `MEDIA:` line a reply writes is a file handed to the chat. A picture goes as a
+    /// picture; anything else as a document, because `sendVideo` re-encodes on some clients.
+    #[tokio::test]
+    async fn a_file_a_reply_hands_over_is_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let png = dir.path().join("plate.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        send_file(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            None,
+            png.to_str().unwrap(),
+        )
+        .await
+        .expect("the upload is answered");
+
+        let uploaded = tg.uploaded.lock().unwrap().clone();
+        assert_eq!(uploaded.len(), 1, "{uploaded:?}");
+        assert_eq!(uploaded[0].0, "sendPhoto");
+        assert_eq!(uploaded[0].1, "plate.png");
     }
 
     /// `#1095`: the lane publishes what it serves, so the client's "/" menu is the table rather
@@ -3240,9 +3849,12 @@ allowed_chats = []
         adapters.shutdown();
 
         let sent = tg.sent.lock().unwrap().clone();
-        assert_eq!(
-            sent[0].text, "nox: why is this build red?",
-            "the caption is the message, not a reason to drop it"
+        // `#1095`: the prompt may now open with what the message carried; the caption is still
+        // the message, and the picture is still a picture.
+        assert!(
+            sent[0].text.contains("why is this build red?"),
+            "the caption is the message, not a reason to drop it: {}",
+            sent[0].text
         );
         assert_eq!(
             sent[1].text, "nox: [reply to Max: why is this build red?]\nfix that",
@@ -3258,12 +3870,17 @@ allowed_chats = []
             .filter(|r| r.message.role == eclipse_core::message::Role::User)
             .filter_map(|r| r.message.content.as_deref())
             .collect();
+        // `#1095`: a message that carried a picture now opens its prompt with what it carried —
+        // here, that the bytes could not be fetched, because this stub serves none. The caption
+        // is still the message, and the quote still travels.
+        assert_eq!(user_texts.len(), 2, "{user_texts:?}");
+        assert!(
+            user_texts[0].ends_with("why is this build red?"),
+            "{user_texts:?}"
+        );
         assert_eq!(
-            user_texts,
-            vec![
-                "why is this build red?",
-                "[reply to Max: why is this build red?]\nfix that"
-            ]
+            user_texts[1],
+            "[reply to Max: why is this build red?]\nfix that"
         );
     }
 
