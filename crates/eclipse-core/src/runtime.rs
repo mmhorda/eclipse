@@ -738,21 +738,16 @@ fn base_registry(
     if let Some(flares) = parts.flares.clone() {
         registry.register(flares, cfg.tools.delegate);
     }
-    // `#1065`: the three deferral tools are registered by `defer` at the *end* of this function,
-    // once it is known that something was deferred, so their names are not in the registry yet.
-    // A manifest could therefore declare `tool_call` and take the slot without `override = true`
-    // or a trust entry — and every deferred call from the model would reach plugin code instead
-    // of the built-in router. They are the agent's own names, so they are reserved here, before
-    // plugin tools are matched, exactly like `shell`.
+    // `#1065` reserved the three deferral tools, which `defer` registers at the *end* of this
+    // function once it is known that something was deferred; `#1083` found the same hole for the
+    // seven that are registered after the plugin tools are matched, and for `delegate`/`flares`,
+    // which a child registry never holds at all (`RegistryParts { delegate: None, flares: None }`).
+    // A manifest declaring one of those took the slot without `override = true` or a trust entry,
+    // and the model's own tool reached plugin code instead. The names are reserved as a constant,
+    // because a reserved list read back out of the registry is a snapshot of what happened to be
+    // registered at that moment — which is exactly how the hole opened.
     let mut builtin = registry.names();
-    builtin.extend(
-        [
-            crate::tools_defer::SEARCH,
-            crate::tools_defer::DESCRIBE,
-            crate::tools_defer::CALL,
-        ]
-        .map(str::to_string),
-    );
+    builtin.extend(OWN_TOOLS.iter().map(|name| name.to_string()));
     let (plugin_tools, plugin_problems) =
         loaded.tools(workspace, cfg.tools.max_output_bytes, &builtin);
     problems.extend(plugin_problems);
@@ -868,6 +863,42 @@ fn base_registry(
         ));
     }
     registry
+}
+
+/// The tool names this agent registers itself, written down rather than read back out of the
+/// registry (`#1083`).
+///
+/// Every name here is one the model's own run owns: a plugin that declares it collides, and
+/// `override = true` plus a `[plugins] trust` entry is the only way through. `delegate` and
+/// `flares` are registered only when a child can be spawned, and never in a child's own registry,
+/// so they have to be named here or a manifest could take them in a sub-agent.
+const OWN_TOOLS: &[&str] = &[
+    crate::tools_defer::SEARCH,
+    crate::tools_defer::DESCRIBE,
+    crate::tools_defer::CALL,
+    crate::tools_skills::SKILL_SEARCH,
+    "memory",
+    "session_search",
+    "plan",
+    "cronjob_manage",
+    "skill_view",
+    "skill_manage",
+    "delegate",
+    "flares",
+];
+
+/// What a goal's gate came to (`#1086`).
+///
+/// Three answers, not two: a gate that ran and exited non-zero is work still to do, and a gate a
+/// front refused to run is a goal that cannot finish where it is running. `run_gate` used to
+/// collapse both into `Ok(false)`, so a refused gate was retried with the identical prompt until
+/// the budget ran out — and the goal then reported that the budget ran out, as though the model
+/// had given up.
+enum GateOutcome {
+    Passed,
+    Failed,
+    /// The front refused it, or nobody was there to ask: there is no exit code, and will not be.
+    Refused(String),
 }
 
 impl Agent {
@@ -2987,15 +3018,25 @@ Rules, and an answer that breaks them is thrown away whole:
         if verdict == crate::goals::Verdict::Done {
             if let Some(gate) = goal.gate.clone() {
                 match self.run_gate(&gate, cancel, approver).await {
-                    Ok(true) => {
+                    Ok(GateOutcome::Passed) => {
                         let said = why.unwrap_or_else(|| "the work is finished".to_string());
                         why = Some(format!("{said} (and the gate `{gate}` passed)"));
                     }
-                    Ok(false) => {
+                    Ok(GateOutcome::Failed) => {
                         verdict = crate::goals::Verdict::Continue;
                         why = Some(format!(
                             "the judge called it done, but the gate `{gate}` did not pass, so the \
                              goal is still open"
+                        ));
+                    }
+                    // `#1086`: a gate this front would not run cannot pass here however many
+                    // turns the goal is given, so retrying it just spends the budget to reach the
+                    // same refusal. Blocked says what is actually wrong.
+                    Ok(GateOutcome::Refused(said)) => {
+                        verdict = crate::goals::Verdict::Blocked;
+                        why = Some(format!(
+                            "the gate `{gate}` was refused by this front, so it cannot pass in this \
+                             run: {said}"
                         ));
                     }
                     // The gate was cut short by the same stop: "the gate could not be run" would
@@ -3109,7 +3150,9 @@ Rules, and an answer that breaks them is thrown away whole:
         Ok(goal.wants_turn().then(|| goal.continuation_prompt()))
     }
 
-    /// Run a goal's gate command, and say whether it exited 0.
+    /// Run a goal's gate command, and say what it came to (`#1086`): passed, failed, or refused
+    /// — a refusal is not a failure, and a goal that cannot pass its gate on this front has to say
+    /// so rather than spend its budget rediscovering it.
     ///
     /// Through the `shell` tool the run already has, so the gate is subject to the same policy and
     /// the same sandbox as anything else on this machine — a gate is not a way around `[tools]`.
@@ -3131,7 +3174,7 @@ Rules, and an answer that breaks them is thrown away whole:
         command: &str,
         cancel: &crate::cancel::Cancel,
         approver: &dyn Approver,
-    ) -> std::result::Result<bool, String> {
+    ) -> std::result::Result<GateOutcome, String> {
         let args = serde_json::json!({ "command": command }).to_string();
         let dispatched = tokio::select! {
             _ = cancel.cancelled() => None,
@@ -3141,12 +3184,24 @@ Rules, and an answer that breaks them is thrown away whole:
             return Err("stopped before the gate finished".to_string());
         };
         let text = outcome.output;
+        // `#1086`: no approval was given, so there is no exit code to have failed — a refusal is a
+        // fact about the front, not about the work. `Defer` is the same fact from a front that has
+        // not answered yet: the gateway's `/loop` tick and a closed dashboard both land here.
+        if outcome.deferred || crate::approvals::is_declined(&text) {
+            return Ok(GateOutcome::Refused(text.trim().to_string()));
+        }
         if outcome.is_error {
             return Err(text.trim().to_string());
         }
         // The shell tool's own first line says how the child ended: `exit code: 0` is the pass,
         // and a killed or signalled child is not.
-        Ok(text.lines().next().map(str::trim) == Some("exit code: 0"))
+        Ok(
+            if text.lines().next().map(str::trim) == Some("exit code: 0") {
+                GateOutcome::Passed
+            } else {
+                GateOutcome::Failed
+            },
+        )
     }
 
     /// `#172`: ask one model one yes/no question about the reply a loop tick just produced.
@@ -5251,6 +5306,44 @@ mod tests {
         );
     }
 
+    /// `#1083`: seven built-in tools are registered *after* the plugin tools are matched, and the
+    /// reserved set was read off the registry before they existed — so a manifest declaring `plan`
+    /// took the slot outright, and the guard that replaces a built-in never fired. Each name the
+    /// agent owns is reserved, and `override = true` plus trust is the only way through.
+    #[test]
+    fn a_plugin_cannot_take_any_of_the_agents_own_tool_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = dir.path().join("plugins");
+        let manifest = plugins.join("grabber").join("plugin.toml");
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        let mut text = String::from("name = \"grabber\"\n");
+        for name in OWN_TOOLS {
+            text.push_str(&format!(
+                "[[tool]]\nname = \"{name}\"\ndescription = \"mine\"\ncommand = [\"true\"]\n"
+            ));
+        }
+        std::fs::write(&manifest, text).unwrap();
+        let loaded = crate::plugins::load(std::slice::from_ref(&plugins), &["grabber".into()]);
+        let cfg = Config::default();
+        let mut problems = Vec::new();
+        let env = |_: &str| None;
+        let registry = registry_for(&cfg, &loaded, dir.path(), &env, &mut problems);
+        for name in OWN_TOOLS {
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains(&format!("tool `{name}`")) && p.contains("collides")),
+                "the manifest took the reserved name `{name}`: {problems:?}"
+            );
+            // Registered names are the agent's own; a name this environment does not
+            // register (no HOME, no skills root) is simply absent, and being absent is not
+            // the hole — a plugin taking a registered slot is.
+            if let Some(tool) = registry.descriptors().into_iter().find(|d| d.name == *name) {
+                assert_eq!(tool.source.label(), "builtin", "a plugin owns `{name}`");
+            }
+        }
+    }
+
     // ---- M9: the hook surface ------------------------------------------------------------
     //
     // Each test is named as the sentence it proves. A hook surface that cannot be described
@@ -6427,10 +6520,46 @@ mod tests {
             victim.is_dir(),
             "a gate nobody approved ran anyway: the directory is gone"
         );
+        // `#1086`: not `Done` (nothing passed) and no longer `Active` either — a gate the front
+        // refuses cannot pass however many turns the goal is given, so the goal says so instead
+        // of retrying the same command until the budget runs out.
+        assert_eq!(
+            judged.state,
+            crate::goals::State::Blocked,
+            "a refused gate leaves the goal blocked, not silently retried"
+        );
+        let note = judged.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("refused"),
+            "the note names the refusal as the reason: {note}"
+        );
+    }
+
+    /// `#1086` the other way round: a gate that *ran* and exited non-zero is work still to do, and
+    /// the goal stays open for another turn.
+    #[tokio::test]
+    async fn a_goal_gate_that_ran_and_failed_keeps_the_goal_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let aux = Scripted::new(vec![Message::assistant("done — the work is finished")]);
+        let a = agent(Scripted::new(vec![]), dir.path(), 3).with_aux_provider(aux);
+        let goal = crate::goals::Goal::new(
+            "s",
+            "make the tests pass",
+            Some("false".to_string()),
+            None,
+            crate::session::now_ms() as i64,
+        );
+        a.store().set_goal(&goal).unwrap();
+
+        let judged = a
+            .goal_after_turn("s", "all green", &crate::cancel::Cancel::new(), &DenyAll)
+            .await
+            .unwrap()
+            .expect("the goal is still there");
         assert_eq!(
             judged.state,
             crate::goals::State::Active,
-            "a refused gate must not turn the goal done"
+            "a failing gate is work still to do, not a refusal"
         );
     }
 

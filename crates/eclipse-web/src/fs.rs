@@ -351,44 +351,10 @@ fn media_type(name: &str) -> &'static str {
 /// inside — and a browser told `audio/mpeg` refuses it outright rather than guessing (`nosniff`, and
 /// rightly). Sniffing the header is what makes a player work on the file the tool actually wrote.
 fn sniff_media(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"RIFF") && bytes.len() > 11 && &bytes[8..12] == b"WAVE" {
-        return Some("audio/wav");
-    }
-    // A JPEG starts `FF D8 FF`, so the old MP3 arm — `bytes.first() == Some(&0xFF)` — matched
-    // every image and returned before the image arms below, which made them dead code and served a
-    // delivered `.jpg` as `audio/mpeg` under `nosniff` (`#1040`). A real MPEG frame sync is eleven
-    // set bits: `FF`, then the top three bits of the next byte.
-    if bytes.starts_with(b"ID3")
-        || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
-    {
-        return Some("audio/mpeg");
-    }
-    if bytes.starts_with(b"OggS") {
-        return Some("audio/ogg");
-    }
-    if bytes.starts_with(b"fLaC") {
-        return Some("audio/flac");
-    }
-    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return Some("video/webm");
-    }
-    if bytes.len() > 11 && &bytes[4..8] == b"ftyp" {
-        let brand = &bytes[8..12];
-        if brand.starts_with(b"M4A") {
-            return Some("audio/mp4");
-        }
-        return Some("video/mp4");
-    }
-    if bytes.starts_with(b"\x89PNG") {
-        return Some("image/png");
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg");
-    }
-    if bytes.starts_with(b"GIF8") {
-        return Some("image/gif");
-    }
-    None
+    // `#1087`: one table, in `eclipse-core`. This file's copy knew WebM while the core's did not,
+    // and both called an ADTS AAC stream `audio/mpeg` — the drift one table prevents. A JPEG is
+    // still an image here and not audio: that arm is the reason `#1040` exists at all.
+    eclipse_core::audio::sniff_media(bytes).map(|media| media.mime)
 }
 
 /// One chunk per response. A media element that asks for no range would otherwise pull a whole

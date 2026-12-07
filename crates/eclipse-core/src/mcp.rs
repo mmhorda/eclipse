@@ -1051,7 +1051,12 @@ impl Server {
         } else {
             self.spec.token(&self.secrets)?
         };
+        // `#1069`/`#1084`: a 3xx is a failure, not a hop. This client carries a bearer token, and
+        // it is the same one `mcp_oauth::refresh_token` posts the refresh token and the client
+        // secret through — following `Location` re-sends all three to a host `netguard` never
+        // vetted.
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("eclipse/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("could not build an HTTP client: {e}"))?;
