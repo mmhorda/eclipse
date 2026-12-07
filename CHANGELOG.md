@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Judge
+- **A `deny` that contradicts what the filesystem says is now a question** (#1112). The `smart`
+  judge was given the person's ask and the call and nothing else, so a ruling about whether a file
+  exists was a guess — and one run was refused with "the file does not exist yet" about a file that
+  had been written twenty messages earlier, by a `deny` that is final. The tool that owns the root
+  now reports the state of the paths a call names (a `stat`, no model call, no tokens), the judge
+  sees it, and a denial whose reason asserts absence while the facts say present is turned into an
+  escalation: it can only ever downgrade a refusal into a question, never into permission. A
+  clipped argument is marked as a fragment in the prompt too.
+
 ### Gateway
 - **The approval card's verdict no longer races itself** (#1095). Whether a gate was answered
   by a person or by the clock lived in a flag on the approver, so two cards in one turn could
@@ -62,15 +72,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   swallows it (`/status` on a bot called `status`), a forum topic gets its answer in the
   topic, and a reply whose markdown Telegram refuses to parse is sent plain instead of lost.
 
-### Judge
-- **A `deny` that contradicts what the filesystem says is now a question** (#1112). The `smart`
-  judge was given the person's ask and the call and nothing else, so a ruling about whether a file
-  exists was a guess — and one run was refused with "the file does not exist yet" about a file that
-  had been written twenty messages earlier, by a `deny` that is final. The tool that owns the root
-  now reports the state of the paths a call names (a `stat`, no model call, no tokens), the judge
-  sees it, and a denial whose reason asserts absence while the facts say present is turned into an
-  escalation: it can only ever downgrade a refusal into a question, never into permission. A
-  clipped argument is marked as a fragment in the prompt too.
+### Flares
+- **A flare that runs out of room keeps what it wrote** (#1111). `land_worktrees` committed only
+  flares whose state was `Done`, and `cleanup` then deleted every worktree and branch — so a
+  write-mode flare that wrote 51 KB and then burned its iterations lost all of it, and the result
+  said `worktree merge: no file changes to merge into main`, which reads as "it wrote nothing". A
+  flare that stopped short now has its work committed to its own branch and the branch kept, the
+  same way a refused merge keeps its branches; the note distinguishes "nothing was written" from
+  "written and kept on `eclipse/flare/…`", and the line carries where its work went.
 
 ### Dashboard
 - **A slow session read can no longer paint over a newer click** (#1102). Two clicks are two
@@ -1399,7 +1408,6 @@ dashboard said something it could not know.
   carries `total_messages` and `drops`, and `compare` prints the "nothing is over the rail" sentence
   `verify` already had.
 
-
 ## [0.14.0] — 2026-12-04
 
 The rest of the same audit, again in batches: twenty-five findings, and every one of them a place
@@ -1507,7 +1515,6 @@ one file family each, so a fix could not quietly contradict its neighbour.
 - **a unified diff is parsed once** (`#656`) and **a plan the session keeps** (`#657`), with the
   `plan` tool that writes it. Both are public API in `eclipse-core` with no renderer yet: they are
   groundwork for the panel work, and the version that ships them to a person is 0.14.0.
-
 
 ## [0.13.3] — 2026-12-03
 
@@ -2752,7 +2759,6 @@ the terminal.
   agent once, at startup.
 - The composer's chip path is covered by tests, not by a driven browser paste.
 
-
 ### Added
 
 - **`/bg <prompt>` and `/tasks`** — work that outlives the prompt. `/bg` starts the same run
@@ -3692,7 +3698,6 @@ carries the rail the request was planned against.
   question is skipped (it reads the base config), and an integration test covers overlay +
   base-untouched + `--profile work run`.
 
-
 ### Added
 
 - **Reasoning and tool-argument deltas.** `AgentEvent` now carries `ReasoningDelta` and
@@ -3775,7 +3780,6 @@ carries the rail the request was planned against.
   pasted first prompt cannot starve the live state. `protect_last_n` is settable through
   `Agent::with_protect_last_n` (default 20); the config key and the threshold that make a
   default run use any of this land with the rest of M22.
-
 
 - **`fallback` is the whole chain, and a `[provider]` endpoint left out of it is now refused.**
   `[provider]` with a `base_url` and `fallback = ["local"]` used to run `local` and never touch
