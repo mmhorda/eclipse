@@ -2729,9 +2729,14 @@ fn family(name: &str) -> &'static str {
     } else if name.starts_with("delegate") || name.starts_with("child") {
         "🧵"
     } else {
-        "▫️"
+        UNKNOWN_TOOL_ICON
     }
 }
+
+/// The face a tool this map has never heard of gets. A surface that would rather say nothing than
+/// draw a placeholder compares against this, so the placeholder stays defined in one place
+/// (`#1124`).
+pub const UNKNOWN_TOOL_ICON: &str = "▫️";
 
 #[cfg(test)]
 mod tests {

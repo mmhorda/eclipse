@@ -14,6 +14,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   says how many models its endpoint serves (`default · pc1, aux · 4 models`, and nothing when the
   endpoint would not answer in time), and `‹ routes` is a `Back` button rather than a glyph that
   read as decoration.
+- **`✖ Close` sits beside `Back` on the model step** (#1124). `Back` climbs to the provider list;
+  it was never a way out of the picker, and the model list was the one card without one.
+
+### Terminal
+- **A tool call wears its face in the TUI** (#1124). The row was `✓ shell({...})` — no hint which
+  tool it was unless you read the name. It now draws the same glyph the dashboard and the Telegram
+  lane draw (`🖥` shell, `🐍` execute_code, `📄` read_file, …), from `tools::icon`, so a reader who
+  learned the vocabulary on one surface reads it on the next. A tool the map has never heard of
+  keeps its name and wears nothing: `▫️` in front of every unfamiliar tool is noise, and the tick
+  already says how the call went. The face is measured in cells, so the truncation still stops at
+  the edge of a wide row.
 
 ## [0.24.10] — 2026-12-07
 

@@ -904,6 +904,16 @@ fn build_lines_from(
                 } else {
                     format!("{name}({call})")
                 };
+                // The face the dashboard and the lane draw for this tool (`#1124`): the same map,
+                // so `🖥` means the same thing wherever a person meets the call. A tool the map
+                // does not know says nothing rather than wearing a placeholder — the tick already
+                // says how it went, and `▫️` in front of every unfamiliar name is noise.
+                let face = eclipse_core::tools::icon(name);
+                let face = if face == eclipse_core::tools::UNKNOWN_TOOL_ICON {
+                    ""
+                } else {
+                    face
+                };
                 // The tick is the signal, so the call itself stays quiet unless it failed.
                 let body = if *state == ToolState::Failed {
                     colour
@@ -911,9 +921,19 @@ fn build_lines_from(
                     DIM
                 };
                 let room = width.saturating_sub(indent.len() + 2);
+                // The face sits in front of the call, so it eats the cells the call would have
+                // had: measured in cells, like every other cut in this view.
+                let body_text = if face.is_empty() {
+                    truncate(&call, room)
+                } else {
+                    let room = room.saturating_sub(
+                        unicode_width::UnicodeWidthStr::width(face).saturating_add(1),
+                    );
+                    format!("{face} {}", truncate(&call, room))
+                };
                 out.push(Line::from(vec![
                     Span::styled(format!("{indent}{glyph} "), Style::default().fg(colour)),
-                    Span::styled(truncate(&call, room), Style::default().fg(body)),
+                    Span::styled(body_text, Style::default().fg(body)),
                 ]));
                 // An edit is the one call that draws more than its row (`#656`): the diff is the
                 // deliverable of the turn, and a reader deciding whether to keep it should not
@@ -3021,6 +3041,54 @@ mod tests {
         }
         // And the closing rule of a turn is followed by nothing but a blank line.
         assert_eq!(lines[rules[2] + 1], "");
+    }
+
+    /// `#1124`: the row wears the same face the dashboard and the lane wear, so a reader who
+    /// learned `🖥` in one place reads it in the next — and a tool the map does not know says
+    /// nothing rather than drawing a placeholder in front of its name.
+    #[test]
+    fn a_tool_row_wears_the_faces_the_other_surfaces_use() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let draw = |app: &mut App, name: &str| {
+            app.blocks.clear();
+            app.blocks.push(Block::Tool {
+                call_id: "c1".into(),
+                name: name.into(),
+                args: r#"{"command":"date"}"#.into(),
+                state: ToolState::Ok,
+                output: String::new(),
+                diff: Vec::new(),
+            });
+            rendered(app).remove(0)
+        };
+        for (name, want) in [
+            ("shell", "🖥"),
+            ("execute_code", "🐍"),
+            ("read_file", "📄"),
+            ("search_files", "🔍"),
+            ("plan", "🗺"),
+            ("skill_view", "📚"),
+        ] {
+            let line = draw(&mut app, name);
+            assert!(line.contains(want), "{name} wants {want}: {line}");
+            assert!(line.contains(name), "and still names the call: {line}");
+            assert!(
+                line.trim_start().starts_with('✓'),
+                "the tick still leads: {line}"
+            );
+        }
+        // A tool this build has never heard of keeps its name and wears no placeholder.
+        let line = draw(&mut app, "nonesuch_tool");
+        assert!(line.contains("nonesuch_tool"), "{line}");
+        assert!(
+            !line.contains(eclipse_core::tools::UNKNOWN_TOOL_ICON),
+            "no placeholder in front of an unfamiliar tool: {line}"
+        );
     }
 
     /// A tool call is one line: what it printed is in the log, not in the conversation.
