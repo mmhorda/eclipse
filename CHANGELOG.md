@@ -8,6 +8,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Dashboard
 
+- **A player could not load, and now looks like this page.** `default-src 'none'` in the one policy
+  every response carries had no `media-src`, so the browser refused the `<audio>` source before
+  fetching it: the element sat at 0:00 with no error a page could see, and only a CSP violation said
+  why. `media-src 'self'` is the permission — this origin's streaming route, no remote host, no
+  `blob:`. And the audio card no longer borrows the browser's chrome (a rounded slab with a volume
+  slider and a three-dot menu, in Chrome's own palette): an accent play button, a hairline scrub and
+  the clock, drawn in the page's colours. Video keeps the native controls, where fullscreen and
+  volume are worth more than the match.
 - **A file a turn hands over is a card you can play, look at or download.** The transcript knew one
   kind of file — the `write_file` argument of a call that worked — and drew it as a name, a text
   preview and a download; an audio clip was a filename in a sentence, and a tool that said which

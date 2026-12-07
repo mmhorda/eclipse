@@ -1858,6 +1858,12 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // image cannot execute script, and `script-src` is untouched: still no remote host, so
             // a transcript that renders a URL cannot phone home.
             //
+            // `media-src 'self'` is what makes a player possible at all: `default-src 'none'` is a
+            // blank refusal, so an `<audio>`/`<video>` source was blocked before it was fetched —
+            // the element sat at 0:00 with no error a page could see, and Chrome reported only a
+            // CSP violation. `'self'` is the streaming route of this same origin: still no remote
+            // host, and no `blob:` either, because the bytes are served, not assembled in the page.
+            //
             // `'self'` in `script-src` and `style-src` is `#813`: the terminal's renderer and its
             // stylesheet are files of this origin (`/static/terminal/xterm.js` and friends), not
             // inline code, and `'unsafe-inline'` alone blocked them. `'self'` is this page's own
@@ -1865,8 +1871,8 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
             // directives still make.
             "default-src 'none'; script-src 'self' 'unsafe-inline'; \
              style-src 'self' 'unsafe-inline'; \
-             img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; \
-             frame-ancestors 'none'",
+             img-src 'self' data:; media-src 'self'; connect-src 'self'; base-uri 'none'; \
+             form-action 'self'; frame-ancestors 'none'",
         ),
     );
     h.insert(
@@ -12228,6 +12234,12 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
+        // A player cannot load under `default-src 'none'`: `media-src` is the permission, and
+        // `'self'` is the streaming route, not a remote host.
+        assert!(
+            csp.contains("media-src 'self'"),
+            "media is allowed, from this origin"
+        );
         // The mark and the tab's icon arrive from this origin; a message's picture arrives as a
         // `data:` URL, and `data:` is the half that was missing — every replayed screenshot was a
         // broken-image box (`#365`). `script-src` is what keeps this from being a hole, so the
@@ -12470,7 +12482,15 @@ mod tests {
         );
         assert!(
             INDEX_HTML.contains("draw.controls = true"),
-            "audio and video are players, not links"
+            "video is a player, not a link"
+        );
+        assert!(
+            INDEX_HTML.contains("box.appendChild(audioPlayer(source))"),
+            "audio is the page's own player, not the browser's chrome"
+        );
+        assert!(
+            INDEX_HTML.contains("function audioPlayer(source)"),
+            "and it drives the element that does the work"
         );
     }
 

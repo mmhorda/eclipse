@@ -414,10 +414,24 @@ pub async fn stream(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".to_string());
-        Ok((path, name, meta.len()))
+        // The type comes from the head of the *file*, never from the slice being served: a player
+        // probes with two bytes (`bytes=0-1`), which is nowhere near enough to recognise a
+        // container, and a decoder that is told `audio/mpeg` on one response and `audio/wav` on the
+        // next reports `MEDIA_ERR_DECODE` while the clock still runs. One reading, one type, for
+        // every response about this file.
+        let mime = std::fs::File::open(&path)
+            .and_then(|mut file| {
+                let mut head = [0u8; 16];
+                let read = std::io::Read::read(&mut file, &mut head)?;
+                Ok(head[..read].to_vec())
+            })
+            .ok()
+            .and_then(|head| sniff_media(&head))
+            .unwrap_or_else(|| media_type(&name));
+        Ok((path, meta.len(), mime))
     })
     .await;
-    let (path, name, len) = match opened {
+    let (path, len, mime) = match opened {
         Ok(Ok(three)) => three,
         Ok(Err(sentence)) => return error(StatusCode::BAD_REQUEST, sentence),
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "the read did not finish"),
@@ -428,7 +442,15 @@ pub async fn stream(
         .map(str::to_string);
     let (start, end) = match parse_range(asked_range.as_deref(), len) {
         Ok(window) => window,
-        Err(sentence) => return error(StatusCode::RANGE_NOT_SATISFIABLE, sentence),
+        Err(sentence) => {
+            // `416` answers with the total length (`bytes */len`) so a player learns where the file
+            // ends instead of guessing at the tail (RFC 9110 §14.4).
+            let mut resp = error(StatusCode::RANGE_NOT_SATISFIABLE, sentence);
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{len}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            return resp;
+        }
     };
     let bytes = if len == 0 {
         Vec::new()
@@ -449,16 +471,8 @@ pub async fn stream(
     let partial = asked_range.is_some() || end.saturating_add(1) < len;
     // The first chunk carries the header, and the header is the better witness. A range deeper into
     // the file falls back to the name, which is all that is left.
-    let sniffed = if start == 0 {
-        sniff_media(&bytes)
-    } else {
-        None
-    };
     let mut out = HeaderMap::new();
-    out.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(sniffed.unwrap_or_else(|| media_type(&name))),
-    );
+    out.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     out.insert(
         header::CONTENT_DISPOSITION,
@@ -505,8 +519,33 @@ fn parse_range(asked: Option<&str>, len: u64) -> Result<(u64, u64), String> {
     let (from, to) = window
         .split_once('-')
         .ok_or_else(|| format!("`{text}` is not a byte range"))?;
-    let start = from.trim().parse::<u64>().unwrap_or(0).min(last);
-    let end = match to.trim() {
+    let (from, to) = (from.trim(), to.trim());
+    // `bytes=-N` is the *last* N bytes, not the first N: a player asks for the tail of a file with
+    // exactly this form, to check where it ends, and answering with the head of the file is a lie a
+    // decoder notices (`MEDIA_ERR_DECODE`) long after the clock has started moving.
+    if from.is_empty() {
+        let want = to
+            .parse::<u64>()
+            .map_err(|_| format!("`{text}` names no byte position"))?;
+        if want == 0 {
+            return Err(format!("`{text}` asks for nothing", text = text));
+        }
+        let start = len.saturating_sub(want).min(last);
+        return Ok((start, last.min(start + STREAM_CHUNK - 1)));
+    }
+    let start = from
+        .parse::<u64>()
+        .map_err(|_| format!("`{text}` names no byte position"))?;
+    // A range that begins at or past the end is unsatisfiable, and the answer is `416` with the
+    // length, not a one-byte body from the last byte: a player that asks "does anything follow this
+    // point" gets the truth and stops asking.
+    if start > last {
+        return Err(format!(
+            "`{text}` begins past the end of {len} bytes",
+            len = len
+        ));
+    }
+    let end = match to {
         "" => (start + STREAM_CHUNK - 1).min(last),
         number => number
             .parse::<u64>()
@@ -775,6 +814,42 @@ mod tests {
             bytes.len(),
             1025,
             "the cap, plus the one byte that proves there was more"
+        );
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::parse_range;
+
+    /// `#1033`: a player asks three questions of a file — where does it start (`bytes=0-`), where
+    /// does it end (`bytes=-N`), and is there anything past this point (`bytes=len-`). The third is
+    /// why a range past the end is unsatisfiable: answering with the last byte of the file is a
+    /// claim that something is there, and a decoder that believes it reports `MEDIA_ERR_DECODE`
+    /// while the clock runs on. The second is a suffix: the *tail* of the file, not its head.
+    #[test]
+    fn a_suffix_is_the_tail_and_past_the_end_is_unsatisfiable() {
+        assert_eq!(parse_range(Some("bytes=-100"), 1000), Ok((900, 999)));
+        assert_eq!(parse_range(Some("bytes=0-"), 1000), Ok((0, 999)));
+        assert_eq!(parse_range(Some("bytes=100-199"), 1000), Ok((100, 199)));
+        assert_eq!(
+            parse_range(None, 1000),
+            Ok((0, 999)),
+            "no range is the head"
+        );
+        assert!(
+            parse_range(Some("bytes=1000-"), 1000).is_err(),
+            "one past the end asks a question the file can answer with `416`"
+        );
+        assert!(parse_range(Some("bytes=999999-"), 1000).is_err());
+        assert!(
+            parse_range(Some("bytes=-0"), 1000).is_err(),
+            "nothing asked"
+        );
+        assert_eq!(
+            parse_range(Some("bytes=0-"), 40_000_000).map(|(s, e)| (s, e - s + 1)),
+            Ok((0, 8 * 1024 * 1024)),
+            "and a response is still one bounded chunk"
         );
     }
 }

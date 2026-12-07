@@ -510,7 +510,21 @@
     border-radius:6px; padding:1px 8px; cursor:pointer; font:inherit; font-size:11px; }
   .msg .deliver .verb:hover { color:var(--accent); border-color:var(--accent); }
   .deliver .media { flex:0 0 100%; width:100%; margin-top:6px; border-radius:8px; }
-  .deliver audio.media { height:36px; }
+  /* `#1033`: the browser's audio chrome is another product's design — a rounded slab with a volume
+     slider and a three-dot menu, in its own palette. This is the card's: an accent play button, a
+     hairline scrub, and the clock, in the page's colours and the page's type. */
+  .deliver .player { flex:0 0 100%; display:flex; align-items:center; gap:10px; margin-top:8px; }
+  .deliver .player .pp { flex:0 0 auto; width:24px; height:24px; padding:0; border-radius:50%;
+    border:1px solid var(--line); background:transparent; color:var(--accent); cursor:pointer;
+    font:inherit; font-size:10px; line-height:1; display:grid; place-items:center; }
+  .deliver .player .pp:hover { border-color:var(--accent); }
+  .deliver .player .bar { flex:1 1 auto; height:12px; display:flex; align-items:center;
+    cursor:pointer; touch-action:none; }
+  .deliver .player .bar .track { flex:1 1 auto; height:2px; border-radius:2px;
+    background:var(--line); overflow:hidden; }
+  .deliver .player .bar .fill { height:100%; width:0; background:var(--accent); }
+  .deliver .player .time { flex:0 0 auto; color:var(--faint); font-size:11px;
+    font-variant-numeric:tabular-nums; }
   .deliver img.media { max-height:320px; object-fit:contain; }
   details.tool .preview { margin:0; padding:0 12px 8px; }
   details.tool .preview pre { margin:0; max-height:320px; overflow:auto; padding:6px 8px;
@@ -1590,6 +1604,97 @@
   // `#812`: the file a call produced, drawn from the path the server put beside the result. The
   // card answers "was this written" from the tool row rather than from a sentence in the answer,
   // and both verbs go through the read-only fs routes — the page never names a path of its own.
+  // `#1033`: audio gets a player of this page's own. The element still does the work — decode,
+  // buffering, `Range` seeking — but it is never shown: `controls` is what borrows the browser's
+  // design, and this card has its own. Video keeps `controls`, because a custom bar there would
+  // have to reinvent fullscreen and volume to be worth anything.
+  function audioPlayer(source) {
+    const wrap = document.createElement('div');
+    wrap.className = 'player';
+    const el = document.createElement('audio');
+    el.preload = 'metadata';
+    el.src = source;
+    el.hidden = true;
+    const pp = document.createElement('button');
+    pp.type = 'button';
+    pp.className = 'pp';
+    pp.textContent = '▶';
+    pp.title = 'play';
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    const track = document.createElement('div');
+    track.className = 'track';
+    const fill = document.createElement('div');
+    fill.className = 'fill';
+    track.appendChild(fill);
+    bar.appendChild(track);
+    const clock = document.createElement('span');
+    clock.className = 'time';
+    clock.textContent = '0:00 / 0:00';
+    wrap.appendChild(pp);
+    wrap.appendChild(bar);
+    wrap.appendChild(clock);
+    wrap.appendChild(el);
+
+    const mmss = (s) => {
+      if (!isFinite(s) || s < 0) return '0:00';
+      const whole = Math.floor(s);
+      return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0');
+    };
+    const draw = () => {
+      const dur = el.duration;
+      fill.style.width = isFinite(dur) && dur > 0 ? (el.currentTime / dur) * 100 + '%' : '0';
+      clock.textContent = mmss(el.currentTime) + ' / ' + mmss(dur);
+    };
+    const seek = (event) => {
+      if (!isFinite(el.duration) || el.duration <= 0) return;
+      const box = track.getBoundingClientRect();
+      const part = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+      el.currentTime = part * el.duration;
+      draw();
+    };
+
+    pp.addEventListener('click', () => {
+      if (el.paused) el.play().catch(() => {});
+      else el.pause();
+    });
+    el.addEventListener('play', () => {
+      pp.textContent = '❚❚';
+      pp.title = 'pause';
+    });
+    el.addEventListener('pause', () => {
+      pp.textContent = '▶';
+      pp.title = 'play';
+    });
+    el.addEventListener('ended', () => {
+      pp.textContent = '▶';
+      pp.title = 'play';
+      draw();
+    });
+    el.addEventListener('loadedmetadata', draw);
+    el.addEventListener('timeupdate', draw);
+    el.addEventListener('error', () => {
+      clock.textContent = 'cannot play — use download';
+    });
+
+    let dragging = false;
+    bar.addEventListener('pointerdown', (event) => {
+      dragging = true;
+      bar.setPointerCapture(event.pointerId);
+      seek(event);
+    });
+    bar.addEventListener('pointermove', (event) => {
+      if (dragging) seek(event);
+    });
+    bar.addEventListener('pointerup', () => {
+      dragging = false;
+    });
+    bar.addEventListener('pointercancel', () => {
+      dragging = false;
+    });
+    return wrap;
+  }
+
   // `#1033`: what a browser can draw, by extension. The list is the page's, not the server's — the
   // streaming route serves whatever is asked and the element is the one that decides whether it can
   // play it, so the card only has to guess which element to build.
@@ -1620,10 +1725,13 @@
     // `#1033`: what the browser can draw, it draws. The source is the streaming route because a
     // media element seeks, and seeking is a `Range` request; everything else keeps the sheet.
     const kind = mediaKind(file);
-    if (kind === 'audio' || kind === 'video' || kind === 'image') {
-      const draw = kind === 'image' ? document.createElement('img') : document.createElement(kind);
+    const source = '/api/fs/stream?path=' + encodeURIComponent(file);
+    if (kind === 'audio') {
+      box.appendChild(audioPlayer(source));
+    } else if (kind === 'video' || kind === 'image') {
+      const draw = document.createElement(kind);
       draw.className = 'media';
-      draw.src = '/api/fs/stream?path=' + encodeURIComponent(file);
+      draw.src = source;
       if (kind === 'image') draw.alt = base;
       else { draw.controls = true; draw.preload = 'metadata'; }
       box.appendChild(draw);
