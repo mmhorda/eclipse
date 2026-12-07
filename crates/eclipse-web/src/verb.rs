@@ -84,12 +84,22 @@ pub fn bang_refusal(line: &str, terminal: bool) -> Option<Answer> {
     )))
 }
 
-/// The routes the configuration declares, for a front that draws a `providers` step
-/// (`#1095`). The names, not the labels: a name is what `set_route` takes.
-pub fn route_names(st: &AppState) -> Vec<String> {
-    st.reload_config()
-        .map(|cfg| cfg.declared_routes().into_iter().map(|r| r.name).collect())
-        .unwrap_or_default()
+/// The provider step of a front's model menu (`#1095`): `(id, what the row says)`.
+///
+/// `providers_all` is what the dashboard's menu and the terminal's `/model` draw (`#959`,
+/// `#718`): one row per **endpoint**, named after the route a person would call the server,
+/// with every lane on that box folded into the row's label. A list of route names instead
+/// turned `aux` and `pc1` — two lanes on the endpoint `default` already serves — into
+/// providers of their own, with the same model list under each: a question with one answer.
+pub fn providers_on(agent: &eclipse_core::runtime::Agent) -> Vec<(String, String)> {
+    agent
+        .providers_all()
+        .into_iter()
+        .map(|p| {
+            let said = p.lanes_line();
+            (p.name, said)
+        })
+        .collect()
 }
 
 /// What `route`'s endpoint says it serves, for a front drawing a `models` step (`#1095`).

@@ -7,6 +7,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 
 ### Gateway
+- **The Telegram lane could not ask a person anything, and its model picker offered routes**
+  (#1095). Two halves. First: `/model` listed every declared route as a provider, so `aux` and
+  `pc1` — two lanes on the endpoint `default` already serves — were rows with the same model
+  list under each; the step counts **endpoints** now, as the dashboard and the terminal do
+  (`#718`, `#959`), with the lanes named in the row. Second: a tool whose policy is `ask` and
+  the `question` tool both put their card in the chat and *wait* for the press, instead of the
+  lane refusing every `ask` call as unattended and answering questions with "nobody can
+  answer"; `can_ask()` is true, the log records the person as the decider only when a press
+  arrived, and a card nobody answers in five minutes refuses and says the clock did. The lane
+  also publishes its commands to the client's "/" menu, shows a typing action while it works,
+  and answers an edited message rather than re-running it.
 - **The Telegram lane answered no commands and could not receive a button press** (#1095).
   A message starting with `/` went to the model as prose, so `/help` asked the model what the
   word meant, `/stop` could not stop the turn it was sent to stop, and `/hep` became a

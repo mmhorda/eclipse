@@ -3566,9 +3566,14 @@ secret. If `token_env` is omitted or its variable is unset, the gateway skips th
 surfaces the reason in `GET /api/problems` and stderr rather than taking the dashboard down.
 
 Every Telegram message routed to `<name>` runs on that bot's agent and reuses its single
-`origin = "bot:<name>"` session — the same transcript you see in the Bots tab. Because there is no
-approval prompt on Telegram, tools with policy `ask` are refused cleanly rather than waiting
-forever.
+`origin = "bot:<name>"` session — the same transcript you see in the Bots tab.
+
+**A call that needs a person is a card.** A tool whose policy is `ask` puts `Allow` / `Deny`
+buttons in the chat and the turn waits for the press; the model is told which it was, and the
+log records the person — not the lane — as the decider. A card nobody answers in five minutes
+refuses the call and says the clock did, because a turn that waits for ever on a phone nobody
+is holding is a turn that has hung. The `question` tool draws one button per option the model
+offered, and the answer the model reads is the **label**, not a number.
 
 **Commands are answered in the chat.** A message that starts with `/` is resolved against the
 same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`, `/id`, `/set`,
@@ -3587,6 +3592,11 @@ one route — a model name is checked against the endpoint that will serve it, s
 comes before what to look at. A press switches the model on the **bot's** conversation (the
 dashboard's agent is left alone), answers in the client, and rewrites the card into what
 happened. `/model <name>` still sets one by name on the same agent.
+
+**The lane says it is working.** A typing action goes out while a turn runs, and the
+client's "/" menu is filled with the commands this lane serves, so they can be discovered
+instead of guessed. An edited message is answered — "an edit is not a new message" — rather
+than re-run (which would spend a turn and leave two answers) or dropped.
 
 **Replies keep their place and their formatting.** A message sent in a forum topic is answered
 in that topic, and the answer goes out as Telegram markdown; if Telegram refuses to parse it,
