@@ -1673,6 +1673,12 @@ impl App {
         // Whatever was still queued is no longer this run's: the loop either read it, or hands it
         // to the next turn. Either way the readout stops counting it here.
         self.queued.clear();
+        // `#1089`: and the same for the cards still waiting their turn. `#870` cleared the two on
+        // the frame; the queues behind them outlived a `/stop` or a failed run, so the next run's
+        // first answered card pulled a dead call's approval up — with a oneshot whose receiver was
+        // gone, and an approval in the transcript that belonged to no run.
+        self.pending_approvals.clear();
+        self.pending_questions.clear();
         // `#615`: a cancel lands here too, and this used to settle only the last reply. A run
         // stopped mid-thought then committed a `thinking` line that never ended, and one stopped
         // mid-tool a running `⏺` that never resolved — the transcript went on saying that work was
@@ -2200,6 +2206,39 @@ mod tests {
             approval_rx.try_recv().is_err(),
             "the card it put up has not been answered yet"
         );
+    }
+
+    /// `#1089`: a run that ends with cards still queued left them behind, and `show_next_card` pops
+    /// whatever is at the front — so the next run's first answered card drew a dead call's approval,
+    /// whose reply channel had no receiver.
+    #[test]
+    fn a_finished_run_drops_the_cards_it_never_showed() {
+        let mut a = app();
+        let (first_tx, _first_rx) = tokio::sync::oneshot::channel();
+        let mut first = Approval::new("shell".into(), "rm -rf /".into(), first_tx);
+        first.backdate();
+        a.offer_approval(first);
+        let (second_tx, _second_rx) = tokio::sync::oneshot::channel();
+        let mut second = Approval::new("shell".into(), "rm -rf build".into(), second_tx);
+        second.backdate();
+        a.offer_approval(second);
+        let (question_tx, _question_rx) = tokio::sync::oneshot::channel();
+        a.offer_question(Asking::new(asked(), question_tx));
+        assert_eq!(a.pending_approvals.len(), 1);
+        assert_eq!(a.pending_questions.len(), 1);
+
+        a.on_done(Ok("session-1".into()));
+        assert!(a.approval.is_none());
+        assert!(a.asking.is_none());
+        assert!(a.pending_approvals.is_empty(), "a dead run's card survived");
+        assert!(
+            a.pending_questions.is_empty(),
+            "a dead run's question survived"
+        );
+
+        // The next run starts with a free frame, and nothing from the last one can surface.
+        a.show_next_card();
+        assert!(a.approval.is_none() && a.asking.is_none());
     }
 
     /// `#858`: a note that arrives mid-stream sits between the reply's parts. The deltas that
