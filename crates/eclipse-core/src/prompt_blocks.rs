@@ -78,6 +78,14 @@ check is one call away, make it: a lookup you can do yourself is not a question 
 \"I haven't checked\" is not an answer.",
     },
     Block {
+        name: "file-delivery",
+        families: &[],
+        body: "A file the person should open, watch or hear is handed over, not described: write its \
+path alone on a line as MEDIA:/absolute/path. The dashboard plays audio and video, shows a picture, \
+and gives any other file a preview and a download; the terminal shows the path. One line per file, \
+after the sentence that says what it is — the line is the attachment, the sentence is the point.",
+    },
+    Block {
         name: UNIVERSAL_CODE_STYLE,
         families: &[],
         body: "Decorate prose, never code: emoji in the text around a fenced block read as \
@@ -286,6 +294,7 @@ mod tests {
                 "task-completion",
                 "parallel-tool-calls",
                 "tool-use-enforcement",
+                "file-delivery",
                 "code-style",
                 "execution-guidance"
             ]
@@ -296,6 +305,7 @@ mod tests {
                 "task-completion",
                 "parallel-tool-calls",
                 "tool-use-enforcement",
+                "file-delivery",
                 "code-style",
                 "google-operational"
             ],
@@ -307,6 +317,7 @@ mod tests {
                 "task-completion",
                 "parallel-tool-calls",
                 "tool-use-enforcement",
+                "file-delivery",
                 "code-style"
             ],
             "a family nothing claims still gets the rules that hold for every reader (#904)"

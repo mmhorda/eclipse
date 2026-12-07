@@ -5121,6 +5121,16 @@ reply: the reply is what the model writes after the last tool, and it never repa
 it. A turn with three tool calls therefore reads as commentary, call, commentary, call, reply down the
 page, and opening the session again from the store draws exactly the same thing.
 
+### A file the turn hands over
+
+A turn that produces a file — a rendered clip, a picture, a document — hands it over by naming it:
+one line in the reply reading `MEDIA:` followed by the absolute path, and nothing else on that line.
+The dashboard turns that line into a card: audio and video get a player you can scrub, a picture is
+shown, and any other file keeps a preview and a download. The line itself is not part of what you
+read; the sentence around it is where the model says what the file is. A tool that names the file it
+wrote (the speech tool does) gets the same card on its own row, and reopening the session draws the
+cards again, from the same parse.
+
 The state is the page's, not the server's, and it is decided per read: open a stored session and it
 lands at its end; send a prompt and it follows, unless you have scrolled away.
 

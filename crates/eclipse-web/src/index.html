@@ -499,6 +499,19 @@
     border-radius:3px; padding:1px 6px; color:var(--dim); font:inherit; cursor:pointer; }
   details.tool .deliver .verb:hover { color:var(--accent); border-color:var(--accent); }
   details.tool .deliver a.verb { text-decoration:none; }
+  /* `#1033`: a delivered file is a card wherever it appears — the row of the call that wrote it, and
+     the reply that handed it over — and a player gets a line of its own inside it. */
+  details.tool .deliver, .msg .deliver { flex-wrap:wrap; }
+  .msg .deliver { display:flex; align-items:center; gap:8px; margin:8px 0 0; padding:8px 10px;
+    border:1px solid var(--line); border-radius:8px; }
+  .msg .deliver .name { color:var(--fg); overflow:hidden; text-overflow:ellipsis; }
+  .msg .deliver .meta { color:var(--faint); }
+  .msg .deliver .verb { background:transparent; border:1px solid var(--line); color:var(--faint);
+    border-radius:6px; padding:1px 8px; cursor:pointer; font:inherit; font-size:11px; }
+  .msg .deliver .verb:hover { color:var(--accent); border-color:var(--accent); }
+  .deliver .media { flex:0 0 100%; width:100%; margin-top:6px; border-radius:8px; }
+  .deliver audio.media { height:36px; }
+  .deliver img.media { max-height:320px; object-fit:contain; }
   details.tool .preview { margin:0; padding:0 12px 8px; }
   details.tool .preview pre { margin:0; max-height:320px; overflow:auto; padding:6px 8px;
     border:1px solid var(--line); border-radius:4px; background:color-mix(in srgb, var(--panel) 70%, transparent);
@@ -1577,8 +1590,26 @@
   // `#812`: the file a call produced, drawn from the path the server put beside the result. The
   // card answers "was this written" from the tool row rather than from a sentence in the answer,
   // and both verbs go through the read-only fs routes — the page never names a path of its own.
-  function applyFile(row, file) {
-    if (!row || !file || row.querySelector('.deliver')) return;
+  // `#1033`: what a browser can draw, by extension. The list is the page's, not the server's — the
+  // streaming route serves whatever is asked and the element is the one that decides whether it can
+  // play it, so the card only has to guess which element to build.
+  const MEDIA_KINDS = {
+    audio: ['wav', 'mp3', 'm4a', 'flac', 'ogg', 'opus', 'weba'],
+    video: ['mp4', 'm4v', 'webm', 'mkv', 'mov', 'avi'],
+    image: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'],
+  };
+
+  function mediaKind(file) {
+    const base = String(file || '').split(/[\\/]/).pop() || '';
+    const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1).toLowerCase() : '';
+    for (const [kind, list] of Object.entries(MEDIA_KINDS)) {
+      if (list.includes(ext)) return kind;
+    }
+    return 'file';
+  }
+
+  function fileBox(file) {
+    if (!file) return document.createElement('div');
     const box = document.createElement('div');
     box.className = 'deliver';
     const name = document.createElement('span');
@@ -1586,6 +1617,17 @@
     name.textContent = file;
     const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '.';
     const base = file.slice(file.lastIndexOf('/') + 1);
+    // `#1033`: what the browser can draw, it draws. The source is the streaming route because a
+    // media element seeks, and seeking is a `Range` request; everything else keeps the sheet.
+    const kind = mediaKind(file);
+    if (kind === 'audio' || kind === 'video' || kind === 'image') {
+      const draw = kind === 'image' ? document.createElement('img') : document.createElement(kind);
+      draw.className = 'media';
+      draw.src = '/api/fs/stream?path=' + encodeURIComponent(file);
+      if (kind === 'image') draw.alt = base;
+      else { draw.controls = true; draw.preload = 'metadata'; }
+      box.appendChild(draw);
+    }
     const meta = document.createElement('span');
     meta.className = 'meta';
     box.appendChild(name);
@@ -1668,8 +1710,20 @@
 
     box.appendChild(view);
     box.appendChild(get);
-    row.appendChild(box);
-    row.appendChild(sheet);
+    box.appendChild(sheet);
+    return box;
+  }
+
+  // A call whose result names a file (a `write_file` argument, or a tool that says what it wrote).
+  function applyFile(row, file) {
+    if (!row || !file || row.querySelector('.deliver')) return;
+    row.appendChild(fileBox(file));
+  }
+
+  // A reply that handed a file over: `MEDIA:/…` in the answer, parsed on the server so the live run
+  // and a reload draw the same cards from the same rule.
+  function drawFiles(box, files) {
+    for (const file of files || []) box.appendChild(fileBox(file));
   }
 
   // The result names the call it answers, so it goes on *that* row. Two `read_file` calls in one
@@ -2400,7 +2454,7 @@
         }
       } else if (m.content) {
         if (m.role === 'user') userMessage(m.content);
-        else if (m.role === 'assistant') replyBubble(m);
+        else if (m.role === 'assistant') drawFiles(replyBubble(m), m.files);
         else add(m.role, m.content);
       }
     }
@@ -4919,6 +4973,7 @@
           } else {
             box.textContent = data.text;
           }
+          drawFiles(box, data.files);
         }
         break;
       case 'notice':
