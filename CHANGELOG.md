@@ -19,6 +19,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   "not found" is not "not installed", and `doctor` warns when the `PATH` omits a home directory
   that exists and holds programs.
 
+### Judge
+- **A `deny` that contradicts what the filesystem says is now a question** (#1112). The `smart`
+  judge was given the person's ask and the call and nothing else, so a ruling about whether a file
+  exists was a guess — and one run was refused with "the file does not exist yet" about a file that
+  had been written twenty messages earlier, by a `deny` that is final. The tool that owns the root
+  now reports the state of the paths a call names (a `stat`, no model call, no tokens), the judge
+  sees it, and a denial whose reason asserts absence while the facts say present is turned into an
+  escalation: it can only ever downgrade a refusal into a question, never into permission. A
+  clipped argument is marked as a fragment in the prompt too.
+
 ### Gateway
 - **The approval card's verdict no longer races itself** (#1095). Whether a gate was answered
   by a person or by the clock lived in a flag on the approver, so two cards in one turn could

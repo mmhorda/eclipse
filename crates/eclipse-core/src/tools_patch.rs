@@ -320,6 +320,10 @@ impl Tool for Patch {
         "patch"
     }
 
+    fn facts(&self, args: &Value) -> Vec<String> {
+        self.files.facts(args)
+    }
+
     fn description(&self) -> &str {
         "Replace one piece of a text file in place. `old_string` must occur exactly once — pass \
          enough of the surrounding lines to be unique — or set `replace_all`. Returns a small \
