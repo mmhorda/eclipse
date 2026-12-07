@@ -580,6 +580,36 @@ fn run_lane_thread(
                     });
                     continue;
                 }
+                // `#1095`: being added to a chat, or taken out of one, is not a question. The
+                // line is the whole point — a bot that joined a group it is not allowed to answer
+                // used to be indistinguishable from a bot that was never invited.
+                if let Some(member) = update.my_chat_member {
+                    let was = member
+                        .old_chat_member
+                        .as_ref()
+                        .map(|s| s.status.as_str())
+                        .unwrap_or("");
+                    let now = member
+                        .new_chat_member
+                        .as_ref()
+                        .map(|s| s.status.as_str())
+                        .unwrap_or("");
+                    let allowed = lane
+                        .allowed
+                        .values()
+                        .any(|chats| chats.contains(&member.chat.id));
+                    eprintln!(
+                        "[telegram] lane ({label}): {}",
+                        membership_note(
+                            member.chat.id,
+                            member.chat.title.as_deref(),
+                            was,
+                            now,
+                            allowed
+                        )
+                    );
+                    continue;
+                }
                 // An edit is not a new question: re-running it would spend a turn and leave two
                 // answers to one message. Saying so is one line and closes the loop (`#1095`).
                 if let Some(edited) = update.edited_message {
@@ -946,6 +976,12 @@ struct Update {
     /// model, and re-running it would double-answer, so the lane says which it is.
     #[serde(default)]
     edited_message: Option<TelegramMessage>,
+    /// The bot's own membership of a chat (`#1095`). Without this subscription a bot could be
+    /// added to a group — where it then refused every message, because the chat id was not in
+    /// `allowed_chats` — or kicked from one, and the lane looked identical either way. The chat
+    /// id in it is the one thing that cannot be learned from outside the chat.
+    #[serde(default)]
+    my_chat_member: Option<Membership>,
 }
 
 /// The half of a button Telegram sends when someone presses it.
@@ -1067,9 +1103,61 @@ fn clip_quote(quoted: &str) -> String {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct TelegramChat {
     id: i64,
+    /// A group or channel's name, when Telegram sends one: a log line that names the chat is one a
+    /// person can act on (`#1095`).
+    #[serde(default)]
+    title: Option<String>,
+}
+
+/// One side of a membership change (`#1095`): `member`, `administrator`, `left`, `kicked`, …
+#[derive(Debug, Deserialize)]
+struct MembershipState {
+    #[serde(default)]
+    status: String,
+}
+
+/// `my_chat_member`: this bot was added to a chat, removed from one, or had its rights changed.
+///
+/// The update is only ever about the polling bot itself, so every one of them is worth a line.
+#[derive(Debug, Deserialize)]
+struct Membership {
+    chat: TelegramChat,
+    #[serde(default)]
+    old_chat_member: Option<MembershipState>,
+    #[serde(default)]
+    new_chat_member: Option<MembershipState>,
+}
+
+/// What the lane says about a membership change — one line, in the gateway's log.
+///
+/// A chat the lane cannot answer is the case that needed saying out loud: the bot is in the group,
+/// the person talks to it, and nothing happens, with no way to find the reason. Naming the id is
+/// the whole fix, because that id is what `allowed_chats` is a list of.
+fn membership_note(chat: i64, title: Option<&str>, was: &str, now: &str, allowed: bool) -> String {
+    let named = match title {
+        Some(t) if !t.is_empty() => format!("{t} ({chat})"),
+        _ => chat.to_string(),
+    };
+    let leaving = matches!(now, "left" | "kicked");
+    let arriving = matches!(now, "member" | "administrator")
+        && matches!(was, "" | "left" | "kicked" | "restricted");
+    if arriving {
+        if allowed {
+            format!("added to {named}; messages there are answered")
+        } else {
+            format!(
+                "added to {named}; this chat is not in `allowed_chats`, so its messages are \
+                 ignored — add {chat} there to allow it"
+            )
+        }
+    } else if leaving {
+        format!("no longer a member of {named} ({now}); it will not answer there")
+    } else {
+        format!("membership of {named} is now {now}")
+    }
 }
 
 #[derive(Deserialize)]
@@ -1177,7 +1265,7 @@ async fn poll_updates(
     timings: PollTimings,
 ) -> Result<Vec<Update>, PollError> {
     let mut url = format!(
-        "{}/bot{}/getUpdates?timeout={}&allowed_updates=%5B%22message%22%2C%22edited_message%22%2C%22callback_query%22%5D",
+        "{}/bot{}/getUpdates?timeout={}&allowed_updates=%5B%22message%22%2C%22edited_message%22%2C%22callback_query%22%2C%22my_chat_member%22%5D",
         lane.api_base, lane.token, timings.poll_timeout_secs
     );
     if offset > 0 {
@@ -2853,6 +2941,59 @@ mod tests {
         parse_mode: Option<String>,
         /// The keyboard under the message, when it was a card.
         markup: Option<serde_json::Value>,
+    }
+
+    /// `#1095`: a bot added to a group it may not answer says exactly that, and the id to add.
+    #[test]
+    fn a_membership_change_is_named_with_the_chat_id_to_allow() {
+        let added = membership_note(12_345, Some("Family chat"), "", "member", false);
+        assert!(added.contains("Family chat (12345)"), "{added}");
+        assert!(added.contains("not in `allowed_chats`"), "{added}");
+        assert!(
+            added.contains("add 12345 there"),
+            "the id is the actionable half: {added}"
+        );
+
+        let fine = membership_note(12_345, Some("Family chat"), "", "member", true);
+        assert!(
+            fine.contains("answered") && !fine.contains("allowed_chats"),
+            "{fine}"
+        );
+
+        let removed = membership_note(-1001, None, "member", "kicked", false);
+        assert!(
+            removed.contains("-1001") && removed.contains("kicked"),
+            "{removed}"
+        );
+        assert!(
+            !removed.contains("allowed_chats"),
+            "a removal is not an allowlist problem: {removed}"
+        );
+
+        let demoted = membership_note(7, None, "administrator", "member", true);
+        assert!(demoted.contains("now member"), "{demoted}");
+    }
+
+    /// The update has to deserialize: a subscription that parses to nothing is the failure this
+    /// slice exists to fix, and the Bot API's shape is the one thing a stub can be wrong about.
+    #[test]
+    fn a_membership_update_deserializes_and_is_not_a_message() {
+        let update: Update = serde_json::from_str(
+            r#"{"update_id":9,"my_chat_member":{"chat":{"id":-1001234567890,"title":"Ops","type":"supergroup"},
+                "from":{"id":5,"is_bot":false,"first_name":"Max"},
+                "date":1765000000,"old_chat_member":{"status":"left","user":{"id":1,"is_bot":true}},
+                "new_chat_member":{"status":"member","user":{"id":1,"is_bot":true}}}}"#,
+        )
+        .expect("the Bot API's my_chat_member shape");
+        let member = update.my_chat_member.expect("the membership is carried");
+        assert_eq!(member.chat.id, -1001234567890);
+        assert_eq!(member.chat.title.as_deref(), Some("Ops"));
+        assert_eq!(member.old_chat_member.unwrap().status, "left");
+        assert_eq!(member.new_chat_member.unwrap().status, "member");
+        assert!(
+            update.message.is_none(),
+            "a membership change is not a prompt"
+        );
     }
 
     /// Minimal loopback Telegram Bot API stub: serves queued `getUpdates` batches and records
