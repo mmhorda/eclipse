@@ -62,6 +62,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   swallows it (`/status` on a bot called `status`), a forum topic gets its answer in the
   topic, and a reply whose markdown Telegram refuses to parse is sent plain instead of lost.
 
+### Judge
+- **A `deny` that contradicts what the filesystem says is now a question** (#1112). The `smart`
+  judge was given the person's ask and the call and nothing else, so a ruling about whether a file
+  exists was a guess — and one run was refused with "the file does not exist yet" about a file that
+  had been written twenty messages earlier, by a `deny` that is final. The tool that owns the root
+  now reports the state of the paths a call names (a `stat`, no model call, no tokens), the judge
+  sees it, and a denial whose reason asserts absence while the facts say present is turned into an
+  escalation: it can only ever downgrade a refusal into a question, never into permission. A
+  clipped argument is marked as a fragment in the prompt too.
+
 ### Dashboard
 - **A slow session read can no longer paint over a newer click** (#1102). Two clicks are two
   fetches, and the slower answer used to win the pane — the older request could land last and
