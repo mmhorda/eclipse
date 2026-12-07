@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.4] — 2026-12-07
+
 ### Dashboard
 
 - **A player could not load, and now looks like this page.** `default-src 'none'` in the one policy
