@@ -62,6 +62,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   swallows it (`/status` on a bot called `status`), a forum topic gets its answer in the
   topic, and a reply whose markdown Telegram refuses to parse is sent plain instead of lost.
 
+### Flares
+- **A flare that runs out of room keeps what it wrote** (#1111). `land_worktrees` committed only
+  flares whose state was `Done`, and `cleanup` then deleted every worktree and branch — so a
+  write-mode flare that wrote 51 KB and then burned its iterations lost all of it, and the result
+  said `worktree merge: no file changes to merge into main`, which reads as "it wrote nothing". A
+  flare that stopped short now has its work committed to its own branch and the branch kept, the
+  same way a refused merge keeps its branches; the note distinguishes "nothing was written" from
+  "written and kept on `eclipse/flare/…`", and the line carries where its work went.
+
 ### Dashboard
 - **A slow session read can no longer paint over a newer click** (#1102). Two clicks are two
   fetches, and the slower answer used to win the pane — the older request could land last and
