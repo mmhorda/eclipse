@@ -5882,6 +5882,59 @@ mod tests {
 
     /// `#853`: `--index 1,2` of three waiting calls answers calls 1 and 2, not 1 and the call that
     /// slid into position 2 once call 1 had its answer; `--index 1,1` answers one call once.
+    /// `#1124`: every tool this build offers the model has a face of its own.
+    ///
+    /// The map in core is hand-written and the registry is not, so the two drift — `cronjob_manage`
+    /// was registered by the runtime and wore `▫️` on the dashboard, in the lane and in the terminal,
+    /// and nothing said so, because the fallback is a glyph rather than an error.
+    ///
+    /// Two halves, because neither alone is enough. `build_registry` covers what this configuration
+    /// gates in; `OFFERED` is what `eclipse tools list` prints for a default profile without MCP,
+    /// because the runtime registers the cron tool, the deferred-tool trio and the skills itself
+    /// (`runtime.rs`), where a walk over `ToolRegistry::from_config` cannot see them.
+    ///
+    /// The list is a guard, not a discovery mechanism: a tool the runtime adds by hand is drawn by
+    /// the family rules in `tools::family`, and this test is what keeps the faces already named from
+    /// being lost.
+    #[test]
+    fn every_tool_the_build_offers_the_model_has_a_face() {
+        const OFFERED: &[&str] = &[
+            "cronjob_manage",
+            "delegate",
+            "execute_code",
+            "fetch",
+            "flares",
+            "memory",
+            "patch",
+            "plan",
+            "question",
+            "read_file",
+            "script",
+            "search_files",
+            "session_search",
+            "shell",
+            "skill_manage",
+            "skill_search",
+            "skill_view",
+            "web_search",
+            "write_file",
+        ];
+        let (registry, _) = build_registry(&eclipse_core::config::Config::default());
+        let mut names: Vec<String> = OFFERED.iter().map(|n| n.to_string()).collect();
+        names.extend(registry.names());
+        let bare: Vec<String> = names
+            .into_iter()
+            .filter(|name| {
+                eclipse_core::tools::icon(name) == eclipse_core::tools::UNKNOWN_TOOL_ICON
+            })
+            .collect();
+        assert!(
+            bare.is_empty(),
+            "{} tool(s) wear the placeholder: {bare:?}",
+            bare.len()
+        );
+    }
+
     #[test]
     fn approve_index_answers_the_calls_named_not_the_ones_that_slid_into_their_place() {
         use eclipse_core::approvals::{self, Decision, Pending};

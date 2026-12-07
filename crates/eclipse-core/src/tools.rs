@@ -2694,7 +2694,10 @@ pub fn icon(name: &str) -> &'static str {
         "skill" | "skills" | "skill_view" => "📚",
         "question" => "❓",
         "plan" => "🗺",
-        "cron" => "⏰",
+        // The name the build actually registers is `cronjob_manage`, not `cron` (`#1124`).
+        "cron" | "cronjob" | "cronjob_manage" => "⏰",
+        "tool_call" => "🧩",
+        "plugin" | "plugin_publish" | "plugin_install" => "🧩",
         "flares" | "flare" => "🔥",
         "approve" => "✋",
         // A hand-written list goes stale the moment a tool is added, and a tool this map has never
@@ -2709,6 +2712,14 @@ pub fn icon(name: &str) -> &'static str {
 fn family(name: &str) -> &'static str {
     if name.starts_with("skill") {
         "📚"
+    } else if name.starts_with("mcp") {
+        // A tool an MCP server offers has a name nobody here chose, so it is drawn by family:
+        // `mcp__files__read`, `mcp__git__log` — one face for "this came from a server" (`#1124`).
+        "🔌"
+    } else if name.starts_with("plugin") {
+        "🧩"
+    } else if name.starts_with("cron") {
+        "⏰"
     } else if name.starts_with("hindsight") || name.starts_with("memory") || name.contains("recall")
     {
         "🧠"
