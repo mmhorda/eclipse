@@ -151,9 +151,7 @@ async fn record_goal_failure(st: &Shared, session: &str, why: String) {
         let Ok(Some(mut goal)) = store.goal(&session) else {
             return None;
         };
-        goal.turns = goal.turns.saturating_add(1);
-        goal.note = Some(format!("the turn failed: {why}"));
-        goal.updated_ms = eclipse_core::session::now_ms() as i64;
+        spend_failed_turn(&mut goal, &why, eclipse_core::session::now_ms() as i64);
         Some((session, store.set_goal(&goal)))
     })
     .await
@@ -162,6 +160,25 @@ async fn record_goal_failure(st: &Shared, session: &str, why: String) {
     };
     if let Some((session, Err(err))) = done {
         eprintln!("goal `{session}`: could not record a failed turn: {err}");
+    }
+}
+
+/// What one failed turn does to the goal's row: counts it, says why, and ends the goal when that
+/// was its last turn.
+///
+/// Counting alone bounded a failing goal (#752) but never finished it: at `turns == budget`
+/// `wants_turn()` is false and no further turn is attempted, while the row stayed `Active`, so
+/// `/goal status` reported "active N/N" for the life of the store and the sweeper kept reading it
+/// every five seconds (#1072). The budget rule is `goals::apply`'s own, called rather than copied.
+fn spend_failed_turn(goal: &mut eclipse_core::goals::Goal, why: &str, now_ms: i64) {
+    goal.turns = goal.turns.saturating_add(1);
+    goal.note = Some(format!("the turn failed: {why}"));
+    goal.updated_ms = now_ms;
+    if eclipse_core::goals::end_at_budget(goal) {
+        // Keep why it never finished: the budget sentence on its own would hide a failing model.
+        if let Some(note) = &goal.note {
+            goal.note = Some(format!("{note} (the last turn failed: {why})"));
+        }
     }
 }
 
@@ -336,4 +353,41 @@ pub fn manage(st: &AppState, session: Option<&str>, arg: &str) -> Result<String,
     };
     let now = eclipse_core::session::now_ms() as i64;
     loops::manage(&root, id, arg, Owner::Gateway, now).map_err(|e| format!("{e:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eclipse_core::goals::{Goal, State as GoalState};
+
+    /// `#1072`: a goal that spent its budget on failures has to end, not sit `Active` at N/N for
+    /// the life of the store — `wants_turn()` is already false there, so no turn was ever coming.
+    #[test]
+    fn a_goal_whose_last_turn_failed_ends_with_the_same_budget_rule() {
+        // Under the budget: a failure costs a turn and leaves the goal alone.
+        let mut goal = Goal::new("s", "ship it", None, Some(3), 0);
+        goal.turns = 1;
+        spend_failed_turn(&mut goal, "the model was unreachable", 10);
+        assert_eq!(goal.turns, 2);
+        assert_eq!(goal.state, GoalState::Active);
+        assert!(goal.wants_turn(), "it still has a turn to spend");
+        assert_eq!(
+            goal.note.as_deref(),
+            Some("the turn failed: the model was unreachable")
+        );
+
+        // The last turn it had: the budget ends it, with the same sentence `goals::apply` writes.
+        let mut goal = Goal::new("s", "ship it", None, Some(2), 0);
+        goal.turns = 1;
+        spend_failed_turn(&mut goal, "the model was unreachable", 10);
+        assert_eq!(goal.turns, 2);
+        assert_eq!(goal.state, GoalState::Done);
+        assert!(!goal.wants_turn(), "a goal at its budget owes no turn");
+        let note = goal.note.as_deref().unwrap();
+        assert!(note.contains("budget ran out after 2 turn(s)"), "{note}");
+        assert!(
+            note.contains("the model was unreachable"),
+            "the row still says why it never finished: {note}"
+        );
+    }
 }
