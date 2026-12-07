@@ -273,26 +273,70 @@ fn land_worktrees(
     mut wt_run: WorktreeRun,
     mut lines: Vec<FlareLine>,
 ) -> (Vec<FlareLine>, Option<String>) {
+    // `#1111`: a flare that stopped short is not a flare that wrote nothing. `Done` is what the
+    // merge takes, but an unfinished flare's worktree holds every byte it wrote and `cleanup`
+    // deletes the branch with it — so its work is committed here and the branch is kept, exactly
+    // as a refused merge keeps its branches (`#784`). The line records which happened, so the
+    // result can say "kept" or "dropped" for every flare instead of implying "nothing".
     let mut committed = Vec::new();
+    let mut kept_work: Vec<String> = Vec::new();
     for line in &mut lines {
-        if line.state != State::Done {
-            continue;
-        }
+        let finished = line.state == State::Done;
         match wt_run.commit_flare(line.n) {
-            Ok(change) => committed.push(change),
-            Err(err) => {
+            Ok(change) if finished => committed.push(change),
+            Ok(change) if change.commit.is_some() => {
+                kept_work.push(format!(
+                    "`{}` (flare {}, {} file{})",
+                    change.branch,
+                    line.n,
+                    change.files.len(),
+                    if change.files.len() == 1 { "" } else { "s" }
+                ));
+                let why = line
+                    .why
+                    .clone()
+                    .unwrap_or_else(|| "the flare did not finish".to_string());
+                line.why = Some(format!(
+                    "{why}; what it wrote was committed and kept on `{}` — not merged, so inspect \
+                     it there",
+                    change.branch
+                ));
+                record_job(store, run, line);
+            }
+            Ok(_) => {}
+            Err(err) if finished => {
                 line.state = State::Failed;
                 line.why = Some(err.to_string());
+                record_job(store, run, line);
+            }
+            Err(err) => {
+                let why = line
+                    .why
+                    .clone()
+                    .unwrap_or_else(|| "the flare did not finish".to_string());
+                line.why = Some(format!("{why}; its work could not be committed: {err}"));
                 record_job(store, run, line);
             }
         }
     }
     let (merged_ok, mut note): (bool, Option<String>) = match wt_run.merge_back(&committed) {
         Ok(summary) => {
-            let note = Some(if summary.landed_files.is_empty() {
+            // `#1111`: "no file changes to merge" means no flare wrote anything. A flare that
+            // wrote and then failed is the other case, and the agent's next move depends on which
+            // one it is — recover, or start over.
+            let note = Some(if summary.landed_files.is_empty() && kept_work.is_empty() {
                 format!(
                     "worktree merge: no file changes to merge into `{}`",
                     summary.base_branch
+                )
+            } else if summary.landed_files.is_empty() {
+                format!(
+                    "worktree merge: nothing was merged into `{}`, but {} unfinished flare{} wrote \
+                     and kept its work on {}",
+                    summary.base_branch,
+                    kept_work.len(),
+                    if kept_work.len() == 1 { "" } else { "s" },
+                    kept_work.join(", ")
                 )
             } else {
                 format!(
@@ -350,9 +394,10 @@ fn land_worktrees(
             (false, Some(format!("worktree merge refused: {reason}")))
         }
     };
-    // Only a merge that landed may delete the branches. A refusal keeps them and says so:
-    // they hold the only copy of what each flare wrote (#784).
-    if merged_ok {
+    // Only a merge that landed may delete the branches, and only when nothing unfinished is
+    // sitting on one. A refusal keeps them (#784) and so does a flare that wrote and did not
+    // finish (#1111): they hold the only copy of what it wrote.
+    if merged_ok && kept_work.is_empty() {
         wt_run.cleanup();
     } else {
         let kept = wt_run.keep();
@@ -2318,6 +2363,88 @@ mod tests {
         assert!(
             text.contains("kept flare branches"),
             "the refusal must name the kept branches: {text}"
+        );
+    }
+
+    /// `#1111`: a flare that wrote 51 KB and then burned its iterations used to lose every byte.
+    /// `land_worktrees` committed only `Done` flares, `cleanup` deleted the rest with the branch,
+    /// and the result said "no file changes to merge" — which reads as "it wrote nothing", so the
+    /// agent started over from zero instead of recovering the work.
+    #[tokio::test]
+    async fn a_flare_that_writes_and_then_fails_keeps_its_branch_and_says_so() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        init_temp_git_repo(repo.path(), &[("base.txt", "base\n")]);
+        let store = SessionStore::new(store_dir.path().join("sessions"));
+
+        let wt = WorktreeRun::create(repo.path(), "run-1111", 2).expect("worktrees");
+        let numbers: Vec<usize> = (0..=2).filter(|n| wt.get(*n).is_some()).collect();
+        assert_eq!(numbers.len(), 2, "two worktrees");
+        let first = numbers[0];
+        let path = wt.get(first).expect("flare worktree").path.clone();
+        let branch = wt.get(first).expect("flare worktree").branch.clone();
+        std::fs::write(path.join("made.txt"), "fifty-one kilobytes of work\n").unwrap();
+
+        let other = numbers[1];
+        let lines = vec![
+            FlareLine {
+                n: first,
+                route: "aux".to_string(),
+                session_id: None,
+                state: State::Failed,
+                text: String::new(),
+                why: Some("the flare ran out of iterations".to_string()),
+                prompt_tokens: Some(44_317),
+                completion_tokens: Some(0),
+                iterations: 14,
+            },
+            FlareLine {
+                n: other,
+                route: "aux".to_string(),
+                session_id: None,
+                state: State::Done,
+                text: "nothing to write".to_string(),
+                why: None,
+                prompt_tokens: Some(10),
+                completion_tokens: Some(2),
+                iterations: 1,
+            },
+        ];
+
+        let (lines, note) = land_worktrees(&store, "run-1111", wt, lines);
+        let note = note.unwrap_or_default();
+
+        assert!(
+            !note.contains("no file changes to merge"),
+            "a flare wrote, so that sentence is a lie: {note}"
+        );
+        assert!(
+            note.contains(&branch) && note.contains("kept"),
+            "the note says where the work is: {note}"
+        );
+        // The work is on the branch, and it is NOT in the person's tree behind their back.
+        let shown = git_in(repo.path(), &["show", &format!("{branch}:made.txt")]);
+        assert!(
+            shown.contains("fifty-one kilobytes"),
+            "the branch keeps what the flare wrote: {shown}"
+        );
+        assert!(
+            !repo.path().join("made.txt").exists(),
+            "an unfinished flare's work is kept, not merged"
+        );
+        // Every non-`Done` line says which happened to its work.
+        let why = lines
+            .iter()
+            .find(|l| l.n == first)
+            .and_then(|l| l.why.clone())
+            .unwrap_or_default();
+        assert!(
+            why.contains("kept on"),
+            "the line says where it went: {why}"
+        );
+        assert!(
+            why.contains("ran out of iterations"),
+            "and the original reason survives: {why}"
         );
     }
 
