@@ -3568,12 +3568,16 @@ surfaces the reason in `GET /api/problems` and stderr rather than taking the das
 Every Telegram message routed to `<name>` runs on that bot's agent and reuses its single
 `origin = "bot:<name>"` session — the same transcript you see in the Bots tab.
 
-**A call that needs a person is a card.** A tool whose policy is `ask` puts `Allow` / `Deny`
-buttons in the chat and the turn waits for the press; the model is told which it was, and the
-log records the person — not the lane — as the decider. A card nobody answers in five minutes
-refuses the call and says the clock did, because a turn that waits for ever on a phone nobody
-is holding is a turn that has hung. The `question` tool draws one button per option the model
-offered, and the answer the model reads is the **label**, not a number.
+**A call that needs a person is a card.** Three answers, on one row: `✅ Allow`, `🟢 Allow for
+this session`, `⛔ Deny`. The turn waits for the press; the model is told which it was, and the
+log records the person — not the lane — as the decider. **Allow for this session** is a
+standing yes for that tool in that conversation: no card again until the session ends, and
+another session still asks (a grant lives in the gateway's memory, so a restart forgets it — a
+permission nobody remembers giving should not outlive the process that showed the card). A card
+nobody answers in five minutes refuses the call and says the clock did, because a turn that
+waits for ever on a phone nobody is holding is a turn that has hung. The `question` tool draws
+one numbered button per option plus `🚫 Decline`, and the answer the model reads is the
+**label**, not a number.
 
 **Commands are answered in the chat.** A message that starts with `/` is resolved against the
 same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`, `/id`, `/set`,
@@ -3608,6 +3612,13 @@ and the line leaves the prose — the sentence above it is the explanation the r
 Same marker as every other Eclipse surface, so a model that learned it in the terminal
 needs no second habit here. A file that cannot be sent is reported in the chat instead of
 disappearing.
+
+**`/model` in a chat draws a card.** `📡` marks an endpoint row and the card's first line says
+which model the lane is on, so a pick is never a guess about the current state; the model rows are
+plain names. `/model` changes the *bot's* model, not the dashboard's: a chat answers on the model it
+was told to use. Running `/model` twice does **not** stack cards — the second one redraws the first
+in place, the way a prompt is redrawn in a shell — and `✖ Close` (on every picker's last row) deletes
+the card and retires its buttons.
 
 **The lane says it is working.** A typing action goes out while a turn runs, and the
 client's "/" menu is filled with the commands this lane serves, so they can be discovered

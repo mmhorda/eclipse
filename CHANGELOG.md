@@ -7,6 +7,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 
 ### Gateway
+- **Audit fixes for the card work** (#1095). A press token is 16 bytes, not 6; a card whose
+  close could not reach Telegram says so instead of claiming it is gone; a tool the icon map
+  has never heard of is drawn by its family (`skill_*`, `hindsight_*`, `comfyui_*`,
+  `browser_*`, `ha_*`) rather than as a blank bullet; and the dashboard's glyph is its own
+  element, so a repainted row cannot lose it.
+- **`/model` no longer litters the chat with dead pickers** (#1095). A second `/model` redraws the
+  first card in place — same message, fresh buttons, old token retired — instead of stacking another
+  live card, and every picker has `✖ Close` on its last row, which deletes the message and retires
+  its buttons. Model rows lost their emoji: a list of names reads better as names, and the card's
+  first line already says which model is in force.
+- **A card in the chat now offers a third answer, and looks like a card** (#1095). `Allow for
+  this session` is a standing yes for that tool in that conversation — no card again until the
+  session ends, and another session still asks. The three choices sit on one row with faces
+  (`✅ Allow`, `🟢 Allow for this session`, `⛔ Deny`), the card opens with `🔐` and the tool's
+  name, results read `✅ allowed` / `⛔ denied` / `⌛ expired`, questions arrive as numbered
+  options plus `🚫 Decline`, and `/model` marks the endpoint rows `📡`, the current model `🤖`
+  and the one in force `✅`.
 - **The Telegram lane dropped everything that was not typed** (#1095). A photo now reaches
   the model as bytes it can look at (largest size, 10 MB ceiling, `RunOptions::images`); a
   document, video or audio file is saved under the temp inbox and its path goes into the

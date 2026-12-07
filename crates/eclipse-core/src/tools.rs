@@ -2501,6 +2501,66 @@ impl Tool for Fetch {
     }
 }
 
+/// The face a tool wears on every surface (`#1095`).
+///
+/// One map, in core, because three surfaces draw tool calls — the dashboard, the chat and the
+/// terminal — and a reader who learned what `🖥` means in one of them should not have to learn a
+/// second vocabulary in the next. The fallback is a plain bullet rather than nothing: a tool this
+/// build does not know still has to line up with the others.
+pub fn icon(name: &str) -> &'static str {
+    match name {
+        "shell" | "script" => "🖥",
+        "execute_code" => "🐍",
+        "read_file" => "📄",
+        "write_file" => "📝",
+        "patch" => "🩹",
+        "search_files" => "🔍",
+        "list_dir" | "glob" => "📁",
+        "fetch" | "web_fetch" | "web_search" | "research" => "🌐",
+        "delegate" | "child" => "🧵",
+        "memory" | "recall" => "🧠",
+        "skill" | "skills" | "skill_view" => "📚",
+        "question" => "❓",
+        "plan" => "🗺",
+        "cron" => "⏰",
+        "flares" | "flare" => "🔥",
+        "approve" => "✋",
+        // A hand-written list goes stale the moment a tool is added, and a tool this map has never
+        // heard of is not a failure — it just needs the right family. Prefixes first, then the
+        // bullet: the family rules mean a new `skill_*` or `hindsight_*` tool is drawn correctly
+        // without anybody remembering to come back here.
+        other => family(other),
+    }
+}
+
+/// The face a tool name's family suggests, for names the exact list in [`icon`] does not carry.
+fn family(name: &str) -> &'static str {
+    if name.starts_with("skill") {
+        "📚"
+    } else if name.starts_with("hindsight") || name.starts_with("memory") || name.contains("recall")
+    {
+        "🧠"
+    } else if name.starts_with("comfyui") {
+        "🎨"
+    } else if name.starts_with("browser") || name.starts_with("web") || name.starts_with("fetch") {
+        "🌐"
+    } else if name.starts_with("ha_") || name.starts_with("home_") {
+        "🏠"
+    } else if name.starts_with("git") {
+        "🌿"
+    } else if name.contains("search") {
+        "🔍"
+    } else if name.starts_with("read") || name.starts_with("list") {
+        "📄"
+    } else if name.starts_with("write") || name.starts_with("patch") || name.starts_with("edit") {
+        "📝"
+    } else if name.starts_with("delegate") || name.starts_with("child") {
+        "🧵"
+    } else {
+        "▫️"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

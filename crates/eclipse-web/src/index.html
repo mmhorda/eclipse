@@ -624,7 +624,11 @@
   details.reasoning > summary { font-style:normal; }
   details.reasoning .think { padding:0 12px 8px; white-space:pre-wrap; overflow-wrap:anywhere; }
   details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; }
-  details.tool > summary { overflow-wrap:anywhere; }
+  /* `#1095`: a turn with fifteen calls is fifteen lines, not fifteen cards. The row keeps the
+     verdict and the name; the margin and the padding were between them and the reader. */
+  .msg.tool, details.msg.tool { margin:0; }
+  details.tool > summary { overflow-wrap:anywhere; padding:2px 12px; }
+  details.tool > summary .face { opacity:.85; }
   /* The mark is the whole verdict — what the call printed belongs behind the row, not in the
      conversation, exactly as the terminal prints one line per call. */
   details.tool .mark { margin-right:6px; }
@@ -1527,7 +1531,7 @@
   // from the server (`calls::outcome`), never from the page reading the result text.
   const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗' };
 
-  function addCall(name, args, summary, state, callId) {
+  function addCall(name, args, summary, state, callId, icon) {
     const el = document.createElement('details');
     el.className = 'msg tool call';
     el.dataset.name = name;
@@ -1535,7 +1539,20 @@
     const line = document.createElement('summary');
     const mark = document.createElement('span');
     mark.className = 'mark';
-    line.append(mark, document.createTextNode('→ ' + (summary || (name + '(' + args + ')'))));
+    // The same face the chat and the terminal put on a call (`#1095`): one glyph per kind of
+    // tool, so the reader can find the shell among the reads without reading the names. Its own
+    // span, not text glued onto the summary: a repainted row rewrites the text and must not take
+    // the glyph with it, and a caller that has to read the row's words should not find a face in
+    // the middle of them.
+    const face = document.createElement('span');
+    face.className = 'face';
+    face.textContent = icon ? icon + '\u00a0' : '';
+    line.append(
+      mark,
+      document.createTextNode('→ '),
+      face,
+      document.createTextNode(summary || (name + '(' + args + ')')),
+    );
     const body = document.createElement('pre');
     body.className = 'args';
     body.textContent = args;
@@ -2533,7 +2550,7 @@
       const calls = m.calls || [];
       (m.tool_calls || []).forEach((c, i) => {
         const info = calls[i] || {};
-        const row = addCall(c.function.name, c.function.arguments, info.summary, info.state);
+        const row = addCall(c.function.name, c.function.arguments, info.summary, info.state, undefined, info.icon);
         // `#656`: an edit's rows come with the call's own record, so replay draws them before the
         // tool message is reached and the result below does not have to re-read the text.
         if (info.change) applyChange(row, info.change);
@@ -5017,7 +5034,7 @@
         follow();
         break;
       case 'tool_call': {
-        const row = addCall(data.name, data.arguments, data.summary, 'running', data.call_id);
+        const row = addCall(data.name, data.arguments, data.summary, 'running', data.call_id, data.icon);
         if (composing) { composing.replaceWith(row); composing = null; }
         // `#1028`: the words streamed before a call are that call's own commentary, and core
         // sends `message` only for a reply with no tool calls, so this text never gets an event of
