@@ -14489,6 +14489,7 @@ mod tests {
             tool: "shell".into(),
             summary: "echo hi".into(),
             args: "{}".into(),
+            facts: Vec::new(),
         };
         let decision = approver.decide(&call).await;
         assert!(
@@ -14534,6 +14535,7 @@ mod tests {
             tool: "shell".into(),
             summary: "echo hi".into(),
             args: "{}".into(),
+            facts: Vec::new(),
         };
         let asked = tokio::spawn(async move { approver.decide(&call).await });
         // It emits the request and waits; answer it the way the page does.

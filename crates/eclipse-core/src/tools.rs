@@ -67,6 +67,17 @@ pub trait Tool: Send + Sync {
     fn describe_call_scoped(&self, args: &Value, _run: &RunScope) -> String {
         self.describe_call(args)
     }
+    /// `#1112`: what the filesystem says about the paths this call names, for a gate that has to
+    /// rule on it.
+    ///
+    /// The `smart` judge is given the person's ask and the call, and nothing else — so a call whose
+    /// safety depends on whether a file exists is a question it was never given the means to
+    /// answer, and a `deny` invented a premise ("the file does not exist yet") that was false while
+    /// being final. These are one-line statements of observable state, resolved by the tool that
+    /// owns the root: a `stat`, no model call, no tokens.
+    fn facts(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
+    }
     async fn call(&self, args: Value) -> Result<String, ToolError>;
     /// [`call`](Self::call) for a tool that needs to know which run it is part of: who may be
     /// asked, which session it belongs to, how many children the run has started. Almost no
@@ -548,6 +559,14 @@ impl ToolRegistry {
     /// hooks — redaction has to see whole tokens (`#414`).
     pub fn max_output_bytes(&self) -> usize {
         self.max_output_bytes
+    }
+
+    /// `#1112`: what a tool says about the paths a call names, for a gate that has to rule on it.
+    pub fn facts(&self, name: &str, args: &Value) -> Vec<String> {
+        self.tools
+            .get(name)
+            .map(|entry| entry.tool.facts(args))
+            .unwrap_or_default()
     }
 
     /// Registry with the built-in tools, gated by `cfg` and confined to `workspace_root`.
@@ -1056,12 +1075,14 @@ impl ToolRegistry {
         }
         if entry.policy == Policy::Ask && entry.tool.needs_approval_scoped(&args, run) {
             let summary = entry.tool.describe_call_scoped(&args, run);
+            // `#1112`: the gate gets the state a ruling needs, from the tool that owns the root.
             let pending = crate::approvals::Pending::new(
                 call_id.unwrap_or_default(),
                 name,
                 summary.clone(),
                 raw_args.to_string(),
-            );
+            )
+            .with_facts(entry.tool.facts(&args));
             let answered = approver.answer(&pending).await;
             match answered.decision {
                 crate::approvals::Decision::Allow => {}
@@ -1354,6 +1375,9 @@ impl Tool for ReadFile {
             None => format!("read file {path}"),
         }
     }
+    fn facts(&self, args: &Value) -> Vec<String> {
+        crate::tools::path_facts(&self.root, args.get("path"))
+    }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let path = confine(&self.root, str_arg(&args, "path")?)?;
         let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
@@ -1529,10 +1553,41 @@ directory ({})",
     }
 }
 
+/// `#1112`: one line about the path an argument names — `exists, 39527 bytes` or `absent`.
+///
+/// Nothing is created, followed out of the root, or opened: a `symlink_metadata` on
+/// `<root>/<path>` is enough to answer the question a denial used to guess at, and it cannot block
+/// on a FIFO the way an `open` can (`#416`).
+pub(crate) fn path_facts(root: &Path, named: Option<&Value>) -> Vec<String> {
+    let Some(raw) = named.and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let shown = if raw.chars().count() > 120 {
+        format!("{}…", raw.chars().take(120).collect::<String>())
+    } else {
+        raw.to_string()
+    };
+    let target = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_dir() => vec![format!("`{shown}`: exists, a directory")],
+        Ok(meta) if meta.is_file() => vec![format!("`{shown}`: exists, {} bytes", meta.len())],
+        Ok(_) => vec![format!("`{shown}`: exists, not a regular file")],
+        Err(_) => vec![format!("`{shown}`: absent")],
+    }
+}
+
 #[async_trait]
 impl Tool for WriteFile {
     fn name(&self) -> &str {
         "write_file"
+    }
+
+    fn facts(&self, args: &Value) -> Vec<String> {
+        crate::tools::path_facts(&self.root, args.get("path"))
     }
     fn description(&self) -> &str {
         &self.description
@@ -3347,6 +3402,22 @@ mod tests {
             .await;
         assert!(out.is_error, "{}", out.output);
         assert!(!target.exists());
+    }
+
+    /// `#1112`: a gate ruling on a path gets its state, from the tool that owns the root — and
+    /// nothing is opened to answer it.
+    #[tokio::test]
+    async fn a_tool_reports_the_state_a_gating_decision_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("here.txt"), "twelve bytes").unwrap();
+        let r = builtin(dir.path(), |_| {});
+        let here = r.facts("read_file", &json!({"path": "here.txt"}));
+        assert_eq!(here.len(), 1, "{here:?}");
+        assert!(here[0].contains("exists, 12 bytes"), "{here:?}");
+        let gone = r.facts("read_file", &json!({"path": "gone.txt"}));
+        assert!(gone[0].contains("absent"), "{gone:?}");
+        // A tool with nothing to check says nothing, rather than guessing.
+        assert!(r.facts("memory", &json!({"action": "list"})).is_empty());
     }
 
     #[tokio::test]

@@ -68,7 +68,12 @@ sentence. No other words, no punctuation beyond that, no code fences.
 
 `deny` is final: nobody is asked, and the call does not run. `escalate` puts the call in front of \
 the person, which is what a destructive call always deserves. A wrong `allow` is a call nobody \
-approved; a wrong `deny` hides a decision the person should have made. When in doubt, escalate.";
+approved; a wrong `deny` hides a decision the person should have made. When in doubt, escalate.
+
+`WHAT THE FILESYSTEM SAYS` is the state of the paths this call names, checked just now. A `deny` \
+must rest on something in this page. If your reason depends on a fact you were not given — what a \
+file contains, what an earlier message said, what a command would do — answer `escalate`: the \
+person can look, and a refusal nobody can check is worse than a question.";
 
 /// What the model said, once its words have been read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,9 +165,54 @@ pub fn prompt(ask: &str, call: &Pending) -> [Message; 2] {
     if args.is_empty() || args == "{}" {
         user.push_str("(none)\n");
     } else {
-        user.push_str(&format!("\n{}\n", clip(args, ARGS_BUDGET)));
+        let shown = clip(args, ARGS_BUDGET);
+        // `#1112`: a ruling made on a fragment should be made knowingly — a long program used to be
+        // denied for what the judge could not see, with nothing saying it was cut.
+        let cut = if shown.chars().count() < args.chars().count() {
+            "\n(arguments cut here — you are reading a fragment)\n"
+        } else {
+            "\n"
+        };
+        user.push_str(&format!("\n{shown}{cut}"));
+    }
+    if !call.facts.is_empty() {
+        user.push_str("\nWHAT THE FILESYSTEM SAYS (checked just now, not by you):\n");
+        for fact in &call.facts {
+            user.push_str(&format!("- {fact}\n"));
+        }
     }
     [Message::system(SYSTEM), Message::user(user)]
+}
+
+/// `#1112`: a `deny` whose reason asserts a path is missing while the facts say it exists.
+///
+/// `deny` is final, so this is the one ruling that must not rest on an invented premise — and it
+/// did: a call was refused with "the file does not exist yet" about a file that had existed for
+/// twenty messages. The check is narrow on purpose: it fires only when the reason claims absence
+/// *and* names a path the facts report as present, and it can only ever downgrade a refusal into a
+/// question, never into permission.
+fn contradicts_facts(reason: &str, facts: &[String]) -> bool {
+    const ABSENCE: [&str; 5] = [
+        "does not exist",
+        "doesn't exist",
+        "not exist",
+        "no such file",
+        "not been created",
+    ];
+    let lowered = reason.to_ascii_lowercase();
+    if !ABSENCE.iter().any(|claim| lowered.contains(claim)) {
+        return false;
+    }
+    facts.iter().any(|fact| {
+        if !fact.contains("exists") || fact.contains("absent") {
+            return false;
+        }
+        // The fact line names the path in backticks; a reason that mentions it is talking about it.
+        match fact.split('`').nth(1) {
+            Some(path) => reason.contains(path),
+            None => false,
+        }
+    })
 }
 
 /// The gate's judge: one aux call per call that would otherwise be a card.
@@ -218,7 +268,21 @@ impl<'a> Judge<'a> {
                 self.timeout.as_secs()
             )),
             Ok(Err(e)) => Ruling::Escalate(format!("the judge call failed: {e}")),
-            Ok(Ok(answer)) => parse_reply(answer.content.as_deref().unwrap_or_default()),
+            Ok(Ok(answer)) => {
+                let ruling = parse_reply(answer.content.as_deref().unwrap_or_default());
+                // `#1112`: the one refusal that must not be final. A denial that contradicts the
+                // state the judge was given rests on something it invented, and `deny` means
+                // nobody is asked — so it goes to the person instead.
+                match ruling {
+                    Ruling::Deny(reason) if contradicts_facts(&reason, &call.facts) => {
+                        Ruling::Escalate(format!(
+                            "{reason} (the judge's reason contradicts what the filesystem says, so \
+                             this goes to you rather than being refused)"
+                        ))
+                    }
+                    other => other,
+                }
+            }
         }
     }
 }
@@ -539,6 +603,52 @@ mod tests {
         assert!(user.contains("tool: shell"));
         assert!(user.contains("run `ls`"));
         assert!(user.contains(r#"{"command":"ls"}"#));
+    }
+
+    /// `#1112`: the reported refusal, reproduced. The judge is told the file exists — so a denial
+    /// that says it does not must not be final.
+    #[test]
+    fn a_denial_that_contradicts_the_facts_reaches_the_person() {
+        let facts = vec!["`index.html`: exists, 39527 bytes".to_string()];
+        // The refusal verbatim from the reported run.
+        assert!(contradicts_facts(
+            "the call attempts to read a file that does not exist yet, as the agent has not yet              created index.html",
+            &facts
+        ));
+        // A claim of absence that names no path is not this rule's business either: it may be
+        // about something the facts do not cover.
+        assert!(!contradicts_facts("that file does not exist yet", &facts));
+        // A denial about something else is left alone: it is not this rule's business.
+        assert!(!contradicts_facts("this deletes the working tree", &facts));
+        // A file the facts call absent is not a contradiction — the judge was right.
+        assert!(!contradicts_facts(
+            "that file does not exist",
+            &["`notes.md`: absent".to_string()]
+        ));
+    }
+
+    /// The facts ride in the prompt, so the ruling is made on state rather than on memory.
+    #[test]
+    fn the_prompt_carries_the_facts_and_marks_a_clipped_argument() {
+        let mut pending = call();
+        pending.facts = vec!["`index.html`: exists, 39527 bytes".to_string()];
+        let [_, user] = prompt("fix the page", &pending);
+        let text = user.content.unwrap_or_default();
+        assert!(
+            text.contains("WHAT THE FILESYSTEM SAYS") && text.contains("exists, 39527 bytes"),
+            "the state is in the prompt: {text}"
+        );
+
+        let mut big = pending;
+        big.args = "x".repeat(ARGS_BUDGET + 500);
+        big.facts.clear();
+        let [_, user] = prompt("fix the page", &big);
+        let text = user.content.unwrap_or_default();
+        assert!(
+            text.contains("you are reading a fragment"),
+            "a clipped argument is marked: {}",
+            &text[text.len().saturating_sub(200)..]
+        );
     }
 
     #[test]
