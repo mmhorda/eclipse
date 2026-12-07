@@ -3076,6 +3076,7 @@ model, a 30-second reply would freeze keystrokes. Instead the loop wakes on any 
 | `Agent(AgentEvent)` | the run's `on_event` callback, forwarded verbatim |
 | `Done(Ok(id) \| Err(msg))` | the run returning |
 | `Approval { tool, summary, reply }` | [`UiApprover`], parked inside `Approver::approve` |
+| `Question { asked, reply }` | [`UiApprover`], parked inside `Approver::ask` |
 | `Tick` | the reader thread, when nothing happened |
 
 `Tick` exists so the spinner turns and the elapsed time moves while idle-drawing is
@@ -3087,6 +3088,14 @@ in flight. That keeps a static screen from burning CPU.
 sends the answer. The runtime thinks it is talking to any other `Approver`. A keypress that
 is not an answer is swallowed while the modal is up — a stray keystroke must never approve a
 shell command.
+
+**Two kinds of card, one frame (`#1067`).** An approval and a `question` both own the keyboard,
+so `App::offer_approval` and `App::offer_question` put a card up only when neither is showing and
+queue it in `pending_approvals` or `pending_questions` otherwise; `show_next_card` drains the
+approvals first, because a call is waiting on that answer. A queued card keeps its `oneshot`
+sender, so the gate it belongs to stays parked for a person instead of resolving on a dropped
+channel — and a dropped card resolves as `Decision::Defer`, never as `Answered::timed_out()`,
+which is reserved for an expiry that actually happened.
 
 **Layout is computed, not delegated.** `view.rs` wraps each block to the current width and
 then windows the result, because the scroll offset depends on how many lines the transcript

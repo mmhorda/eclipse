@@ -15,7 +15,7 @@
 
 use anyhow::{bail, Context, Result};
 use eclipse_core::config;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::Path;
 
 /// The file the wizard writes. The main config by default; a named profile's overlay when
@@ -227,7 +227,7 @@ async fn ask_second_endpoint(dotenv: &Path, existing: &[String]) -> Result<Optio
         }
         println!("  that needs http:// or https://");
     };
-    let Some(answer) = ask("\nAPI key for it (empty = none)", None)? else {
+    let Some(answer) = ask_secret("\nAPI key for it (empty = none)", None)? else {
         return Ok(None);
     };
     let typed_key = match answer.trim() {
@@ -330,14 +330,41 @@ fn apply_clears(text: &str, search: bool, audio: bool) -> String {
 /// One answered question, or `None` when stdin ended (Ctrl-D, or a script that gave fewer
 /// answers than the wizard asked for).
 fn ask(prompt: &str, default: Option<&str>) -> Result<Option<String>> {
+    read_answer(&mut std::io::stdin().lock(), prompt, default, false)
+}
+
+/// The same question for a secret (`#1062`): what is typed is not echoed, so a key never reaches
+/// the scrollback someone scrolls, a shared screen, or a recording.
+///
+/// With no terminal — `printf 'key\n' | eclipse setup` — the guard is inert and the answer is read
+/// exactly as before: there is nobody to hide it from.
+fn ask_secret(prompt: &str, default: Option<&str>) -> Result<Option<String>> {
+    let guard = crate::term::EchoOff::new();
+    let answer = read_answer(&mut std::io::stdin().lock(), prompt, default, true);
+    // Before the guard drops, so the echo is back on every path out of the read.
+    drop(guard);
+    answer
+}
+
+fn read_answer(
+    reader: &mut dyn std::io::BufRead,
+    prompt: &str,
+    default: Option<&str>,
+    quiet: bool,
+) -> Result<Option<String>> {
     match default {
         Some(d) if !d.is_empty() => print!("{prompt} [{d}]: "),
         _ => print!("{prompt}: "),
     }
     std::io::stdout().flush().ok();
     let mut line = String::new();
-    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+    let read = reader.read_line(&mut line);
+    // A quiet read echoed nothing, not even the Enter that ended it; a spent input ends its own
+    // line here for the same reason it always did.
+    if quiet || matches!(read, Ok(0)) {
         println!();
+    }
+    if read? == 0 {
         return Ok(None);
     }
     let answer = line.trim();
@@ -511,7 +538,7 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         Home::OllamaCloud => "\nOllama Cloud token (empty = none)",
         _ => "\nAPI key (empty = none)",
     };
-    let Some(answer) = ask(key_prompt, keep_note)? else {
+    let Some(answer) = ask_secret(key_prompt, keep_note)? else {
         return Ok(Outcome::Cancelled);
     };
     let typed_key = match answer.trim() {
@@ -982,6 +1009,25 @@ mod tests {
         assert_eq!(
             kept, held,
             "an empty or a typed answer is not a request to clear"
+        );
+    }
+
+    /// `#1062`: a secret prompt still takes its answer, and the default note still means "keep".
+    /// The echo guard is around the read, not around the value, so nothing about the answer moves.
+    #[test]
+    fn a_secret_answer_is_read_the_same_as_a_plain_one() {
+        let mut typed: &[u8] = b"sk-test\n";
+        let got = read_answer(&mut typed, "API key", None, true).unwrap();
+        assert_eq!(got.as_deref(), Some("sk-test"));
+
+        let mut enter: &[u8] = b"\n";
+        let kept = read_answer(&mut enter, "API key", Some("(keep the saved key)"), true).unwrap();
+        assert_eq!(kept.as_deref(), Some("(keep the saved key)"));
+
+        let mut ended: &[u8] = b"";
+        assert_eq!(
+            read_answer(&mut ended, "API key", None, true).unwrap(),
+            None
         );
     }
 
