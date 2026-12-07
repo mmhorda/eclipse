@@ -556,8 +556,15 @@ impl OpenAiProvider {
         // No `.timeout()` here: reqwest's timeout bounds the *whole* request, body included, so
         // it is a deadline on the reply rather than on the connection. `connect_timeout` covers
         // the one wait that genuinely has a ceiling; every read is bounded by `idle` below.
+        //
+        // `Policy::none()`: reqwest follows up to ten redirects by default, and a `307`/`308`
+        // re-sends the same POST — prompt included — to whatever host `Location` names, while a
+        // same-host hop keeps the bearer token. `netguard` vets the host once, before the first
+        // request; it cannot vet where a redirect points. A redirect is therefore a failure the
+        // error taxonomy classifies (`#1069`), not a hop we take.
         let client = reqwest::Client::builder()
             .connect_timeout(idle)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::provider(format!("could not build an HTTP client: {e}")))?;
         let profile =
@@ -984,6 +991,13 @@ impl OpenAiProvider {
         let status = resp.status().as_u16();
         let request_id = request_id(resp.headers());
         let retry_after_secs = retry_after(resp.headers()).map(|d| d.as_secs());
+        // Where a redirect wanted to send us. Read before the body call consumes the response, so
+        // the hint can name the host the operator should have configured (`#1069`).
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         // The body must be read before the response is dropped; a body we cannot read is not
         // worth a different failure than a body that is empty. The read is bounded by `idle`
         // like every other one: an endpoint that answers `503` and then stalls the body — a
@@ -1000,7 +1014,7 @@ impl OpenAiProvider {
             retry_after_secs,
             hint: None,
         };
-        failure.hint = self.explain(status, &failure.body, sent);
+        failure.hint = self.explain(status, &failure.body, sent, location.as_deref());
         match status {
             401 | 403 => ProviderFailure::Unauthorized(failure),
             400 | 404 | 405 | 422 => ProviderFailure::InvalidRequest(failure),
@@ -1010,7 +1024,28 @@ impl OpenAiProvider {
 
     /// What to change, when the answer says enough to tell. Only ever adds advice: the
     /// status and the server's own words are always reported as they came.
-    fn explain(&self, status: u16, body: &str, sent: &Value) -> Option<String> {
+    fn explain(
+        &self,
+        status: u16,
+        body: &str,
+        sent: &Value,
+        location: Option<&str>,
+    ) -> Option<String> {
+        if (300..400).contains(&status) {
+            // A redirect is refused rather than followed (`#1069`), so "HTTP 307" with an empty
+            // body would read like a server fault. It is a `base_url` that names a hop.
+            return Some(match location {
+                Some(to) => format!(
+                    "this endpoint answers with a redirect to {to}; redirects are not followed, \
+                     because the request carries the prompt and the bearer token — point \
+                     provider.base_url at the address the server names"
+                ),
+                None => "this endpoint answers with a redirect; redirects are not followed, \
+                         because the request carries the prompt and the bearer token — point \
+                         provider.base_url at the address the server names"
+                    .to_string(),
+            });
+        }
         if status == 404 {
             return Some(format!(
                 "check provider.base_url and provider.model: `{}` may not be served at this URL",
@@ -1316,8 +1351,11 @@ pub async fn list_models(
     timeout: std::time::Duration,
 ) -> Result<Vec<String>> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
+    // Same rule as the chat client (`#1069`): no redirects, so the key is never carried to a host
+    // `netguard` has not vetted. A 3xx here reads as "no list", which is what this helper wants.
     let client = reqwest::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| Error::provider(format!("could not build an HTTP client: {e}")))?;
     let mut req = client.get(&url);
@@ -1401,7 +1439,13 @@ pub async fn advertised_context_window(
 ) -> Option<usize> {
     let base = base_url.trim_end_matches('/');
     let root = base.strip_suffix("/v1").unwrap_or(base);
-    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
+    // No redirects (`#1069`): this one carries the key to `/props` and `/models`, and a
+    // `Location` naming another host is not a place `netguard` agreed to talk to.
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
 
     // 1 & 2: llama.cpp's props, bare and per-model.
     for url in [
@@ -1565,6 +1609,65 @@ mod tests {
         assert!(OpenAiProvider::new(&ProviderConfig::default()).is_err());
         let p = OpenAiProvider::new(&cfg("http://h/v1/")).unwrap();
         assert_eq!(p.url, "http://h/v1/chat/completions");
+    }
+
+    /// `#1069`: a redirect is a failure, not a hop. reqwest's default policy follows ten of them,
+    /// re-sending the POST — prompt included — and the bearer token to whatever host `Location`
+    /// names, which is a host `netguard` never vetted.
+    #[tokio::test]
+    async fn a_redirect_is_refused_rather_than_followed_with_the_prompt_and_the_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // The host a redirect would point at. Nothing may ever connect to it.
+        let bait = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bait_url = format!("http://{}/v1/chat/completions", bait.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let watcher = tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_millis(500), bait.accept())
+                .await
+                .is_ok()
+            {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nlocation: {bait_url}\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n"
+        );
+        let redirector = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = read_request(&mut s).await;
+                let _ = s.write_all(response.as_bytes()).await;
+                let _ = s.flush().await;
+            }
+        });
+
+        let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+        let err = p
+            .chat(&[Message::user("the prompt")], &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 307"), "{err}");
+        assert!(
+            err.contains("redirect"),
+            "the failure has to say what happened: {err}"
+        );
+        assert!(
+            err.contains(&bait_url),
+            "and name the address the server pointed at: {err}"
+        );
+        redirector.await.ok();
+        watcher.await.ok();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the redirect target received a request: the prompt and the key travelled"
+        );
     }
 
     #[test]

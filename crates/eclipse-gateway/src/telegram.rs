@@ -477,12 +477,15 @@ fn run_lane_thread(
                 if message.from.as_ref().is_some_and(|u| u.is_bot) {
                     continue;
                 }
-                let Some(text) = message.text.as_deref() else {
+                let Some(words) = message.words() else {
                     continue;
                 };
-                let Some((bot_name, prompt)) = select_lead(&lane.bots, text) else {
+                let Some((bot_name, prompt)) = select_lead(&lane.bots, words) else {
                     continue;
                 };
+                // `#1070`: the words may have come from a photo's caption, and a reply carries the
+                // message it quotes as context — the turn needs to see what it is answering.
+                let prompt = message.with_quote(prompt);
                 // Only the chats this bot's owner listed get a turn (#754). Said once per chat:
                 // a stranger who keeps sending is one line, not one per message.
                 let allowed = lane
@@ -622,6 +625,62 @@ struct TelegramMessage {
     chat: TelegramChat,
     from: Option<TelegramUser>,
     text: Option<String>,
+    /// What Telegram puts with a photo or a document (`#1070`): a screenshot with a question is a
+    /// message whose words are here, not in `text`, and the lane dropped it for having none.
+    #[serde(default)]
+    caption: Option<String>,
+    /// The message this one replies to, when the sender quoted one (`#1070`). Boxed because a reply
+    /// may itself be a reply and the shape is recursive; only one level of it is ever read.
+    #[serde(default)]
+    reply_to_message: Option<Box<TelegramMessage>>,
+}
+
+/// How much of a quoted message travels along as context: enough to know what "fix that" meant,
+/// not a second copy of the conversation (`#1070`).
+const QUOTED_CHARS: usize = 200;
+
+impl TelegramMessage {
+    /// The words this message carries: `text`, or the `caption` Telegram puts with a photo or a
+    /// document.
+    fn words(&self) -> Option<&str> {
+        self.text
+            .as_deref()
+            .or(self.caption.as_deref())
+            .map(str::trim)
+            .filter(|words| !words.is_empty())
+    }
+
+    /// `prompt`, with the message it replies to as one prefixed line of context (`#1070`).
+    ///
+    /// A reply is how a person points at a screenshot two messages up and says "fix that"; without
+    /// the quote the turn arrives with nothing to point at. One line, flattened and clipped, and
+    /// only one level deep — a quoted quote would grow without bound.
+    fn with_quote(&self, prompt: String) -> String {
+        let Some(quoted) = self.reply_to_message.as_deref() else {
+            return prompt;
+        };
+        let Some(quote) = quoted.words().map(clip_quote) else {
+            return prompt;
+        };
+        format!("[reply to {}: {quote}]\n{prompt}", quoted.sender())
+    }
+
+    /// What to call the sender of this message in a quoted line.
+    fn sender(&self) -> String {
+        self.from
+            .as_ref()
+            .map(TelegramUser::name)
+            .unwrap_or_else(|| "someone".to_string())
+    }
+}
+
+/// A quoted message on one line, and no longer than [`QUOTED_CHARS`] characters of it.
+fn clip_quote(quoted: &str) -> String {
+    let flat = quoted.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(QUOTED_CHARS) {
+        Some((i, _)) => format!("{}…", &flat[..i]),
+        None => flat,
+    }
 }
 
 #[derive(Deserialize)]
@@ -633,6 +692,24 @@ struct TelegramChat {
 struct TelegramUser {
     #[serde(default)]
     is_bot: bool,
+    /// Names who was quoted in a reply (`#1070`); absent in fixtures that only check routing.
+    #[serde(default)]
+    first_name: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+impl TelegramUser {
+    /// The first name, else the handle, else "someone".
+    fn name(&self) -> String {
+        self.first_name
+            .as_deref()
+            .or(self.username.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("someone")
+            .to_string()
+    }
 }
 
 #[derive(Serialize)]
@@ -1372,6 +1449,106 @@ allowed_chats = []
             .filter_map(|r| r.message.content.as_deref())
             .collect();
         assert_eq!(user_texts, vec!["first question", "second question"]);
+    }
+
+    /// `#1070`: Telegram puts the words of a photo or a document in `caption`, not `text`, so a
+    /// screenshot with a question was dropped as "no text"; and a reply carries what it quotes in
+    /// `reply_to_message`, so "fix that" arrived pointing at nothing.
+    #[tokio::test]
+    async fn a_photo_caption_reaches_the_lane_and_a_reply_carries_its_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([
+            {
+                "update_id": 300,
+                "message": {
+                    "message_id": 20,
+                    "chat": { "id": 42, "type": "private" },
+                    "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+                    "photo": [{ "file_id": "abc", "width": 800, "height": 600 }],
+                    "caption": "why is this build red?"
+                }
+            },
+            {
+                "update_id": 301,
+                "message": {
+                    "message_id": 21,
+                    "chat": { "id": 42, "type": "private" },
+                    "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+                    "text": "fix that",
+                    "reply_to_message": {
+                        "message_id": 20,
+                        "chat": { "id": 42, "type": "private" },
+                        "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+                        "caption": "why is this build red?"
+                    }
+                }
+            }
+        ])])
+        .await;
+
+        let adapters = spawn_lanes(
+            st.clone(),
+            vec![LaneSpec {
+                api_base: tg.base_url.clone(),
+                token: "111:nox-secret".into(),
+                bots: vec!["nox".into()],
+                allowed: [("nox".to_string(), vec![42])].into_iter().collect(),
+            }],
+            fast_timings(),
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tg.sent.lock().unwrap().len() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a photo caption and a reply must both reach the lane; got {:?}",
+                tg.sent.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        adapters.shutdown();
+
+        let sent = tg.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent[0].text, "nox: why is this build red?",
+            "the caption is the message, not a reason to drop it"
+        );
+        assert_eq!(
+            sent[1].text, "nox: [reply to Max: why is this build red?]\nfix that",
+            "the reply must carry what it points at"
+        );
+
+        // And the turn saw them, not just the echo: the same two lines are in the store.
+        let bot_rows = st.store.list_bots().unwrap();
+        let session_id = &bot_rows[0].last_session;
+        let records = st.store.load_records(session_id).unwrap();
+        let user_texts: Vec<_> = records
+            .iter()
+            .filter(|r| r.message.role == eclipse_core::message::Role::User)
+            .filter_map(|r| r.message.content.as_deref())
+            .collect();
+        assert_eq!(
+            user_texts,
+            vec![
+                "why is this build red?",
+                "[reply to Max: why is this build red?]\nfix that"
+            ]
+        );
+    }
+
+    /// A quote is one line and a bounded number of characters: a pasted stack trace as a quoted
+    /// message must not become the prompt (`#1070`).
+    #[test]
+    fn a_long_quote_is_flattened_and_clipped() {
+        let long = format!("first line\n{}", "x".repeat(400));
+        let clipped = clip_quote(&long);
+        assert!(!clipped.contains('\n'));
+        assert_eq!(clipped.chars().count(), QUOTED_CHARS + 1);
+        assert!(clipped.ends_with('…'));
+        assert_eq!(clip_quote("  short   one  "), "short one");
     }
 
     #[tokio::test]
