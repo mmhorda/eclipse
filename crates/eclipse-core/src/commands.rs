@@ -12,8 +12,10 @@
 //! test in each front end closes the gap instead: every command the table says it serves must be
 //! handled there.
 //!
-//! It lives here, in core, because there are three front ends now. The dashboard parses the same
-//! lines (`#254`), and a table the server cannot read is a table the browser has to copy.
+//! It lives here, in core, because there are four front ends now. The dashboard parses the same
+//! lines (`#254`), and a table the server cannot read is a table the browser has to copy. The
+//! Telegram lane (`#1095`) reads it too: a message that names a command is answered by the table
+//! rather than handed to the model as prose.
 
 /// Which interface has a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,10 @@ pub enum Front {
     Tui,
     /// The dashboard in a browser (`eclipse-web`).
     Web,
+    /// A chat lane: a bot answering on Telegram (`eclipse-gateway`). No screen and no keyboard —
+    /// the line arrives as a message and the answer is a message back, so a command that needs a
+    /// picker to be usable is not served here.
+    Telegram,
 }
 
 impl Front {
@@ -33,6 +39,7 @@ impl Front {
             Front::Repl => "the plain REPL",
             Front::Tui => "the full-screen interface",
             Front::Web => "the dashboard",
+            Front::Telegram => "the Telegram lane",
         }
     }
 
@@ -42,6 +49,7 @@ impl Front {
             Front::Repl => "run eclipse --plain",
             Front::Tui => "run eclipse without --plain",
             Front::Web => "run eclipse-web",
+            Front::Telegram => "message the bot",
         }
     }
 
@@ -55,7 +63,7 @@ impl Front {
 // The table reads better with the fronts as bare words: `&[Tui, Repl, Web]` is a sentence,
 // `&[Front::Repl, Front::Tui, Front::Web]` is a type signature. Named, not globbed, so a new
 // vocabulary word has to be added here on purpose.
-use Front::{Repl, Tui, Web};
+use Front::{Repl, Telegram, Tui, Web};
 
 /// Whether a command takes an argument, and how `/help` spells it.
 ///
@@ -108,7 +116,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::None,
         help: "start a new session",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/resume",
@@ -132,7 +140,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::None,
         help: "stop the run in flight",
-        fronts: &[Tui, Web],
+        fronts: &[Tui, Web, Telegram],
     },
     Command {
         name: "/bg",
@@ -162,7 +170,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::Unshown,
         help: "pick a model (↑↓, enter)",
-        fronts: &[Tui, Web],
+        fronts: &[Tui, Web, Telegram],
     },
     Command {
         name: "/route",
@@ -176,7 +184,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::None,
         help: "show the current session id",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/profile",
@@ -199,7 +207,7 @@ pub const COMMANDS: &[Command] = &[
         help: "a standing goal, worked on turn by turn until the judge says it is done",
         // All three: a goal is a row in the session store, so whichever process is running the
         // session can carry it — and the dashboard's gateway carries on with the tab closed.
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     // `#657`: the list of steps, read back. The same rows the panel above the prompt is drawn
     // from and the same rows the handoff quotes; `--all` is the one thing the panel leaves out.
@@ -218,35 +226,35 @@ pub const COMMANDS: &[Command] = &[
         // All three, and `Web` because the dashboard's gateway owns the timer there: a loop is the
         // one command whose meaning depends on which process is holding it, and every front has a
         // process. The line `/loop` answers with says which one.
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/cron",
         aliases: &[],
         args: Args::Unshown,
         help: "the scheduled jobs: the table, `run <name>` and `logs <name> [n]`",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/reasoning",
         aliases: &[],
         args: Args::Unshown,
         help: "how much it thinks, and how much of it is drawn (`/reasoning high`)",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/settings",
         aliases: &[],
         args: Args::None,
         help: "the keys this build reads, and what each is set to",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/set",
         aliases: &[],
         args: Args::Shown("<key> <value>"),
         help: "write one setting; the next run uses it",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/yolo",
@@ -258,28 +266,28 @@ pub const COMMANDS: &[Command] = &[
         // the terminal's bar and nowhere else while the browser had no strip to put it on, and a
         // verb that turns the cards off and says nothing is worse than one that says where it
         // lives. `WebApprover` reads it per call and counts what it ran unasked.
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/status",
         aliases: &[],
         args: Args::None,
         help: "tokens, cache, timings for this process",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/compress",
         aliases: &["/compact"],
         args: Args::None,
         help: "replace this session's older turns with the compiled handoff now",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/archive",
         aliases: &[],
         args: Args::Unshown,
         help: "file this session away — out of the list, still in the search (`list`, `off`)",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/clear",
@@ -293,7 +301,7 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::None,
         help: "list the commands",
-        fronts: &[Tui, Repl, Web],
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/exit",
@@ -568,6 +576,35 @@ mod tests {
         assert!(lookup("/re").is_none(), "a prefix is not a command");
         assert!(lookup("/NEW").is_none());
         assert!(lookup("new").is_none());
+    }
+
+    /// `#1095`: the lane serves exactly what the dashboard serves, because it answers with the
+    /// dashboard's own implementation rather than one of its own. A row that gains `Telegram`
+    /// without gaining an arm there would be a command that answers "no implementation — that is a
+    /// bug", so the two lists are pinned to each other here.
+    #[test]
+    fn the_telegram_lane_serves_exactly_what_the_dashboard_serves() {
+        let web: Vec<&str> = names(&matching("/", Front::Web));
+        let lane: Vec<&str> = names(&matching("/", Front::Telegram));
+        assert_eq!(
+            lane, web,
+            "the lane and the dashboard are one implementation"
+        );
+        assert!(
+            !lane.contains(&"/resume"),
+            "a picker needs a screen: {lane:?}"
+        );
+        // A command the lane does not have says where it lives, in the front's own name.
+        let resume = lookup("/resume").expect("in the table");
+        let said = resume.unavailable_in(Front::Telegram);
+        assert!(said.contains("the full-screen interface"), "{said}");
+        assert!(
+            !said.contains("Telegram lane"),
+            "it is not offered here: {said}"
+        );
+        // No bang on a message lane: a `!command` there is prose, and `/help` must not teach it.
+        assert!(!help(Front::Telegram).contains("!command"));
+        assert!(help(Front::Telegram).contains("/help"));
     }
 
     #[test]

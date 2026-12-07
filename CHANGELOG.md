@@ -6,6 +6,144 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.10] — 2026-12-07
+
+### Telegram
+- **The lane hears when it is added to a chat, and says the id** (#1095). `allowed_updates` never
+  named `my_chat_member`, so a bot invited to a group sat there ignoring every message — the chat
+  id was not in `allowed_chats`, and nothing said so — and a bot kicked from one still looked
+  healthy. Both now become one log line naming the chat and whether it may be answered, which is
+  the same first-run problem `/id` answers from inside the chat.
+
+### Shell
+- **A large `env` is read while the login shell runs** (#1109 follow-up). The first cut asked for the
+  login `PATH` and read its answer only after the shell exited, so on a host whose environment is
+  larger than a pipe buffer the child blocked on write, never exited, and the ask ended at its
+  deadline: a CI run measured 3.01 s for a command that returns in milliseconds, and every tool call
+  paid it. The answer is now drained as it arrives.
+- **The child `PATH` to an agent's shell** (#1109). `PATH` was
+  inherited from whatever started Eclipse, so under a systemd unit it was the systemd default and
+  `~/.local/bin` (node, npm, pipx), `~/.cargo/bin` and `~/.npm-global/bin` were missing — a live
+  run asked `which node`, got nothing and told the person the box had no JavaScript runtime while
+  `node` was right there. The child `PATH` is now the person's login `PATH` (asked of `$SHELL -lc
+  env` once per process, bounded, cached, falling back to the inherited value) widened by this
+  process's own, decided in one place (`childenv::scrub`) so `shell`, `script` and `execute_code`
+  cannot disagree; the allowlist is untouched, so a child still prints nothing of Eclipse's own. A
+  command that is missing now reports `exit 127` **and the `PATH` that call searched**, because
+  "not found" is not "not installed", and `doctor` warns when the `PATH` omits a home directory
+  that exists and holds programs.
+
+### Judge
+- **A `deny` that contradicts what the filesystem says is now a question** (#1112). The `smart`
+  judge was given the person's ask and the call and nothing else, so a ruling about whether a file
+  exists was a guess — and one run was refused with "the file does not exist yet" about a file that
+  had been written twenty messages earlier, by a `deny` that is final. The tool that owns the root
+  now reports the state of the paths a call names (a `stat`, no model call, no tokens), the judge
+  sees it, and a denial whose reason asserts absence while the facts say present is turned into an
+  escalation: it can only ever downgrade a refusal into a question, never into permission. A
+  clipped argument is marked as a fragment in the prompt too.
+
+### Gateway
+- **The approval card's verdict no longer races itself** (#1095). Whether a gate was answered
+  by a person or by the clock lived in a flag on the approver, so two cards in one turn could
+  overwrite each other and the log recorded a person's decision as a timeout. The answer now
+  travels with the decision that produced it.
+- **Audit fixes for the card work** (#1095). A press token is 16 bytes, not 6; a card whose
+  close could not reach Telegram says so instead of claiming it is gone; a tool the icon map
+  has never heard of is drawn by its family (`skill_*`, `hindsight_*`, `comfyui_*`,
+  `browser_*`, `ha_*`) rather than as a blank bullet; and the dashboard's glyph is its own
+  element, so a repainted row cannot lose it.
+- **`/model` no longer litters the chat with dead pickers** (#1095). A second `/model` redraws the
+  first card in place — same message, fresh buttons, old token retired — instead of stacking another
+  live card, and every picker has `✖ Close` on its last row, which deletes the message and retires
+  its buttons. Model rows lost their emoji: a list of names reads better as names, and the card's
+  first line already says which model is in force.
+- **A card in the chat now offers a third answer, and looks like a card** (#1095). `Allow for
+  this session` is a standing yes for that tool in that conversation — no card again until the
+  session ends, and another session still asks. The three choices sit on one row with faces
+  (`✅ Allow`, `🟢 Allow for this session`, `⛔ Deny`), the card opens with `🔐` and the tool's
+  name, results read `✅ allowed` / `⛔ denied` / `⌛ expired`, questions arrive as numbered
+  options plus `🚫 Decline`, and `/model` marks the endpoint rows `📡`, the current model `🤖`
+  and the one in force `✅`.
+- **The Telegram lane dropped everything that was not typed** (#1095). A photo now reaches
+  the model as bytes it can look at (largest size, 10 MB ceiling, `RunOptions::images`); a
+  document, video or audio file is saved under the temp inbox and its path goes into the
+  prompt; a voice note is transcribed when `[audio] transcribe` is configured and its path is
+  named when it is not. A caption-less photo is a turn instead of silence. And the other
+  direction: a reply that writes `MEDIA:/path` hands the file over (`sendPhoto` for pictures,
+  `sendDocument` for everything else) with the marker stripped from the prose, exactly as the
+  dashboard does.
+- **The Telegram lane could not ask a person anything, and its model picker offered routes**
+  (#1095). Two halves. First: `/model` listed every declared route as a provider, so `aux` and
+  `pc1` — two lanes on the endpoint `default` already serves — were rows with the same model
+  list under each; the step counts **endpoints** now, as the dashboard and the terminal do
+  (`#718`, `#959`), with the lanes named in the row. Second: a tool whose policy is `ask` and
+  the `question` tool both put their card in the chat and *wait* for the press, instead of the
+  lane refusing every `ask` call as unattended and answering questions with "nobody can
+  answer"; `can_ask()` is true, the log records the person as the decider only when a press
+  arrived, and a card nobody answers in five minutes refuses and says the clock did. The lane
+  also publishes its commands to the client's "/" menu, shows a typing action while it works,
+  and answers an edited message rather than re-running it.
+- **The Telegram lane answered no commands and could not receive a button press** (#1095).
+  A message starting with `/` went to the model as prose, so `/help` asked the model what the
+  word meant, `/stop` could not stop the turn it was sent to stop, and `/hep` became a
+  conversation. The lane now resolves a slash line against `Front::Telegram` — the same table
+  and the same `verb::serve` the dashboard uses — before the agent sees it, and refuses what
+  the table does not know instead of forwarding it. `getUpdates` subscribed only to `message`,
+  which is why nothing on the lane could be pressed; `callback_query` is now subscribed to and
+  acknowledged with `answerCallbackQuery`. `/model` with no argument now draws the picker —
+  one button per model the route's endpoint serves, a provider step first when more than one
+  route is declared — and a press switches the model on the bot's own agent instead of
+  answering with the dashboard's read-out sentence; it also used to move the *dashboard's*
+  agent, which a chat has no business touching. A bot whose name is a command word no longer
+  swallows it (`/status` on a bot called `status`), a forum topic gets its answer in the
+  topic, and a reply whose markdown Telegram refuses to parse is sent plain instead of lost.
+
+### Flares
+- **A flare that runs out of room keeps what it wrote** (#1111). `land_worktrees` committed only
+  flares whose state was `Done`, and `cleanup` then deleted every worktree and branch — so a
+  write-mode flare that wrote 51 KB and then burned its iterations lost all of it, and the result
+  said `worktree merge: no file changes to merge into main`, which reads as "it wrote nothing". A
+  flare that stopped short now has its work committed to its own branch and the branch kept, the
+  same way a refused merge keeps its branches; the note distinguishes "nothing was written" from
+  "written and kept on `eclipse/flare/…`", and the line carries where its work went.
+
+### Dashboard
+- **A slow session read can no longer paint over a newer click** (#1102). Two clicks are two
+  fetches, and the slower answer used to win the pane — the older request could land last and
+  repaint the transcript with a session the person had already left. The load takes a sequence
+  number before its first `await` and every paint point asks whether it still owns the pane.
+- **Image cards draw an image** (#1103). `createElement('image')` builds an `HTMLUnknownElement`
+  that holds no picture, so a card for a `.png` drew an empty box and its preview had no source.
+  The drawn element is now named by tag (`img`, `video`), not by media kind.
+- **The stream reader frames events by the wire format** (#1104). The page split the buffer on a
+  blank line and welded `data:` lines together with `.trim()`, so a payload that arrived as more
+  than one `data:` line was torn; `\r\n` framing was not recognised at all. `nextSseFrame` joins
+  a frame's data lines with a newline, skips comments such as the keep-alive, and hands back the
+  unconsumed tail so a chunk that ends mid-frame is finished by the next one.
+- **Deleting the session a live turn is writing into is refused** (#1106). The row menu deleted it
+  without the guard `loadSession` has, so the store took the write and the run went on writing an
+  id that no longer resolved. The refusal comes before the confirmation, and another session stays
+  deletable while a run is in flight.
+- **The transcript is a window, and emptying it stops its players** (#1105). `#log` was never
+  pruned, so a long run accumulated every message, call and diff for as long as it ran; it now
+  keeps the newest 600 rows (`LOG_MAX_ROWS`) and drops the oldest down to 500 when the reader is
+  following along. `clearLog` pauses each `<audio>`/`<video>`, drops its `src` and reloads it,
+  because a detached player keeps its stream and keeps playing.
+### Tools
+- **A `#!` the model wrote is honoured when the tool runs that language** (#1110). `execute_code`
+  resolved the interpreter from `language` alone and then stripped the shebang it was given, so a
+  program opening with `#!/usr/bin/env python3` ran under `/bin/sh` and answered
+  `import: not found`. A shebang naming one of the tool's languages now decides the interpreter
+  when `language` is absent; one naming anything else is refused with the list rather than silently
+  run as shell, which keeps the property `LANGUAGES` exists for. The result also names the
+  interpreter that ran, and `sh` is still the default when nothing is declared.
+- **`read_file` can page, so a file over the cap can be read in full** (#1113). The tool had one
+  argument and a byte cap, so a 40 KB file was cut at roughly line 810 with no way to ask for the
+  rest and an agent had nowhere to go but `shell`. `offset` (a line) and `limit` (a count) read a
+  page, the answer states the lines it covered and how many the file has, and the byte cap still
+  binds — including the notice. A call with neither argument is the read it always was.
+
 ## [0.24.7] — 2026-12-07
 
 ### Security
@@ -1297,7 +1435,6 @@ dashboard said something it could not know.
   carries `total_messages` and `drops`, and `compare` prints the "nothing is over the rail" sentence
   `verify` already had.
 
-
 ## [0.14.0] — 2026-12-04
 
 The rest of the same audit, again in batches: twenty-five findings, and every one of them a place
@@ -1405,7 +1542,6 @@ one file family each, so a fix could not quietly contradict its neighbour.
 - **a unified diff is parsed once** (`#656`) and **a plan the session keeps** (`#657`), with the
   `plan` tool that writes it. Both are public API in `eclipse-core` with no renderer yet: they are
   groundwork for the panel work, and the version that ships them to a person is 0.14.0.
-
 
 ## [0.13.3] — 2026-12-03
 
@@ -2650,7 +2786,6 @@ the terminal.
   agent once, at startup.
 - The composer's chip path is covered by tests, not by a driven browser paste.
 
-
 ### Added
 
 - **`/bg <prompt>` and `/tasks`** — work that outlives the prompt. `/bg` starts the same run
@@ -3590,7 +3725,6 @@ carries the rail the request was planned against.
   question is skipped (it reads the base config), and an integration test covers overlay +
   base-untouched + `--profile work run`.
 
-
 ### Added
 
 - **Reasoning and tool-argument deltas.** `AgentEvent` now carries `ReasoningDelta` and
@@ -3673,7 +3807,6 @@ carries the rail the request was planned against.
   pasted first prompt cannot starve the live state. `protect_last_n` is settable through
   `Agent::with_protect_last_n` (default 20); the config key and the threshold that make a
   default run use any of this land with the rest of M22.
-
 
 - **`fallback` is the whole chain, and a `[provider]` endpoint left out of it is now refused.**
   `[provider]` with a `base_url` and `fallback = ["local"]` used to run `local` and never touch

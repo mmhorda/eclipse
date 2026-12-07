@@ -122,9 +122,20 @@ pub struct Pending {
     /// repaired it before the gate saw it. This row — not the transcript — is what a resumed run
     /// replays, so it is what the human is shown and what actually happens.
     pub args: String,
+    /// `#1112`: what the filesystem says about the paths this call names, resolved by the tool that
+    /// owns the root at dispatch time. Empty for tools with nothing to check; the gate shows them
+    /// to the judge so a ruling about a file does not have to guess.
+    pub facts: Vec<String>,
 }
 
 impl Pending {
+    /// `#1112`: carry the facts a ruling needs. A builder rather than a fifth argument, so every
+    /// call site that has nothing to add keeps the shape it had.
+    pub fn with_facts(mut self, facts: Vec<String>) -> Self {
+        self.facts = facts;
+        self
+    }
+
     pub fn new(
         call_id: impl Into<String>,
         tool: impl Into<String>,
@@ -136,6 +147,7 @@ impl Pending {
             tool: tool.into(),
             summary,
             args,
+            facts: Vec::new(),
         }
     }
 }

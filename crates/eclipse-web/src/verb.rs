@@ -84,14 +84,80 @@ pub fn bang_refusal(line: &str, terminal: bool) -> Option<Answer> {
     )))
 }
 
-/// Run one command and answer it. `arg` is the text after the word, trimmed, exactly as `parse`
-/// gives it; `session` is the session the composer is holding, if any.
-pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<&str>) -> Answer {
+/// The provider step of a front's model menu (`#1095`): `(id, what the row says)`.
+///
+/// `providers_all` is what the dashboard's menu and the terminal's `/model` draw (`#959`,
+/// `#718`): one row per **endpoint**, named after the route a person would call the server,
+/// with every lane on that box folded into the row's label. A list of route names instead
+/// turned `aux` and `pc1` — two lanes on the endpoint `default` already serves — into
+/// providers of their own, with the same model list under each: a question with one answer.
+pub fn providers_on(agent: &eclipse_core::runtime::Agent) -> Vec<(String, String)> {
+    agent
+        .providers_all()
+        .into_iter()
+        .map(|p| {
+            let said = p.lanes_line();
+            (p.name, said)
+        })
+        .collect()
+}
+
+/// What `route`'s endpoint says it serves, for a front drawing a `models` step (`#1095`).
+///
+/// `agent` rather than `st`: a bot lane changes the model of *its own* agent, never the
+/// dashboard's, and taking the agent as a parameter is what makes that impossible to get
+/// wrong (`/model` used to move the human's agent from a chat).
+pub async fn models_on(
+    agent: &eclipse_core::runtime::Agent,
+    route: Option<&str>,
+) -> Result<Vec<String>, String> {
+    agent
+        .list_models_for(route)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// Choose `model` (and, before it, the route that will serve it) on `agent` (`#1095`).
+///
+/// The route goes first because a model name is validated against the endpoint that will
+/// serve it — `apply_model`'s order (`#641`), stated here for a front that draws the two
+/// steps itself.
+pub async fn pick_model(
+    agent: &eclipse_core::runtime::Agent,
+    model: &str,
+    route: Option<&str>,
+) -> Result<String, String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("model is empty".to_string());
+    }
+    if let Some(name) = route.filter(|n| !n.trim().is_empty()) {
+        agent.set_route(Some(name)).map_err(|e| e.to_string())?;
+    }
+    agent
+        .set_model(Some(model.to_string()))
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "model: {model} — the next turn uses it; config.toml is not touched"
+    ))
+}
+
+/// Run one command and answer it. `front` is what to call the interface in a sentence: the
+/// dashboard and the Telegram lane run this same function (`#1095`), and `/help` lists what the
+/// front that asked actually has. `arg` is the text after the word, trimmed, exactly as `parse`
+/// gives it; `session` is the session the front is holding, if any.
+pub async fn serve(
+    st: &AppState,
+    front: Front,
+    command: &Command,
+    arg: &str,
+    session: Option<&str>,
+) -> Answer {
     let arg = arg.trim();
     match command.name {
         // The table's own words, for this front: no `!command` line, because the dashboard has no
         // bang.
-        "/help" => Answer::said(commands::help(Front::Web)),
+        "/help" => Answer::said(commands::help(front)),
         // The dashboard has no session until a message arrives, so this is a promise rather than a
         // switch: the page drops the id it holds and the next turn opens a new one.
         "/new" => Answer {
@@ -304,7 +370,8 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
         // with an arm above. Said plainly rather than invented, because a silent no is what this
         // change exists to remove.
         other => Answer::refused(format!(
-            "{other} has no implementation in the dashboard — that is a bug, not a refusal"
+            "{other} has no implementation in {} — that is a bug, not a refusal",
+            front.place()
         )),
     }
 }

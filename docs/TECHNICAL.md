@@ -3943,6 +3943,90 @@ construction for two bots on one lane to both answer a single message: a solo la
 messages to its lone bot, whereas a shared lane routes only when addressed (leading `/name`,
 `@name`, `name:`, `name,`, or earliest word-bounded inline `@name`) and stays silent otherwise.
 
+**Commands are answered, not prompted (`#1095`).** A line that names a row of
+`eclipse_core::commands` is resolved against `Front::Telegram` before the agent sees it
+(`lane_command`), and served by `eclipse_web::verb::serve` — the dashboard's own handler, so the
+two fronts cannot drift; the table's `Front::Telegram` marks are pinned to `Front::Web` by a
+test. `/help` answers `commands::help(Front::Telegram)`, a command the lane lacks answers
+`Command::unavailable_in`, and a slash line the table does not know is refused rather than
+forwarded (the dashboard made the same call in `#254`). `/new` acts on the conversation
+`bot_session` finds by filing it, because the lane holds no session id to drop. The address
+parser asks the table before it reads `/word` as a bot name, so a bot called `status` still
+serves `/status`, and `/help@bot_username` loses its target before it is parsed.
+
+**Membership (`#1095`).** `getUpdates` also subscribes to `my_chat_member`, and every such
+update becomes one log line and never a turn: `membership_note` says whether the chat may be
+answered, because a chat id the allowlist lacks cannot be discovered from outside the chat.
+
+**Buttons (`#1095`).** `getUpdates` subscribes to `message` and `callback_query`. A press is
+acknowledged with `answerCallbackQuery` — Telegram spins the client until it arrives — and is
+never treated as a prompt. `SendMessagePayload` carries `message_thread_id`, so a forum topic
+gets its answer in the topic, and `parse_mode = Markdown`, which is dropped and retried when
+Telegram answers `400 can't parse entities`: a parse failure costs the formatting, never the
+reply.
+
+**Cards and presses (`#1095`).** A reply is a `LaneAnswer`: words, or words with an inline
+keyboard. A card that expects a press registers a `PendingCard` under a short random token
+(`CARDS`, one map for the process) holding the bot it belongs to and what its buttons mean —
+the route names, or the model list *as it was drawn*, because re-reading the endpoint between
+the card and the press could renumber what the person is looking at. A press carries
+`"<token>:<choice>"` in `callback_data` (well inside Telegram's 64-byte cap), takes the entry,
+and is then either applied or stale: a second tap finds nothing, which is what a double tap
+in a chat looks like. The card is rewritten with `editMessageText` and its keyboard emptied, so
+the transcript keeps what happened instead of a menu that no longer means anything. `/model`
+is the first user of all this, and it acts on the bot's agent (`Agent::model`) rather than the
+dashboard's — a chat changing the model it answers on, which `verb::serve` alone cannot express.
+
+**The gates are cards too (`#1095`).** `TelegramApprover` holds the run's `Lane` (client,
+token, chat, thread) and asks through the same `PendingCard` machinery the model picker uses:
+`CardKind::Gate` carries a `oneshot::Sender<usize>`, so the run *waits* rather than polling a
+store. `allow`/`deny` is a two-button card; `question` is one button per option plus `Decline`,
+and a `multi` question is answered with one label because a chat has no way to collect several
+presses before the loop moves on. `can_ask()` is `true` now, so a judge (`[cli] approval =
+"smart"`) has somewhere to escalate to; `answer()` reports `Decider::User` only when a press
+arrived, which is `#848`'s distinction kept while the lane gained a way to ask. The deadline is
+`GATE_SECS` (a field on `Lane`, so tests spend a second): on expiry the card is taken out of
+`CARDS`, rewritten to say it expired, and the verdict is a policy refusal — fail-closed, but
+said in the chat.
+
+**Attachments, both directions (`#1095`).** In: `TelegramMessage` reads `photo`, `document`,
+`video`, `audio` and `voice`; `fetch_file` does `getFile` and then GETs
+`<api_base>/file/bot<token>/<file_path>` — the same spelling for the public API and a local
+`--local` server, which is why the lane needs no second base URL. A picture goes through
+`ImagePart::from_data_url` (base64, and the constructor checks the bytes really are the type
+the URL claims) into `RunOptions::images`, which `#346` already carried for the dashboard —
+the lane simply never had a picture to give it. Everything else is written to
+`<temp>/eclipse-telegram/<chat>/<message_id>-<name>` (`message_id` is the only thing in an
+update that is unique per chat, so two files cannot collide). Ingest runs *after* the chat
+allow-check and never fails a turn: a dead download is one line in the prompt. Out:
+`deliver::files`/`deliver::strip` — the same rule the dashboard uses (`#1050`) — decide what
+is sent (`sendPhoto` for a picture under 10 MB, `sendDocument` otherwise, never `sendVideo`,
+which re-encodes on some clients) and what the prose says.
+
+**One picker per conversation (`#1095`).** A card that carries a `CardSlot` — the pickers, not the
+gates or the questions — is drawn through `card_slots()`, keyed `(bot, chat, api_base)`: the next
+`/model` in that chat takes the previous card's message id, drops its token out of `CARDS`, and
+`editMessageText`s the same message instead of sending a second one. If the edit fails (older than
+48 hours, or deleted by hand) it sends a fresh card rather than nothing. `✖ Close` carries
+`<token>:x`, and a press on it deletes the message through `deleteMessage` and takes the slot and
+token with it. The `api_base` in the key is what keeps two lanes in one chat — and two tests in one
+process — from redrawing each other's cards.
+
+**Standing grants (`#1095`).** The gate offers three choices in one row (`keyboard_rows`,
+because a decision reads as one row while a list of names has to stay one per row). The
+second, `Allow for this session`, writes `(session_id, tool)` into `session_grants()` — a
+process-wide `Mutex<HashMap>` — and `decide` consults it before drawing anything, so the
+next call of that tool costs no card at all. The key is the session id, so a grant covers the
+conversation and not the bot or the tool everywhere; it is in memory, so a restart forgets
+it, which is the honest lifetime for a permission nobody will remember granting. `answer()`
+still reports `Decider::User` — a person did say yes, earlier.
+
+**The lane announces itself (`#1095`).** `setMyCommands` publishes the table filtered to
+`Front::Telegram` once per lane, before the first poll; a typing action ticks every four
+seconds while a turn runs; `edited_message` is subscribed to and answered with one line rather
+than re-run, because an edit is a second message in Telegram's model and re-running it would
+double-answer.
+
 **The thread and timeout model — why a wedged poll cannot take the dashboard down.**
 
 1. **Dedicated OS thread + private runtime per lane.** `spawn_lanes` spawns one named OS thread
@@ -4378,6 +4462,17 @@ appears exactly once in the page, and that each of the three switches calls it. 
 fails it (checked by mutation). It cannot see a *future* switch forgetting the call, which is what the
 helper is for; a browser run is the only thing that would.
 
+**One reader owns the pane (#1102, #1105, #1106).** Opening a session is two clicks that can
+overlap, so `loadSession` takes a sequence number before its first `await` and every paint point
+asks whether it still owns the pane; a slower read that lands after a newer click returns without
+drawing, and only the owner writes the URL. The transcript is a window rather than a ledger:
+`follow()` prunes when a row arrives and the reader is at the bottom, dropping the oldest rows down
+to `LOG_KEEP_ROWS` once `LOG_MAX_ROWS` is passed and never dropping the newest one, which is the row
+a live delta is filling. `clearLog()` stops the players it is about to detach — `pause`, drop `src`,
+`load` — because a detached `<audio>` keeps its stream and plays on with nothing on screen to stop
+it. Deleting the session a live turn is writing into is refused before the confirmation: the store
+would take the write and leave the run writing an id that no longer resolves.
+
 **Cron in the dashboard (#167).** One store, two front ends, and the boundary is `cron::Draft`:
 the page's form and `cron add` both fill it in and both call `to_job()`, so "what a job is" is
 decided once — name alphabet, a schedule `Schedule::parse` accepts, a non-empty prompt, a `workdir`
@@ -4573,7 +4668,11 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 | `done` | `{}` |
 
 Keep-alives use axum's default SSE keep-alive. The page consumes the stream with
-`fetch` + a stream reader because `EventSource` cannot POST.
+`fetch` + a stream reader because `EventSource` cannot POST, and reads it with `nextSseFrame`,
+which frames on the wire format rather than on a blank line in a string: a blank line ends a
+frame, several `data:` lines are joined with a newline (the format's rule, not a concatenation),
+a `:` line is a comment, and `\r\n` is a line ending. An incomplete frame returns `null` and is
+finished by the next chunk, so a read that lands mid-event cannot tear a payload.
 
 **Approval flow**: for an `ask` tool the web approver generates a 32-hex-char id,
 **registers the pending entry first**, then emits `approval_request` (so a fast answer
