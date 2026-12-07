@@ -3344,13 +3344,22 @@ impl Where {
     /// by hand, and only a profile session on the default base writes the overlay.
     pub fn write_target(&self, env: EnvFn) -> Option<PathBuf> {
         let base = self.config.as_deref()?;
-        let explicit = config_path(env).as_deref() != Some(base);
         write_target(
             self.home.as_deref(),
-            explicit.then_some(base),
+            self.explicit_base(env).then_some(base),
             Some(base),
             self.profile.as_deref(),
         )
+    }
+
+    /// Whether the base file was named by hand (`--config`), which makes it the whole configuration
+    /// for a write (`#1044`). One answer, so [`write_target`](Self::write_target) and the `/set` reply
+    /// that has to mention a winning overlay cannot disagree about it.
+    pub fn explicit_base(&self, env: EnvFn) -> bool {
+        match self.config.as_deref() {
+            Some(base) => config_path(env).as_deref() != Some(base),
+            None => false,
+        }
     }
 }
 

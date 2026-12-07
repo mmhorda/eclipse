@@ -617,38 +617,77 @@ async fn post_transcription(
     Ok(answer.text)
 }
 
-/// The audio container the first bytes actually are, when they say so.
+/// What a first chunk of bytes actually is, when the bytes say so: the name to print and the type
+/// a browser has to be told.
+pub struct Container {
+    /// What the bytes are, in the words a tool says them in.
+    pub name: &'static str,
+    /// The `Content-Type` for the same bytes.
+    pub mime: &'static str,
+}
+
+/// The media the first bytes actually are, when they say so.
 ///
 /// A TTS route behind a proxy can answer `200 OK` with an HTML error page, and the old check —
 /// success status plus a non-empty body — wrote that page to `speech-ab12.mp3` and reported it as
-/// audio; the player was the first thing to notice (#1071). The same four signatures
-/// `fs::sniff_media` in `eclipse-web` reads; that helper is private to that crate, and this one sits
-/// below it, so the table lives here.
-pub(crate) fn container_of(bytes: &[u8]) -> Option<&'static str> {
+/// audio; the player was the first thing to notice (#1071).
+///
+/// `#1087`: this is the only table. `eclipse-web::fs::sniff_media` carried a second copy that knew
+/// WebM while this one did not, and both called an ADTS AAC stream `MP3` — the drift a copied table
+/// gets inside one release. The web crate now reads this one, so there is nothing left to drift.
+pub fn sniff_media(bytes: &[u8]) -> Option<Container> {
+    fn of(name: &'static str, mime: &'static str) -> Option<Container> {
+        Some(Container { name, mime })
+    }
     if bytes.len() > 11 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        return Some("WAV");
+        return of("WAV", "audio/wav");
     }
     // A real MPEG frame sync is eleven set bits, not a bare `FF`: a JPEG starts `FF D8 FF` and
     // would otherwise pass as audio, which is the bug `sniff_media` already paid for (#1040).
-    if bytes.starts_with(b"ID3")
-        || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
-    {
-        return Some("MP3");
+    if bytes.starts_with(b"ID3") {
+        return of("MP3", "audio/mpeg");
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF {
+        // `#1087`: ADTS AAC shares the twelve-bit sync and has a zero layer field, so `FF F1` and
+        // `FF F9` matched the MPEG arm and an `.aac` reply was reported as `MP3`.
+        if bytes[1] & 0xF6 == 0xF0 {
+            return of("AAC", "audio/aac");
+        }
+        if bytes[1] & 0xE0 == 0xE0 {
+            return of("MP3", "audio/mpeg");
+        }
     }
     if bytes.starts_with(b"OggS") {
-        return Some("Ogg");
+        return of("Ogg", "audio/ogg");
     }
     if bytes.starts_with(b"fLaC") {
-        return Some("FLAC");
+        return of("FLAC", "audio/flac");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return of("WebM", "video/webm");
     }
     if bytes.len() > 11 && &bytes[4..8] == b"ftyp" {
-        return Some(if bytes[8..12].starts_with(b"M4A") {
-            "M4A"
+        return if bytes[8..12].starts_with(b"M4A") {
+            of("M4A", "audio/mp4")
         } else {
-            "MP4"
-        });
+            of("MP4", "video/mp4")
+        };
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        return of("PNG", "image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return of("JPEG", "image/jpeg");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return of("GIF", "image/gif");
     }
     None
+}
+
+/// The container name alone, for the tool that reports what it wrote.
+pub(crate) fn container_of(bytes: &[u8]) -> Option<&'static str> {
+    sniff_media(bytes).map(|media| media.name)
 }
 
 /// Synthesise speech by posting JSON to `<route>/audio/speech` and returning raw audio bytes.
@@ -737,7 +776,9 @@ pub async fn speak_bytes(
     }
     // A 200 is the endpoint's claim, and a claim is not the file. Sniff the bytes before anything
     // is written and say what actually came back, so the failure names the route's real fault.
-    if container_of(&audio).is_none() {
+    // `#1087`: raw PCM has no header to sniff, and `format` offers it — so the declared format is
+    // the only evidence there is, and refusing the body rejected a reply the caller asked for.
+    if container_of(&audio).is_none() && response_format != "pcm" {
         let head: String = String::from_utf8_lossy(&audio[..audio.len().min(200)])
             .chars()
             .take(160)
@@ -756,7 +797,7 @@ pub async fn speak_bytes(
         } else {
             (
                 "not audio",
-                "no RIFF/WAVE, ID3 or MPEG, OggS, fLaC or ftyp header in the body",
+                "no RIFF/WAVE, ID3 or MPEG, ADTS AAC, OggS, fLaC, WebM or ftyp header in the body",
             )
         };
         let content_type = if content_type.is_empty() {
@@ -1178,6 +1219,30 @@ pub(crate) fn test_m4a_bytes(duration_secs: u32) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::config::{ProviderConfig, RouteConfig};
+
+    /// `#1087`: one table for both readers. ADTS AAC shares MPEG's sync and has a zero layer
+    /// field, so it used to be named `MP3`; WebM was in the web crate's copy and not here.
+    #[test]
+    fn the_media_table_names_what_the_bytes_are() {
+        let cases: &[(&[u8], &str, &str)] = &[
+            (b"RIFF\x00\x00\x00\x00WAVEfmt ", "WAV", "audio/wav"),
+            (b"ID3\x04\x00", "MP3", "audio/mpeg"),
+            (&[0xFF, 0xFB, 0x90, 0x00], "MP3", "audio/mpeg"),
+            (&[0xFF, 0xF1, 0x50, 0x80], "AAC", "audio/aac"),
+            (&[0xFF, 0xF9, 0x50, 0x80], "AAC", "audio/aac"),
+            (b"OggS\x00\x02", "Ogg", "audio/ogg"),
+            (b"fLaC\x00\x00", "FLAC", "audio/flac"),
+            (&[0x1A, 0x45, 0xDF, 0xA3], "WebM", "video/webm"),
+            (&[0xFF, 0xD8, 0xFF, 0xE0], "JPEG", "image/jpeg"),
+            (b"\x89PNG\r\n\x1a\n", "PNG", "image/png"),
+            (b"GIF89a", "GIF", "image/gif"),
+        ];
+        for (bytes, name, mime) in cases {
+            let media = sniff_media(bytes).unwrap_or_else(|| panic!("{name} went unrecognised"));
+            assert_eq!((media.name, media.mime), (*name, *mime));
+        }
+        assert!(sniff_media(b"just words").is_none());
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn local_route(base_url: &str, model: &str) -> AudioRoute {

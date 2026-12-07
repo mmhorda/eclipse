@@ -43,6 +43,10 @@ struct Quiet {
     saved: libc::termios,
     /// What each signal's handler was before this guard armed its own, so `Drop` can put it back.
     handlers: Vec<(libc::c_int, libc::sighandler_t)>,
+    /// `#1088`: false for a second guard over a terminal that is already quiet. It restored nothing
+    /// on the way in, so it must restore nothing on the way out — the attributes it would write are
+    /// the quiet ones it read.
+    owner: bool,
 }
 
 /// The attributes the handler restores from.
@@ -85,19 +89,24 @@ impl Quiet {
         // SAFETY: `tcgetattr` is called with a correctly sized `termios`, the value it fills is
         // kept in the guard, and `Drop` restores it.
         unsafe {
+            // `#1088`: a second guard — `ask_secret` and `prompt_quiet` can both run in one process
+            // — must not read back the attributes the first one quieted, or the drop that restored
+            // them would leave the shell echoing nothing for good.
+            if ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+                return Some(Self {
+                    saved: std::mem::zeroed(),
+                    handlers: Vec::new(),
+                    owner: false,
+                });
+            }
             let mut term: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut term) != 0 {
                 return None;
             }
             let saved = term;
-            term.c_lflag &= !libc::ECHO;
-            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &term) != 0 {
-                return None;
-            }
-            // The terminal is quiet from here, so every way out of the read has to put it back:
-            // `Drop` for the ordinary ones, these handlers for Ctrl-C, a killed process and a
-            // closed window. The slot is filled first, so a handler that runs the instant it is
-            // installed already has the attributes to restore.
+            // `#1088`: the slot and the handlers come first and the mute second. Muting first left a
+            // window where a signal arrived with the default disposition in place and the terminal
+            // already quiet — the one failure this module exists to prevent.
             *SAVED.0.get() = std::mem::MaybeUninit::new(saved);
             ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
             let mut handlers = Vec::new();
@@ -108,7 +117,24 @@ impl Quiet {
                     handlers.push((sig, previous));
                 }
             }
-            Some(Self { saved, handlers })
+            term.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &term) != 0 {
+                // Nothing was quieted, so there is nothing to restore: put the handlers back and
+                // stay inert rather than leaving a handler armed for a guard that never existed.
+                for (sig, previous) in handlers.drain(..) {
+                    libc::signal(sig, previous);
+                }
+                ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+                return None;
+            }
+            // The terminal is quiet from here, so every way out of the read has to put it back:
+            // `Drop` for the ordinary ones, the handlers above for Ctrl-C, a killed process and a
+            // closed window.
+            Some(Self {
+                saved,
+                handlers,
+                owner: true,
+            })
         }
     }
 }
@@ -117,10 +143,15 @@ impl Quiet {
 impl Drop for Quiet {
     fn drop(&mut self) {
         // SAFETY: restoring the exact attributes that were read a moment ago, and the handlers
-        // this guard replaced. `ARMED` goes false first, so nothing reads the slot afterwards.
+        // this guard replaced. `#1088`: the attributes go back first and the slot is disarmed
+        // second, so a signal in either window finds a termios that echoes — either already
+        // restored, or still armed with the real attributes to restore.
+        if !self.owner {
+            return;
+        }
         unsafe {
-            ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.saved);
+            ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
             for (sig, previous) in self.handlers.drain(..) {
                 libc::signal(sig, previous);
             }

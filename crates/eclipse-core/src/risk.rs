@@ -169,7 +169,12 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
 /// the segment after the `;` starts with `do`, so `rm` was never looked at — and a loop over `rm` is
 /// ordinary model output under a policy whose default word is `Dangerous`.
 fn program_position(words: &[&str]) -> Option<usize> {
-    const WRAPPERS: &[&str] = &["nohup", "time", "command", "exec", "env", "nice", "xargs"];
+    // `#1085`: `timeout`, `stdbuf`, `flock`, `setsid` and `ionice` were missing, so the wrapper
+    // itself was read as the program and the command behind it was never classified.
+    const WRAPPERS: &[&str] = &[
+        "nohup", "time", "command", "exec", "env", "nice", "xargs", "timeout", "stdbuf", "flock",
+        "setsid", "ionice",
+    ];
     let mut i = 0;
     while i < words.len() {
         let word = words[i];
@@ -197,6 +202,14 @@ fn program_position(words: &[&str]) -> Option<usize> {
                 }
                 break;
             }
+            // `#1085`: a wrapper can take a bare argument of its own before the program —
+            // `timeout 5 cmd`, `flock /tmp/l cmd` — and the loop above stops on it, so the
+            // duration or the lock file was returned as the program.
+            let mut own = wrapper_operands(word);
+            while own > 0 && i < words.len() && !words[i].starts_with('-') {
+                i += 1;
+                own -= 1;
+            }
             continue;
         }
         if word.starts_with('-') {
@@ -221,13 +234,69 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
     match wrapper {
         // `-i` is absent on purpose: GNU `xargs -i cmd` runs `cmd`, with the replacement string
         // attached to the flag when one is wanted (`-i{}`).
-        "xargs" => &["-n", "-I", "-P", "-L", "-s", "-E", "-d", "-a", "-e"],
-        "nice" => &["-n"],
+        // `#1085`: the long spellings were missing, and the loop above skips an unknown `-flag`
+        // as a boolean — so `--unset HOME` consumed the flag, broke on `HOME`, and read the value
+        // as the program.
+        "xargs" => &[
+            "-n",
+            "-I",
+            "-P",
+            "-L",
+            "-s",
+            "-E",
+            "-d",
+            "-a",
+            "-e",
+            "--max-args",
+            "--delimiter",
+            "--arg-file",
+            "--max-procs",
+            "--max-lines",
+            "--max-chars",
+            "--eof",
+            "--replace",
+        ],
+        "nice" => &["-n", "--adjustment"],
         // `-u NAME`, `-C DIR`, `-S STRING` take a value; `-i` and `-0` do not.
-        "env" => &["-u", "-C", "-S"],
+        "env" => &[
+            "-u",
+            "-C",
+            "-S",
+            "--unset",
+            "--chdir",
+            "--block-signal",
+            "--default-signal",
+            "--ignore-signal",
+        ],
         "exec" => &["-a"],
-        "time" => &["-f", "-o"],
+        "time" => &["-f", "-o", "--format", "--output"],
+        // `timeout 5 cmd`: the duration is a bare word, counted by [`wrapper_operands`].
+        "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+        "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+        // `flock FILE cmd`: `-c CMD` takes the command as a value, the file is the bare operand.
+        "flock" => &[
+            "-w",
+            "-E",
+            "-c",
+            "--timeout",
+            "--conflict-exit-code",
+            "--command",
+        ],
+        "ionice" => &["-c", "-n", "-p", "--class", "--classdata", "--pid"],
         _ => &[],
+    }
+}
+
+/// How many bare words after a wrapper's flags are the wrapper's own arguments, not the program.
+///
+/// `#1085`: `timeout` and `flock` take one each — `timeout 5 rm -rf build`, `flock /tmp/l rm -rf
+/// build` — and with the duration or the lock file read as the program, the destructive command
+/// behind the wrapper never reached [`program_danger`]. The rest take none: `setsid rm …` and
+/// `stdbuf -oL rm …` are a wrapper and then the program.
+fn wrapper_operands(wrapper: &str) -> usize {
+    match wrapper {
+        "timeout" | "flock" => 1,
+        _ => 0,
     }
 }
 
@@ -384,6 +453,44 @@ mod tests {
             danger("sudo apt install nginx"),
             Some("runs as another user")
         );
+    }
+
+    /// `#1056` gave each wrapper its own value-flag list, but the list carried only the short
+    /// spellings while the loop skipped an unknown `-flag` as a boolean — so the *value* became the
+    /// program and the destructive command behind the wrapper was never classified (`#1085`).
+    /// `timeout`, `stdbuf`, `flock`, `setsid` and `ionice` were not wrappers at all.
+    #[test]
+    fn a_wrapper_hides_the_program_only_from_its_own_flags() {
+        for cmd in [
+            "env -i rm -rf build",
+            "env -u HOME rm -rf build",
+            "env --unset HOME rm -rf build",
+            "env --unset=HOME rm -rf build",
+            "xargs -n 1 rm -rf build",
+            "xargs --max-args 1 rm -rf build",
+            "nice -n 5 rm -rf build",
+            "nice --adjustment 10 rm -rf build",
+            "nice -n 5 -- rm -rf build",
+            "time --format %e rm -rf build",
+            "timeout 5 rm -rf build",
+            "timeout -s TERM 5 rm -rf build",
+            "stdbuf -oL rm -rf build",
+            "flock /tmp/l rm -rf build",
+            "setsid rm -rf build",
+            "ionice -c 2 rm -rf build",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // ...and a wrapper with nothing destructive behind it is still not a reason to stop.
+        for cmd in [
+            "timeout 5 sleep 1",
+            "setsid cat file",
+            "flock /tmp/l true",
+            "env --unset HOME ls",
+            "stdbuf -oL grep x y",
+        ] {
+            assert_eq!(danger(cmd), None, "{cmd}");
+        }
     }
 
     /// `#372`: a dangerous program is still the program when a shell keyword, a quote or a backslash

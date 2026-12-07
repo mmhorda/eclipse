@@ -949,7 +949,10 @@ pub fn authorize(req: Authorize) -> Result<TokenFile, String> {
 }
 
 async fn authorize_async(req: Authorize<'_>) -> Result<TokenFile, String> {
+    // `#1084`: `exchange_code` posts the authorization code, the PKCE verifier and the client
+    // secret through this client, so a redirect would carry all three to another host.
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("eclipse/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("could not build an HTTP client: {e}"))?;

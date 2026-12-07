@@ -6,6 +6,57 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Security
+- **The `mcp` and `mcp_oauth` clients followed redirects while carrying credentials** (#1084).
+  `#1069` refused redirects on every client it found and missed these two: the MCP transport's
+  client carries a bearer token and is the one `refresh_token` posts the refresh token and the
+  client secret through, and the authorization client posts the code, the PKCE verifier and the
+  client secret. A `307`/`308` re-sent all of them to whatever host `Location` named, and
+  `netguard` vetted only the first. Both builders now refuse a redirect, so a `3xx` reads as a
+  failure the existing taxonomy names.
+- **A plugin could take `memory`, `plan`, `skill_view`, `skill_manage` and four more of the
+  agent's own tool names** (#1083). `#1065` reserved the three deferral names, but the reserved
+  set was a snapshot taken before seven more built-ins were registered, and a child registry never
+  held `delegate`/`flares` at all — so a manifest declaring `plan` took the slot without
+  `override = true` or a trust entry. The agent's own names are now a constant, seeded identically
+  in a child registry.
+
+### Core
+- **A destructive command behind a wrapper's long flags, or behind `timeout`/`stdbuf`/`flock`/
+  `setsid`/`ionice`, was called harmless** (#1085). `#1056` gave each wrapper its own value-flag
+  list and the lists carried only the short spellings, while the loop skips an unknown `-flag` as
+  a boolean — so `env --unset HOME rm -rf build` read `HOME` as the program. The five missing
+  wrappers were not wrappers at all, and `timeout 5`/`flock /tmp/l` hand the program one bare
+  argument first. Long spellings are in every table, the wrappers are named, and each declares
+  how many operands of its own to step over.
+- **A goal whose gate the front refused retried the same command until the budget ran out**
+  (#1086). `#1058` routed a gate through the run's own approver, and `run_gate` collapsed a
+  refusal and a non-zero exit into `Ok(false)`: the goal stayed `Active`, every turn was handed
+  the identical continuation prompt, and it ended with "the budget ran out", which reads like a
+  model that gave up. A refused (or unanswered) gate now ends the goal `Blocked`, with a note
+  naming the gate and the refusal; a gate that ran and failed still keeps the goal open.
+- **`speak` rejected a `format = "pcm"` reply and named ADTS AAC `MP3`** (#1087). `#1071` sniffs
+  the body before writing, and raw PCM has no header to sniff — so a route that honours
+  `response_format = "pcm"` was refused with "not audio". ADTS AAC shares MPEG's sync and has a
+  zero layer field, so `FF F1`/`FF F9` matched the MPEG arm. The sniff table now lives in one
+  place (`eclipse_core::audio::sniff_media`), reads WebM like the dashboard already did, splits
+  AAC from MPEG, and the declared format is trusted for PCM.
+
+### CLI
+- **`EchoOff` muted the terminal before its handlers existed and disarmed before restoring it**
+  (#1088). A signal in either window left the shell inheriting a terminal that echoes nothing —
+  the one failure the guard exists to prevent, in microseconds-wide windows. The handlers and the
+  saved attributes are now installed before the mute, and the restore happens before the disarm;
+  a second guard over an already-quiet terminal restores nothing instead of saving the quiet.
+- **A dead run's queued approvals surfaced in the next run** (#1089). `on_done` cleared the card
+  on the frame and the queued text, but not `pending_approvals`/`pending_questions`, so the next
+  run's first answered card drew a dead call's card — its oneshot receiver already gone. Both
+  queues are drained with the frame.
+- **`/set` under `--config /x.toml --profile work` wrote the explicit file and printed the
+  overlay's value with no hint why** (#1090). The loader layers the profile's overlay over an
+  explicit config too, so an overlay that pinned the key kept its value and the edit read as a
+  no-op. The reply now names the overlay file that wins over the file just written.
+
 ## [0.24.6] — 2026-12-07
 
 ### Core

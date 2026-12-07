@@ -69,13 +69,14 @@ pub fn set_one(
     profile: Option<&str>,
     key: &str,
     value: &str,
+    env: EnvFn,
 ) -> Result<String, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let typed = config::parse_value(value);
     // `#1008`: the one shape of a settings write — set, prove, then save. The proof loads the edited
     // text with the profile's overlay, which no copy of the base file could carry.
     let (edited, cfg) = config::set_and_prove(&text, key, Some(&typed), |edited| {
-        Config::load_with_text(Some(path), profile, edited, None, &config::process_env)
+        Config::load_with_text(Some(path), profile, edited, None, env)
     })?;
     config::save_config_text(path, &edited).map_err(|e| e.to_string())?;
     let setting = cfg
@@ -131,8 +132,27 @@ pub fn set_one_in(place: &Where, key: &str, value: &str, env: EnvFn) -> Result<S
                 None => "cannot determine config path: HOME is not set".to_string(),
             })?;
     if target == base {
-        let said = set_one(base, place.profile.as_deref(), key, value)?;
-        return Ok(with_path(said, &target));
+        let said = set_one(base, place.profile.as_deref(), key, value, env)?;
+        let mut said = with_path(said, &target);
+        // `#1090`: an explicit `--config` file is the whole configuration for a *write*, but the
+        // loader still layers the profile's overlay over it — so when the overlay pins the same key
+        // the value printed back is the overlay's and the edit reads as a no-op on the next start.
+        // The file that wins is the fact worth printing; the write already happened.
+        if place.explicit_base(env) {
+            if let Some(overlay) = place
+                .overlay
+                .as_deref()
+                .filter(|path| path.as_os_str() != target.as_os_str())
+            {
+                said.push_str(&format!(
+                    "\nthe `{}` overlay {} loads on top of it, so a key both files set keeps the \
+                     overlay's value",
+                    place.name(),
+                    overlay.display()
+                ));
+            }
+        }
+        return Ok(said);
     }
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
@@ -178,6 +198,8 @@ mod tests {
         (dir, path)
     }
 
+    /// `#1090`: the proof runs with the caller's environment, not `process_env`, so the loader that
+    /// proves the edit is the one the caller's next read will use.
     /// `#596`: the file was saved before anything proved it loads. `set_in_text` parses the text it
     /// produces, but `parse_text` does not run the checks the *loader* runs — `validate_routes`
     /// among them — so `provider.fallback = ["nope"]` was accepted, written, and only refused by the
@@ -187,7 +209,14 @@ mod tests {
     fn an_edit_the_loader_refuses_is_not_saved() {
         let before = "[provider]\nmodel = \"m\"\n";
         let (_dir, path) = written(before);
-        let err = set_one(&path, None, "provider.fallback", "[\"nope\"]").unwrap_err();
+        let err = set_one(
+            &path,
+            None,
+            "provider.fallback",
+            "[\"nope\"]",
+            &config::process_env,
+        )
+        .unwrap_err();
         assert!(
             err.contains("nothing was saved"),
             "the refusal says the file is untouched: {err}"
@@ -204,7 +233,14 @@ mod tests {
     #[test]
     fn an_edit_that_loads_is_written_and_read_back() {
         let (_dir, path) = written("[provider]\nmodel = \"m\"\n");
-        let said = set_one(&path, None, "provider.model", "other-model").unwrap();
+        let said = set_one(
+            &path,
+            None,
+            "provider.model",
+            "other-model",
+            &config::process_env,
+        )
+        .unwrap();
         assert!(said.contains("other-model"), "{said}");
         assert!(
             std::fs::read_to_string(&path)
@@ -246,6 +282,45 @@ mod tests {
             "the shared base file is untouched"
         );
         assert!(said.contains("profile-model"), "{said}");
+    }
+
+    /// `#1090`: `--config /x.toml --profile work` writes `/x.toml`, but the loader still layers the
+    /// profile's overlay over it — so an overlay that pins the key kept its value and the edit read
+    /// as a no-op while the explicit file changed underneath. The reply now names the file that wins.
+    #[test]
+    fn a_set_in_an_explicit_config_names_the_overlay_that_still_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".eclipse");
+        std::fs::create_dir_all(root.join("profiles/work")).unwrap();
+        // Named by hand, so it is not what `config_path` would answer for this HOME.
+        let base = dir.path().join("x.toml");
+        std::fs::write(&base, "[provider]\nmodel = \"base-model\"\n").unwrap();
+        let overlay = root.join("profiles/work/config.toml");
+        std::fs::write(&overlay, "[provider]\nmodel = \"overlay-model\"\n").unwrap();
+        let place = Where {
+            profile: Some("work".to_string()),
+            config: Some(base.clone()),
+            overlay: Some(overlay.clone()),
+            home: Some(root.clone()),
+            sessions: None,
+        };
+        let env = |k: &str| (k == "HOME").then(|| dir.path().display().to_string());
+
+        let said = set_one_in(&place, "provider.model", "explicit-model", &env).unwrap();
+        assert!(
+            std::fs::read_to_string(&base)
+                .unwrap()
+                .contains("model = \"explicit-model\""),
+            "the explicit file is what was written"
+        );
+        assert!(
+            said.contains("overlay-model"),
+            "the value in effect is the overlay's: {said}"
+        );
+        assert!(
+            said.contains(&overlay.display().to_string()) && said.contains("on top of it"),
+            "the reply names the file that wins: {said}"
+        );
     }
 
     /// The shape the bug was reported in: the overlay already pins the key, so the old echo printed

@@ -289,6 +289,7 @@ impl Live {
                     self.profile.as_deref(),
                     "provider.reasoning_effort",
                     &level,
+                    &eclipse_core::config::process_env,
                 )?;
                 // `#604`: the file now says this level, so the dial has to as well. It kept the
                 // value it was loaded with, and every later report — `/reasoning` with no
