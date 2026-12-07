@@ -97,6 +97,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   keeps the newest 600 rows (`LOG_MAX_ROWS`) and drops the oldest down to 500 when the reader is
   following along. `clearLog` pauses each `<audio>`/`<video>`, drops its `src` and reloads it,
   because a detached player keeps its stream and keeps playing.
+### Tools
+- **A `#!` the model wrote is honoured when the tool runs that language** (#1110). `execute_code`
+  resolved the interpreter from `language` alone and then stripped the shebang it was given, so a
+  program opening with `#!/usr/bin/env python3` ran under `/bin/sh` and answered
+  `import: not found`. A shebang naming one of the tool's languages now decides the interpreter
+  when `language` is absent; one naming anything else is refused with the list rather than silently
+  run as shell, which keeps the property `LANGUAGES` exists for. The result also names the
+  interpreter that ran, and `sh` is still the default when nothing is declared.
+- **`read_file` can page, so a file over the cap can be read in full** (#1113). The tool had one
+  argument and a byte cap, so a 40 KB file was cut at roughly line 810 with no way to ask for the
+  rest and an agent had nowhere to go but `shell`. `offset` (a line) and `limit` (a count) read a
+  page, the answer states the lines it covered and how many the file has, and the byte cap still
+  binds — including the notice. A call with neither argument is the read it always was.
 
 ## [0.24.7] — 2026-12-07
 

@@ -1270,6 +1270,64 @@ impl ReadFile {
     pub(crate) fn new(root: PathBuf, max_bytes: usize) -> Self {
         Self { root, max_bytes }
     }
+
+    /// `#1113`: lines `first..` up to `count` of them, or to the byte cap, with a notice saying
+    /// where the read stopped and how many lines the file has.
+    ///
+    /// The whole file is walked even after the page is full, because the total is what makes a
+    /// notice actionable — "979 lines" is the difference between paging and reporting UNVERIFIED.
+    /// That walk is a buffered line read, not a second copy of the file in memory.
+    async fn page(&self, path: &Path, first: u64, count: Option<u64>) -> Result<String, ToolError> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
+        let file = tokio::fs::File::open(path).await.map_err(fail)?;
+        let mut lines = BufReader::new(file).lines();
+        let mut body = String::new();
+        let mut seen: u64 = 0;
+        let mut taken: u64 = 0;
+        let mut last: u64 = 0;
+        let mut full = false;
+        while let Some(line) = lines.next_line().await.map_err(fail)? {
+            seen += 1;
+            if full || seen < first {
+                continue;
+            }
+            if count.is_some_and(|n| taken >= n) {
+                full = true;
+                continue;
+            }
+            // The byte cap still binds: paging is not a way around it.
+            if body.len() + line.len() + 1 + PAGE_TRAILER > self.max_bytes {
+                full = true;
+                continue;
+            }
+            body.push_str(&line);
+            body.push('\n');
+            taken += 1;
+            last = seen;
+        }
+        if seen == 0 || first > seen {
+            return Err(ToolError::Failed(format!(
+                "{}: line {first} is past the end ({seen} lines)",
+                path.display()
+            )));
+        }
+        if last == 0 {
+            return Ok(format!(
+                "[no lines fitted: the next line is longer than tools.max_output_bytes ({} bytes)]",
+                self.max_bytes
+            ));
+        }
+        if last < seen {
+            body.push_str(&format!(
+                "[lines {first}-{last} of {seen} — continue with offset={}]",
+                last + 1
+            ));
+        } else {
+            body.push_str(&format!("[lines {first}-{last} of {seen} — end of file]"));
+        }
+        Ok(body)
+    }
 }
 
 #[async_trait]
@@ -1278,13 +1336,23 @@ impl Tool for ReadFile {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Read a UTF-8 text file inside the workspace."
+        "Read a UTF-8 text file inside the workspace. The answer is cut at `tools.max_output_bytes`; \
+         pass `offset` (the line to start at) and `limit` (how many lines) to read the rest. The \
+         result says which lines it covered and how many lines the file has."
     }
     fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace"}},"required":["path"]})
+        json!({"type":"object","properties":{
+            "path":{"type":"string","description":"Path relative to the workspace"},
+            "offset":{"type":"integer","description":"The line to start at, counting from 1. Omit to start at the beginning."},
+            "limit":{"type":"integer","description":"How many lines to return. Omit to read to the byte cap."}
+        },"required":["path"]})
     }
     fn describe_call(&self, args: &Value) -> String {
-        format!("read file {}", args["path"].as_str().unwrap_or("?"))
+        let path = args["path"].as_str().unwrap_or("?");
+        match line_arg(args, "offset").ok().flatten() {
+            Some(from) => format!("read file {path} from line {from}"),
+            None => format!("read file {path}"),
+        }
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let path = confine(&self.root, str_arg(&args, "path")?)?;
@@ -1302,6 +1370,14 @@ impl Tool for ReadFile {
                 "{}: not a regular file",
                 path.display()
             )));
+        }
+        // `#1113`: a page is a different read. With no `offset` and no `limit` this is exactly the
+        // read it always was — same cap, same `[output truncated]` notice — so no existing caller
+        // changes shape.
+        let first = line_arg(&args, "offset")?;
+        let count = line_arg(&args, "limit")?;
+        if first.is_some() || count.is_some() {
+            return self.page(&path, first.unwrap_or(1), count).await;
         }
         let file = tokio::fs::File::open(&path).await.map_err(fail)?;
         // Read one byte past the cap so the registry can tell the output was cut.
@@ -1334,6 +1410,23 @@ impl Tool for ReadFile {
                 path.display()
             ))),
         }
+    }
+}
+
+/// Room for the notice a paged read ends with, taken out of the same byte cap the caller set: the
+/// setting bounds what reaches the model, and a trailer that pushed the answer past it would be a
+/// page that cannot be read in the size it says it is.
+const PAGE_TRAILER: usize = 96;
+
+/// A positive line number from an optional argument, or a refusal naming the field (#1113).
+fn line_arg(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().filter(|n| *n >= 1).map(Some).ok_or_else(|| {
+            ToolError::InvalidArgs(format!(
+                "`{key}` must be a line number counting from 1, got {v}"
+            ))
+        }),
     }
 }
 
@@ -3294,6 +3387,145 @@ mod tests {
         assert!(shown.len() < 100);
         let out = r.dispatch("read_file", r#"{"path":"d"}"#, &DenyAll).await;
         assert!(out.is_error && out.output.contains("not a regular"));
+    }
+
+    /// The body of a paged read, and the notice it ends with (#1113).
+    fn page_body(output: &str) -> (&str, &str) {
+        match output.rfind("\n[lines ") {
+            Some(at) => (&output[..at + 1], &output[at + 1..]),
+            None => (output, ""),
+        }
+    }
+
+    /// `#1113`: a file over the cap could not be read in full at all — one argument, one cut, and
+    /// the agent's only other route was `shell`.
+    #[tokio::test]
+    async fn a_file_over_the_cap_can_be_read_in_full_by_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("line {i:03} {}\n", "x".repeat(60)));
+        }
+        std::fs::write(dir.path().join("long.txt"), &text).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = 512);
+        let mut all = String::new();
+        let mut offset = 1u64;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages < 20, "the page loop must terminate");
+            let args = json!({"path": "long.txt", "offset": offset, "limit": 5});
+            let out = r.dispatch("read_file", &args.to_string(), &DenyAll).await;
+            assert!(!out.is_error, "{}", out.output);
+            let (body, notice) = page_body(&out.output);
+            all.push_str(body);
+            if notice.contains("end of file") {
+                break;
+            }
+            offset = notice
+                .rsplit("offset=")
+                .next()
+                .unwrap()
+                .trim_end_matches(']')
+                .parse()
+                .expect("the notice names the next offset");
+        }
+        assert_eq!(all, text, "paging reassembles the file exactly");
+        assert!(pages > 1, "the fixture is longer than one page");
+    }
+
+    /// `#1113`: the notice is the actionable half — the line reached and the total.
+    #[tokio::test]
+    async fn a_paged_read_names_the_lines_it_covered_and_the_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (0..30).map(|i| format!("l{i}\n")).collect();
+        std::fs::write(dir.path().join("f.txt"), &text).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = 4096);
+        let out = r
+            .dispatch(
+                "read_file",
+                r#"{"path":"f.txt","offset":11,"limit":5}"#,
+                &DenyAll,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        let (body, notice) = page_body(&out.output);
+        assert_eq!(body, "l10\nl11\nl12\nl13\nl14\n");
+        assert!(notice.contains("lines 11-15 of 30"), "{notice}");
+        assert!(notice.contains("offset=16"), "{notice}");
+        // The last page says so rather than promising another.
+        let out = r
+            .dispatch(
+                "read_file",
+                r#"{"path":"f.txt","offset":26,"limit":5}"#,
+                &DenyAll,
+            )
+            .await;
+        let (body, notice) = page_body(&out.output);
+        assert_eq!(body, "l25\nl26\nl27\nl28\nl29\n");
+        assert!(
+            notice.contains("lines 26-30 of 30") && notice.contains("end of file"),
+            "{notice}"
+        );
+    }
+
+    /// `#1113`: paging is not a way around `tools.max_output_bytes`.
+    #[tokio::test]
+    async fn the_byte_cap_still_binds_when_paging() {
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (0..50)
+            .map(|i| format!("row {i} {}\n", "y".repeat(80)))
+            .collect();
+        std::fs::write(dir.path().join("wide.txt"), &text).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = 256);
+        let out = r
+            .dispatch(
+                "read_file",
+                r#"{"path":"wide.txt","offset":1,"limit":50}"#,
+                &DenyAll,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.len() <= 256,
+            "the cap binds: {} bytes",
+            out.output.len()
+        );
+        assert!(out.output.contains("of 50"), "{}", out.output);
+        assert!(
+            out.output.contains("offset="),
+            "and it says where to continue: {}",
+            out.output
+        );
+    }
+
+    /// `#1113`: a call with neither argument is exactly the read it always was.
+    #[tokio::test]
+    async fn a_call_with_no_offset_is_the_read_it_always_was() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("small.txt"), "one\ntwo\n").unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = 4096);
+        let out = r
+            .dispatch("read_file", r#"{"path":"small.txt"}"#, &DenyAll)
+            .await;
+        assert_eq!(out.output, "one\ntwo\n", "no notice, no page arithmetic");
+    }
+
+    /// `#1113`: an offset past the end is named rather than answered with silence.
+    #[tokio::test]
+    async fn an_offset_past_the_end_of_the_file_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "a\nb\n").unwrap();
+        let r = builtin(dir.path(), |_| {});
+        let out = r
+            .dispatch("read_file", r#"{"path":"f.txt","offset":9}"#, &DenyAll)
+            .await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("past the end") && out.output.contains("2 lines"),
+            "{}",
+            out.output
+        );
     }
 
     /// `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes — and the "not a
