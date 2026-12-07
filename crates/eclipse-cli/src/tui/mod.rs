@@ -2397,11 +2397,15 @@ fn settings_table(app: &App) -> String {
 }
 
 fn set_one(app: &App, key: &str, value: &str) -> Result<String, String> {
-    let path = app
-        .config_path
-        .clone()
+    // The same write `config set` makes, and the same one the plain REPL makes (`#1063`): under a
+    // profile that is the overlay, which is derived here rather than assumed to sit beside the
+    // base file.
+    let place = app
+        .place
+        .as_ref()
+        .filter(|p| p.config.is_some())
         .ok_or_else(|| "this interface was started without a config file".to_string())?;
-    crate::settings_cli::set_one(&path, app.profile.as_deref(), key, value)
+    crate::settings_cli::set_one_in(place, key, value, &eclipse_core::config::process_env)
 }
 
 /// The words come from `commands::COMMANDS`; the `match` stays a `match` because the handlers

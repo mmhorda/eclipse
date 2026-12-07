@@ -569,7 +569,9 @@ Three things to know about a write:
 The same catalogue is behind `/settings` and `/set` in the interface — every key, its value, and
 `(default)` where the file does not say so — and behind the dashboard's settings panel. A secret
 shows as `(set)` or `(not set)`: printing a key onto a terminal that might be screenshared is a
-leak, and "is it set" is the question worth answering. Each key says when it applies:
+leak, and "is it set" is the question worth answering. `/set` writes the same file `config set`
+writes: under `--profile` that is the profile's own `config.toml`, so a session in a profile cannot
+change the base file the other profiles read. Each key says when it applies:
 
 ```
 provider.model = "qwen3-coder"
@@ -2160,6 +2162,11 @@ After every turn the judge (on the `aux` route: `[provider] aux`) answers one of
 
 - **A "done" that a gate contradicts is not done.** With `--gate <cmd>`, the command must exit 0;
   if it does not, the goal stays open and the note says the gate failed.
+- **A gate that would destroy something asks first.** The gate runs as an ordinary `shell` call,
+  so under `shell = "dangerous"` the default — a `--gate "rm -rf build"` needs approval like any
+  other destructive command: the terminal prompts, the dashboard shows its approval card. Where
+  nobody can be asked (a `/loop` tick in the gateway, a cron job) the gate is refused and the goal
+  stays open rather than the command running unattended.
 - **A judge that answers something other than those three words is not read as success.** One bad
   answer is tolerated as "continue"; the second stops the goal as `blocked`.
 - **The budget is out loud.** The last turn it allows ends the goal with a note saying the budget

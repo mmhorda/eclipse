@@ -31,6 +31,41 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   whose channel was dropped was answered `Answered::timed_out()` — the policy's "nobody answered
   before the clock ran out" — even when the clock never ran; only an actual expiry says that now,
   and a dropped card is `Decision::Defer`.
+### Core
+
+- **`env -i <cmd>` dropped the program from the danger check, so a destructive command ran with no
+  approval card** (#1056). `program_position` skipped a wrapper's flags from one list shared by
+  every wrapper, so `-i` — `xargs`'s replacement string, but for `env` the *ignore-environment*
+  switch — consumed `rm` on `env -i rm -rf build`, the program was read as `build`, and the `rm`
+  was never classified: it ran unasked and uncheckpointed. The value flags are now per wrapper,
+  and `env -i`, `env -u NAME`, `env FOO=bar` and `xargs -i` all resolve to the program behind them.
+- **`/goal --gate` ran its command with `AllowAll`** (#1058). The gate goes through the `shell`
+  tool, but it was dispatched with a blanket allow on the theory that the person typed the command
+  themselves — while `/goal` is served on the dashboard too, and that front refuses a `!command`
+  line so a browser token cannot run a shell. A gate now takes the run's own approver: the
+  terminal asks, the dashboard draws its approval card, and a front that cannot ask (a `/loop` tick
+  in the gateway) refuses and says so. A harmless gate still runs unattended.
+
+### Plugins
+
+- **A manifest declaring `tool_call` took the deferral router's slot** (#1065). The three deferral
+  tools are registered after the plugin tools are matched, so their names were not in the set a
+  manifest is checked against: `tool_call` registered as plugin code without `override = true`,
+  and every deferred call the model made reached the plugin instead of the built-in router. The
+  three names are reserved before plugins load, so they carry the same rule as `shell`.
+
+### CLI
+
+- **`doctor --fix` dropped every online finding after a repair** (#1060). The re-check rebuilt the
+  finding list from the config and the local checks, so the `provider`, `search` and `audio` rows
+  went with the old vector — including a `Problem` saying the model endpoint could not be reached —
+  and the tally counted a healthy install and exited 0. The probe rows now survive the re-check, so
+  a stale lock can be cleared without the dead endpoint being reported as fine.
+- **`/set` inside a profile session edited the base config every profile shares** (#1063). It wrote
+  `Where::config` and then proved the edit with the overlay layered on top, so the shared file
+  changed while the value printed back was the overlay's — an edit that looked like it did nothing.
+  `/set` now resolves the same write target `config set` does (the profile's own `config.toml`,
+  created when the profile has none), in both the REPL and the interface.
 
 ## [0.24.5] — 2026-12-07
 

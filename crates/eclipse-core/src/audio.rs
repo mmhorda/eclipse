@@ -617,6 +617,40 @@ async fn post_transcription(
     Ok(answer.text)
 }
 
+/// The audio container the first bytes actually are, when they say so.
+///
+/// A TTS route behind a proxy can answer `200 OK` with an HTML error page, and the old check —
+/// success status plus a non-empty body — wrote that page to `speech-ab12.mp3` and reported it as
+/// audio; the player was the first thing to notice (#1071). The same four signatures
+/// `fs::sniff_media` in `eclipse-web` reads; that helper is private to that crate, and this one sits
+/// below it, so the table lives here.
+pub(crate) fn container_of(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() > 11 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("WAV");
+    }
+    // A real MPEG frame sync is eleven set bits, not a bare `FF`: a JPEG starts `FF D8 FF` and
+    // would otherwise pass as audio, which is the bug `sniff_media` already paid for (#1040).
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
+    {
+        return Some("MP3");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("Ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("FLAC");
+    }
+    if bytes.len() > 11 && &bytes[4..8] == b"ftyp" {
+        return Some(if bytes[8..12].starts_with(b"M4A") {
+            "M4A"
+        } else {
+            "MP4"
+        });
+    }
+    None
+}
+
 /// Synthesise speech by posting JSON to `<route>/audio/speech` and returning raw audio bytes.
 pub async fn speak_bytes(
     route: &AudioRoute,
@@ -670,6 +704,12 @@ pub async fn speak_bytes(
         .await
         .map_err(|e| unreachable_error("speak", &url, route.timeout, &e))?;
     let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let mut audio = Vec::new();
     while let Some(chunk) = resp
         .chunk()
@@ -694,6 +734,41 @@ pub async fn speak_bytes(
     }
     if audio.is_empty() {
         return Err(format!("`[audio] speak` ({url}) returned 0 bytes of audio"));
+    }
+    // A 200 is the endpoint's claim, and a claim is not the file. Sniff the bytes before anything
+    // is written and say what actually came back, so the failure names the route's real fault.
+    if container_of(&audio).is_none() {
+        let head: String = String::from_utf8_lossy(&audio[..audio.len().min(200)])
+            .chars()
+            .take(160)
+            .collect();
+        let head = crate::redact::redact(head.trim(), &[]).text;
+        let (what, hint) = if head.starts_with('<') || content_type.contains("html") {
+            (
+                "an HTML page",
+                "the endpoint, or a proxy in front of it, is answering with an error page",
+            )
+        } else if head.starts_with('{') || head.starts_with('[') || content_type.contains("json") {
+            (
+                "JSON",
+                "the endpoint answered with a structured message instead of audio",
+            )
+        } else {
+            (
+                "not audio",
+                "no RIFF/WAVE, ID3 or MPEG, OggS, fLaC or ftyp header in the body",
+            )
+        };
+        let content_type = if content_type.is_empty() {
+            "no content-type".to_string()
+        } else {
+            format!("content-type {content_type}")
+        };
+        return Err(format!(
+            "`[audio] speak` ({url}) answered {status} with {} bytes of {what}, not audio: {hint} \
+             ({content_type}, first bytes {head:?}); nothing was written",
+            audio.len()
+        ));
     }
     Ok(audio)
 }

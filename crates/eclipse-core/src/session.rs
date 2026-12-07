@@ -492,6 +492,11 @@ pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How often the wait re-tries the lock.
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How many times one lock take may reopen a `lock` path because the inode it locked is no
+/// longer the one the path names. A `delete` unlinks the lock file once, so one reopen is the
+/// common case; the bound only stops a path that is being replaced in a loop from spinning.
+const LOCK_REOPEN_ATTEMPTS: usize = 8;
+
 /// A held session lock. Dropping it releases the lock (the OS does the same if the
 /// process dies, so a crash cannot leave a session permanently locked).
 #[derive(Debug)]
@@ -562,6 +567,109 @@ fn try_lock_exclusive(_file: &std::fs::File) -> std::io::Result<bool> {
     // No portable advisory lock without extra dependencies; the per-process mutex in the
     // runtime is all there is here (see the docs' limitations).
     Ok(true)
+}
+
+/// `(device, inode)` for an open file, and for what a path names now.
+#[cfg(unix)]
+fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn path_identity(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `path` still names the inode `file` holds locked.
+fn path_names_inode(path: &Path, file: &std::fs::File) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        let held = file_identity(file).map_err(|e| Error::io_write(path, e))?;
+        let named = path_identity(path).map_err(|e| Error::io_write(path, e))?;
+        Ok(named == Some(held))
+    }
+    #[cfg(not(unix))]
+    {
+        // No `flock` to compare against; the guard is inert on this target anyway.
+        let _ = (path, file);
+        Ok(true)
+    }
+}
+
+/// Take the exclusive lock on `file`, then confirm `path` still names that inode.
+///
+/// `delete` holds the lock on the `<id>.lock` inode and then unlinks it, so a process that
+/// opened the path just before the unlink can win `flock` on the removed inode while the next
+/// caller creates a new file at the same path. Both would then "hold" the same session
+/// (#1066). A `flock` on an unlinked inode excludes nobody, so after winning it the taker
+/// reopens the path and locks whatever it names now; the removed file is simply dropped.
+///
+/// `Ok(None)` means another holder has the file. An error is returned only if the path keeps
+/// being replaced past [`LOCK_REOPEN_ATTEMPTS`], so a pathological path cannot spin forever.
+fn lock_and_confirm(path: &Path, mut file: std::fs::File) -> Result<Option<std::fs::File>> {
+    for attempt in 0..=LOCK_REOPEN_ATTEMPTS {
+        if !try_lock_exclusive(&file).map_err(|e| Error::io_write(path, e))? {
+            return Ok(None);
+        }
+        if path_names_inode(path, &file)? {
+            return Ok(Some(file));
+        }
+        if attempt == LOCK_REOPEN_ATTEMPTS {
+            return Err(Error::Session(format!(
+                "the lock file {} keeps being replaced; gave up after {LOCK_REOPEN_ATTEMPTS} retries",
+                path.display()
+            )));
+        }
+        // The path names a different inode (or nothing): lock the file it names now.
+        // Reassigning drops the old descriptor, which releases the flock on the dead inode.
+        file = open_lock_file(path)?;
+    }
+    unreachable!("the loop returns on its last attempt")
+}
+
+/// Open the lock path and take the lock on the inode it names, following a `delete` that
+/// unlinks that inode — see [`lock_and_confirm`].
+fn try_lock_live(path: &Path) -> Result<Option<std::fs::File>> {
+    let file = open_lock_file(path)?;
+    lock_and_confirm(path, file)
+}
+
+/// Remove one stale session lock file, but only while holding the lock it names.
+///
+/// `doctor --fix` used to clear a list probed a moment earlier; a run could take the file
+/// between the probe and the unlink, and unlinking a file another process holds is what let two
+/// processes lock the same session (#1066). Taking the exclusive lock itself, re-checking that
+/// the path still names that inode, and unlinking *while holding* closes that window.
+/// `Ok(false)` means the file is held (or already gone) and was left alone, which is not a
+/// failure.
+pub fn remove_stale_lock(path: &Path) -> Result<bool> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io_write(path, e)),
+    };
+    if !try_lock_exclusive(&file).map_err(|e| Error::io_write(path, e))? {
+        return Ok(false);
+    }
+    if !path_names_inode(path, &file)? {
+        return Ok(false);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::io_write(path, e)),
+    }
 }
 
 /// A session some process is running right now, as seen by [`held_locks`].
@@ -777,18 +885,20 @@ impl SessionStore {
     pub async fn lock(&self, id: &str, wait: std::time::Duration) -> Result<SessionLock> {
         let path = self.lock_path(id)?;
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::io_write(&self.dir, e))?;
-        let mut file = open_lock_file(&path)?;
         let started = std::time::Instant::now();
         loop {
-            match try_lock_exclusive(&file) {
-                Ok(true) => {
+            // Re-run the take from the path on each poll: a holder may have deleted the file
+            // since the last attempt, and the lock has to land on whatever inode the path names
+            // now (#1066).
+            match try_lock_live(&path)? {
+                Some(mut file) => {
                     write_lock_holder(&mut file);
                     return Ok(SessionLock {
                         id: id.to_string(),
                         _file: file,
                     });
                 }
-                Ok(false) => {
+                None => {
                     if started.elapsed() >= wait {
                         let holder = std::fs::read_to_string(&path)
                             .ok()
@@ -802,7 +912,6 @@ impl SessionStore {
                     }
                     tokio::time::sleep(LOCK_POLL).await;
                 }
-                Err(e) => return Err(Error::io_write(&path, e)),
             }
         }
     }
@@ -816,17 +925,15 @@ impl SessionStore {
     pub fn try_lock(&self, id: &str) -> Result<Option<SessionLock>> {
         let path = self.lock_path(id)?;
         std::fs::create_dir_all(&self.dir).map_err(|e| Error::io_write(&self.dir, e))?;
-        let mut file = open_lock_file(&path)?;
-        match try_lock_exclusive(&file) {
-            Ok(true) => {
+        match try_lock_live(&path)? {
+            Some(mut file) => {
                 write_lock_holder(&mut file);
                 Ok(Some(SessionLock {
                     id: id.to_string(),
                     _file: file,
                 }))
             }
-            Ok(false) => Ok(None),
-            Err(e) => Err(Error::io_write(&path, e)),
+            None => Ok(None),
         }
     }
 
@@ -4576,6 +4683,77 @@ mod tests {
         store.delete("busy").unwrap();
         assert!(!store.exists("busy"));
         assert!(!dir.path().join("sessions").join("busy.lock").exists());
+    }
+
+    #[test]
+    fn a_waiter_that_opened_the_lock_path_before_a_delete_ends_up_on_the_new_inode() {
+        // #1066: `delete` holds the lock and then unlinks the `.lock` file it holds, so a waiter
+        // that had already opened that path could win `flock` on the removed inode while the
+        // next caller created a new file at the same path -- two processes "holding" one
+        // session. The taker must notice the path no longer names the inode it locked and
+        // follow it onto the new file.
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        seed(&store, "moving", 1_700_000_000_000);
+        transcript(&store, "moving");
+        let path = dir.path().join("sessions").join("moving.lock");
+
+        // The descriptor a waiter's first `open_lock_file` would have held, taken before delete.
+        let stale = open_lock_file(&path).unwrap();
+        let stale_inode = file_identity(&stale).unwrap();
+        // `delete` unlinks the file while holding it. Here nothing holds it, which is the state
+        // a waiter sees the instant the holder drops the flock after the unlink.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(path_identity(&path).unwrap(), None);
+
+        // The waiter now wins the flock on the removed inode. Left there it would hold a lock
+        // nobody else can see; instead it reopens the path (creating a new file) and holds that.
+        let held = lock_and_confirm(&path, stale)
+            .unwrap()
+            .expect("the re-created path is free");
+        let live = path_identity(&path)
+            .unwrap()
+            .expect("taking the lock re-created the path");
+        assert_ne!(
+            live, stale_inode,
+            "held the unlinked inode, not the live path"
+        );
+        assert_eq!(
+            file_identity(&held).unwrap(),
+            live,
+            "the guard must hold the inode the path names"
+        );
+
+        // The same guarantee through the public take: a second caller is refused while it lives.
+        assert!(store.try_lock("moving").unwrap().is_none());
+        drop(held);
+        assert!(store.try_lock("moving").unwrap().is_some());
+    }
+
+    #[test]
+    fn clearing_a_stale_lock_takes_the_lock_and_spares_a_held_one() {
+        // `doctor --fix` clears a list probed a moment earlier; the removal itself must not
+        // unlink a file a run has taken since, which is the other half of #1066.
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let lock = sessions.join("1796000000000-1-0.lock");
+        std::fs::write(&lock, "pid 2\n").unwrap();
+
+        let holder = open_lock_file(&lock).unwrap();
+        assert!(try_lock_exclusive(&holder).unwrap());
+        assert!(
+            !remove_stale_lock(&lock).unwrap(),
+            "a held lock must be left alone"
+        );
+        assert!(lock.exists());
+        drop(holder);
+
+        assert!(remove_stale_lock(&lock).unwrap(), "a free lock is removed");
+        assert!(!lock.exists());
+        // A path that is already gone is not an error and must not be re-created.
+        assert!(!remove_stale_lock(&lock).unwrap());
+        assert!(!lock.exists());
     }
 
     #[test]
