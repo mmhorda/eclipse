@@ -569,7 +569,9 @@ Three things to know about a write:
 The same catalogue is behind `/settings` and `/set` in the interface — every key, its value, and
 `(default)` where the file does not say so — and behind the dashboard's settings panel. A secret
 shows as `(set)` or `(not set)`: printing a key onto a terminal that might be screenshared is a
-leak, and "is it set" is the question worth answering. Each key says when it applies:
+leak, and "is it set" is the question worth answering. `/set` writes the same file `config set`
+writes: under `--profile` that is the profile's own `config.toml`, so a session in a profile cannot
+change the base file the other profiles read. Each key says when it applies:
 
 ```
 provider.model = "qwen3-coder"
