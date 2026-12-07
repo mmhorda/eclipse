@@ -3935,6 +3935,10 @@ Rules, and an answer that breaks them is thrown away whole:
             // numbers that tell you whether a slow turn is prefill or decode.
             let started = std::time::Instant::now();
             let first_delta = std::sync::atomic::AtomicU64::new(0);
+            // `#1042`: whether any prose arrived as a delta. A provider with `stream = false`
+            // answers in one piece and calls nothing, so a turn that carries tool calls needs this
+            // to know it still owes every front-end the commentary that introduced them.
+            let text_streamed = std::sync::atomic::AtomicBool::new(false);
             let on_delta = |d: crate::stream::Delta| {
                 let ms = started.elapsed().as_millis() as u64;
                 let _ = first_delta.compare_exchange(
@@ -3944,7 +3948,10 @@ Rules, and an answer that breaks them is thrown away whole:
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 match d {
-                    crate::stream::Delta::Text(t) => on_event(AgentEvent::Delta(t)),
+                    crate::stream::Delta::Text(t) => {
+                        text_streamed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        on_event(AgentEvent::Delta(t));
+                    }
                     crate::stream::Delta::Reasoning(r) => on_event(AgentEvent::ReasoningDelta(r)),
                     crate::stream::Delta::ToolCallArgs { index, json } => {
                         on_event(AgentEvent::ToolCallDelta { index, json })
@@ -4150,6 +4157,22 @@ Rules, and an answer that breaks them is thrown away whole:
                     hops: Vec::new(),
                     children: Vec::new(),
                 });
+            }
+
+            // `#1042`: a reply that carries tool calls emitted no text event at all when the
+            // provider did not stream — `Message` is emitted on the answer path above, which this
+            // turn skips. The prose was stored and reached no surface, so it showed up on a reload
+            // and nowhere else: the TUI and the dashboard both drew a tool row with the sentence
+            // that introduced it missing. Said before the calls, which is where it was written.
+            if !text_streamed.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(text) = reply
+                    .content
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    on_event(AgentEvent::Message(text.to_string()));
+                }
             }
 
             // A turn's tool calls run in three phases so that concurrency cannot change what
@@ -4994,6 +5017,52 @@ mod tests {
             on_delta(crate::stream::Delta::Text("two".into()));
             Ok(Message::assistant("one two"))
         }
+    }
+
+    /// `#1042`: a provider that does not stream answers in one piece and calls nothing, so a reply
+    /// carrying both prose and a tool call emitted no text event at all — the sentence reached the
+    /// store and no surface, which reads as the model having said nothing until a reload.
+    #[tokio::test]
+    async fn a_non_streamed_reply_announces_its_text_before_its_tool_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent(
+            Scripted::new(vec![
+                Message::assistant_tool_calls(
+                    Some("Let me look at that file.".into()),
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"nope.txt"}"#.into(),
+                        },
+                    }],
+                ),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            4,
+        );
+        let events = Mutex::new(Vec::new());
+        let r = a
+            .run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        assert_eq!(r.reply, "done");
+        let events = without_stats(events.into_inner().unwrap());
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Delta(_))),
+            "the scripted provider streams nothing, so the turn has no delta at all: {events:?}"
+        );
+        assert_eq!(
+            events.first(),
+            Some(&AgentEvent::Message("Let me look at that file.".into())),
+            "the commentary is announced before the call it introduces: {events:?}"
+        );
+        assert!(
+            matches!(events.get(1), Some(AgentEvent::ToolCall { name, .. }) if name == "read_file"),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]

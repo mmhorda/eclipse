@@ -195,13 +195,6 @@ pub fn rollback(
         );
         return Ok(());
     }
-    let verb = |what: &str| {
-        if dry_run {
-            format!("would {what}")
-        } else {
-            what.to_string()
-        }
-    };
     if report.unknown_provenance {
         // The one case where a hand edit looks exactly like the agent's own write: say so, and say
         // where the way back is.
@@ -216,11 +209,8 @@ pub fn rollback(
     }
     if !report.restored.is_empty() {
         println!(
-            "{} {} file(s) from snapshot {} in {}",
-            style.green("restored"),
-            report.restored.len(),
-            rev,
-            dir.display()
+            "{}",
+            style.green(&restore_line(dry_run, report.restored.len(), rev, &dir))
         );
         for path in &report.restored {
             println!("  {path}");
@@ -229,11 +219,8 @@ pub fn rollback(
     if !report.removed.is_empty() {
         // A deletion is not a restore: say which verb ran, and never fold the two lists together.
         println!(
-            "{} {} file(s) not in snapshot {} were deleted from {}:",
-            style.red(&verb("delete")),
-            report.removed.len(),
-            rev,
-            dir.display()
+            "{}",
+            style.red(&delete_line(dry_run, report.removed.len(), rev, &dir))
         );
         for path in &report.removed {
             println!("  {path}");
@@ -313,19 +300,108 @@ pub fn prune(cfg: &Config, style: &Style) -> Result<()> {
                 "{}",
                 style.dim("nothing to prune: the store is inside its caps")
             );
-        } else {
-            println!(
-                "{}",
-                style.dim("nothing was dropped: see the failures above")
+            return Ok(());
+        }
+        println!(
+            "{}",
+            style.dim("nothing was dropped: see the failures above")
+        );
+    } else {
+        println!(
+            "{} {dropped} snapshot(s); {} -> {}",
+            style.green("dropped"),
+            human(before),
+            human(after)
+        );
+    }
+    // A prune that removed nothing because every removal failed is not a store inside its caps:
+    // from the exit status alone a script could not tell the two apart (`#1046`).
+    if let Some(why) = prune_failure(dropped, &problems) {
+        anyhow::bail!("{why}");
+    }
+    Ok(())
+}
+
+/// What a rollback says it did, in the tense of the run that did it (`#1047`). A dry run claims
+/// no change happened, so it prints `would restore` — never `restored` over an untouched tree.
+fn restore_line(dry_run: bool, files: usize, rev: &str, dir: &std::path::Path) -> String {
+    if dry_run {
+        format!(
+            "would restore {files} file(s) from snapshot {rev} in {}",
+            dir.display()
+        )
+    } else {
+        format!(
+            "restored {files} file(s) from snapshot {rev} in {}",
+            dir.display()
+        )
+    }
+}
+
+/// The deletion half of the same rule, kept as its own sentence: a deletion is not a restore, and
+/// gluing `would` onto the past tense produced "would delete 3 file(s) ... were deleted from".
+fn delete_line(dry_run: bool, files: usize, rev: &str, dir: &std::path::Path) -> String {
+    if dry_run {
+        format!(
+            "would delete {files} file(s) not in snapshot {rev} from {}:",
+            dir.display()
+        )
+    } else {
+        format!(
+            "deleted {files} file(s) not in snapshot {rev} from {}:",
+            dir.display()
+        )
+    }
+}
+
+/// The sentence `prune` exits with when it could not do its job, if it could not (`#1046`): a
+/// store inside its caps drops nothing and succeeds, and a prune that dropped nothing because
+/// every removal failed is a failure.
+fn prune_failure(dropped: usize, problems: &[String]) -> Option<String> {
+    if problems.is_empty() {
+        return None;
+    }
+    Some(if dropped == 0 {
+        format!("nothing was dropped: {} prune(s) failed", problems.len())
+    } else {
+        format!(
+            "{dropped} snapshot(s) were dropped, but {} prune(s) failed",
+            problems.len()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `#1047`: a dry run says `would` for both lists, and never a past tense over a tree it did
+    /// not touch.
+    #[test]
+    fn a_dry_run_claims_nothing_happened() {
+        let dir = std::path::Path::new("/tmp/ws");
+        let restore = restore_line(true, 12, "abc1234", dir);
+        let delete = delete_line(true, 3, "abc1234", dir);
+        for line in [&restore, &delete] {
+            assert!(line.starts_with("would "), "{line}");
+            assert!(
+                !line.contains("restored") && !line.contains("deleted"),
+                "a past tense in a dry run: {line}"
             );
         }
-        return Ok(());
+        assert!(restore_line(false, 12, "abc1234", dir).starts_with("restored"));
+        assert!(delete_line(false, 3, "abc1234", dir).starts_with("deleted"));
     }
-    println!(
-        "{} {dropped} snapshot(s); {} -> {}",
-        style.green("dropped"),
-        human(before),
-        human(after)
-    );
-    Ok(())
+
+    /// `#1046`: a store inside its caps is a success; a prune whose removals all failed is not.
+    #[test]
+    fn a_prune_that_could_not_prune_is_a_failure() {
+        assert_eq!(prune_failure(0, &[]), None, "inside the caps is a success");
+        let refused = prune_failure(0, &["snapshots/a: Permission denied".to_string()])
+            .expect("nothing dropped, failures reported");
+        assert!(refused.contains("nothing was dropped"), "{refused}");
+        let partial = prune_failure(3, &["snapshots/b: Permission denied".to_string()])
+            .expect("a failed removal is a failure even when others dropped");
+        assert!(partial.contains("3 snapshot(s) were dropped"), "{partial}");
+    }
 }

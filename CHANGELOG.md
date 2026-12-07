@@ -6,6 +6,68 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.5] — 2026-12-07
+
+### Core
+
+- **A reply that carried both prose and a tool call reached no front-end when the provider did not
+  stream** (#1042). `Message` is emitted on the answer path, which a turn with calls never takes,
+  and `stream = false` calls nothing on the delta path — so the sentence that introduced the call
+  was stored, appeared in a reload, and was missing live in the TUI and the dashboard alike. The
+  turn now says it as a `Message` before the calls, only when no delta carried it already.
+- **The ninth `MEDIA:` line disappeared from the card row and from the prose at once** (#1050).
+  Eight files is a rule about cards; `strip` removed every delivery line it could find, so a reply
+  naming nine showed eight and left no readable path for the ninth. One pass decides what is
+  delivered, and only the lines it delivers leave the text.
+
+### Dashboard
+
+- **`/api/providers` handed the page an address `/api/routes` masks** (#1039). `ProviderInfo`'s
+  `endpoint` is "the address itself, as the configuration spells it", and it was copied into the
+  answer whole while the same value went through `redact_url_userinfo` on the route rows and in the
+  route test's errors. Both readers now share the redaction, so a route written with userinfo leaves
+  masked on both.
+- **A delivered JPEG was served as `audio/mpeg`** (#1040). The MP3 arm tested only the first byte,
+  so every `FF D8 FF` image matched it and returned before the image arms below — `image/jpeg` was
+  unreachable, and `nosniff` left the browser refusing the picture. The MP3 arm now needs a real
+  frame sync (`FF`, then the top three bits of the next byte), and a test pins every signature the
+  sniff claims to know rather than one.
+- **The unfinished line before a tool call was printed a second time in the next bubble**
+  (#1041). The page keeps the painted fragment inside the sealed bubble, and the server's
+  markdown state kept the same fragment pending across the call, so the next segment's first
+  completed line began with it. The segment now ends where the call begins, as the page ends it.
+- **Closing the terminal drawer threw and left its resize observer watching** (#1043). The
+  observer was anonymous and its callback dereferenced `termfit` unguarded, so the 180 ms slide
+  after `terminalClose()` nulled it threw `termfit.fit is not a function` on every close, and each
+  reopen added another observer. The observer is kept, disconnected on close and guarded, and the
+  socket's `onmessage` is dropped before the terminal it writes into.
+- **A settings save that could not reach the running agent still said `written`** (#1048). The
+  handler answers 200 with `reload_error` when the file was written but the agent could not be
+  rebuilt; the settings row read only the status code, while the route form and `verb.rs` both read
+  the field. All three now report it where the person is looking.
+- **A `Range` request for an empty file answered `206` with `bytes 0-0/0`** (#1049). A byte range
+  of a file with no bytes cannot be satisfied, and `206` claims a byte that is not there — a player
+  probing an empty file learned a length of one and then read nothing. `416` with `bytes */0` is
+  the answer, and the same request without a header is still a `200`.
+
+### CLI
+
+- **`config set` / `config unset` with `--config` and `--profile` proved the unedited file as an
+  overlay** (#1044). An explicit `--config` is that file and nothing else, so `path == base`: the
+  proof loaded the old text underneath the edited text, which keeps every key the edit removed, and
+  the refusal an `unset` exists to produce never fired. The proof now loads the text about to be
+  written, whatever `--profile` says.
+- **`config set` / `config unset` under a profile skipped `pin_route`** (#1045). A `--route` (or
+  `ECLIPSE_ROUTE`) the new file cannot satisfy was refused on the base-file arm and saved on the
+  overlay arm — the same command, two answers. Both arms prove the pin now.
+- **`checkpoints prune` exited 0 when every prune it attempted failed** (#1046). The failures were
+  printed and the command returned success, so a store whose snapshots could not be removed looked
+  to a script exactly like a store inside its caps. A failed removal is a non-zero exit; "nothing
+  to prune" stays a success.
+- **`checkpoints rollback --dry-run` reported files as `restored`** (#1047). The `would` helper was
+  applied to deletions only, and the deletion line glued `would delete` onto a past-tense clause.
+  Both sentences now take the tense of the run that printed them.
+
 ## [0.24.4] — 2026-12-07
 
 ### Dashboard
@@ -200,8 +262,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ### Build
 
 - **`mcp auth` was printed for a whole release while the command did not exist** (#992).
-  `scripts/check-command-words.sh` reads the subcommands out of the CLI's enums and fails on any
-  `eclipse <group> <verb>` printed elsewhere that is not one; it runs first in `verify.sh`.
+  `scripts/check-command-words.sh` reads the subcommands out of the CLI's enums and fails on an
+  `eclipse <group> <verb>` printed in a file under `crates/` that is not one, for each group listed
+  at the bottom of the script (`mcp`, `config`); it runs first in `verify.sh`. A group nobody added
+  to that list, and prose in `docs/`, are outside it — which is what its own success line says
+  (#1051).
 
 ## [0.23.1] — 2026-12-06
 
