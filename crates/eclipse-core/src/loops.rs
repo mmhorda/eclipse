@@ -271,9 +271,17 @@ impl State {
     }
 
     /// Resume, due one interval from now: a loop paused for an hour does not owe an hour of ticks.
-    pub fn resume(&mut self, now_ms: i64) {
+    ///
+    /// The caller takes the loop over as it resumes it (#1064), the way [`State::start`] assigns
+    /// the owner. A record resumed from the dashboard used to keep `owner: Cli` from the terminal
+    /// that started it, so the gateway's sweeper skipped it for ever — Running, armed, and
+    /// nobody's; resumed in a *new* CLI process it kept naming the pid that had already exited, so
+    /// `/loop status` said the owning process was gone while the record claimed to be running.
+    pub fn resume(&mut self, owner: Owner, now_ms: i64) {
         if self.status == Status::Paused {
             self.status = Status::Running;
+            self.owner = owner;
+            self.owner_pid = std::process::id();
             self.next_due_ms = self.arm(now_ms);
         }
     }
@@ -718,7 +726,7 @@ pub fn manage(root: &Path, session: &str, arg: &str, owner: Owner, now_ms: i64) 
                     state.readout(now_ms)
                 )));
             }
-            state.resume(now_ms);
+            state.resume(owner, now_ms);
             let said = format!(
                 "loop resumed — next tick in {}",
                 duration(((state.next_due_ms - now_ms).max(0) / 1000) as u64)
@@ -902,9 +910,43 @@ mod tests {
         assert!(state.due(121_000));
         state.pause();
         assert!(!state.due(999_999));
-        state.resume(999_999);
+        state.resume(Owner::Cli, 999_999);
         assert!(!state.due(999_999), "a resumed loop waits its interval");
         assert!(state.due(999_999 + 120_000));
+    }
+
+    /// `#1064`: a loop resumed by a process is that process's. It stayed `owner: Cli` when the
+    /// dashboard resumed it, so the gateway's sweeper (`owner != Owner::Gateway` → `continue`)
+    /// skipped it for ever, and a loop resumed in a *new* CLI process kept a pid that had exited —
+    /// `/loop status` said so while the record claimed to be running.
+    #[test]
+    fn a_resumed_loop_belongs_to_the_process_that_resumed_it() {
+        let dir = root();
+        let Request::Start(spec) = parse("2m go").unwrap() else {
+            panic!()
+        };
+        let mut started = State::start("s1", spec, Owner::Cli, 0);
+        // A pid that cannot be ours, standing in for the CLI that started the loop and then exited.
+        started.owner_pid = std::process::id() + 1;
+        save(dir.path(), &started).unwrap();
+
+        manage(dir.path(), "s1", "pause", Owner::Gateway, 1_000).unwrap();
+        manage(dir.path(), "s1", "resume", Owner::Gateway, 2_000).unwrap();
+
+        let back = load(dir.path(), "s1").unwrap().expect("saved");
+        assert_eq!(back.status, Status::Running);
+        assert_eq!(
+            back.owner,
+            Owner::Gateway,
+            "the dashboard's resume must hand the loop to the gateway sweeper"
+        );
+        assert_eq!(
+            back.owner_pid,
+            std::process::id(),
+            "the record must name the process that is now driving it"
+        );
+        assert!(back.owner_alive());
+        assert!(!back.readout(2_000).contains("has exited"));
     }
 
     #[test]
