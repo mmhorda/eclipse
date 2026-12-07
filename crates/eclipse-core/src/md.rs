@@ -337,6 +337,26 @@ fn strip_one_space(code: &str) -> &str {
     }
 }
 
+/// A `*` run opens a span only when the character after it can begin one: CommonMark refuses
+/// `* text` and a run of three or more stars.
+fn opens(c: Option<&char>) -> bool {
+    c.is_some_and(|c| !c.is_whitespace() && *c != '*')
+}
+
+/// Can the `*` at `j` close an emphasis run? The same test the scan used to apply, restated so it
+/// can be evaluated once per position instead of once per marker (#1057).
+fn is_em_closer(chars: &[char], j: usize) -> bool {
+    chars.get(j) == Some(&'*')
+        && chars.get(j + 1) != Some(&'*')
+        && chars[j - 1] != '*'
+        && !chars[j - 1].is_whitespace()
+}
+
+/// Can the `**` at `j` close a strong run?
+fn is_strong_closer(chars: &[char], j: usize) -> bool {
+    chars.get(j) == Some(&'*') && chars.get(j + 1) == Some(&'*') && !chars[j - 1].is_whitespace()
+}
+
 /// The inline spans of one line of prose.
 ///
 /// `strong` and `em` are carried on the nested spans, not on a wrapper: a surface that draws
@@ -350,6 +370,25 @@ fn inline(s: &str) -> Vec<Span> {
 
 fn inline_into(s: &str, out: &mut Vec<Span>) {
     let chars: Vec<char> = s.chars().collect();
+    // One right-to-left pass indexes the first legal closer at or after every position. Each `*`
+    // used to scan to the end of the line for one, and in a line where no `*` can close (each is
+    // preceded by a space) every marker rescanned the whole tail: 32 000 markers took 19 s, on the
+    // UI thread of both front-ends (#1057). A lookup that fails is now O(1) and a line is O(n).
+    let n = chars.len();
+    let mut em_closer = vec![usize::MAX; n + 1];
+    let mut strong_closer = vec![usize::MAX; n + 1];
+    for j in (1..n).rev() {
+        em_closer[j] = if is_em_closer(&chars, j) {
+            j
+        } else {
+            em_closer[j + 1]
+        };
+        strong_closer[j] = if is_strong_closer(&chars, j) {
+            j
+        } else {
+            strong_closer[j + 1]
+        };
+    }
     let mut i = 0;
     let mut plain = String::new();
     macro_rules! flush {
@@ -380,14 +419,11 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
             }
             '*' if chars.get(i + 1) == Some(&'*') => {
                 let start = i + 2;
-                let closing = (start + 1..chars.len().saturating_sub(1)).find(|&j| {
-                    chars[j] == '*' && chars[j + 1] == '*' && !chars[j - 1].is_whitespace()
-                });
-                if let Some(j) = closing.filter(|_| {
-                    chars
-                        .get(start)
-                        .is_some_and(|c| !c.is_whitespace() && *c != '*')
-                }) {
+                // The opener is validated *before* the closer is looked up, and the closer comes
+                // from the index above instead of a scan.
+                let closer = strong_closer.get(start + 1).copied().unwrap_or(usize::MAX);
+                if opens(chars.get(start)) && closer != usize::MAX {
+                    let j = closer;
                     flush!();
                     let inner: String = chars[start..j].iter().collect();
                     let at = out.len();
@@ -403,17 +439,9 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
             }
             '*' => {
                 let start = i + 1;
-                let closing = (start + 1..chars.len()).find(|&j| {
-                    chars[j] == '*'
-                        && chars.get(j + 1) != Some(&'*')
-                        && chars[j - 1] != '*'
-                        && !chars[j - 1].is_whitespace()
-                });
-                if let Some(j) = closing.filter(|_| {
-                    chars
-                        .get(start)
-                        .is_some_and(|c| !c.is_whitespace() && *c != '*')
-                }) {
+                let closer = em_closer.get(start + 1).copied().unwrap_or(usize::MAX);
+                if opens(chars.get(start)) && closer != usize::MAX {
+                    let j = closer;
                     flush!();
                     let inner: String = chars[start..j].iter().collect();
                     let at = out.len();
@@ -748,6 +776,34 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.kind).collect())
             .collect()
+    }
+
+    #[test]
+    fn a_line_of_unmatched_emphasis_markers_parses_in_linear_time() {
+        // Every marker is followed by a word and preceded by a space, so none of them can close:
+        // the shape that rescanned the whole tail per marker and held the renderer for 19 s at this
+        // size (#1057). 20 000 markers is milliseconds here and tens of seconds if the scan comes
+        // back, and the bound keeps a regression from hanging the suite.
+        let line: String = "*a ".repeat(20_000);
+        let started = std::time::Instant::now();
+        let parsed = Parser::default().line(&line);
+        let elapsed = started.elapsed();
+        assert!(
+            !parsed
+                .spans
+                .iter()
+                .any(|s| matches!(s.kind, Kind::Em | Kind::Strong)),
+            "no marker had a closer, so none may become a span"
+        );
+        assert!(
+            parsed.text().starts_with("*a *a "),
+            "{:?}",
+            &parsed.text()[..16]
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "an unmatched-marker line took {elapsed:?}, which is not linear"
+        );
     }
 
     #[test]
