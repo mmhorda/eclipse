@@ -1405,7 +1405,7 @@ fn repl_command(
             }
         }
         "/set" => {
-            let Some((at, Some(path))) = place.map(|p| (p, p.config.as_deref())) else {
+            let Some(at) = place.filter(|p| p.config.is_some()) else {
                 return Some(ReplStep::Refused(
                     "this session was started without a config file".into(),
                 ));
@@ -1413,7 +1413,10 @@ fn repl_command(
             let words: Vec<&str> = line.split_whitespace().skip(1).collect();
             match words.split_first() {
                 Some((key, rest)) if !rest.is_empty() => {
-                    match settings_cli::set_one(path, at.profile.as_deref(), key, &rest.join(" ")) {
+                    // `#1063`: the write lands where `config set` puts it, which under a profile
+                    // is the overlay that wins — not the base file every profile shares. The echo
+                    // comes from the file that was written, not from the value it shadowed.
+                    match settings_cli::set_one_in(at, key, &rest.join(" "), &process_env) {
                         Ok(said) => ReplStep::Say(out.dim(&said)),
                         Err(why) => ReplStep::Refused(why),
                     }
@@ -2936,8 +2939,15 @@ fn doctor_command(
             None
         }
     };
+    // `#1060`: the probes below are the only rows that come from the network, and they close
+    // this pass. Where they begin is remembered so the re-check after a repair can keep them
+    // instead of rebuilding the vector out of local state alone: that rebuild dropped them, and
+    // with them the `Problem` that says the model endpoint cannot be reached, so `doctor --fix`
+    // counted a healthy install and exited 0 on one that could not run a turn.
+    let mut online_from = findings.len();
     if let Some(cfg) = &cfg {
         findings.extend(eclipse_core::doctor::check(cfg, &process_env));
+        online_from = findings.len();
         if !offline {
             if let Ok(chain) = cfg.chain() {
                 let route = &chain.routes[0];
@@ -3126,8 +3136,13 @@ fn doctor_command(
                 println!();
             }
             if let Ok(cfg) = load_config(cli) {
+                // The config and the state directory are read again; the network is not asked
+                // twice, so the probe rows from the first pass are kept (`#1060`). A repaired
+                // lock must not erase a dead endpoint from the sum printed below.
+                let online: Vec<Finding> = findings.split_off(online_from);
                 findings = vec![Finding::ok("config", format!("{} loads", path.display()))];
                 findings.extend(eclipse_core::doctor::check(&cfg, &process_env));
+                findings.extend(online);
             }
         }
     }

@@ -4824,6 +4824,46 @@ fn doctor_finds_what_is_wrong_fixes_what_is_safe_and_goes_quiet() {
     );
 }
 
+/// `#1060`: after a repair the whole finding list was replaced with the config row and the local
+/// checks, so every online finding went with it — including the `Problem` that says the model
+/// endpoint cannot be reached — and the tally counted a healthy install and exited 0.
+#[test]
+fn doctor_fix_keeps_the_online_findings_and_still_fails_on_a_dead_endpoint() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    // A dead endpoint — port 1 refuses at once — and one repair this pass can apply, so the
+    // re-check after the repair is on the path.
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+         [plugins]\nenabled = [\"gone\"]\n",
+    );
+
+    let out = run(home.path(), &["doctor", "--fix"]);
+    let said = stdout(&out);
+    assert!(
+        said.contains("fixed:"),
+        "a repair ran, so the re-check is the path under test: {said}"
+    );
+    assert!(
+        said.contains("cannot be reached"),
+        "the dead endpoint survived the repair: {said}"
+    );
+    assert!(
+        !out.status.success(),
+        "a dead endpoint is not a healthy install: {out:?}"
+    );
+
+    // The run without a repair agrees, so this is not the probe being skipped.
+    let plain = run(home.path(), &["doctor"]);
+    assert!(
+        stdout(&plain).contains("cannot be reached"),
+        "{}",
+        stdout(&plain)
+    );
+    assert!(!plain.status.success(), "{plain:?}");
+}
+
 #[test]
 fn doctor_reports_a_config_that_does_not_load_instead_of_refusing_to_run() {
     let home = tempfile::tempdir().unwrap();
@@ -7057,6 +7097,68 @@ fn config_set_with_a_profile_writes_the_overlay_that_actually_wins() {
         std::fs::read_to_string(&base).unwrap(),
         before,
         "and still leaves the shared file alone"
+    );
+}
+
+/// `#1063`: `/set` in a profile session wrote the base file every profile shares and then reported
+/// the overlay's value — so the edit looked like a no-op while the shared file changed underneath.
+/// It now writes where `config set` writes, and the base file is left alone.
+#[test]
+fn set_in_a_profile_session_writes_the_overlay_and_leaves_the_base_alone() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"base-model\"\n",
+    );
+    let base = home.path().join(".eclipse/config.toml");
+    let before = std::fs::read_to_string(&base).unwrap();
+
+    // The overlay already pins the key: the shape in which the old echo was the overlay's value.
+    let overlay = home.path().join(".eclipse/profiles/work/config.toml");
+    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    std::fs::write(&overlay, "[provider]\nmodel = \"old-model\"\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--profile", "work", "--plain"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/set provider.model new-model\n/quit\n")
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let said = stdout(&out);
+    assert!(
+        said.contains("new-model"),
+        "the echo is the value written: {said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&base).unwrap(),
+        before,
+        "the shared base file does not change"
+    );
+    assert!(
+        std::fs::read_to_string(&overlay)
+            .unwrap()
+            .contains("model = \"new-model\""),
+        "the overlay is where it landed"
+    );
+    let keys = stdout(&run(home.path(), &["--profile", "work", "config", "keys"]));
+    assert!(
+        keys.contains("provider.model = \"new-model\""),
+        "a fresh load under the profile agrees: {keys}"
     );
 }
 

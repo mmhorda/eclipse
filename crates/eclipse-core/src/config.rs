@@ -3335,6 +3335,23 @@ impl Where {
     pub fn is_default(&self) -> bool {
         matches!(self.profile.as_deref(), None | Some("default"))
     }
+
+    /// The file `/set` writes: the same answer `config set` gives (`#1063`), from the same helper.
+    ///
+    /// `Where` records the base file this process read, not whether `--config` named it — and that
+    /// is the one thing [`write_target`] needs. It is recovered from the path: an explicit config
+    /// is that file and nothing else (`#1044`), so a base that is not the default path was named
+    /// by hand, and only a profile session on the default base writes the overlay.
+    pub fn write_target(&self, env: EnvFn) -> Option<PathBuf> {
+        let base = self.config.as_deref()?;
+        let explicit = config_path(env).as_deref() != Some(base);
+        write_target(
+            self.home.as_deref(),
+            explicit.then_some(base),
+            Some(base),
+            self.profile.as_deref(),
+        )
+    }
 }
 
 /// Read and parse one TOML file, with an error that names it.
