@@ -3066,31 +3066,12 @@ fn doctor_command(
                 Repair::ClearLocks(ref paths) => {
                     // The probe that found these stale was taken before the online checks
                     // (seconds ago), so a lock a run took since then is not stale any more.
-                    // Re-probe before unlinking and skip the ones now held; a failure to
-                    // unlink one of many must not stop the rest.
+                    // Removing one takes the lock itself and re-checks the inode while holding
+                    // it (#1066), so a file that became live is skipped rather than unlinked
+                    // beneath its holder; a failure to unlink one of many must not stop the rest.
                     let mut failure = None;
-                    let held: std::collections::HashSet<String> = paths
-                        .first()
-                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                        .map(|dir| {
-                            eclipse_core::session::held_locks(&dir)
-                                .into_iter()
-                                .map(|h| h.id)
-                                .collect()
-                        })
-                        .unwrap_or_default();
                     for p in paths {
-                        let id = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .and_then(|n| n.strip_suffix(".lock"))
-                            .map(|s| s.to_string());
-                        if let Some(id) = id {
-                            if held.contains(&id) {
-                                continue;
-                            }
-                        }
-                        if let Err(e) = std::fs::remove_file(p) {
+                        if let Err(e) = eclipse_core::session::remove_stale_lock(p) {
                             failure.get_or_insert(format!("{}: {e}", p.display()));
                         }
                     }
