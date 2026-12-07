@@ -200,8 +200,9 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ### Build
 
 - **`mcp auth` was printed for a whole release while the command did not exist** (#992).
-  `scripts/check-command-words.sh` reads the subcommands out of the CLI's enums and fails on any
-  `eclipse <group> <verb>` printed elsewhere that is not one; it runs first in `verify.sh`.
+  `scripts/check-command-words.sh` scans Rust files under `crates/` for literal
+  `eclipse mcp <verb>` and `eclipse config <verb>` strings and checks their verbs against the
+  corresponding CLI enums. It runs first in `verify.sh`.
 
 ## [0.23.1] — 2026-12-06
 
