@@ -299,7 +299,7 @@ asset URLs it downloads, so a mirror has to be reachable when you run it.
 ## Prerequisites and building
 
 - A Rust toolchain with `cargo`. The workspace declares `rust-version = 1.95` and
-  edition 2021, and CI's `msrv` job builds and tests the workspace on exactly that
+  edition 2021, and CI's `msrv` job builds the workspace, tests included, on exactly that
   toolchain, so the number is enforced rather than hoped for. It is 1.95 because
   `rustyline` 19 uses `cfg_select!`, which stabilised there — a 1.75-to-1.94 toolchain
   fails inside that dependency, not in this code.

@@ -6,6 +6,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.13] — 2026-12-08
+
+### Tests
+- **`msrv` compiles the workspace instead of running the suite a second time** (#1134). The job ran
+  `cargo test --workspace --locked` — the same command `verify.sh` runs, on the same runner image —
+  so its only product was a second chance at a flaky test, and it blocked `main` twice in a row: the
+  session lock probe on 0.24.10 and `sleep 5 &` on 0.24.12, each green under `verify` on the very
+  same commit. It now builds `--all-targets`, which still enforces the declared floor over the code
+  and over the test targets, and the suite has one home.
+- **The `!command` drain spends one window across both pipes** (#785, #1134). `DRAIN_GRACE` is the
+  longest a person should wait for a pipe to close, but it was applied in a loop over the readers,
+  so a command that wrote both streams froze the composer for two windows — while the test that
+  guards it measured against a one-window worst case. One deadline now covers the set, and
+  `a_backgrounded_command_does_not_hold_the_composer` asserts three seconds instead of two: still
+  far short of the five-second sleeper it must not wait for, and no longer a measurement of the
+  runner's scheduler.
+
 ## [0.24.12] — 2026-12-08
 
 ### Telegram
