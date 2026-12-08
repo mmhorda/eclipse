@@ -15,7 +15,7 @@ use eclipse_core::commands::{Front, Parsed};
 use eclipse_core::contextbar::Reading;
 use eclipse_core::md;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
-use eclipse_core::session::{FlareJobRow, FlareRunRow};
+use eclipse_core::session::{CancelRun, FlareJobRow, FlareRunRow};
 use eclipse_core::tools::Approver;
 use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
@@ -2945,13 +2945,19 @@ async fn cancel_flare(State(st): State<Shared>, Path(run): Path<String>) -> Resp
     let store = st.store.clone();
     let wanted = run.clone();
     match blocking(move || store.cancel_flare_run(&wanted)).await {
-        Some(Ok(true)) => Json(json!({
+        Some(Ok(CancelRun::Requested)) => Json(json!({
             "run": run,
             "cancel_requested": true,
             "note": "cancel requested: queued flares are dropped, running ones stop at their next boundary",
         }))
         .into_response(),
-        Some(Ok(false)) => {
+        // `#1216`: a run that has ended is not a run that is missing.
+        Some(Ok(CancelRun::Settled)) => error(
+            StatusCode::CONFLICT,
+            format!("flare run `{run}` has already finished"),
+        )
+        .into_response(),
+        Some(Ok(CancelRun::Unknown)) => {
             error(StatusCode::NOT_FOUND, format!("no flare run `{run}`")).into_response()
         }
         Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -18877,13 +18883,40 @@ adapter = "telegram"
             .unwrap();
         let status = cancelled.status();
         let body = body_text(cancelled).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        // `#1216`: `run-1` has already ended, so there is nothing to ask it for — the answer is
+        // the row's own news, not the sentence a live run gets.
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert!(
-            body.contains("next boundary"),
-            "the answer says what a cancel does, not that it is done: {body}"
+            body.contains("already finished"),
+            "a settled run says so instead of reporting a request: {body}"
+        );
+
+        // The flag itself still lands on a run that is still going.
+        store
+            .begin_flare_run("run-live", "a task", &["local".into()], 1, "parent")
+            .unwrap();
+        let live = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/flares/run-live/cancel")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header(CSRF_HEADER, TEST_CSRF)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let live_status = live.status();
+        let live_body = body_text(live).await;
+        assert_eq!(live_status, StatusCode::OK, "{live_body}");
+        assert!(
+            live_body.contains("next boundary"),
+            "the answer says what a cancel does, not that it is done: {live_body}"
         );
         assert!(
-            store.flare_cancel_requested("run-1").unwrap(),
+            store.flare_cancel_requested("run-live").unwrap(),
             "the flag the run checks between children"
         );
 

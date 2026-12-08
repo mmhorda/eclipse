@@ -1245,6 +1245,11 @@ impl App {
         // The delegated children belong to the session that just ended (`#777`): `plan` was already
         // cleared, and the panel kept drawing the old delegates over a session that has none.
         self.children.clear();
+        // `#1217`: the flare rows and the panel's folds belonged to the session that ended too, and
+        // the panel is repainted on the one-second clock — so a fresh session drew the previous
+        // one's runs above the prompt until the next tick, and for good if the ledger errored.
+        self.flares.clear();
+        self.panel_open = [true, false, false, false, false];
         self.clear_transcript();
     }
 

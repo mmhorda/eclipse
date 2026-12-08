@@ -703,29 +703,32 @@ fn repeated_calls(app: &App) -> Vec<usize> {
     let mut counts = vec![1usize; app.blocks.len()];
     let mut i = 0;
     while i < app.blocks.len() {
-        let (name, args, running) = match &app.blocks[i] {
+        let (name, args, state) = match &app.blocks[i] {
             Block::Tool {
                 name, args, state, ..
-            } => (name, args, *state == ToolState::Running),
+            } => (name, args, *state),
             _ => {
                 i += 1;
                 continue;
             }
         };
         // A call still running is nobody's repeat: its row is the one that says what is happening.
-        if running {
+        if state == ToolState::Running {
             i += 1;
             continue;
         }
+        // `#1207`: a repeat is the same call *and* the same outcome. An identical call that failed
+        // right after one that succeeded was absorbed into the leader and drawn `✓ … ×2`, so the
+        // failure left the transcript — the one thing a terminal must never do.
         let mut end = i + 1;
         loop {
             match app.blocks.get(end) {
                 Some(Block::Tool {
                     name: next_name,
                     args: next_args,
-                    state,
+                    state: next_state,
                     ..
-                }) if next_name == name && next_args == args && *state != ToolState::Running => {
+                }) if next_name == name && next_args == args && *next_state == state => {
                     end += 1;
                 }
                 _ => break,
@@ -737,7 +740,11 @@ fn repeated_calls(app: &App) -> Vec<usize> {
                 *count = 0;
             }
         }
-        i = end;
+        // `#1208`: a run whose leader is already in the scrollback cannot be collapsed around that
+        // leader — but its members still on screen can collapse among themselves. Stepping one
+        // block at a time through the printed part lets the first on-screen member lead, instead of
+        // `i = end` skipping the whole run and drawing the pair as two rows.
+        i = if i >= app.printed { end } else { i + 1 };
     }
     counts
 }
@@ -3305,6 +3312,75 @@ mod tests {
         let lines = rendered(&app);
         assert_eq!(lines.len(), 2, "printed means both rows: {lines:#?}");
         assert!(!lines[0].contains("×2"), "and no count on a printed row");
+    }
+
+    /// `#1207`: a repeat is the same call *and* the same outcome. A failed call right after an
+    /// identical successful one was absorbed into the leader and drawn `✓ … ×2`.
+    #[test]
+    fn a_failed_repeat_is_its_own_row() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        for (id, state, output) in [
+            ("c1", ToolState::Ok, "one line"),
+            ("c2", ToolState::Failed, "boom"),
+        ] {
+            app.blocks.push(Block::Tool {
+                call_id: id.into(),
+                name: "read_file".into(),
+                args: r#"{"path":"plan.md"}"#.into(),
+                state,
+                output: output.into(),
+                diff: Vec::new(),
+            });
+        }
+        let lines = rendered(&app);
+        assert!(
+            lines.iter().any(|l| l.contains('✗') && l.contains("boom")),
+            "the failure is on screen: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("×2")),
+            "and it is not a count: {lines:#?}"
+        );
+    }
+
+    /// `#1208`: the leader is in the scrollback, so it cannot be collapsed around — but the two
+    /// members still on screen can collapse among themselves.
+    #[test]
+    fn a_repeat_whose_leader_is_printed_still_collapses_on_screen() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        for _ in 0..3 {
+            app.blocks.push(Block::Tool {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                args: r#"{"path":"plan.md"}"#.into(),
+                state: ToolState::Ok,
+                output: "one line".into(),
+                diff: Vec::new(),
+            });
+        }
+        app.printed = 1;
+        let lines = rendered(&app);
+        assert_eq!(
+            lines.len(),
+            2,
+            "one printed row and one counted: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("×2")),
+            "the on-screen pair is a count: {lines:#?}"
+        );
     }
 
     /// An edit is the one call that draws more than its row (`#656`). The diff is the deliverable

@@ -315,24 +315,64 @@ fn command_flags(wrapper: &str) -> &'static [&'static str] {
 fn wrapper_payloads(words: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for (i, word) in words.iter().enumerate() {
-        let flags = command_flags(basename(word));
-        let Some(flag) = words.get(i + 1) else {
-            continue;
-        };
-        if !flags.contains(flag) {
+        let name = basename(word);
+        let flags = command_flags(name);
+        if flags.is_empty() {
             continue;
         }
-        let rest = &words[i + 2..];
-        if rest.is_empty() {
-            continue;
+        // `#1203`: the command flag is not necessarily the word right after the wrapper. `flock -n
+        // -c 'rm -rf build'` puts a boolean in front of it, and `--command='…'` / `-S'…'` glue the
+        // payload to the flag; every one of those spellings classified harmless, so the gate never
+        // fired. Walk the wrapper's own flags — stepping over the ones that take a value — until
+        // the command flag appears or the first operand does.
+        let mut j = i + 1;
+        while j < words.len() {
+            let token = words[j];
+            if !token.starts_with('-') {
+                break;
+            }
+            let head = match glued_payload(token, flags) {
+                Some(glued) => Some(glued),
+                None if flags.contains(&token) => Some(""),
+                None => None,
+            };
+            let Some(head) = head else {
+                j += if value_flags(name).contains(&token) {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            };
+            let rest = &words[j + 1..];
+            let mut line = head.to_string();
+            if !rest.is_empty() {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(&rest.join(" "));
+            }
+            let line = line.trim_matches(|c: char| c == '"' || c == '\'' || c == '\\');
+            if !line.is_empty() {
+                out.push(line.to_string());
+            }
+            break;
         }
-        out.push(
-            rest.join(" ")
-                .trim_matches(|c: char| c == '"' || c == '\'' || c == '\\')
-                .to_string(),
-        );
     }
     out
+}
+
+/// The payload glued to a command flag: `--command='rm -rf build'`, `-S'rm -rf build'` (`#1203`).
+///
+/// `None` when the token is not one of `flags` with a suffix, so the caller can tell an exact `-c`
+/// — whose payload is the next word — from a spelling that carries its own.
+fn glued_payload<'a>(token: &'a str, flags: &[&str]) -> Option<&'a str> {
+    for flag in flags {
+        if let Some(suffix) = token.strip_prefix(flag) {
+            return Some(suffix.strip_prefix('=').unwrap_or(suffix));
+        }
+    }
+    None
 }
 
 /// The last component of a word: `/usr/bin/env` is the program `env`, and `\env` is `env`.
@@ -340,6 +380,20 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
 /// `#1146`: the wrapper table was compared against the raw token, so a wrapper written with a path
 /// was read as the program and the command behind it went unclassified.
 fn basename(word: &str) -> &str {
+    // `#1204`: the quote and the backslash come off *here*, because this is what the wrapper
+    // tables are compared against — `'env' rm -rf build`, `\env rm -rf build` and
+    // `"/usr/bin/env" rm -rf build` are all `env` to the shell, and none of them matched, so the
+    // program behind the wrapper was never classified. The doc comment above promised `\env`.
+    let mut word = word;
+    loop {
+        let trimmed = word
+            .trim_start_matches('\\')
+            .trim_matches(|c: char| c == '\'' || c == '"');
+        if trimmed == word {
+            break;
+        }
+        word = trimmed;
+    }
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -575,6 +629,36 @@ mod tests {
             "chroot /x ls",
             "flock -c 'cargo fmt --all' /tmp/l",
             "env -S 'echo hi'",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#1203`/`#1204`: rounds five and six on the same hole. A flag before the command flag
+    /// (`flock -n -c '…'`), a payload glued to it (`--command='…'`, `-S'…'`), and a wrapper spelled
+    /// with a quote or a backslash (`\env`, `'env'`, `"/usr/bin/env"`) each hid the program, so all
+    /// of them ran with no approval card under the default `dangerous` policy.
+    #[test]
+    fn a_wrapped_payload_is_found_however_the_wrapper_is_spelled() {
+        for cmd in [
+            "flock -n -c 'rm -rf build' /tmp/l",
+            "flock --command='rm -rf build' /tmp/l",
+            "flock --timeout 5 -c 'rm -rf build' /tmp/l",
+            "env --split-string='rm -rf build'",
+            "env -S'rm -rf build'",
+            "\\env rm -rf build",
+            "'env' rm -rf build",
+            "\"/usr/bin/env\" rm -rf build",
+            "\\nice -n 5 rm -rf build",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // ...and the same spellings over ordinary work are still not a reason to stop.
+        for cmd in [
+            "flock -n -c 'cargo fmt --all' /tmp/l",
+            "env -S'echo hi'",
+            "\\env true",
+            "'nice' -n 5 true",
         ] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }

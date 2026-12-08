@@ -1060,7 +1060,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             Command::Cancel(id) => {
                                 let asked = l.agent.store().cancel_flare_run(&id);
                                 match asked {
-                                    Ok(true) => {
+                                    Ok(eclipse_core::session::CancelRun::Requested) => {
                                         app.set_section_open(
                                             eclipse_core::panel::Kind::Flare,
                                             true,
@@ -1074,7 +1074,22 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                             ),
                                         );
                                     }
-                                    Ok(false) => match &l.spawner {
+                                    // `#1216`: the row is the ledger's, and it has already
+                                    // ended — "cancel requested" over it was a lie.
+                                    Ok(eclipse_core::session::CancelRun::Settled) => {
+                                        app.set_section_open(
+                                            eclipse_core::panel::Kind::Flare,
+                                            true,
+                                        );
+                                        app.note(
+                                            NoteKind::Info,
+                                            format!(
+                                                "flare run {id}: already finished — the row \
+                                                 says how it ended"
+                                            ),
+                                        );
+                                    }
+                                    Ok(eclipse_core::session::CancelRun::Unknown) => match &l.spawner {
                                         Some(spawner) => {
                                             match spawner.registry.stop(&id) {
                                                 eclipse_core::tasks::Stopped::Signalled {
