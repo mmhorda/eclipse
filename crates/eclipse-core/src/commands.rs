@@ -162,7 +162,17 @@ pub const COMMANDS: &[Command] = &[
         name: "/activity",
         aliases: &[],
         args: Args::Unshown,
-        help: "everything the run is doing: plan, background, queued, delegates",
+        help: "everything the run is doing: plan, background, flares, queued, delegates",
+        fronts: &[Tui],
+    },
+    // `#1166`: the terminal's half of the stop control the page puts on a panel row. One word for
+    // both kinds of fired work — a flare run and a background session — because the person asking
+    // is asking the same question either way: stop that.
+    Command {
+        name: "/cancel",
+        aliases: &[],
+        args: Args::Shown("<run|session>"),
+        help: "stop a row of the panel: a flare run or a background session",
         fronts: &[Tui],
     },
     Command {
@@ -625,6 +635,7 @@ mod tests {
                 "/bg",
                 "/tasks",
                 "/activity",
+                "/cancel",
                 "/model",
                 "/route",
                 "/id",
@@ -747,8 +758,8 @@ mod tests {
         let col = |l: &str, needle: &str| l.find(needle);
         assert_eq!(
             col(tui.lines().nth(1).unwrap_or(""), "open a stored"),
-            // `/model` sits one line further down since `/activity` joined the table.
-            col(tui.lines().nth(7).unwrap_or(""), "pick a model")
+            // `/model` sits one more line down since `/cancel` joined the table (`#1166`).
+            col(tui.lines().nth(8).unwrap_or(""), "pick a model")
         );
         assert!(tui.lines().all(|l| l == l.trim_end()));
 
@@ -783,7 +794,7 @@ mod tests {
                 "!command"
             ]
         );
-        for tui_only in ["/clear", "/resume", "/model"] {
+        for tui_only in ["/clear", "/resume", "/model", "/cancel"] {
             assert!(!repl.contains(tui_only), "{repl}");
         }
     }

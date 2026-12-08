@@ -514,11 +514,16 @@ pub struct App {
     /// the children it started yesterday — and so the page's children route answers with the same
     /// rows.
     pub children: Vec<eclipse_core::tools_delegate::ChildRun>,
+    /// `#1166`: the flare runs the ledger is holding, as the panel's third section draws them.
+    /// Read from the store on the same clock as the background rows rather than from a field on
+    /// the run: a flare started by another process — the dashboard, a shell — is the same work, and
+    /// the ledger is the only place that knows about all of them.
+    pub flares: Vec<eclipse_core::session::FlareRunRow>,
     /// Which sections of the panel above the composer are drawn with their rows, indexed by
     /// `eclipse_core::panel::Kind::index`. The plan opens at rest — it is the section `#657`
-    /// built — and the other three cost one line until something opens them, or until they have
+    /// built — and the other four cost one line until something opens them, or until they have
     /// news of their own.
-    pub panel_open: [bool; 4],
+    pub panel_open: [bool; 5],
 }
 
 /// A paste held aside. `chip` is what the composer shows, and is what the line is searched for
@@ -976,7 +981,8 @@ impl App {
             plan: None,
             tasks: Vec::new(),
             children: Vec::new(),
-            panel_open: [true, false, false, false],
+            flares: Vec::new(),
+            panel_open: [true, false, false, false, false],
         }
     }
 
@@ -1252,6 +1258,20 @@ impl App {
             self.set_section_open(eclipse_core::panel::Kind::Background, false);
         }
         self.tasks = rows;
+    }
+
+    /// `#1166`: the flare rows the panel's third section draws, on the same clock as the background
+    /// ones.
+    ///
+    /// A separate setter for the same reason `set_task_rows` is separate from `set_tasks`: this is
+    /// the read-out and nothing here touches the note line or opens a picker. A run that ended with
+    /// `failed`/`cancelled` opens the section by itself (`Section::has_news`), so nobody has to be
+    /// told to go and look.
+    pub fn set_flare_rows(&mut self, rows: Vec<eclipse_core::session::FlareRunRow>) {
+        if rows.is_empty() {
+            self.set_section_open(eclipse_core::panel::Kind::Flare, false);
+        }
+        self.flares = rows;
     }
 
     /// Whether a section of the panel is drawn with its rows.

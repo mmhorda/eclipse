@@ -2163,7 +2163,15 @@ async fn index(
                 .await
                 .and_then(std::result::Result::ok)
                 .unwrap_or_default();
-            panel_html(plan.as_ref(), &tasks, &queued, &children)
+            // `#1166`: the flare ledger, on the page's first paint as well as in
+            // `/api/sessions/:id/activity` — a reload must not be the thing that loses the run
+            // somebody fired.
+            let store = st.store.clone();
+            let flares = blocking(move || store.flare_runs(PANEL_FLARES))
+                .await
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default();
+            panel_html(plan.as_ref(), &tasks, &queued, &children, &flares)
         }
         _ => "<div id=\"panel\" hidden></div>".to_string(),
     };
@@ -4062,18 +4070,28 @@ fn waiting_for(st: &Shared, session: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `#723`: the panel as JSON — four counts and the sections with content, in the fixed order.
+/// How many flare runs the page's panel draws (`#1166`). The ledger holds every run; the region
+/// above the composer is a read-out, so it draws the newest few. The same limit the terminal asks
+/// for (`FLARE_ROWS`), so the two fronts list the same runs.
+const PANEL_FLARES: usize = 10;
+
+/// `#723`: the panel as JSON — five counts and the sections with content, in the fixed order.
 ///
 /// Everything is built by [`eclipse_core::panel`], which is also what the terminal's region draws
 /// from: the page does not count anything itself, so the two fronts cannot disagree.
+///
+/// `#1166`: each row carries `stop` — the id a front posts to cancel the work it names, or `null`
+/// for a row that cannot be stopped. `eclipse_core::panel::Section::stop_of` decides it, so the
+/// page does not guess from a cell's text which column is a run id.
 fn panel_json(
     plan: Option<&eclipse_core::plans::Plan>,
     tasks: &[eclipse_core::tasks::Row],
     queued: &[String],
     children: &[eclipse_core::tools_delegate::ChildRun],
+    flares: &[FlareRunRow],
 ) -> serde_json::Value {
-    let counts = eclipse_core::panel::counts(plan, tasks, queued, children);
-    let sections = eclipse_core::panel::sections_whole(plan, tasks, queued, children);
+    let counts = eclipse_core::panel::counts(plan, tasks, queued, children, flares);
+    let sections = eclipse_core::panel::sections_whole(plan, tasks, queued, children, flares);
     json!({
         "counts": {
             "plan": counts.plan.0,
@@ -4081,6 +4099,7 @@ fn panel_json(
             "background": counts.background,
             "queued": counts.queued,
             "delegates": counts.delegates,
+            "flares": counts.flares,
         },
         "sections": sections.iter().map(|s| json!({
             "kind": s.kind.word(),
@@ -4090,6 +4109,8 @@ fn panel_json(
                 "cells": r.cells,
                 "text": r.line(),
                 "session": r.session,
+                "run": r.run,
+                "stop": s.stop_of(r),
                 "bad": r.bad,
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
@@ -4099,13 +4120,18 @@ fn panel_json(
 /// The panel as the page is served it (`#723`): the same sections, drawn into the document so a
 /// reload paints the region before a byte of script runs. An empty panel is a `hidden` div, the
 /// rule an empty plan already followed.
+///
+/// `#1166`: a row of fired work carries its stop control in the markup as well as in the script's
+/// repaint, so the served page already says which rows can be stopped and by which id — that is
+/// what a test can read without a browser.
 fn panel_html(
     plan: Option<&eclipse_core::plans::Plan>,
     tasks: &[eclipse_core::tasks::Row],
     queued: &[String],
     children: &[eclipse_core::tools_delegate::ChildRun],
+    flares: &[FlareRunRow],
 ) -> String {
-    let sections = eclipse_core::panel::sections_whole(plan, tasks, queued, children);
+    let sections = eclipse_core::panel::sections_whole(plan, tasks, queued, children, flares);
     if sections.is_empty() {
         return "<div id=\"panel\" hidden></div>".to_string();
     }
@@ -4129,10 +4155,19 @@ fn panel_html(
         out.push('>');
         for row in &section.rows {
             out.push_str(&format!(
-                "<li{}>{}</li>",
+                "<li{}>{}",
                 if row.bad { " class=\"bad\"" } else { "" },
                 escape_html(&row.line())
             ));
+            if let Some(id) = section.stop_of(row) {
+                out.push_str(&format!(
+                    "<button class=\"pstop\" type=\"button\" data-kind=\"{}\" data-id=\"{}\" \
+                     title=\"stop this\">✖</button>",
+                    section.kind.word(),
+                    escape_html(id)
+                ));
+            }
+            out.push_str("</li>");
         }
         out.push_str("</ul></section>");
     }
@@ -4165,7 +4200,21 @@ async fn get_activity(State(st): State<Shared>, Path(id): Path<String>) -> Respo
         .await
         .and_then(std::result::Result::ok)
         .unwrap_or_default();
-    Json(panel_json(plan.as_ref(), &tasks, &queued, &children)).into_response()
+    // `#1166`: the flare ledger, so a run started in a shell or from this page's own Flares tab
+    // shows up above the composer without anyone opening that tab.
+    let store = st.store.clone();
+    let flares = blocking(move || store.flare_runs(PANEL_FLARES))
+        .await
+        .and_then(std::result::Result::ok)
+        .unwrap_or_default();
+    Json(panel_json(
+        plan.as_ref(),
+        &tasks,
+        &queued,
+        &children,
+        &flares,
+    ))
+    .into_response()
 }
 
 /// `GET /api/sessions/:id/children` — the children one chat run delegated (`#723`).
@@ -9747,15 +9796,16 @@ mod tests {
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
         // settings, the context files, approval, chat, cancel, steer, sign-out, the session writes
         // (rename, pin, delete), the bot writes (`#509`), the flare cancel (`#171`), the task
-        // kill (`#713`) and the answer to a question (`#714`) — one helper, so another verb cannot be the one request that
-        // forgot the token. The flare *reads* are `fetch` and do not count: a GET that changes
-        // nothing needs no proof, and the count is of writes for exactly that reason.
+        // kill (`#713`), the answer to a question (`#714`) and the panel row's stop (`#1166`) —
+        // one helper, so another verb cannot be the one request that forgot the token. The flare
+        // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and the
+        // count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            17,
+            18,
             "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
              session writes, the bot writes, the flare cancel, the question answer, the task \
-             kill, and the three route writes (add, edit, test)"
+             kill, the panel row's stop, and the three route writes (add, edit, test)"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -19156,11 +19206,90 @@ adapter = "telegram"
         );
     }
 
-    /// `#723`: the panel is in the bytes the server serves — four headers in the fixed order for a
-    /// session that has a plan, a live background task, a message waiting and a finished child — and
-    /// a session with one of them gets one header and no empty ones.
+    /// `#1166`: the JSON the page repaints the panel from says, per row, which id stops it — and
+    /// only while the row is still going. A flare row's is its run, a background row's is its
+    /// session, and a plan step, a queued word or a run that already ended is `null`, so the page
+    /// never draws a control that could do nothing.
+    #[test]
+    fn the_activity_json_says_which_row_can_be_stopped() {
+        let run = FlareRunRow {
+            id: "run-7".into(),
+            task: "audit the docs".into(),
+            state: "running".into(),
+            routes: vec!["fast".into()],
+            jobs: 1,
+            parent: None,
+            started_ms: 1,
+            finished_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            iterations: 0,
+        };
+        let ended = FlareRunRow {
+            id: "run-8".into(),
+            state: "cancelled".into(),
+            finished_ms: Some(2),
+            ..run.clone()
+        };
+        let tasks = vec![
+            eclipse_core::tasks::Row {
+                session: "900-1-0".into(),
+                state: "running",
+                alive: true,
+                pid: 1,
+                age: "1m".into(),
+                last: "tool shell".into(),
+                prompt: "watch the build".into(),
+                detail: String::new(),
+            },
+            eclipse_core::tasks::Row {
+                session: "901-1-0".into(),
+                state: "died",
+                alive: false,
+                pid: 2,
+                age: "5m".into(),
+                last: "tool shell".into(),
+                prompt: "watch the tests".into(),
+                detail: "gone".into(),
+            },
+        ];
+        let queued = vec!["hold on".to_string()];
+        let children: Vec<eclipse_core::tools_delegate::ChildRun> = Vec::new();
+        let panel = panel_json(None, &tasks, &queued, &children, &[run, ended]);
+        let sections = panel["sections"].as_array().expect("a stack");
+        let section = |kind: &str| {
+            sections
+                .iter()
+                .find(|s| s["kind"] == kind)
+                .unwrap_or_else(|| panic!("no {kind} section"))
+        };
+        let stop = |kind: &str, n: usize| section(kind)["rows"][n]["stop"].clone();
+        assert_eq!(stop("flares", 0), json!("run-7"), "a running run is stop");
+        assert_eq!(
+            stop("flares", 1),
+            serde_json::Value::Null,
+            "a run the ledger says was cancelled has nothing to stop"
+        );
+        assert_eq!(stop("background", 0), json!("900-1-0"));
+        assert_eq!(
+            stop("background", 1),
+            serde_json::Value::Null,
+            "a task that died is a read-out, not a control"
+        );
+        assert_eq!(stop("queued", 0), serde_json::Value::Null);
+        assert_eq!(
+            section("flares")["rows"][0]["run"],
+            json!("run-7"),
+            "the run id is on the row as well, so the page can say what it stopped"
+        );
+    }
+
+    /// `#723`: the panel is in the bytes the server serves — five headers in the fixed order for a
+    /// session that has a plan, a live background task, a message waiting, a finished child and a
+    /// flare run the ledger is holding — and a session with one of them gets one header and no
+    /// empty ones.
     #[tokio::test]
-    async fn the_served_page_carries_the_four_panel_headers_in_their_fixed_order() {
+    async fn the_served_page_carries_the_five_panel_headers_in_their_fixed_order() {
         use eclipse_core::plans::{Item, Status as Step};
         let dir = tempfile::tempdir().unwrap();
         let tasks_root = dir.path().join("tasks");
@@ -19214,6 +19343,18 @@ adapter = "telegram"
             )
             .unwrap();
 
+        // A flare run the ledger is holding, started from this session (`#1166`).
+        let flare_run = st.store.new_id();
+        st.store
+            .begin_flare_run(
+                &flare_run,
+                "audit the docs",
+                &["fast".to_string(), "slow".to_string()],
+                2,
+                &id,
+            )
+            .unwrap();
+
         // A message waiting for a run of this session.
         let steer = eclipse_core::steer::Steer::new();
         steer.push("check the tests first");
@@ -19238,27 +19379,34 @@ adapter = "telegram"
         };
         assert!(
             at("plan") < at("background")
-                && at("background") < at("queued")
+                && at("background") < at("flares")
+                && at("flares") < at("queued")
                 && at("queued") < at("delegates"),
-            "the fixed order is plan, background, queued, delegates"
+            "the fixed order is plan, background, flares, queued, delegates"
         );
 
-        // The four counts are `eclipse_core::panel`'s, and the same numbers the headers print.
+        // The five counts are `eclipse_core::panel`'s, and the same numbers the headers print.
         let counts = eclipse_core::panel::counts(
             st.store.plan(&id).unwrap().as_ref(),
             &eclipse_core::tasks::Registry::new(&tasks_root).rows(),
             &["check the tests first".to_string()],
             &st.store.children(&id).unwrap(),
+            &st.store.flare_runs(PANEL_FLARES).unwrap(),
         );
         assert_eq!(counts.plan, (1, 2));
         assert_eq!(counts.background, 1);
         assert_eq!(counts.queued, 1);
         assert_eq!(counts.delegates, 1);
+        assert_eq!(
+            counts.flares, 1,
+            "the run the store just recorded is the section the page draws"
+        );
         for want in [
             "plan 1/2 · next #551".to_string(),
             // The registry records a task as `starting` from the write until its child reports a
             // first line; that is the live row at the moment the page is served.
             "background · 1 · 1 starting".to_string(),
+            "flares · 1 · 1 running".to_string(),
             "queued · 1".to_string(),
             "delegates · 1 · 1 failed".to_string(),
             "check the tests first".to_string(),
@@ -19267,6 +19415,25 @@ adapter = "telegram"
         ] {
             assert!(html.contains(&want), "{want:?} is not in the served page");
         }
+        // `#1166`: the row that names fired work carries its stop control, and the one that names
+        // a session a person can only read does not.
+        assert!(
+            html.contains(&format!(
+                "class=\"pstop\" type=\"button\" data-kind=\"flares\" data-id=\"{}\"",
+                flare_run
+            )),
+            "no stop control on the flare row: {html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "class=\"pstop\" type=\"button\" data-kind=\"background\" data-id=\"{background}\""
+            )),
+            "no stop control on the background row: {html}"
+        );
+        assert!(
+            !html.contains("data-kind=\"plan\""),
+            "a plan step is not something a stop control can act on"
+        );
 
         // A session with a plan and nothing else carries one header and no empty ones. The
         // background registry is the install's, not the session's, so this half gets a state of
