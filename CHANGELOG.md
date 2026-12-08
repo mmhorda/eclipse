@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.16] — 2026-12-08
+
 ### Telegram
 - **A turn shows what it is doing: one progress message, rewritten as the turn goes** (#1170).
   `run_bot_turn` passed `run_cancellable_with` a sink that dropped every event and sent
