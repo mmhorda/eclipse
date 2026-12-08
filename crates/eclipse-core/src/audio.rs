@@ -626,6 +626,12 @@ pub struct Container {
     pub mime: &'static str,
 }
 
+/// The 16-byte GUID a WAVE64 file starts with: `riff` and the rest of the Wave64 GUID. The container
+/// is RIFF-shaped, but the magic is a GUID rather than the four letters `RIFF` (`#1153`).
+const WAVE64_GUID: [u8; 16] = [
+    0x72, 0x69, 0x66, 0x66, 0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00,
+];
+
 /// The media the first bytes actually are, when they say so.
 ///
 /// A TTS route behind a proxy can answer `200 OK` with an HTML error page, and the old check —
@@ -640,6 +646,15 @@ pub fn sniff_media(bytes: &[u8]) -> Option<Container> {
         Some(Container { name, mime })
     }
     if bytes.len() > 11 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return of("WAV", "audio/wav");
+    }
+    // `#1153`: `RF64` is WAV for files past 4 GB — `RIFF` with the size fields replaced by a `ds64`
+    // chunk — and WAVE64 is the same container behind a GUID. Neither had an arm, so a legitimate
+    // WAV was refused as "no RIFF/WAVE … header in the body".
+    if bytes.len() > 11 && &bytes[0..4] == b"RF64" && &bytes[8..12] == b"WAVE" {
+        return of("WAV", "audio/wav");
+    }
+    if bytes.starts_with(&WAVE64_GUID) {
         return of("WAV", "audio/wav");
     }
     // A real MPEG frame sync is eleven set bits, not a bare `FF`: a JPEG starts `FF D8 FF` and
@@ -667,11 +682,13 @@ pub fn sniff_media(bytes: &[u8]) -> Option<Container> {
         return of("WebM", "video/webm");
     }
     if bytes.len() > 11 && &bytes[4..8] == b"ftyp" {
-        return if bytes[8..12].starts_with(b"M4A") {
-            of("M4A", "audio/mp4")
-        } else {
-            of("MP4", "video/mp4")
-        };
+        let brand = &bytes[8..12];
+        // `#1153`: `M4B ` is an audiobook — an MP4 container of audio — and it was falling through
+        // to `video/mp4`, which is the same class of mistake `#1040` was: a type a player refuses.
+        if brand.starts_with(b"M4A") || brand.starts_with(b"M4B") {
+            return of("M4A", "audio/mp4");
+        }
+        return of("MP4", "video/mp4");
     }
     if bytes.starts_with(b"\x89PNG") {
         return of("PNG", "image/png");
@@ -1243,6 +1260,41 @@ mod tests {
         }
         assert!(sniff_media(b"just words").is_none());
     }
+    /// `#1153`: `M4B ` is an audiobook — an MP4 container of audio — and it was falling through to
+    /// `video/mp4`; `RF64` and WAVE64 are ordinary WAV containers past 4 GB and had no arm at all,
+    /// so a real WAV was refused as "no RIFF/WAVE … header".
+    #[test]
+    fn an_audiobook_is_audio_and_a_giant_wave_is_still_wave() {
+        let cases: &[(&[u8], &str, &str)] = &[
+            (
+                b"\x00\x00\x00\x20ftypM4B \x00\x00\x00\x00",
+                "M4A",
+                "audio/mp4",
+            ),
+            (
+                b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00",
+                "M4A",
+                "audio/mp4",
+            ),
+            (b"RF64\x00\x00\x00\x00WAVEds64", "WAV", "audio/wav"),
+            (
+                b"riff\x2e\x91\xcf\x11\xa5\xd6\x28\xdb\x04\xc1\x00\x00wave",
+                "WAV",
+                "audio/wav",
+            ),
+        ];
+        for (bytes, name, mime) in cases {
+            let media = sniff_media(bytes).unwrap_or_else(|| panic!("{name} went unrecognised"));
+            assert_eq!((media.name, media.mime), (*name, *mime));
+        }
+        // A video container is still video: the audio brands are listed, not the whole `M4` family.
+        let mut m4v = vec![0u8, 0, 0, 0x20];
+        m4v.extend_from_slice(b"ftypM4V ");
+        assert_eq!(sniff_media(&m4v).map(|media| media.mime), Some("video/mp4"));
+        // And a body that is not WAV at all is still unrecognised.
+        assert!(sniff_media(b"RF64\x00\x00\x00\x00MP4 ").is_none());
+    }
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn local_route(base_url: &str, model: &str) -> AudioRoute {
