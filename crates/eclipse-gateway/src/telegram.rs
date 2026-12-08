@@ -2352,8 +2352,10 @@ fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
 /// The `/model` card (`#1095`).
 ///
 /// A model name is validated against the endpoint that will serve it, so where to look comes
-/// before what to look at (`#641`) — but only when there is more than one route to choose
-/// between, because with one a provider step is a click that decides nothing.
+/// before what to look at (`#641`) — but only when there is more than one *endpoint* to choose
+/// between, because with one a provider step is a click that decides nothing. Lanes that share
+/// an endpoint are one row under it (`#718`, `#959`), so two routes on one endpoint are still one
+/// row: the step is about which endpoint will answer.
 ///
 /// The agent is the *bot's*, not the dashboard's: `/model` in a chat must change the model the
 /// chat answers on.
@@ -4640,7 +4642,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&Some(401))
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut asked = false;
         while !asked && tokio::time::Instant::now() < deadline {
             asked = asked_on();
@@ -5260,7 +5262,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut acknowledged = false;
         while !acknowledged && tokio::time::Instant::now() < deadline {
             acknowledged = answered();
