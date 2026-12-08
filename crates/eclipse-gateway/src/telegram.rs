@@ -2840,6 +2840,9 @@ async fn lane_command(
                 // The lane holds no session id to drop — `bot_session` looks one up on every
                 // message — so starting a new conversation means filing the old row. That is
                 // what the Bots tab's clear does, and what `Answer::clear_session` describes.
+                // The conversation's standing grants go with it (`#1145`): "for this session"
+                // cannot outlive the session it was given for.
+                forget_grants(bot_name, chat);
                 if let Some(id) = session.as_deref() {
                     if let Err(why) = state.store.set_archived(id, true) {
                         return Some(LaneAnswer::Text(format!(
@@ -2966,31 +2969,43 @@ async fn run_bot_turn(
 
 /// How long a gate card waits for a press (`#1095`). Long enough to read a refusal on a phone
 /// and answer it; short enough that a card someone walked away from cannot hold a turn all day.
-/// Standing "allow for this session" grants (`#1095`): which tool a person has already said
-/// yes to, per session.
+/// Standing "allow for this session" grants (`#1095`, `#1145`): which tool a person has already
+/// said yes to, in the conversation they said it in.
 ///
-/// In memory, keyed by the session whose transcript the grant belongs to. A restart is a fresh
-/// conversation, and a permission nobody remembers giving should not outlive the process that
-/// showed the card.
-fn session_grants() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), ()>> {
-    static GRANTS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(String, String), ()>>,
-    > = std::sync::OnceLock::new();
+/// In memory, keyed by `(bot, chat, tool)` — the conversation, which is what the button says. It
+/// used to be keyed by the *session id*, and `bot_session` is one row per bot (`origin =
+/// "bot:<name>"`): in a group chat one person pressing `🟢 Allow for this session` therefore
+/// auto-approved that tool for the same bot in every allowed chat, including a DM with someone
+/// else, and the grant never died. A restart is still a fresh conversation, and a permission
+/// nobody remembers giving should not outlive the process that showed the card.
+type Grants = std::sync::Mutex<std::collections::HashMap<(String, i64, String), ()>>;
+
+fn chat_grants() -> &'static Grants {
+    static GRANTS: std::sync::OnceLock<Grants> = std::sync::OnceLock::new();
     GRANTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn grant_for_session(session: &str, tool: &str) {
-    session_grants()
+fn grant_for_chat(bot: &str, chat: i64, tool: &str) {
+    chat_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert((session.to_string(), tool.to_string()), ());
+        .insert((bot.to_string(), chat, tool.to_string()), ());
 }
 
-fn session_granted(session: &str, tool: &str) -> bool {
-    session_grants()
+fn chat_granted(bot: &str, chat: i64, tool: &str) -> bool {
+    chat_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&(session.to_string(), tool.to_string()))
+        .contains_key(&(bot.to_string(), chat, tool.to_string()))
+}
+
+/// Forget every grant made in one conversation (`#1145`): `/new` files the transcript that the
+/// grant belonged to, so the permission goes with it.
+fn forget_grants(bot: &str, chat: i64) {
+    chat_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|key, _| key.0 != bot || key.1 != chat);
 }
 
 const GATE_SECS: u64 = 300;
@@ -3190,8 +3205,8 @@ async fn send_chat_action(lane: &Lane) -> Result<(), String> {
 /// The two gates on a chat lane (`#1095`): a card with buttons, and a wait for the press.
 struct TelegramApprover {
     lane: Lane,
-    /// The session whose transcript this turn extends: the key a standing grant is kept under
-    /// (`#1095`).
+    /// The session whose transcript this turn extends (`#1095`). A standing grant is keyed by the
+    /// conversation, not by this (`#1145`); the id is what the log and `last` name.
     session: String,
     /// Which card a person last answered, as `(session, tool)`. A bare bool could not tell two
     /// cards in one turn apart: one lane's timeout wrote `false` under another lane's yes, and the
@@ -3215,7 +3230,7 @@ impl Approver for TelegramApprover {
         // A standing yes from earlier in this conversation: the person already answered this
         // question, and asking it again on every call of a long task is how a card becomes
         // something to dismiss without reading (`#1095`).
-        if session_granted(&self.session, &call.tool) {
+        if chat_granted(&self.lane.bot, self.lane.chat_id, &call.tool) {
             note(&self.last, &self.session, call);
             return Decision::Allow;
         }
@@ -3257,7 +3272,7 @@ impl Approver for TelegramApprover {
                 Decision::Allow
             }
             Some(1) => {
-                grant_for_session(&self.session, &call.tool);
+                grant_for_chat(&self.lane.bot, self.lane.chat_id, &call.tool);
                 note(&self.last, &self.session, call);
                 Decision::Allow
             }
@@ -4913,6 +4928,11 @@ mod tests {
     }
 
     fn gate_in_session(tg: &FakeTelegram, session: &str) -> Arc<TelegramApprover> {
+        gate_in_chat(tg, session, 42)
+    }
+
+    /// A gate on this lane, answering in `chat` (`#1145`: a grant is scoped to the conversation).
+    fn gate_in_chat(tg: &FakeTelegram, session: &str, chat: i64) -> Arc<TelegramApprover> {
         Arc::new(TelegramApprover {
             session: session.to_string(),
             lane: Lane {
@@ -4920,7 +4940,7 @@ mod tests {
                 api_base: tg.base_url.clone(),
                 token: "111:test-secret".into(),
                 bot: "nox".into(),
-                chat_id: 42,
+                chat_id: chat,
                 thread: None,
                 timeout: Duration::from_secs(2),
                 gate: Duration::from_secs(1),
@@ -5009,8 +5029,9 @@ mod tests {
             "the second call drew no card"
         );
 
-        // Another session gets its own card: a grant is about a conversation, not a process.
-        let other = gate_in_session(&tg, "another-session");
+        // Another conversation gets its own card (`#1145`): the grant belongs to the chat the
+        // press was made in, not to the bot — one session id is every chat that bot answers.
+        let other = gate_in_chat(&tg, "s-test", 7);
         let elsewhere = other
             .decide(&Pending::new(
                 "",
@@ -5023,10 +5044,69 @@ mod tests {
             matches!(elsewhere, Decision::Deny(_)),
             "nobody pressed there"
         );
+        assert_eq!(tg.sent.lock().unwrap().len(), 2, "the other chat was asked");
+    }
+
+    /// `#1145`: "allow for this session" is scoped to the conversation it was pressed in. The key
+    /// used to be the bot's *session id*, and `bot_session` is one row per bot — so in a group
+    /// chat one press auto-approved that tool for the same bot in every allowed chat, including a
+    /// DM with a different person, and the label said "this session".
+    #[tokio::test]
+    async fn a_session_grant_covers_only_the_chat_it_was_pressed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![]).await;
+        // Both gates answer for the *same* bot session, which is what the old key was: only the
+        // chat differs.
+        let here = gate_in_chat(&tg, "s-shared", 42);
+        let there = gate_in_chat(&tg, "s-shared", 7);
+
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&here);
+            async move {
+                gate.decide(&Pending::new(
+                    "",
+                    "write_file",
+                    "notes.md".to_string(),
+                    String::new(),
+                ))
+                .await
+            }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let data = button_in(&sent[0], 0, 1).expect("an 'allow for this session' button");
+        let _ = press(st.clone(), None, 42, &tg.base_url, &data).await;
+        assert!(matches!(asked.await.unwrap(), Decision::Allow));
+
+        // The same conversation does not ask again: that is what the button offered.
+        let again = here
+            .decide(&Pending::new(
+                "",
+                "write_file",
+                "other.md".to_string(),
+                String::new(),
+            ))
+            .await;
+        assert!(matches!(again, Decision::Allow));
+
+        // The other chat is a different conversation, even on the same bot session.
+        let elsewhere = there
+            .decide(&Pending::new(
+                "",
+                "write_file",
+                "theirs.md".to_string(),
+                String::new(),
+            ))
+            .await;
+        assert!(
+            matches!(elsewhere, Decision::Deny(_)),
+            "nobody pressed in that chat"
+        );
         assert_eq!(
             tg.sent.lock().unwrap().len(),
             2,
-            "the other session was asked"
+            "the other chat was asked for its own answer"
         );
     }
 
