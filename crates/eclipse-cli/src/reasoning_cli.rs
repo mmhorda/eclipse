@@ -208,6 +208,10 @@ pub struct Live {
     /// `config.toml`, for `--global`.
     pub config: Option<std::path::PathBuf>,
     pub profile: Option<String>,
+    /// The environment a `--global` write resolves its file against — the profile's overlay lives
+    /// under `$HOME`/`$ECLIPSE_HOME`, and `config set` proves an overlay edit against the same
+    /// environment its caller uses (`#1090`, `#1152`). The process's own unless a test says otherwise.
+    pub env: eclipse_core::config::EnvFn<'static>,
     /// What this process draws. The plain REPL has no block to fold, and says so.
     pub display: Mode,
     /// The display `[cli] reasoning_display` names — what the file says, and what this session
@@ -229,9 +233,34 @@ impl Live {
             dial,
             config,
             profile,
+            env: &eclipse_core::config::process_env,
             display: default_display,
             default_display,
             display_overridden: false,
+        }
+    }
+
+    /// Where a `--global` write goes: the same four answers `Config::where_am_i` gives — which
+    /// profile, from which file, under which home, with which overlay — worked out from this
+    /// session's env. `config set` writes through that answer (`#1063`), so `/reasoning --global`
+    /// has to as well or the two verbs name different files (`#1152`).
+    fn place(&self) -> eclipse_core::config::Where {
+        let home = eclipse_core::config::home_root(self.env);
+        let overlay = self
+            .profile
+            .as_deref()
+            .filter(|name| *name != "default")
+            .and_then(|name| {
+                home.as_ref()
+                    .map(|root| root.join("profiles").join(name).join("config.toml"))
+            })
+            .filter(|path| path.exists());
+        eclipse_core::config::Where {
+            profile: self.profile.clone(),
+            config: self.config.clone(),
+            overlay,
+            home,
+            sessions: None,
         }
     }
 
@@ -279,17 +308,20 @@ impl Live {
                 ))
             }
             Change::Global(level) => {
-                let Some(path) = self.config.clone() else {
+                if self.config.is_none() {
                     return Err(
                         "no config file to write: this session was started without one".to_string(),
                     );
-                };
-                crate::settings_cli::set_one(
-                    &path,
-                    self.profile.as_deref(),
+                }
+                // `#1152`: a `--global` write is a settings write, so it goes through the writer
+                // `config set` uses. It used to pass the base file to `set_one` by hand, so under a
+                // profile the write landed in the shared base while the reply said the value was in
+                // force — the overlay that wins was never touched.
+                let said = crate::settings_cli::set_one_in(
+                    &self.place(),
                     "provider.reasoning_effort",
                     &level,
-                    &eclipse_core::config::process_env,
+                    self.env,
                 )?;
                 // `#604`: the file now says this level, so the dial has to as well. It kept the
                 // value it was loaded with, and every later report — `/reasoning` with no
@@ -297,8 +329,7 @@ impl Live {
                 self.dial.set_configured(Some(&level));
                 self.dial.set_session(Some(level.clone()));
                 Ok(format!(
-                    "effort: {level} — written to {}, and in force here\n  {}",
-                    path.display(),
+                    "effort: {level} — in force here\n  {said}\n  {}",
                     describe(Some(&level))
                 ))
             }
@@ -382,6 +413,64 @@ mod tests {
             "the file agrees: {written}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `#1152`: under `--profile work`, `--global` wrote the shared base file and left the overlay —
+    /// the file that actually wins — untouched, while the reply said the new value was in force. The
+    /// write now goes where `config set` puts it, and the reply names the file that received it.
+    #[test]
+    fn a_global_write_under_a_profile_lands_in_the_overlay_and_names_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().to_path_buf();
+        let root = home.join(".eclipse");
+        std::fs::create_dir_all(root.join("profiles/work")).unwrap();
+        let starter = eclipse_core::config::starter_config().unwrap();
+        let base = root.join("config.toml");
+        std::fs::write(&base, &starter).unwrap();
+        let overlay = root.join("profiles/work/config.toml");
+        std::fs::write(&overlay, "[provider]\nreasoning_effort = \"low\"\n").unwrap();
+
+        // The overlay is resolved under this HOME, which is the whole reason the write has to go
+        // through the writer that takes an environment (`#1090`).
+        let env: eclipse_core::config::EnvFn<'static> = Box::leak(Box::new(move |k: &str| {
+            (k == "HOME").then(|| home.display().to_string())
+        }));
+        let dial = std::sync::Arc::new(Dial::new(Some("low".into())));
+        let mut live = Live::new(
+            dial.clone(),
+            Some(base.clone()),
+            Some("work".to_string()),
+            Mode::Folded,
+        );
+        live.env = env;
+
+        let said = live
+            .apply("--global high", &|l| l.unwrap_or("-").to_string(), &|| {
+                unreachable!("a global change reads no report")
+            })
+            .expect("the overlay is written");
+
+        assert!(
+            std::fs::read_to_string(&overlay)
+                .unwrap()
+                .contains("reasoning_effort = \"high\""),
+            "the file that wins holds the write"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&base).unwrap(),
+            starter,
+            "the shared base file is untouched"
+        );
+        assert!(
+            said.contains(&overlay.display().to_string())
+                && !said.contains(&base.display().to_string()),
+            "the reply names the file that received it: {said}"
+        );
+        assert_eq!(
+            dial.configured().as_deref(),
+            Some("high"),
+            "and the dial learned what that file says"
+        );
     }
 
     #[test]

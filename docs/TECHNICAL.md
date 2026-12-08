@@ -3315,7 +3315,10 @@ one tool call per file.
 directory. A script addresses its neighbours; inline code addresses the user's project, and a
 program that quietly wrote `notes.txt` into a config directory would be a surprise. The file
 itself is created `0700` with `O_CREAT|O_EXCL` so nobody else can read it while it exists, and it
-is removed whether the run succeeded or not.
+is removed whether the run succeeded or not. Line one is the shebang — the one for `language`, or
+the code's own when that names an interpreter this tool runs — and a flag set on that line is
+written through `env -S`, because the kernel hands everything after the interpreter to it as a
+single argument.
 
 ### Deferral: `tool_search`, `tool_describe`, `tool_call`
 
@@ -3960,9 +3963,13 @@ serves `/status`, and `/help@bot_username` loses its target before it is parsed.
 update becomes one log line and never a turn: `membership_note` says whether the chat may be
 answered, because a chat id the allowlist lacks cannot be discovered from outside the chat.
 
-**Buttons (`#1095`).** `getUpdates` subscribes to `message` and `callback_query`. A press is
-acknowledged with `answerCallbackQuery` — Telegram spins the client until it arrives — and is
-never treated as a prompt. `SendMessagePayload` carries `message_thread_id`, so a forum topic
+**Buttons (`#1095`, `#1143`).** `getUpdates` subscribes to `message` and `callback_query`. A
+press is acknowledged with `answerCallbackQuery` before the press does any work — Telegram spins
+the client until it arrives, and its window is seconds while `press` can spend more than that on
+the network; the card carries the outcome afterwards. A press is never treated as a prompt.
+`answerCallbackQuery`, `editMessageText` and `deleteMessage` go through the same retry policy
+`sendMessage` has (`attempt`/`call_with_retry`: three tries, `retry_after` honoured), because a
+429 used to be a plain failure for all three. `SendMessagePayload` carries `message_thread_id`, so a forum topic
 gets its answer in the topic, and `parse_mode = Markdown`, which is dropped and retried when
 Telegram answers `400 can't parse entities`: a parse failure costs the formatting, never the
 reply.
@@ -3982,14 +3989,17 @@ dashboard's — a chat changing the model it answers on, which `verb::serve` alo
 **The gates are cards too (`#1095`).** `TelegramApprover` holds the run's `Lane` (client,
 token, chat, thread) and asks through the same `PendingCard` machinery the model picker uses:
 `CardKind::Gate` carries a `oneshot::Sender<usize>`, so the run *waits* rather than polling a
-store. `allow`/`deny` is a two-button card; `question` is one button per option plus `Decline`,
+store. The approval card is three buttons on one row — `✅ Allow`, `🟢 Allow for this session`,
+`⛔ Deny`; `question` is one button per option plus `Decline`,
 and a `multi` question is answered with one label because a chat has no way to collect several
 presses before the loop moves on. `can_ask()` is `true` now, so a judge (`[cli] approval =
 "smart"`) has somewhere to escalate to; `answer()` reports `Decider::User` only when a press
 arrived, which is `#848`'s distinction kept while the lane gained a way to ask. The deadline is
 `GATE_SECS` (a field on `Lane`, so tests spend a second): on expiry the card is taken out of
 `CARDS`, rewritten to say it expired, and the verdict is a policy refusal — fail-closed, but
-said in the chat.
+said in the chat. A cancelled run leaves the same way (`#1140`): the card is owned by a guard
+whose `Drop` takes the entry out and rewrites the message, so `/stop` cannot leave live buttons
+under a call that will never run.
 
 **Attachments, both directions (`#1095`).** In: `TelegramMessage` reads `photo`, `document`,
 `video`, `audio` and `voice`; `fetch_file` does `getFile` and then GETs
@@ -3999,8 +4009,12 @@ said in the chat.
 the URL claims) into `RunOptions::images`, which `#346` already carried for the dashboard —
 the lane simply never had a picture to give it. Everything else is written to
 `<temp>/eclipse-telegram/<chat>/<message_id>-<name>` (`message_id` is the only thing in an
-update that is unique per chat, so two files cannot collide). Ingest runs *after* the chat
-allow-check and never fails a turn: a dead download is one line in the prompt. Out:
+update that is unique per chat, so two files cannot collide). Ingest runs *inside the turn*,
+after the chat allow-check, so a slow download cannot hold the poll loop (`#1138`), and it never
+fails a turn: a dead download is one line in the prompt. Two bounds make it safe to run there
+(`#1139`): a `file_size` Telegram declared past the ceiling is a note and no request at all, the
+body is streamed chunk by chunk against a hard ceiling rather than buffered whole, and the chat's
+inbox is pruned to its oldest-files-out bound before the new file is written. Out:
 `deliver::files`/`deliver::strip` — the same rule the dashboard uses (`#1050`) — decide what
 is sent (`sendPhoto` for a picture under 10 MB, `sendDocument` otherwise, never `sendVideo`,
 which re-encodes on some clients) and what the prose says.
@@ -4028,14 +4042,16 @@ model step `⬅ Back` and `✖ Close` share the last row: both leave the step, s
 rather than two more models in the list, and the arrow is part of the label (`#1128`). The provider
 step keeps `✖ Close` alone — there is nothing above it to go back to.
 
-**Standing grants (`#1095`).** The gate offers three choices in one row (`keyboard_rows`,
-because a decision reads as one row while a list of names has to stay one per row). The
-second, `Allow for this session`, writes `(session_id, tool)` into `session_grants()` — a
-process-wide `Mutex<HashMap>` — and `decide` consults it before drawing anything, so the
-next call of that tool costs no card at all. The key is the session id, so a grant covers the
-conversation and not the bot or the tool everywhere; it is in memory, so a restart forgets
-it, which is the honest lifetime for a permission nobody will remember granting. `answer()`
-still reports `Decider::User` — a person did say yes, earlier.
+**Standing grants (`#1095`, `#1145`).** The gate offers three choices in one row
+(`keyboard_rows`, because a decision reads as one row while a list of names has to stay one per
+row). The second, `Allow for this session`, writes `(bot, chat, tool)` into `chat_grants()` — a
+process-wide `Mutex<HashMap>` — and `decide` consults it before drawing anything, so the next
+call of that tool in that conversation costs no card at all. The key is the conversation, which
+is what the button says: keying it on the bot's session id meant one press in a group chat
+granted the tool for the same bot in every allowed chat, because `bot_session` is one row per
+bot. `/new` drops the grants of the conversation it files, and the map is in memory, so a
+restart forgets them — the honest lifetime for a permission nobody will remember granting.
+`answer()` still reports `Decider::User` — a person did say yes, earlier.
 
 **The lane announces itself (`#1095`).** `setMyCommands` publishes the table filtered to
 `Front::Telegram` once per lane, before the first poll; a typing action ticks every four

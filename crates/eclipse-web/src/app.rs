@@ -3954,7 +3954,9 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                             let mut row = serde_json::json!({
                                 "summary": calls::statement(&c.function.name, &c.function.arguments),
                                 "state": state.as_str(),
-                                "icon": eclipse_core::tools::icon(&c.function.name),
+                                // `#1155`: the placeholder is drawn on no surface — the page reads
+                                // `""` as "no face", which is the terminal's choice too.
+                                "icon": eclipse_core::tools::face(&c.function.name),
                             });
                             // `#656`: the parsed rows travel beside the stored output, so a
                             // reloaded edit draws the same rows as the live run and neither
@@ -7290,6 +7292,14 @@ async fn steer_run(
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return error(StatusCode::BAD_REQUEST, "invalid run id").into_response();
     }
+    // `#1157`: a `!` line is neither a verb nor prose — `chat` refuses it, and this path queued it
+    // as a prompt instead, so `!ls` typed while a run was streaming reached the model as a
+    // follow-up. The refusal is answered before the run is looked up: a settled run answers 404,
+    // which the page reads as "this becomes the next turn", and that is exactly the road a `!` line
+    // must not take. The sentence is `chat`'s own — one table, one wording.
+    if let Some(answer) = verb::bang_refusal(&req.message, st.terminal.enabled) {
+        return error(StatusCode::CONFLICT, answer.text).into_response();
+    }
     let steer = st
         .cancels
         .lock()
@@ -7733,7 +7743,7 @@ async fn chat(
                             "name": name,
                             "arguments": arguments,
                             "summary": summary,
-                            "icon": eclipse_core::tools::icon(&name),
+                            "icon": eclipse_core::tools::face(&name),
                         }),
                     )
                 }
@@ -16512,6 +16522,95 @@ mod tests {
         );
     }
 
+    /// `#1155`: the row a reloaded transcript draws carries the same face the terminal draws, and a
+    /// tool this build has never heard of carries none. The dashboard used to serialise
+    /// `UNKNOWN_TOOL_ICON` here, which the page then painted as `▫️ ` in front of the name — the one
+    /// placeholder the terminal had already decided not to draw.
+    #[tokio::test]
+    async fn a_stored_call_to_a_tool_the_map_does_not_know_is_drawn_with_no_face() {
+        use eclipse_core::message::{FunctionCall, ToolCall};
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let id = st.store.new_id();
+        st.store.append(&id, &Message::user("go")).unwrap();
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+        };
+        st.store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![call("c1", "no_such_tool"), call("c2", "read_file")],
+                ),
+            )
+            .unwrap();
+        let resp = router(st)
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        let calls = body[1]["calls"].as_array().expect("the stored calls");
+        assert_eq!(
+            calls[0]["icon"], "",
+            "no placeholder in front of an unfamiliar tool: {calls:?}"
+        );
+        assert_eq!(
+            calls[1]["icon"],
+            eclipse_core::tools::icon("read_file"),
+            "a tool the map knows keeps its face"
+        );
+    }
+
+    /// `#1157`: `chat()` refuses a leading `!` — the dashboard runs no shell, and forwarding the
+    /// line would turn "run this" into "ask the model about this". The steer path had no such check
+    /// and pushed the text into the run's queue, so `!ls` typed while a run was streaming reached
+    /// the model as a follow-up: the exact behaviour `bang_refusal` exists to prevent, reachable by
+    /// waiting for a run to start.
+    #[tokio::test]
+    async fn a_bang_line_is_refused_on_the_steer_path_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let steer = eclipse_core::steer::Steer::new();
+        st.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            "abc123".to_string(),
+            LiveRun {
+                session: "s1".into(),
+                cancel: Cancel::new(),
+                steer: steer.clone(),
+            },
+        );
+        let app = router(st);
+        let r = app
+            .clone()
+            .oneshot(steer_req("abc123", json!("!ls -la")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let said = text(r).await;
+        assert!(
+            said.contains("`!command` runs a shell in a terminal and nowhere else"),
+            "the refusal is the one `chat` gives: {said}"
+        );
+        assert!(
+            steer.waiting().is_empty(),
+            "nothing was queued for the model"
+        );
+        // Words that are not a bang still queue: the refusal is about the `!`, not the steer path.
+        let r = app
+            .oneshot(steer_req("abc123", json!("use the smaller file")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(steer.waiting().len(), 1);
+    }
+
     /// `#645`: the word reaches the run by the session the composer is holding, because a page has
     /// no run id to name and no keyboard to press. The cancellation is the stream's own token.
     #[tokio::test]
@@ -20063,6 +20162,63 @@ model = \"small\"
         assert!(
             last_guard > replay,
             "the URL is behind the ownership check: {loads}"
+        );
+    }
+
+    /// `#1156`: the counter is what disowns a read in flight, and only `loadSession` bumped it — so
+    /// `+ New session`, a delete and a submitted line emptied the pane and then let the read they had
+    /// overtaken paint the transcript it was holding, over the new one, and set `sessionId` back to
+    /// the session the person had left. Every takeover bumps the same counter the guard compares
+    /// against, and the guard also asks whether a run has taken the pane.
+    #[test]
+    fn a_new_session_a_delete_and_a_submit_disown_the_read_in_flight() {
+        let bump = function_body(INDEX_HTML, "disownRead").expect("one way to disown a read");
+        assert!(
+            bump.contains("sessionSeq++"),
+            "the helper bumps the counter the guard reads: {bump}"
+        );
+        let loads = function_body(INDEX_HTML, "loadSession").expect("loadSession");
+        assert!(
+            loads.contains("const owner = () => seq === sessionSeq && !busy;"),
+            "the guard is the counter and the run that may have taken the pane: {loads}"
+        );
+        // `+ New session`: the empty pane is a takeover, and the disown comes before it is emptied.
+        let new_btn = INDEX_HTML
+            .split("document.getElementById('new').addEventListener")
+            .nth(1)
+            .expect("the new-session button");
+        let disowned = new_btn
+            .find("disownRead()")
+            .expect("the empty pane disowns a read in flight");
+        let cleared = new_btn
+            .find("setView('session')")
+            .expect("the pane is switched");
+        assert!(
+            disowned < cleared,
+            "the read is disowned before the pane is emptied: {new_btn}"
+        );
+        // The delete: the list is rebuilt from the store, so a read that started before it cannot
+        // paint the pane afterwards.
+        let branch = INDEX_HTML
+            .split("if (act === 'delete')")
+            .nth(1)
+            .expect("the delete branch");
+        let write = branch
+            .find("sessionWrite(id, 'delete')")
+            .expect("the write");
+        assert!(
+            branch[write..].contains("disownRead()"),
+            "the delete disowns the read: {branch}"
+        );
+        // And a submitted line, which takes the pane over from whatever was being read.
+        let submit = function_body(INDEX_HTML, "submit").expect("submit");
+        assert!(
+            submit.contains("disownRead()"),
+            "a turn owns the pane it paints into: {submit}"
+        );
+        assert!(
+            INDEX_HTML.matches("disownRead()").count() >= 4,
+            "the helper plus the three takeovers"
         );
     }
 

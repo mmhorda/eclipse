@@ -1307,6 +1307,9 @@ impl ReadFile {
         let mut seen: u64 = 0;
         let mut taken: u64 = 0;
         let mut last: u64 = 0;
+        // `#1147`: the size of the line the page could not even start with, so the refusal can name
+        // it instead of calling it longer than the cap it is under.
+        let mut blocked: Option<usize> = None;
         let mut full = false;
         while let Some(line) = lines.next_line().await.map_err(fail)? {
             seen += 1;
@@ -1319,6 +1322,9 @@ impl ReadFile {
             }
             // The byte cap still binds: paging is not a way around it.
             if body.len() + line.len() + 1 + PAGE_TRAILER > self.max_bytes {
+                if last == 0 {
+                    blocked = Some(line.len());
+                }
                 full = true;
                 continue;
             }
@@ -1327,6 +1333,12 @@ impl ReadFile {
             taken += 1;
             last = seen;
         }
+        // `#1147`: a file with no lines has no line 1 that could be past the end of it. `read_file`
+        // answers `Ok("")` without a `limit`, and a `limit` is not a reason to turn the same file
+        // into an error about paging past the end of it.
+        if seen == 0 && first == 1 {
+            return Ok(String::new());
+        }
         if seen == 0 || first > seen {
             return Err(ToolError::Failed(format!(
                 "{}: line {first} is past the end ({seen} lines)",
@@ -1334,10 +1346,20 @@ impl ReadFile {
             )));
         }
         if last == 0 {
-            return Ok(format!(
-                "[no lines fitted: the next line is longer than tools.max_output_bytes ({} bytes)]",
-                self.max_bytes
-            ));
+            // `#1147`: `PAGE_TRAILER` is reserved *inside* the same cap, so a line can be shorter
+            // than `tools.max_output_bytes` and still not fit a page of it — and the old notice
+            // called exactly that line "longer than tools.max_output_bytes". Measure the line
+            // against the page it missed, and say both numbers.
+            let room = self.max_bytes.saturating_sub(PAGE_TRAILER + 1);
+            return Err(ToolError::Failed(format!(
+                "{}: line {first} is {} bytes, and a page holds {room} bytes (tools.max_output_bytes \
+                 is {}, {} of it reserved for the notice) — read it with `offset` past this line, or \
+                 raise tools.max_output_bytes",
+                path.display(),
+                blocked.unwrap_or(0),
+                self.max_bytes,
+                PAGE_TRAILER
+            )));
         }
         if last < seen {
             body.push_str(&format!(
@@ -2701,6 +2723,8 @@ pub fn icon(name: &str) -> &'static str {
         // The name the build actually registers is `cronjob_manage`, not `cron` (`#1124`).
         "cron" | "cronjob" | "cronjob_manage" => "⏰",
         "tool_call" => "🧩",
+        // The third of the deferral trio (`#1155`): it read a tool's schema, so a clipboard.
+        "tool_describe" => "📋",
         "plugin" | "plugin_publish" | "plugin_install" => "🧩",
         "flares" | "flare" => "🔥",
         "approve" => "✋",
@@ -2752,6 +2776,23 @@ fn family(name: &str) -> &'static str {
 /// draw a placeholder compares against this, so the placeholder stays defined in one place
 /// (`#1124`).
 pub const UNKNOWN_TOOL_ICON: &str = "▫️";
+
+/// The face a surface draws in front of a tool name, or `""` when [`icon`] has no face for it
+/// (`#1124`, `#1155`).
+///
+/// [`icon`] answers the placeholder because a caller listing names in a column still needs a glyph
+/// of some width; every surface that draws a call *beside other calls* draws nothing instead — a
+/// tick already says how the call went, and `▫️` in front of an unfamiliar name is noise. The
+/// terminal made that choice first and the dashboard serialised the placeholder anyway; the choice
+/// lives here now so the two cannot drift apart again.
+pub fn face(name: &str) -> &'static str {
+    let drawn = icon(name);
+    if drawn == UNKNOWN_TOOL_ICON {
+        ""
+    } else {
+        drawn
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3039,6 +3080,34 @@ mod tests {
         // The model request and the listing cannot drift apart.
         assert_eq!(r.specs()[0].function.parameters, d[0].parameters);
         assert_eq!(r.specs()[0].function.description, d[0].description);
+    }
+
+    /// `#1155`: the map has two answers, and they are for two different questions. `icon` still
+    /// names a glyph for a tool it has never heard of, because a list of names reads better in a
+    /// column; `face` answers nothing, because a call drawn beside other calls does not need `▫️`
+    /// in front of an unfamiliar name. Every surface draws `face`, so the terminal and the dashboard
+    /// say the same thing.
+    #[test]
+    fn a_tool_the_map_does_not_know_is_drawn_with_no_face_at_all() {
+        assert_eq!(
+            icon("nonesuch_tool"),
+            UNKNOWN_TOOL_ICON,
+            "the placeholder is still defined, for callers that want a glyph for every name"
+        );
+        assert_eq!(
+            face("nonesuch_tool"),
+            "",
+            "a surface draws nothing in front of an unfamiliar name"
+        );
+        for name in [
+            "read_file",
+            "tool_call",
+            "tool_describe",
+            "mcp__files__read",
+        ] {
+            assert_eq!(face(name), icon(name));
+            assert_ne!(face(name), "", "{name} keeps its face");
+        }
     }
 
     #[test]
@@ -3617,6 +3686,74 @@ mod tests {
             "{}",
             out.output
         );
+    }
+
+    /// `#1147`: a file with no lines has no line 1 that could be past the end of it. `read_file`
+    /// answers `Ok("")` on it without a `limit`; paging must not turn the same file into an error
+    /// about an offset that was never asked for.
+    #[tokio::test]
+    async fn an_empty_file_read_with_a_limit_is_empty_not_past_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let r = builtin(dir.path(), |_| {});
+        let plain = r
+            .dispatch("read_file", r#"{"path":"empty.txt"}"#, &DenyAll)
+            .await;
+        assert!(!plain.is_error, "{}", plain.output);
+        assert_eq!(plain.output, "");
+        for args in [
+            r#"{"path":"empty.txt","limit":10}"#,
+            r#"{"path":"empty.txt","offset":1,"limit":1}"#,
+        ] {
+            let paged = r.dispatch("read_file", args, &DenyAll).await;
+            assert!(!paged.is_error, "{args}: {}", paged.output);
+            assert_eq!(paged.output, "", "an empty page, not a refusal: {args}");
+        }
+        // An offset the file really cannot reach is still named.
+        let out = r
+            .dispatch("read_file", r#"{"path":"empty.txt","offset":2}"#, &DenyAll)
+            .await;
+        assert!(
+            out.is_error && out.output.contains("past the end"),
+            "{}",
+            out.output
+        );
+    }
+
+    /// `#1147`: the trailer's bytes are reserved inside the same cap, so a line can be *shorter*
+    /// than `tools.max_output_bytes` and still not fit on a page of it. The old notice called that
+    /// line "longer than tools.max_output_bytes"; the refusal now measures it against the page.
+    #[tokio::test]
+    async fn a_line_that_misses_the_page_is_measured_against_the_page_not_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 4096usize;
+        let long = "z".repeat(cap - 20); // under the cap, over what a page has left for a line
+        std::fs::write(dir.path().join("one.txt"), format!("{long}\n")).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = cap);
+        let out = r
+            .dispatch("read_file", r#"{"path":"one.txt","limit":10}"#, &DenyAll)
+            .await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            !out.output.contains("longer than tools.max_output_bytes"),
+            "a line under the cap is not called longer than the cap: {}",
+            out.output
+        );
+        assert!(
+            out.output
+                .contains(&format!("line 1 is {} bytes", cap - 20)),
+            "the refusal names the line's size: {}",
+            out.output
+        );
+        // The same file read as one long-but-fitting line still pages: the refusal is about this
+        // page, not about the cap.
+        let fits = "y".repeat(cap - PAGE_TRAILER - 1);
+        std::fs::write(dir.path().join("fits.txt"), format!("{fits}\n")).unwrap();
+        let out = r
+            .dispatch("read_file", r#"{"path":"fits.txt","limit":10}"#, &DenyAll)
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.starts_with(&fits), "the line fits and is read");
     }
 
     /// `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes — and the "not a

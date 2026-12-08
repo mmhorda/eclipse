@@ -2563,10 +2563,20 @@
   // the newer click's own load does the drawing.
   let sessionSeq = 0;
 
+  // `#1156`: the guard is only as good as its invalidation. `loadSession` bumped the counter, but
+  // every *other* thing a person does to the pane — `+ New session`, a delete, a submitted line —
+  // emptied or repainted it without bumping, so a read already in flight still called itself the
+  // owner: it landed last, painted the transcript of the session they had left, and set `sessionId`
+  // back to it, which would have sent the next message into a session they thought they were gone
+  // from. One name for the bump, so the next takeover cannot forget it.
+  function disownRead() { sessionSeq++; }
+
   async function loadSession(id) {
     if (busy) return;
     const seq = ++sessionSeq;
-    const owner = () => seq === sessionSeq;
+    // A run that started while this read was in flight owns the pane too: `busy` is checked as well
+    // as the counter, because the pane a run is writing into is not a stored transcript.
+    const owner = () => seq === sessionSeq && !busy;
     await displayReady;
     if (!owner()) return;
     let r;
@@ -2710,6 +2720,9 @@
       }
       if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
       if (await sessionWrite(id, 'delete')) {
+        // `#1156`: the list is rebuilt from the store below, and a read that started before this
+        // delete must not paint the pane afterwards.
+        disownRead();
         if (sessionId === id) { sessionId = null; clearLog(); clearStats(); writeUrl(null); }
         status.textContent = 'deleted ' + id;
         await afterWrite();
@@ -2718,6 +2731,8 @@
   });
   document.getElementById('new').addEventListener('click', () => {
     if (busy) return;
+    // `#1156`: an empty pane is a takeover — a read in flight must not paint over it.
+    disownRead();
     setView('session');
     sessionId = null; clearLog(); markActive(); clearStats(); paintPanel(null); writeUrl(null); input.focus();
   });
@@ -5711,6 +5726,9 @@
       attached.push(...attachedBefore);
       renderAttached();
     };
+    // `#1156`: the line about to go owns the pane from here, so a session read still in flight is
+    // disowned rather than left to paint a stored transcript over this turn.
+    disownRead();
     busy = true;
     runStopped = false;
     endBlocks();

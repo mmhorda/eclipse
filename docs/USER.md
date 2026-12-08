@@ -3250,7 +3250,9 @@ bridge (you ran it outside a run) — so `&&` chains behave.
 
 `execute_code` is the same machinery without a file that keeps its name: the model writes code for
 one job, it runs in the **workspace**, and the file is deleted afterwards. Use `script` for a
-program worth keeping and `execute_code` for a one-off.
+program worth keeping and `execute_code` for a one-off. A shebang in the code picks the interpreter
+when it is one this tool runs, and its flags are kept — `#!/bin/bash -e` still stops on the first
+error — and a shebang below a blank first line counts as the declaration just the same.
 
 ### Deferring tools
 
@@ -3571,8 +3573,8 @@ Every Telegram message routed to `<name>` runs on that bot's agent and reuses it
 **A call that needs a person is a card.** Three answers, on one row: `✅ Allow`, `🟢 Allow for
 this session`, `⛔ Deny`. The turn waits for the press; the model is told which it was, and the
 log records the person — not the lane — as the decider. **Allow for this session** is a
-standing yes for that tool in that conversation: no card again until the session ends, and
-another session still asks (a grant lives in the gateway's memory, so a restart forgets it — a
+standing yes for that tool in that conversation: no card again there until the session ends
+(`/new` forgets it), and another chat still asks (a grant lives in the gateway's memory, so a restart forgets it — a
 permission nobody remembers giving should not outlive the process that showed the card). A card
 nobody answers in five minutes refuses the call and says the clock did, because a turn that
 waits for ever on a phone nobody is holding is a turn that has hung. The `question` tool draws
@@ -3598,15 +3600,19 @@ line (`@nox /help`).
 
 **`/model` is a picker, not a sentence.** With no argument it draws one button per model the
 route's endpoint serves, and a provider step first when the configuration declares more than
-one route — a model name is checked against the endpoint that will serve it, so where to look
-comes before what to look at. A press switches the model on the **bot's** conversation (the
+one endpoint — lanes that share an endpoint are one row under it, so two routes on one endpoint
+are nothing to choose between. A model name is checked against the endpoint that will serve it,
+so where to look comes before what to look at. A press switches the model on the **bot's** conversation (the
 dashboard's agent is left alone), answers in the client, and rewrites the card into what
 happened. `/model <name>` still sets one by name on the same agent.
 
 **What you send comes through.** A photo is carried to the model as bytes — it looks at
 the picture, not at a path. A document, a video or an audio file is saved under
 `<temp>/eclipse-telegram/<chat>/` and the prompt names the path, so the model can open it
-with its own tools and say where it was. A voice note is transcribed too when this install
+with its own tools and say where it was. Telegram says how big a file is before it is fetched,
+and one past 50 MB is refused with a line instead of a download — the inbox is on the temp
+filesystem, so its bytes are RAM. That inbox keeps itself bounded too: past 128 MB or 32 files
+in one chat, the oldest go first. A voice note is transcribed too when this install
 has an `[audio] transcribe` route (`eclipse doctor` says); with no route the file is kept
 and its path is named, which is still an answer. A photo with no caption is a turn — the
 attachment *is* the message — and a picture past 10 MB is refused as a picture with a line
@@ -3619,9 +3625,9 @@ Same marker as every other Eclipse surface, so a model that learned it in the te
 needs no second habit here. A file that cannot be sent is reported in the chat instead of
 disappearing.
 
-**`/model` in a chat draws a card.** `📡` marks an endpoint row and the card's first line says
-which model the lane is on, so a pick is never a guess about the current state; the model rows are
-plain names. `/model` changes the *bot's* model, not the dashboard's: a chat answers on the model it
+**`/model` in a chat draws a card.** The card's first line says which model the lane is on, so a
+pick is never a guess about the current state; an endpoint row is plain text — its id, the lanes
+that share it and how many models it serves — and the model rows are plain names. `/model` changes the *bot's* model, not the dashboard's: a chat answers on the model it
 was told to use. Running `/model` twice does **not** stack cards — the second one redraws the first
 in place, the way a prompt is redrawn in a shell — and `✖ Close` (on every picker's last row) deletes
 the card and retires its buttons.
