@@ -93,7 +93,19 @@ fn remember(shell: &OsStr, home: Option<OsString>, value: &OsString) {
 /// The inherited value is a *floor*, not the truth: a service may legitimately have been given a
 /// directory the login shell does not have, and dropping it would trade one blind spot for another.
 pub fn path_floor() -> Option<OsString> {
-    merge(std::env::var_os("PATH"), login_path())
+    floor_of(std::env::var_os("PATH"), login_path())
+}
+
+/// The floor with its fallback made explicit (#1148).
+///
+/// `merge` answers nothing in two cases — neither side held a directory, or one of them cannot be
+/// written into a `PATH` — and its own comment has always said the inherited value is the safe
+/// answer there. The caller used to discard that: with `clear_env()` already run, a `None` left the
+/// child with **no `PATH` variable at all**, so every command was "not found" rather than "not on
+/// the service PATH" — a rare trigger with a total failure.
+fn floor_of(inherited: Option<OsString>, login: Option<OsString>) -> Option<OsString> {
+    let fallback = inherited.clone();
+    merge(inherited, login).or(fallback)
 }
 
 /// Login first (so the person's own directories win), then anything the inherited value adds.
