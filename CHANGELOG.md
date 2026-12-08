@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.14] — 2026-12-08
+
 ### Telegram
 - **An attachment is fetched inside the turn, not in the poll loop** (#1138). `ingest` was awaited
   in the `getUpdates` loop while its download allowed 300 s, so one large photo on a slow link froze
