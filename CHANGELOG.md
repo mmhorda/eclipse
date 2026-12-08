@@ -6,6 +6,90 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.22] — 2026-12-08
+
+The fix batch from audit 0248: seventeen defects filed against the code written the day before,
+fifteen of them fixed here and the two docs ones in this same tree. The pair that mattered is in
+the approval gate, where a wrong answer is a destructive command run with no card.
+
+### Risk
+- **A wrapper's command flag is found wherever it sits, and however it is spelled** (#1203). The
+  payload scan looked only at the word right after a wrapper and compared it as an exact string, so
+  `flock -n -c 'rm -rf build'`, `flock --command='rm -rf build'`, `env --split-string='rm -rf build'`
+  and `env -S'rm -rf build'` all classified harmless — the classifier walked the wrapper's own
+  operands, read `-rf` as trivia and named the word after it the program. It now walks the wrapper's
+  flags, steps over the ones that take a value, and accepts a glued payload, so the command flag is
+  found where the shell would find it. Proven by compiling the tree's own `risk.rs` standalone and
+  printing the table beside the harmless spellings.
+- **A quoted or backslashed wrapper is the wrapper the shell runs** (#1204). `basename` split on `/`
+  only while its own doc comment promised `\env` was `env`, so `\env rm -rf build`,
+  `'env' rm -rf build` and `"/usr/bin/env" rm -rf build` never matched the wrapper table and the
+  program behind them was never classified. The quotes and the escape come off first, and the
+  program behind a wrapper written either way is now the program.
+
+### Telegram
+- **A press answers its callback exactly once, and the answer carries the toast** (#1205). The lane
+  answered the callback, then answered it again with the toast on every path that drew nothing;
+  Telegram refuses the second answer, so "closed — the message itself stays" never appeared — and
+  because nothing was redrawn either, a `✖ Close` whose delete failed left a live card with dead
+  buttons under it. A failed delete and a bot that cannot run now redraw the card without buttons.
+- **The edit path honours `downgrade: false`** (#1209). `send_message` checked the flag and
+  `edit_message_text` did not, so a 400 on a progress edit cleared the parse mode and resent the
+  same HTML — the chat then kept showing raw `<b>`, `<pre>` and `<blockquote>`.
+- **A block over the budget is clipped, not sent** (#1210). Trimming dropped the oldest entries and
+  never measured what was left: one entry — a shell command, unclipped — can be over the ceiling by
+  itself, and a message past it is a 400, after which the block went silent for the rest of the
+  turn. The final rendering is cut to the budget, on an entity boundary, with a `…` that says so.
+- **`sendAudio` is decided by the bytes** (#1211). `delivery_of` sniffed the container and the
+  `sendAudio` arm then re-decided from the file extension, so WAV bytes named `.mp3` went to a
+  method that refuses them and MP3 bytes named `.wav` were downgraded to a download the chat could
+  have played. The sniff answers, and the extension is the fallback only when there is no header.
+
+### Presentation
+- **An empty search says so instead of counting a line** (#1212). A content search with no hits
+  answers prose and a paginated name search ends with a `[…]` notice; both were counted as files, so
+  a search that found nothing read "1 file".
+- **Output that only starts with a bracket is clipped, not summarised** (#1213). The shape test sent
+  anything beginning with `{` or `[` to the JSON reader, which failed and answered "returned a
+  result" — `[INFO] 42 rows processed` lost its content. A body that does not parse falls through to
+  its own first line.
+- **`read_file`'s notice is its own last line** (#1214). It was found with `rfind` anywhere in the
+  body, so a small file whose *content* mentioned `[lines …]` replaced its honest count with what
+  the content said. The last non-empty line is read, and both numbers must be digits.
+- **The no-JSON guard reads the registry** (#1215). It iterated twelve hardcoded names, so a tool
+  added to the registry was uncovered by construction and the test stayed green — `#1129`'s trap one
+  layer over. Every registered tool now has to have a case, and the test fails when one does not.
+
+### Terminal
+- **A repeat is the same call and the same outcome** (#1207). The collapse compared name and
+  arguments and only required the follower to be finished, so an identical call that failed right
+  after one that succeeded was absorbed into the leader and drawn `✓ … ×2`: the failure left the
+  transcript, which is the opposite of what a terminal is for.
+- **An on-screen repeat after a printed one still collapses** (#1208). The scan consumed a whole run
+  before deciding, and the guard then rejected the run because its leader was in the scrollback —
+  taking the on-screen members with it. The scan steps one block at a time through the printed part,
+  so the first on-screen member leads.
+- **`/cancel` on a settled flare run says "already finished"** (#1216). `cancel_flare_run` wrote the
+  flag with no `state` predicate, so it answered "cancel requested — a running one stops at its next
+  boundary" about a run that had already ended. It updates only a running row and returns what it
+  did (requested, settled, unknown), which `eclipse flares cancel`, `/cancel <id>` and the dashboard
+  route all report honestly; a settled run on the page is a 409, not a 404.
+- **`/new` forgets the previous session's panel** (#1217). `flares` and the panel's folds were not
+  cleared with the plan and the children, and the panel is repainted on the one-second clock — so a
+  fresh session drew the old one's runs above the prompt until the next tick.
+
+### Dashboard
+- **A `×N` row owns every call it swallowed** (#1206). The collapse returned the leader without
+  recording the second `call_id`, so its result fell back to "the oldest row with this name and no
+  output" — duplicating the bubble, overwriting an edit's diff, or swapping two rows when the calls
+  finished out of order. The row keeps the set of ids it stands for and `callRow` matches any of
+  them.
+
+### Docs
+- **`TODO.md`'s status block measures the tree it ships with** (#1218): 0.24.22, 197 735 lines,
+  2 791 test functions, counted on the release branch.
+- **The changelog no longer promises `×2` for three calls** (#1219). The count is `×N`.
+
 ## [0.24.21] — 2026-12-08
 
 ### Skills
@@ -113,7 +197,7 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `eclipse_core::present` (`💻 Running` with the command in a block beneath it, `📄 Reading
   plan.md from line 40`), the verdict counts what the tool did (`✔ 12 matches in 3 files`,
   `✔ exit 0 · 14 lines`), a tool this build has never heard of is described by itself or named
-  but never dumped, three identical calls collapse into one row with `×2`, back-to-back commands
+  but never dumped, repeated identical calls collapse into one row with `×N`, back-to-back commands
   drop the repeated header, and the block is drawn in Bot API HTML — every value escaped, so a
   command containing `</b>` cannot break it — with a plain rendering of the same entries that it
   falls back to if a chat refuses the entities. A transcript used to exist only inside the
