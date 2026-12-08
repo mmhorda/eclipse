@@ -3,6 +3,7 @@ name: prove-it
 description: "Use before reporting that something works: how to make the claim true, and what does not count"
 version: 1.0.0
 license: MIT
+requires: [shell, read_file]
 metadata:
   hermes:
     tags: [verification, evidence, claims]

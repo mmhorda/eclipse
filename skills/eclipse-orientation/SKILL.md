@@ -3,6 +3,7 @@ name: eclipse-orientation
 description: "Use when new to this install: where things live, which tool to reach for, what the sandbox hides"
 version: 1.0.0
 license: MIT
+requires: [shell, read_file]
 metadata:
   hermes:
     tags: [orientation, layout, sandbox, config]
