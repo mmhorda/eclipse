@@ -4282,6 +4282,10 @@ mod tests {
         edited: Arc<Mutex<Vec<(i64, String)>>>,
         /// The command names the lane published with `setMyCommands`.
         published: Arc<Mutex<Vec<String>>>,
+        /// How many replies have gone out, as a value a test can *await* (`#1176`): the count is
+        /// what those tests assert, but polling a number inside a window is what made them fail on
+        /// a loaded runner with nothing wrong in the lane.
+        sent_count: Arc<tokio::sync::watch::Sender<usize>>,
         /// Every upload, as `(method, file name)` — what a reply handed over (`#1095`).
         uploaded: Arc<Mutex<Vec<(String, String)>>>,
         /// Every `deleteMessage`, by id — how a closed card leaves the chat (`#1095`).
@@ -4308,6 +4312,9 @@ mod tests {
         async fn start(batches: Vec<serde_json::Value>) -> Self {
             let queue = Arc::new(Mutex::new(VecDeque::from(batches)));
             let sent = Arc::new(Mutex::new(Vec::<RecordedSend>::new()));
+            // `#1176`: the same count as a value a test can wait on. `send` keeps the latest one,
+            // so a waiter that arrives late still sees it.
+            let sent_count = Arc::new(tokio::sync::watch::channel(0usize).0);
             let offsets = Arc::new(Mutex::new(Vec::<Option<i64>>::new()));
             let answered = Arc::new(Mutex::new(Vec::<String>::new()));
             let reject_markdown = Arc::new(AtomicBool::new(false));
@@ -4325,6 +4332,7 @@ mod tests {
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
+            let notice = Arc::clone(&sent_count);
             let o = Arc::clone(&offsets);
             let a = Arc::clone(&answered);
             let rej = Arc::clone(&reject_markdown);
@@ -4358,6 +4366,7 @@ mod tests {
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let q = Arc::clone(&q);
                     let s = Arc::clone(&s);
+                    let notice = Arc::clone(&notice);
                     let o = Arc::clone(&o);
                     let a = Arc::clone(&a);
                     let rej = Arc::clone(&rej);
@@ -4462,13 +4471,18 @@ mod tests {
                                                 .to_string(),
                                         )
                                     } else {
-                                        s.lock().unwrap().push(RecordedSend {
-                                            chat_id: v["chat_id"].as_i64().unwrap_or(0),
-                                            text: v["text"].as_str().unwrap_or("").to_string(),
-                                            thread: v["message_thread_id"].as_i64(),
-                                            parse_mode,
-                                            markup,
-                                        });
+                                        let len = {
+                                            let mut sent = s.lock().unwrap();
+                                            sent.push(RecordedSend {
+                                                chat_id: v["chat_id"].as_i64().unwrap_or(0),
+                                                text: v["text"].as_str().unwrap_or("").to_string(),
+                                                thread: v["message_thread_id"].as_i64(),
+                                                parse_mode,
+                                                markup,
+                                            });
+                                            sent.len()
+                                        };
+                                        let _ = notice.send(len);
                                         ("200 OK", ok)
                                     }
                                 }
@@ -4598,6 +4612,7 @@ mod tests {
             Self {
                 base_url: format!("http://{addr}"),
                 sent,
+                sent_count,
                 offsets,
                 answered,
                 reject_markdown,
@@ -4776,16 +4791,28 @@ mod tests {
     }
 
     /// Wait for `n` replies and hand back everything that was sent.
+    ///
+    /// `#1176`: the wait is on the stub's own events, not on a polled count. The count is what a
+    /// test asserts; a *window* on it is what made the lane-ordering tests fail on a loaded runner
+    /// — a suite of 78 lanes delays the scheduling of the lane's task, and the delay read as a
+    /// reply that never arrived, on a tree where nothing was wrong. The ceiling here is a hang
+    /// guard, not the assertion: a reply that genuinely never comes still fails, and the message
+    /// still says what did arrive.
     async fn wait_for_sends(tg: &FakeTelegram, n: usize) -> Vec<RecordedSend> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tg.sent.lock().unwrap().len() < n {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for {n} replies; got {:?}",
-                tg.sent.lock().unwrap()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut count = tg.sent_count.subscribe();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while *count.borrow_and_update() < n {
+            if tokio::time::timeout_at(deadline, count.changed())
+                .await
+                .is_err()
+            {
+                panic!(
+                    "timed out waiting for {n} replies; got {:?}",
+                    tg.sent.lock().unwrap()
+                );
+            }
         }
+        // The settle every caller already relied on: a stray reply would arrive in this window.
         tokio::time::sleep(Duration::from_millis(80)).await;
         tg.sent.lock().unwrap().clone()
     }
@@ -6681,18 +6708,11 @@ allowed_chats = []
             fast_timings(),
         );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tg.sent.lock().unwrap().len() < 2 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for two Telegram replies; got {:?}",
-                tg.sent.lock().unwrap()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // `#1176`: two replies, waited for as events. Polling the count inside a window is what
+        // made this one fail one run in three under the full suite.
+        let sent = wait_for_sends(&tg, 2).await;
         adapters.shutdown();
 
-        let sent = tg.sent.lock().unwrap().clone();
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].chat_id, 42);
         assert_eq!(sent[0].text, "nox: first question");
@@ -6933,20 +6953,10 @@ allowed_chats = []
             fast_timings(),
         );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tg.sent.lock().unwrap().len() < 3 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for three addressed replies; got {:?}",
-                tg.sent.lock().unwrap()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Give one more poll tick to confirm no stray reply is sent for the unaddressed update.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // `#1176`: the three addressed replies, waited for as events. The helper's settle window
+        // is the confirmation that the unaddressed update drew no stray reply.
+        let sent = wait_for_sends(&tg, 3).await;
         adapters.shutdown();
-
-        let sent = tg.sent.lock().unwrap().clone();
         assert_eq!(
             sent.len(),
             3,
