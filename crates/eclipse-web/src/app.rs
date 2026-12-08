@@ -2167,11 +2167,23 @@ async fn index(
             // `/api/sessions/:id/activity` — a reload must not be the thing that loses the run
             // somebody fired.
             let store = st.store.clone();
-            let flares = blocking(move || store.flare_runs(PANEL_FLARES))
+            let flare_id = id.clone();
+            let flares = blocking(move || store.flare_runs_for(Some(&flare_id), PANEL_FLARES))
                 .await
                 .and_then(std::result::Result::ok)
                 .unwrap_or_default();
-            panel_html(plan.as_ref(), &tasks, &queued, &children, &flares)
+            // `#1191`: this session's runs, plus anything still going. The ledger is box-wide and
+            // this region is one session's screen, so an unscoped read put every run the machine
+            // had ever done under a conversation that had fired none — and three old failures
+            // opened the section by themselves.
+            panel_html(
+                plan.as_ref(),
+                &tasks,
+                &queued,
+                &children,
+                &flares,
+                eclipse_core::panel::Scope::Session(Some(&id)),
+            )
         }
         _ => "<div id=\"panel\" hidden></div>".to_string(),
     };
@@ -4106,18 +4118,14 @@ fn panel_json(
     queued: &[String],
     children: &[eclipse_core::tools_delegate::ChildRun],
     flares: &[FlareRunRow],
+    scope: eclipse_core::panel::Scope<'_>,
 ) -> serde_json::Value {
     let counts = eclipse_core::panel::counts(plan, tasks, queued, children, flares);
-    // `#1183`: the page's panel is the box's, not one session's — the dashboard has no session
-    // in hand when it draws it — so every failure it lists is one of its own rows.
-    let sections = eclipse_core::panel::sections_whole(
-        plan,
-        tasks,
-        queued,
-        children,
-        flares,
-        eclipse_core::panel::Scope::All,
-    );
+    // `#1183`/`#1191`: whose rows this is. The page draws one session's panel, so the scope is
+    // that session — not `All`, which drew the box's ledger and made another session's old
+    // failure open the section.
+    let sections =
+        eclipse_core::panel::sections_whole(plan, tasks, queued, children, flares, scope);
     json!({
         "counts": {
             "plan": counts.plan.0,
@@ -4156,17 +4164,11 @@ fn panel_html(
     queued: &[String],
     children: &[eclipse_core::tools_delegate::ChildRun],
     flares: &[FlareRunRow],
+    scope: eclipse_core::panel::Scope<'_>,
 ) -> String {
-    // `#1183`: the page's panel is the box's, not one session's — the dashboard has no session
-    // in hand when it draws it — so every failure it lists is one of its own rows.
-    let sections = eclipse_core::panel::sections_whole(
-        plan,
-        tasks,
-        queued,
-        children,
-        flares,
-        eclipse_core::panel::Scope::All,
-    );
+    // `#1183`/`#1191`: the scope is the session the page was served for.
+    let sections =
+        eclipse_core::panel::sections_whole(plan, tasks, queued, children, flares, scope);
     if sections.is_empty() {
         return "<div id=\"panel\" hidden></div>".to_string();
     }
@@ -4236,9 +4238,11 @@ async fn get_activity(State(st): State<Shared>, Path(id): Path<String>) -> Respo
         .and_then(std::result::Result::ok)
         .unwrap_or_default();
     // `#1166`: the flare ledger, so a run started in a shell or from this page's own Flares tab
-    // shows up above the composer without anyone opening that tab.
+    // shows up above the composer without anyone opening that tab. `#1191`: scoped to this
+    // session plus whatever is still running, so the repaint cannot disagree with the served page.
     let store = st.store.clone();
-    let flares = blocking(move || store.flare_runs(PANEL_FLARES))
+    let flare_id = id.clone();
+    let flares = blocking(move || store.flare_runs_for(Some(&flare_id), PANEL_FLARES))
         .await
         .and_then(std::result::Result::ok)
         .unwrap_or_default();
@@ -4248,6 +4252,7 @@ async fn get_activity(State(st): State<Shared>, Path(id): Path<String>) -> Respo
         &queued,
         &children,
         &flares,
+        eclipse_core::panel::Scope::Session(Some(&id)),
     ))
     .into_response()
 }
@@ -19246,6 +19251,101 @@ adapter = "telegram"
         );
     }
 
+    /// `#1191`: the panel above the composer is one session's, and the dashboard serves it for one
+    /// session. The ledger is box-wide, so a run another session fired is history here once it has
+    /// finished — and because a failed row is news, drawing one opened the section by itself on a
+    /// conversation that had fired nothing.
+    #[test]
+    fn another_sessions_finished_run_is_neither_drawn_nor_news_on_the_page() {
+        let finished = FlareRunRow {
+            id: "run-theirs".into(),
+            task: "audit the docs".into(),
+            state: "failed".into(),
+            routes: vec!["local".into()],
+            jobs: 1,
+            parent: Some("other".into()),
+            started_ms: 1,
+            finished_ms: Some(2),
+            prompt_tokens: Some(10),
+            completion_tokens: Some(1),
+            iterations: 1,
+        };
+        let mut going = finished.clone();
+        going.id = "run-going".into();
+        going.state = "running".into();
+        going.finished_ms = None;
+        let scope = eclipse_core::panel::Scope::Session(Some("mine"));
+
+        // A finished run of another session is history: no section at all, so nothing to open.
+        let html = panel_html(None, &[], &[], &[], std::slice::from_ref(&finished), scope);
+        assert!(html.contains("hidden"), "nothing to draw: {html}");
+        assert!(!html.contains("run-theirs"), "{html}");
+
+        // A run still going is drawn wherever it was started, and it is not news.
+        let html = panel_html(
+            None,
+            &[],
+            &[],
+            &[],
+            &[finished.clone(), going.clone()],
+            scope,
+        );
+        assert!(
+            html.contains("run-going"),
+            "a run in flight is drawn: {html}"
+        );
+        assert!(
+            !html.contains("run-theirs"),
+            "the finished one is not: {html}"
+        );
+
+        // The repaint sees exactly what the served document saw.
+        let panel = panel_json(None, &[], &[], &[], &[finished, going], scope);
+        let sections = panel["sections"].as_array().expect("a stack");
+        assert_eq!(sections.len(), 1, "one section: {panel}");
+        assert_eq!(sections[0]["kind"], "flares");
+        assert_eq!(sections[0]["rows"].as_array().expect("rows").len(), 1);
+        assert_eq!(sections[0]["rows"][0]["run"], "run-going");
+        assert_eq!(sections[0]["news"], false, "a run in flight is not news");
+    }
+
+    /// `#1191`: the route the page repaints from answers one session's stack. The bug was the
+    /// *read*, not the builder — an unscoped `flare_runs` put another session's failed run under a
+    /// conversation that had fired nothing, and a failed row is news, so the section opened itself.
+    #[tokio::test]
+    async fn the_activity_route_draws_only_this_sessions_finished_flares() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state_with(dir.path(), true, None);
+        st.store
+            .begin_flare_run(
+                "run-theirs",
+                "audit the docs",
+                &["local".to_string()],
+                1,
+                "other-session",
+            )
+            .unwrap();
+        st.store
+            .finish_flare_run("run-theirs", "failed", Some(10), Some(1), 1)
+            .unwrap();
+        let r = router(st)
+            .oneshot(get_req("/api/sessions/900-1-0/activity", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = body_text(r).await;
+        assert!(
+            !body.contains("run-theirs"),
+            "another session's run is not this panel's: {body}"
+        );
+        // The count is the ledger's (zero runs of this session's), and a panel with nothing in it
+        // is an empty stack — the section is what would have opened itself.
+        assert!(
+            body.contains("\"sections\":[]"),
+            "no run of its own means no section to open: {body}"
+        );
+    }
+
     /// `#1166`: the JSON the page repaints the panel from says, per row, which id stops it — and
     /// only while the row is still going. A flare row's is its run, a background row's is its
     /// session, and a plan step, a queued word or a run that already ended is `null`, so the page
@@ -19258,7 +19358,7 @@ adapter = "telegram"
             state: "running".into(),
             routes: vec!["fast".into()],
             jobs: 1,
-            parent: None,
+            parent: Some("s1".into()),
             started_ms: 1,
             finished_ms: None,
             prompt_tokens: None,
@@ -19295,7 +19395,15 @@ adapter = "telegram"
         ];
         let queued = vec!["hold on".to_string()];
         let children: Vec<eclipse_core::tools_delegate::ChildRun> = Vec::new();
-        let panel = panel_json(None, &tasks, &queued, &children, &[run, ended]);
+        // `#1191`: the runs a panel may show are this session's, so the fixture names one.
+        let panel = panel_json(
+            None,
+            &tasks,
+            &queued,
+            &children,
+            &[run, ended],
+            eclipse_core::panel::Scope::Session(Some("s1")),
+        );
         let sections = panel["sections"].as_array().expect("a stack");
         let section = |kind: &str| {
             sections
