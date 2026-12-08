@@ -1675,13 +1675,28 @@ mod tests {
         let child = Cancel::new();
         let watch = watch_cancel(parent.clone(), child.clone(), store.clone(), "r1".into());
         assert!(!child.is_cancelled(), "nothing has asked it to stop");
-        store.cancel_flare_run("r1").unwrap();
+        // `#1216`: only a running row is asked, and it says so.
+        assert_eq!(
+            store.cancel_flare_run("r1").unwrap(),
+            crate::session::CancelRun::Requested
+        );
         tokio::time::sleep(CANCEL_POLL * 3).await;
         assert!(
             child.is_cancelled(),
             "the store's flag reached the child that was already running"
         );
         watch.abort();
+
+        // A run that has already ended cannot be asked for anything (`#1216`).
+        store.finish_flare_run("r1", "done", None, None, 1).unwrap();
+        assert_eq!(
+            store.cancel_flare_run("r1").unwrap(),
+            crate::session::CancelRun::Settled
+        );
+        assert_eq!(
+            store.cancel_flare_run("no such run").unwrap(),
+            crate::session::CancelRun::Unknown
+        );
 
         // And the parent's own token still works, which is the path Esc takes in-process.
         let (parent, child) = (Cancel::new(), Cancel::new());

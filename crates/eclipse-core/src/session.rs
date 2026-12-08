@@ -832,6 +832,17 @@ pub fn validate_id(id: &str) -> Result<()> {
     }
 }
 
+/// What [`SessionStore::cancel_flare_run`] did (`#1216`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelRun {
+    /// A running row was flagged; the run stops at its next boundary.
+    Requested,
+    /// The row exists and has already ended.
+    Settled,
+    /// No such run in this ledger.
+    Unknown,
+}
+
 impl SessionStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -1738,13 +1749,29 @@ impl SessionStore {
 
     /// Ask a run to stop, from any process. The run checks between children, so a queued flare
     /// is dropped before it starts rather than after it has paid for its first turn.
-    pub fn cancel_flare_run(&self, id: &str) -> Result<bool> {
+    ///
+    /// `#1216`: the flag is a request, and a run that has already ended cannot be asked for
+    /// anything. The update is restricted to a running row — the old one flagged `done`, `failed`
+    /// and `cancelled` rows too, so every front said "cancel requested" about a run that was over —
+    /// and the settled case is its own answer, so a front can say "already finished" rather than
+    /// "no such run".
+    pub fn cancel_flare_run(&self, id: &str) -> Result<CancelRun> {
         self.with_db(|db| {
             let n = db.conn.execute(
-                "UPDATE flare_runs SET cancel_requested = 1 WHERE id = ?1",
+                "UPDATE flare_runs SET cancel_requested = 1 WHERE id = ?1 AND state = 'running'",
                 params![id],
             )?;
-            Ok(n > 0)
+            if n > 0 {
+                return Ok(CancelRun::Requested);
+            }
+            let mut stmt = db
+                .conn
+                .prepare("SELECT state FROM flare_runs WHERE id = ?1")?;
+            let mut rows = stmt.query(params![id])?;
+            Ok(match rows.next()? {
+                Some(_) => CancelRun::Settled,
+                None => CancelRun::Unknown,
+            })
         })
     }
 
