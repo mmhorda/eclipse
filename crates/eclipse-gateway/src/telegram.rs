@@ -2057,24 +2057,37 @@ async fn edit_message_text(
     }
 }
 
-/// Split a reply into Telegram-sized chunks (<= `max_chars` Unicode scalar values), preferring
+/// Split a reply into Telegram-sized chunks (<= `max_units` **UTF-16 code units**), preferring
 /// newline boundaries when available.
-fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<&str> {
-    if max_chars == 0 || text.chars().count() <= max_chars {
+///
+/// `#1142`: the Bot API's 4096 is counted in UTF-16 code units, not Unicode scalar values, so
+/// every astral-plane character — an emoji, `𝕏`, most of what a chat reply is decorated with —
+/// costs two. Counting `chars()` let a reply of 2049–4096 emoji pass as one chunk of up to 8192
+/// units, `sendMessage` answered 400 `message is too long`, and the retry policy does not make a
+/// 400 go away: the answer was lost after the turn had already run.
+fn split_telegram_chunks(text: &str, max_units: usize) -> Vec<&str> {
+    if max_units == 0 || text.encode_utf16().count() <= max_units {
         return vec![text];
     }
     let mut chunks = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        if rest.chars().count() <= max_chars {
+        if rest.encode_utf16().count() <= max_units {
             chunks.push(rest);
             break;
         }
-        let hard_byte = rest
-            .char_indices()
-            .nth(max_chars)
-            .map(|(i, _)| i)
-            .unwrap_or(rest.len());
+        // The byte offset where the chunk ends: whole characters, counted the way Telegram
+        // counts them.
+        let mut used = 0usize;
+        let mut hard_byte = rest.len();
+        for (i, ch) in rest.char_indices() {
+            let width = ch.len_utf16();
+            if used + width > max_units {
+                hard_byte = i;
+                break;
+            }
+            used += width;
+        }
         let split_at = rest[..hard_byte]
             .rfind('\n')
             .filter(|pos| *pos > 0)
@@ -5335,6 +5348,30 @@ allowed_chats = []
             user_texts.contains(&"[reply to Max: why is this build red?]\nfix that"),
             "{user_texts:?}"
         );
+    }
+
+    /// `#1142`: the 4096 limit is UTF-16 code units, so a chunk of astral-plane characters has to
+    /// be counted in them. 3000 `𝕏` is 3000 scalar values and 6000 units — one chunk by `chars()`,
+    /// which `sendMessage` refuses with a 400 and the reply is lost.
+    #[test]
+    fn a_reply_of_astral_characters_is_split_by_utf16_code_units() {
+        let wide = "𝕏".repeat(3000);
+        let chunks = split_telegram_chunks(&wide, TELEGRAM_MAX_MESSAGE_CHARS);
+        assert!(chunks.len() > 1, "one chunk of 6000 units is too long");
+        for chunk in &chunks {
+            assert!(
+                chunk.encode_utf16().count() <= TELEGRAM_MAX_MESSAGE_CHARS,
+                "every chunk fits the limit: {} units",
+                chunk.encode_utf16().count()
+            );
+        }
+        assert_eq!(chunks.concat(), wide, "nothing is dropped or reordered");
+
+        // Plain text still splits where it did, and keeps its newline boundary.
+        let narrow = format!("{}\n{}", "a".repeat(3000), "b".repeat(3000));
+        let chunks = split_telegram_chunks(&narrow, TELEGRAM_MAX_MESSAGE_CHARS);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 4096));
     }
 
     /// A quote is one line and a bounded number of characters: a pasted stack trace as a quoted
