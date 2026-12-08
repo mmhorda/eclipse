@@ -2381,38 +2381,51 @@ user has — which is the point of it, and why `web.terminal` defaults to `false
 ## The panel above the composer
 
 Both fronts — the full-screen interface and the dashboard — keep one region above the composer for
-what the run is doing. It has four sections, always in this order:
+what the run is doing. It has five sections, always in this order:
 
 | Section | Says | Rows |
 |---------|------|------|
 | `plan` | `plan 3/8 · next #550` — the steps finished, and the one being done | the steps still to do, three in the terminal; `/plan` lists them all |
 | `background` | `background · 2 running · 1 died` — the background runs, counted by state | one per run: session, state, age, what it last did |
+| `flares` | `flares · 2 · 1 running · 1 failed` — the flare runs the ledger holds | one per run: id, state, how many children, routes, tokens |
 | `queued` | `queued · 2` — the messages you typed while the run works | the words of each one, in order |
 | `delegates` | `delegates · 3 · 1 failed` — the children this run delegated | route, session, tokens; `failed` on the one that failed |
 
-A section with nothing in it draws nothing at all: no plan, no background runs, nothing waiting, no
-children, and the region costs you not a single line. Every header carries its own count, so a
-collapsed section still tells you whether it is worth opening.
+A section with nothing in it draws nothing at all: no plan, no background runs, no flare runs,
+nothing waiting, no children, and the region costs you not a single line. Every header carries its
+own count, so a collapsed section still tells you whether it is worth opening.
 
 **Opening one.** The plan is open at rest. In the terminal, `/tasks` opens the background section
-(and puts up its list), and `/activity <section>` — `plan`, `background`, `queued` or `delegates` —
-expands a section or folds it back to its one line. `/activity` on its own prints every section with
-every row, which is also what the panel's `+3 more in /activity` line is pointing at. In the
-dashboard, click a header; `aria-expanded` says which way it went, and the page remembers your
-choice until you reload.
+(and puts up its list), and `/activity <section>` — `plan`, `background`, `flares`, `queued` or
+`delegates` — expands a section or folds it back to its one line. `/activity` on its own prints
+every section with every row, which is also what the panel's `+3 more in /activity` line is pointing
+at. In the dashboard, click a header; `aria-expanded` says which way it went, and the page remembers
+your choice until you reload.
+
+A flare run that ends `failed` or `cancelled` opens its own section: that is the answer to "what
+happened to what I fired", and it should not need a command to read.
+
+**Stopping what you fired.** The fired work — a background run and a flare run — is one gesture away
+in both fronts, on the row itself. In the dashboard every such row carries a `✖` that posts to the
+same route that kind's own tab uses (`POST /api/flares/<run>/cancel`, `POST /api/tasks/<session>/kill`).
+In the terminal `/cancel <run|session>` takes the id the row prints. The word "cancelled" on a row is
+never the button's claim: a flare cancel is a *request* — queued children are dropped before they
+start and a running one ends at its next boundary — so the row changes only when the ledger says it
+did. The Flares and Tasks tabs remain, for the detail and the counts a row has no space for.
 
 **Nothing in it takes a key.** The region is a read-out: `enter` on a header does nothing, and while
 an approval or a question is up, the panel is inert — those are the only two things in the
 interface that own the keyboard. The rows that name a session are opened through the list they
 belong to: `/tasks` for a background run, `/activity delegates` for a child, then `enter` — a child's
-session is a session like any other, so `eclipse sessions` lists it too.
+session is a session like any other, so `eclipse sessions` lists it too. Stopping a row is a typed
+word (`/cancel`) rather than a key on the region, for the same reason.
 
 **One height budget.** The region is given a share of the screen and splits it across the sections,
 never one section's worth each. When the stack does not fit, every section keeps its header and
 gives up its rows first; if even the headers do not fit, the region says `+N more in /activity` and
-that is where the rest is. At thirty rows with an eight-step plan, five background runs, three
-children and two queued messages, the composer, the rule under it and the readout are all still on
-screen, and the transcript keeps more than a third of the screen.
+that is where the rest is. At thirty rows with an eight-step plan, five background runs, two flare
+runs, three children and two queued messages, the composer, the rule under it and the readout are
+all still on screen, and the transcript keeps more than a third of the screen.
 
 ## The REPL
 
@@ -4932,6 +4945,8 @@ different thing from being offered a list.
 | `/stop` | stop the run in flight (`esc` and `⌃C` do the same in the full-screen interface), dropping anything queued for it |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
 | `/tasks` | the background runs: state, age and what each last did (↑↓, enter opens one) |
+| `/activity` | the panel above the prompt in full: plan, background, flares, queued, delegates — or `/activity <section>` to expand one |
+| `/cancel <run\|session>` | stop one row of the panel: a flare run (a request, heard at its next boundary) or a background session (a signal) |
 | `/clear` | clear the transcript |
 | `/help` | list the commands |
 | `/exit` (also `/quit`) | quit |

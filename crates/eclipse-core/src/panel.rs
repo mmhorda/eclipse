@@ -1,22 +1,31 @@
-//! The region above the composer: one stack of four sections (`#723`).
+//! The region above the composer: one stack of five sections (`#723`, `#1166`).
 //!
 //! `#657` put the plan there and gave it the rule that makes it a read-out rather than a second
-//! transcript. Everything else a run is doing — the background runs, the words typed while it
-//! works, the children it delegated — lived in places a person had to go and look. This module is
-//! the one place that says what those four sections are, in what order they appear, what a header
-//! says, and how much of the stack a frame can hold; both fronts draw from it, so the terminal and
-//! the page cannot disagree about a count or invent a second spelling for a state.
+//! transcript. Everything else a run is doing — the background runs, the flare runs, the words
+//! typed while it works, the children it delegated — lived in places a person had to go and look.
+//! This module is the one place that says what those five sections are, in what order they appear,
+//! what a header says, how much of the stack a frame can hold, and which row a front can stop;
+//! both fronts draw from it, so the terminal and the page cannot disagree about a count or invent a
+//! second spelling for a state.
 //!
-//! Three rules hold the shape together:
+//! Four rules hold the shape together:
 //!
-//! - **The order is fixed** — plan, background, queued, delegates. Not by recency: a panel that
-//!   reorders itself is a panel nobody learns to read, and the plan is already laid out absolutely.
+//! - **The order is fixed** — plan, background, flares, queued, delegates. Not by recency: a panel
+//!   that reorders itself is a panel nobody learns to read, and the plan is already laid out
+//!   absolutely.
 //! - **An empty section draws nothing.** A session with no plan, an install that has never used
 //!   `/bg`, a run that delegated nothing: none of them gains a line.
 //! - **One budget for the stack, never one per section.** A section gives up its rows before it
 //!   gives up its header, and a stack that still does not fit says `+N more in /activity`.
+//! - **A row can name what would stop it.** Fired work — a background run, a flare run — carries
+//!   the id a front posts its stop control with, so cancelling what you fired is one gesture on the
+//!   row rather than a tab in one front and a command in the other (`#1166`).
+//!
+//! One budget for the stack is also why the fifth section is cheap: an idle install pays nothing
+//! for it, because a section with no rows draws no line at all.
 
 use crate::plans::Plan;
+use crate::session::FlareRunRow;
 use crate::tasks::Row as Task;
 use crate::tools_delegate::ChildRun;
 
@@ -24,18 +33,31 @@ use crate::tools_delegate::ChildRun;
 /// is for; two or three lines of list is a panel, not a second transcript.
 pub const PLAN_ROWS: usize = 3;
 
-/// The four sections, in the one order they are drawn.
+/// The five sections, in the one order they are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Plan,
     Background,
+    /// `#1166`: the flare runs — fired work that is not a background task and has no session of
+    /// its own, so it had no home in this region until it became a section like any other.
+    Flare,
     Queued,
     Delegates,
 }
 
 /// The stack, in order. Every front iterates this and nothing else, so a fifth section would be a
 /// change here rather than in two drawing routines that could disagree.
-pub const ORDER: [Kind; 4] = [Kind::Plan, Kind::Background, Kind::Queued, Kind::Delegates];
+///
+/// The flare section sits beside the background one because both are fired work: a person asking
+/// "what did I set going" reads them together, and the queued words and the children belong after
+/// them, where they always were.
+pub const ORDER: [Kind; 5] = [
+    Kind::Plan,
+    Kind::Background,
+    Kind::Flare,
+    Kind::Queued,
+    Kind::Delegates,
+];
 
 impl Kind {
     /// The word the header carries and that `/activity` accepts. Lower case, one word, the same
@@ -44,6 +66,7 @@ impl Kind {
         match self {
             Kind::Plan => "plan",
             Kind::Background => "background",
+            Kind::Flare => "flares",
             Kind::Queued => "queued",
             Kind::Delegates => "delegates",
         }
@@ -59,8 +82,9 @@ impl Kind {
         match self {
             Kind::Plan => 0,
             Kind::Background => 1,
-            Kind::Queued => 2,
-            Kind::Delegates => 3,
+            Kind::Flare => 2,
+            Kind::Queued => 3,
+            Kind::Delegates => 4,
         }
     }
 }
@@ -74,6 +98,10 @@ pub struct PanelRow {
     /// The session this row opens, when it names one — a background run's session, a child's.
     /// `None` for a row that is only text.
     pub session: Option<String>,
+    /// `#1166`: the flare run this row can be cancelled, when it names one. A run is not a
+    /// session — its children are — so this is the id the front posts to, not something `enter`
+    /// opens.
+    pub run: Option<String>,
     /// Whether this row is the reason its section opened itself: a task that `died` or `failed`,
     /// a child that `failed`.
     pub bad: bool,
@@ -87,9 +115,17 @@ impl PanelRow {
         Self {
             cells,
             session: None,
+            run: None,
             bad: false,
             current: false,
         }
+    }
+
+    /// What would stop this row's work, if it is the kind of work a front can stop (`#1166`). The
+    /// section it belongs to is what says how the id is spent — see [`Section::stop_of`], which is
+    /// the reader both fronts go through.
+    pub fn stoppable(&self) -> Option<&str> {
+        self.run.as_deref().or(self.session.as_deref())
     }
 
     /// The row as one line, for surfaces with no columns of their own: the page's rows and the
@@ -118,9 +154,29 @@ impl Section {
     pub fn has_news(&self) -> bool {
         self.news
     }
+
+    /// `#1166`: what would stop this row, when the section is one whose rows are stoppable fired
+    /// work. The id is what a front spends — the page posts it to `POST /api/flares/<run>/cancel`
+    /// or `POST /api/tasks/<session>/kill` depending on `kind`, and the terminal's `/cancel` takes
+    /// either. One reader, so the page and the command line cannot disagree about which run a row
+    /// is talking about, and a section that cannot be stopped (the plan, the queued words, the
+    /// children) never grows a control that would do nothing.
+    pub fn stop_of<'r>(&self, row: &'r PanelRow) -> Option<&'r str> {
+        // Only a row that is still going can be stopped: `current` is the registry's `alive` for a
+        // background run and "the ledger says running" for a flare run, so a task that died and a
+        // run that finished are read-outs, not controls.
+        if !row.current {
+            return None;
+        }
+        match self.kind {
+            Kind::Flare => row.run.as_deref(),
+            Kind::Background => row.session.as_deref(),
+            Kind::Plan | Kind::Queued | Kind::Delegates => None,
+        }
+    }
 }
 
-/// The four counts a session's panel carries, computed once for both fronts.
+/// The five counts a session's panel carries, computed once for both fronts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counts {
     /// `(finished, total)` — the plan's own two numbers, which its header prints as `3/8`.
@@ -128,6 +184,8 @@ pub struct Counts {
     pub background: usize,
     pub queued: usize,
     pub delegates: usize,
+    /// `#1166`: the flare runs the ledger is holding, at the same limit the section was built from.
+    pub flares: usize,
 }
 
 /// The plan, as a section: its summary, then the steps still to do.
@@ -196,6 +254,7 @@ pub fn background_section(tasks: &[Task]) -> Option<Section> {
                     t.last.clone(),
                 ],
                 session: Some(t.session.clone()),
+                run: None,
                 bad: t.state == "died" || t.state == "failed",
                 current: t.alive,
             };
@@ -271,6 +330,7 @@ pub fn delegates_section(children: &[ChildRun]) -> Option<Section> {
             PanelRow {
                 cells,
                 session: Some(c.session_id.clone()),
+                run: None,
                 bad: c.failed,
                 current: false,
             }
@@ -285,6 +345,64 @@ pub fn delegates_section(children: &[ChildRun]) -> Option<Section> {
     })
 }
 
+/// The flare runs, as a section (`#1166`): one row per run, in [`FlareRunRow`]'s own words.
+///
+/// A flare run is fired work with no session of its own — the run is a parent and its children are
+/// the sessions — so the row carries `run`, which is the id the page's stop control posts to
+/// `POST /api/flares/<run>/cancel` and the terminal's `/cancel` spends on the same call. The row
+/// reads `cancelled`/`failed` because the *ledger* says so: the flag is a request the run hears at
+/// its next boundary, and a button that printed `cancelled` over a child still reading files would
+/// be lying about what it did (the rule `#713` set for background).
+///
+/// The header counts by state rather than listing a total, for the same reason the background one
+/// does: "2 running · 1 failed" is the question a fired run makes a person ask.
+pub fn flare_section(runs: &[FlareRunRow]) -> Option<Section> {
+    if runs.is_empty() {
+        return None;
+    }
+    let mut header = format!("flares · {}", runs.len());
+    for state in ["running", "done", "cancelled", "failed"] {
+        let n = runs.iter().filter(|r| r.state == state).count();
+        if n > 0 {
+            header.push_str(&format!(" · {n} {state}"));
+        }
+    }
+    let rows: Vec<PanelRow> = runs
+        .iter()
+        .map(|r| {
+            let routes = if r.routes.is_empty() {
+                "no routes".to_string()
+            } else {
+                r.routes.join(", ")
+            };
+            let tokens = match (r.prompt_tokens, r.completion_tokens) {
+                (None, None) => "tokens ?".to_string(),
+                (p, q) => format!("{} tok", p.unwrap_or(0) + q.unwrap_or(0)),
+            };
+            PanelRow {
+                cells: vec![
+                    r.id.clone(),
+                    r.state.clone(),
+                    format!("{} flare(s)", r.jobs),
+                    routes,
+                    tokens,
+                ],
+                session: None,
+                run: Some(r.id.clone()),
+                bad: r.state == "failed" || r.state == "cancelled",
+                current: !r.finished(),
+            }
+        })
+        .collect();
+    let news = rows.iter().any(|r| r.bad);
+    Some(Section {
+        kind: Kind::Flare,
+        header,
+        rows,
+        news,
+    })
+}
+
 /// Every section with content, in [`ORDER`]. Empty ones are simply absent — that is the rule an
 /// empty plan and an empty registry already followed.
 pub fn sections(
@@ -292,8 +410,9 @@ pub fn sections(
     tasks: &[Task],
     queued: &[String],
     children: &[ChildRun],
+    flares: &[FlareRunRow],
 ) -> Vec<Section> {
-    build(plan, tasks, queued, children, Some(PLAN_ROWS))
+    build(plan, tasks, queued, children, flares, Some(PLAN_ROWS))
 }
 
 /// The same stack with the plan whole.
@@ -306,8 +425,9 @@ pub fn sections_whole(
     tasks: &[Task],
     queued: &[String],
     children: &[ChildRun],
+    flares: &[FlareRunRow],
 ) -> Vec<Section> {
-    build(plan, tasks, queued, children, None)
+    build(plan, tasks, queued, children, flares, None)
 }
 
 fn build(
@@ -315,11 +435,13 @@ fn build(
     tasks: &[Task],
     queued: &[String],
     children: &[ChildRun],
+    flares: &[FlareRunRow],
     plan_rows: Option<usize>,
 ) -> Vec<Section> {
     [
         plan_section(plan, plan_rows),
         background_section(tasks),
+        flare_section(flares),
         queued_section(queued),
         delegates_section(children),
     ]
@@ -328,19 +450,21 @@ fn build(
     .collect()
 }
 
-/// The four counts, from the same four sources and the same functions the sections are built
+/// The five counts, from the same five sources and the same functions the sections are built
 /// from. Both fronts show these numbers; neither computes its own.
 pub fn counts(
     plan: Option<&Plan>,
     tasks: &[Task],
     queued: &[String],
     children: &[ChildRun],
+    flares: &[FlareRunRow],
 ) -> Counts {
     Counts {
         plan: plan.map(Plan::progress).unwrap_or((0, 0)),
         background: tasks.len(),
         queued: queued.len(),
         delegates: children.len(),
+        flares: flares.len(),
     }
 }
 
@@ -390,8 +514,8 @@ impl Stack {
 /// list a person reads are the same list.
 pub fn render_text(sections: &[Section]) -> String {
     if sections.is_empty() {
-        return "nothing is running, queued or delegated: no plan, no background runs, no waiting \
-                messages"
+        return "nothing is running, queued or delegated: no plan, no background runs, no flares, \
+                no waiting messages"
             .to_string();
     }
     let mut out = String::new();
@@ -551,6 +675,7 @@ fn rows_drawn(rows: &[PanelRow], k: usize) -> Vec<PanelRow> {
 mod tests {
     use super::*;
     use crate::plans::{Item, Status};
+    use crate::session::FlareRunRow;
     use crate::tasks::Row as Task;
 
     fn step(id: &str, status: Status) -> Item {
@@ -604,28 +729,107 @@ mod tests {
         }
     }
 
+    /// A flare run as the ledger keeps it: an id, a state, the routes its children named.
+    fn flare(id: &str, state: &'static str) -> FlareRunRow {
+        FlareRunRow {
+            id: id.to_string(),
+            task: "audit the docs".into(),
+            state: state.to_string(),
+            routes: vec!["fast".into(), "slow".into()],
+            jobs: 2,
+            parent: Some("999-9-0".into()),
+            started_ms: 1,
+            finished_ms: (state != "running").then_some(2),
+            prompt_tokens: Some(400),
+            completion_tokens: Some(40),
+            iterations: 3,
+        }
+    }
+
     /// The order is the stack's, not the caller's: whatever order the four sources are handed in,
-    /// the sections come out plan, background, queued, delegates, and an empty one is absent.
+    /// the sections come out plan, background, flares, queued, delegates, and an empty one is
+    /// absent.
     #[test]
     fn the_sections_come_in_the_fixed_order_and_an_empty_one_draws_nothing() {
         let plan = plan_with(3, 1);
         let tasks = vec![task("111-1-0", "running")];
         let queued = vec!["check the tests first".to_string()];
         let children = vec![child("fast", "222-2-0", false)];
-        let all = sections(Some(&plan), &tasks, &queued, &children);
+        let flares = vec![flare("run-1", "running")];
+        let all = sections(Some(&plan), &tasks, &queued, &children, &flares);
         let kinds: Vec<Kind> = all.iter().map(|s| s.kind).collect();
         assert_eq!(kinds, ORDER.to_vec());
+        assert_eq!(
+            kinds,
+            vec![
+                Kind::Plan,
+                Kind::Background,
+                Kind::Flare,
+                Kind::Queued,
+                Kind::Delegates
+            ],
+            "the flare section sits beside the other fired work"
+        );
 
-        // A session with nothing but a plan draws one section, and the other three are not empty
+        // A session with nothing but a plan draws one section, and the other four are not empty
         // lines with nothing in them.
-        let only_plan = sections(Some(&plan), &[], &[], &[]);
+        let only_plan = sections(Some(&plan), &[], &[], &[], &[]);
         assert_eq!(only_plan.len(), 1);
         assert_eq!(only_plan[0].kind, Kind::Plan);
-        assert!(sections(None, &[], &[], &[]).is_empty());
+        assert!(sections(None, &[], &[], &[], &[]).is_empty());
+    }
+
+    /// A flare row is the run's own id, state and cost, and the id is what a front stops it by:
+    /// the page posts it to `/api/flares/<run>/cancel`, the terminal's `/cancel` takes the same
+    /// word. The ledger is the only thing that says `cancelled`.
+    #[test]
+    fn a_flare_row_names_the_run_a_front_can_cancel() {
+        let runs = vec![flare("run-1", "running"), flare("run-2", "failed")];
+        let section = flare_section(&runs).expect("one run is a section");
+        assert_eq!(section.kind, Kind::Flare);
+        assert_eq!(section.header, "flares · 2 · 1 running · 1 failed");
+        assert_eq!(section.rows.len(), 2);
+        let row = &section.rows[0];
+        assert_eq!(
+            section.stop_of(row),
+            Some("run-1"),
+            "the section is what says the id is a run to cancel"
+        );
+        assert_eq!(
+            row.session, None,
+            "a run is not a session — its children are"
+        );
+        assert!(row.current, "a run the ledger says is running is the row");
+        assert!(!row.bad, "running is not news");
+        let line = row.line();
+        for want in ["run-1", "running", "2 flare(s)", "fast, slow", "440 tok"] {
+            assert!(line.contains(want), "{want:?} is not on {line:?}");
+        }
+        let ended = &section.rows[1];
+        assert!(ended.bad, "a failed run is the reason the section opens");
+        assert!(!ended.current);
+        assert!(
+            section.has_news(),
+            "a failed or cancelled run opens the section itself"
+        );
+
+        // A cancelled run is news for the same reason a failed one is: it is the answer to "what
+        // happened to what I fired".
+        assert!(flare_section(&[flare("run-3", "cancelled")])
+            .expect("one run")
+            .has_news());
+        assert!(
+            !flare_section(&[flare("run-4", "done")])
+                .expect("one run")
+                .has_news(),
+            "a run that finished cleanly is not news"
+        );
+        assert!(flare_section(&[]).is_none(), "no runs, no line");
     }
 
     /// The headers are the existing words: `Plan::summary`'s `3/8`, `tasks::State`'s own state
-    /// words, the count of what is queued, and `describe_children`'s `failed`.
+    /// words, the count of what is queued, `describe_children`'s `failed`, and the flare ledger's
+    /// own states.
     #[test]
     fn a_header_says_the_count_and_the_worst_state_in_the_words_the_surfaces_already_use() {
         let plan = plan_with(8, 3);
@@ -636,12 +840,14 @@ mod tests {
         ];
         let queued = vec!["one".to_string(), "two".to_string()];
         let children = vec![child("fast", "s-1", false), child("fast", "s-2", true)];
-        let all = sections(Some(&plan), &tasks, &queued, &children);
+        let flares = vec![flare("run-1", "running"), flare("run-2", "cancelled")];
+        let all = sections(Some(&plan), &tasks, &queued, &children, &flares);
         assert_eq!(all[0].header, plan.summary());
         assert_eq!(all[0].header, "plan 3/8 · next #553");
         assert_eq!(all[1].header, "background · 3 · 2 running · 1 died");
-        assert_eq!(all[2].header, "queued · 2");
-        assert_eq!(all[3].header, "delegates · 2 · 1 failed");
+        assert_eq!(all[2].header, "flares · 2 · 1 running · 1 cancelled");
+        assert_eq!(all[3].header, "queued · 2");
+        assert_eq!(all[4].header, "delegates · 2 · 1 failed");
     }
 
     /// The rows carry the facts each section is for: a queued row is the message's own text (not
@@ -695,14 +901,15 @@ mod tests {
 
     /// One budget for the stack: every section keeps its header while any header is drawn, then
     /// the rows come one at a time — the news section first, so a `died` task is named even when
-    /// the frame is tight.
+    /// the frame is tight. With the flare section in the stack as well, the arithmetic is one line
+    /// per section and no starvation (`#1166`).
     #[test]
     fn the_budget_is_one_stack_and_a_died_task_gets_the_first_row() {
         let plan = plan_with(8, 0);
         let tasks = vec![task("a", "running"), task("b", "died")];
         let queued = vec!["hello".to_string()];
         let children = vec![child("fast", "s", false)];
-        let all = sections(Some(&plan), &tasks, &queued, &children);
+        let all = sections(Some(&plan), &tasks, &queued, &children, &[]);
 
         // Four headers, one row and the count of the rest: the row belongs to the section with
         // news, not to the plan.
@@ -739,12 +946,62 @@ mod tests {
 
         // A closed section is its header and no rows, even with budget to spare.
         let closed = stack(
-            sections(Some(&plan_with(8, 0)), &[], &[], &[]),
+            sections(Some(&plan_with(8, 0)), &[], &[], &[], &[]),
             |_| false,
             8,
         );
         assert!(closed.drawn[0].rows.is_empty());
         assert_eq!(closed.hidden, 4, "three steps and their count are counted");
+    }
+
+    /// The fifth section costs one line at rest and shares the one budget: five headers in a
+    /// ten-line region leave five lines for rows, and the stack still spends no more than it has
+    /// (`#1166`).
+    #[test]
+    fn a_fifth_section_still_fits_one_budget() {
+        let plan = plan_with(8, 0);
+        let tasks = vec![task("a", "running")];
+        let queued = vec!["hello".to_string()];
+        let children = vec![child("fast", "s", false)];
+        let flares = vec![flare("run-1", "running"), flare("run-2", "failed")];
+        let all = sections(Some(&plan), &tasks, &queued, &children, &flares);
+        assert_eq!(all.len(), 5);
+
+        // Headers only, five lines: nothing dropped, nothing to say about the rest.
+        let headers = stack(all.clone(), |_| false, 5);
+        assert_eq!(headers.drawn.len(), 5);
+        assert!(!headers.more);
+        assert!(headers.drawn.iter().all(|d| d.rows.is_empty()));
+
+        // Ten lines with the sections open: five headers, four rows and the `+N more` line — the
+        // budget is the whole stack's, and the section that got no row is counted rather than
+        // silently short.
+        let ten = stack(all.clone(), |_| true, 10);
+        assert_eq!(ten.lines(), 10, "and it spends exactly its budget");
+        assert_eq!(ten.drawn.len(), 5, "every header still fits");
+        assert!(
+            ten.more,
+            "rows that did not fit are the `+N more` line, not silence"
+        );
+        assert_eq!(
+            ten.drawn.iter().filter(|d| !d.rows.is_empty()).count(),
+            4,
+            "one row each for four sections, news first"
+        );
+
+        // A failed flare run opens its own section and gets the first row of it.
+        let tight = stack(all, |k| k == Kind::Flare, 6);
+        let flare_rows = tight
+            .drawn
+            .iter()
+            .find(|d| d.kind == Kind::Flare)
+            .map(|d| d.rows.clone())
+            .unwrap_or_default();
+        assert_eq!(flare_rows.len(), 1, "one row fits, the rest is counted");
+        assert!(
+            flare_rows[0].bad,
+            "the failed run is the row that opened the section"
+        );
     }
 
     /// The counts are one function's answer, and they are the numbers the headers print.
@@ -754,18 +1011,29 @@ mod tests {
         let tasks = vec![task("a", "running"), task("b", "died")];
         let queued = vec!["one".to_string()];
         let children = vec![child("fast", "s", false)];
-        let c = counts(Some(&plan), &tasks, &queued, &children);
+        let flares = vec![flare("run-1", "running")];
+        let c = counts(Some(&plan), &tasks, &queued, &children, &flares);
         assert_eq!(c.plan, (3, 8));
         assert_eq!(c.background, 2);
         assert_eq!(c.queued, 1);
         assert_eq!(c.delegates, 1);
-        let headers: Vec<String> = sections(Some(&plan), &tasks, &queued, &children)
-            .into_iter()
-            .map(|s| s.header)
-            .collect();
-        assert!(headers[0].contains("3/8"));
-        assert!(headers[1].contains(&c.background.to_string()));
-        assert!(headers[2].contains(&c.queued.to_string()));
-        assert!(headers[3].contains(&c.delegates.to_string()));
+        assert_eq!(c.flares, 1);
+        let headers: Vec<(Kind, String)> =
+            sections(Some(&plan), &tasks, &queued, &children, &flares)
+                .into_iter()
+                .map(|s| (s.kind, s.header))
+                .collect();
+        let header = |kind: Kind| {
+            headers
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map(|(_, h)| h.clone())
+                .unwrap_or_default()
+        };
+        assert!(header(Kind::Plan).contains("3/8"));
+        assert!(header(Kind::Background).contains(&c.background.to_string()));
+        assert!(header(Kind::Flare).contains(&c.flares.to_string()));
+        assert!(header(Kind::Queued).contains(&c.queued.to_string()));
+        assert!(header(Kind::Delegates).contains(&c.delegates.to_string()));
     }
 }

@@ -87,12 +87,12 @@
   #effort { flex:none; font:11px/1.5 ui-monospace, monospace; color:var(--faint);
     white-space:nowrap; }
   #effort.session { color:var(--accent); }
-  /* `#723`: the panel — the plan (`#657`), the background runs (`#713`), the words waiting for this
-     run, and the children it delegated — one stack above the composer, in a fixed order, every
-     section one line unless it has news or was clicked. It is a read-out, not a transcript: the
-     `plan` call's own row stays one line, and the list is drawn here so it does not scroll away and
-     grow a second copy of itself. An empty section draws nothing, because an empty list is not
-     news — the server does not send it. */
+  /* `#723`: the panel — the plan (`#657`), the background runs (`#713`), the flare runs (`#1166`),
+     the words waiting for this run, and the children it delegated — one stack above the composer,
+     in a fixed order, every section one line unless it has news or was clicked. It is a read-out,
+     not a transcript: the `plan` call's own row stays one line, and the list is drawn here so it
+     does not scroll away and grow a second copy of itself. An empty section draws nothing, because
+     an empty list is not news — the server does not send it. */
   #panel { flex:none; padding:5px 20px 0; font:12px/1.5 ui-monospace, monospace; }
   #panel[hidden] { display:none; }
   .psection { margin:0; }
@@ -109,6 +109,16 @@
   /* A task that died and a child that failed are the rows their section opened itself for: red,
      the colour the transcript already gives a failed call. */
   .prows li.bad { color:var(--bad); }
+  /* `#1166`: the stop control on a row of fired work. It sits at the end of its own row, one click
+     away from the run it stops, and it is the same gesture the Flares and Tasks tabs put on a row
+     — those tabs still exist, this is the one above the composer. */
+  .prows li.stoppable { display:flex; align-items:center; gap:6px; }
+  .prows li.stoppable .plabel { overflow:hidden; text-overflow:ellipsis; }
+  .pstop { flex:none; margin-left:auto; background:transparent; color:var(--dim);
+    border:1px solid var(--line); border-radius:4px; padding:0 4px; font:11px/1.4 inherit;
+    cursor:pointer; }
+  .pstop:hover:not(:disabled) { color:var(--bad); border-color:var(--bad); }
+  .pstop:disabled { opacity:.5; cursor:default; }
   /* `#1010`: the menu is the pill's, so it hangs from the pill — a wrapper carries the position,
      and the menu's right edge is the pill's right edge whatever else the row grows. */
   #modelwrap { position:relative; flex:none; display:inline-flex; align-items:center; }
@@ -1159,11 +1169,13 @@
   <div id="firstrun" hidden>
     <button id="configurebtn" type="button">configure a provider</button>
   </div>
-  <!-- `#723`: the panel, above the composer — plan, background, queued and delegates, in that fixed
-       order. Rendered here by the server from `eclipse_core::panel`, the same functions the
-       terminal's region draws from, so the two cannot disagree about a count; the page repaints it
-       from `/api/sessions/:id/activity`. Each header carries its count and is `aria-expanded`; a
-       section is one line at rest and its rows are drawn when it has news or is clicked. -->
+  <!-- `#723`: the panel, above the composer — plan, background, flares, queued and delegates, in
+       that fixed order. Rendered here by the server from `eclipse_core::panel`, the same functions
+       the terminal's region draws from, so the two cannot disagree about a count; the page repaints
+       it from `/api/sessions/:id/activity`. Each header carries its count and is `aria-expanded`; a
+       section is one line at rest and its rows are drawn when it has news or is clicked.
+       `#1166`: a row of fired work (a flare run, a background task) carries a stop control that
+       posts to the route that kind's own tab already uses. -->
   {{PANEL}}
   <form id="form" data-paste-limit="{{PASTE_LIMIT}}">
     <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
@@ -2199,7 +2211,8 @@
   // `#723`: the panel. `data` is `/api/sessions/:id/activity` — `{counts, sections}` — or null,
   // which takes the whole region away: a session with nothing to show gets no panel, the rule an
   // empty plan already followed. A row that names a session (`background`, `delegates`) is a
-  // transcript a person can go and read; the section header is where that starts.
+  // transcript a person can go and read; `#1166` adds the row's stop control, on the rows the
+  // server marked stoppable — the fired work (`flares`, `background`) and nothing else.
   function paintPanel(data) {
     panelData = data && Array.isArray(data.sections) ? data : null;
     if (!panelData) { panelEl.hidden = true; panelEl.replaceChildren(); return; }
@@ -2231,7 +2244,26 @@
       for (const row of section.rows) {
         const li = document.createElement('li');
         if (row.bad) li.classList.add('bad');
-        li.textContent = row.text;
+        // `#1166`: a row of fired work carries the id that stops it, from the server
+        // (`eclipse_core::panel::Section::stop_of`), so the control exists only where it can do
+        // something. The text is the row; the button is the one gesture.
+        if (!row.stop) {
+          li.textContent = row.text;
+        } else {
+          li.classList.add('stoppable');
+          const label = document.createElement('span');
+          label.className = 'plabel';
+          label.textContent = row.text;
+          const stop = document.createElement('button');
+          stop.type = 'button';
+          stop.className = 'pstop';
+          stop.textContent = '✖';
+          stop.title = section.kind === 'flares'
+            ? 'cancel this flare run'
+            : 'stop this background run';
+          stop.addEventListener('click', () => stopPanelRow(section.kind, row.stop, stop));
+          li.append(label, stop);
+        }
         rows.appendChild(li);
       }
       wrap.append(head, rows);
@@ -2239,6 +2271,44 @@
     });
     panelEl.replaceChildren(...nodes);
   }
+
+  // `#1166`: the stop control on a row of the panel. One function for both kinds of fired work,
+  // because the person pressing it is asking the same question either way; only the route differs,
+  // and each route is the one that kind's own tab already posts to (`/api/flares/<run>/cancel`,
+  // `/api/tasks/<session>/kill`). The row is repainted from the ledger, never from this answer: a
+  // cancel is a *request* — a running flare ends at its next boundary — so `cancelled` on the row
+  // has to be something the run wrote down, not something a button claimed.
+  //
+  // The confirm, where there is one, matches the tab: a flare run is asked first (the Flares pane
+  // does the same), a background task is stopped on the click (`#713`'s stop on a row).
+  async function stopPanelRow(kind, id, button) {
+    if (kind === 'flares' && !window.confirm('Ask run ' + id + ' to stop? Queued flares are ' +
+      'dropped before they start; a running one ends at its next boundary.')) return;
+    const path = kind === 'flares'
+      ? '/api/flares/' + encodeURIComponent(id) + '/cancel'
+      : '/api/tasks/' + encodeURIComponent(id) + '/kill';
+    button.disabled = true;
+    let r, data = {};
+    try { r = await post(path); data = await r.json().catch(() => ({})); }
+    catch (e) {
+      button.disabled = false;
+      notice.textContent = 'the stop did not go through: ' + String(e);
+      return;
+    }
+    if (r.status === 401) return location.reload();
+    if (!r.ok) {
+      button.disabled = false;
+      notice.textContent = data.error || ('the stop was refused (' + r.status + ')');
+      return;
+    }
+    notice.textContent = kind === 'flares'
+      ? (data.note || 'cancel requested')
+      : (data.signalled ? 'stopped ' + id : id + ' had already finished');
+    await loadPanel(sessionId, true);
+    if (kind === 'flares' && typeof flaresOpen !== 'undefined' && flaresOpen) await loadFlares(true);
+    if (kind === 'background' && typeof tasksOpen !== 'undefined' && tasksOpen) await loadTasks(true);
+  }
+
 
   // The panel for the session on screen: the same JSON a live turn is painted from, so a reload
   // shows what the run painted. Guarded by `sessionId` because two clicks can be in flight, and a

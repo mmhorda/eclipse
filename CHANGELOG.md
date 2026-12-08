@@ -6,6 +6,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Dashboard
+- **Flares have a home in the panel above the composer, and a row of fired work can be stopped**
+  (#1166). A flare run was the one kind of fired work with no place there: the terminal drew only
+  the transcript line of the `flares` call, and the page kept runs in a tab you had to open. The
+  panel is now five sections — `plan`, `background`, `flares`, `queued`, `delegates`, in that fixed
+  order — built from the ledger both fronts already read, so a run started in a shell, from another
+  session or from the page itself appears in the same place. A flare row names the run, its state,
+  how many children it fired, the routes it named and its tokens; a `failed` or `cancelled` run
+  opens the section by itself. Every row of fired work carries a stop control in the page (`✖`,
+  posting to the route that kind's own tab uses) and the terminal gets `/cancel <run|session>`,
+  which tries the flare ledger first and the task registry second. Neither prints `cancelled` as a
+  fact: a flare cancel is a request the run hears at its next boundary, so the row changes when the
+  ledger says it did. The stack still holds one height budget with five sections in it.
+
 ## [0.24.14] — 2026-12-08
 
 ### Telegram
