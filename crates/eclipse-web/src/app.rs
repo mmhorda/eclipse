@@ -474,9 +474,15 @@ impl Approver for WebApprover {
     /// `#714`: the question, as a card above the composer.
     ///
     /// The answer is words, so the card carries a button per option, a line to type into and a
-    /// decline — and the POST carries the label, never a boolean. A card that lapses is
-    /// [`Answer::Deferred`], not a decline: an approval nobody clicked is a "no", but a question
-    /// nobody answered has no answer, and the run must end waiting rather than with option 1.
+    /// decline — and the POST carries the label, never a boolean.
+    ///
+    /// `#1223`: a card that lapses is a **decline**, the same as an approval that lapses. It used
+    /// to be [`Answer::Deferred`], on the argument that a question nobody answered has no answer —
+    /// true, but a deferral parks the run in `AwaitingApproval`, and the page has no route to a run
+    /// that has already paused, so the person was left with a CLI command they may not be able to
+    /// run. The decline sentence already tells the model to proceed on a stated assumption and name
+    /// it, which is the honest end to a question nobody answered. A deferral stays for the case it
+    /// was written for: the browser went away, so nobody saw the card at all.
     async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
         use eclipse_core::question::Answer;
         let Ok(id) = eclipse_core::token::random_hex(16) else {
@@ -501,12 +507,21 @@ impl Approver for WebApprover {
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
         };
+        let timeout = self.state.approval_timeout();
         let outcome = if self.events.send(request).is_err() {
             Some(Answer::Deferred)
         } else {
             tokio::select! {
                 r = answer => Some(r.unwrap_or(Answer::Deferred)),
-                _ = bounded(self.state.approval_timeout()) => None,
+                // `#1223`: a question nobody answered before the fuse is a refusal, not a
+                // deferral — the arm used to be `None`, which fell through to `Deferred` and left
+                // the run paused with no route that could answer it.
+                _ = bounded(timeout) => Some(Answer::Declined(match timeout {
+                    Some(limit) if limit.as_secs() > 0 => {
+                        format!("no answer within {}s", limit.as_secs())
+                    }
+                    _ => "no answer before the deadline".to_string(),
+                })),
                 // The browser went away; nobody is left to answer, and the run stops waiting.
                 _ = self.events.closed() => Some(Answer::Deferred),
             }
@@ -11959,6 +11974,40 @@ mod tests {
         );
     }
 
+    /// `#1223`: both interactive cards count down, and a frame with no fuse claims no deadline.
+    #[test]
+    fn the_interactive_cards_count_down_and_say_when_they_expired() {
+        assert!(
+            INDEX_HTML.contains("function countdown(note, secs, onExpire)"),
+            "the countdown is one helper, not two"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("countdown(").count(),
+            3,
+            "the helper and the two cards that use it"
+        );
+        assert!(
+            INDEX_HTML.contains("note.textContent = 'expires in ' + left + 's'"),
+            "the card ticks"
+        );
+        assert_eq!(
+            INDEX_HTML
+                .matches("expired — declined without an answer; the run continued")
+                .count(),
+            2,
+            "both cards say what a lapse was"
+        );
+        assert!(
+            !INDEX_HTML.contains("Declined automatically after ' + d.timeout_secs"),
+            "a `0` fuse used to promise a decline after zero seconds"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("p.stop();").count(),
+            2,
+            "a resolved card stops its clock"
+        );
+    }
+
     /// `#646`: two controls for two verbs — Send is never the stop control, and Stop exists only
     /// while there is something to stop. The one-button relabelling is what made "I have another
     /// thought while it works" unexpressible.
@@ -13470,6 +13519,41 @@ mod tests {
         assert_eq!(
             answering.await.unwrap(),
             Answer::Declined("not this one".to_string())
+        );
+    }
+
+    /// `#1223`: a question nobody answers before the fuse ends the run with a decline.
+    ///
+    /// It deferred instead, which parks the run in `AwaitingApproval` — and the page has no route
+    /// to a run that has already paused, so the session was dead until somebody ran
+    /// `eclipse approve` from a terminal. An approval that lapses has always been a refusal; the
+    /// question now answers the same way, with a sentence that tells the model to proceed on a
+    /// stated assumption and name it.
+    #[tokio::test]
+    async fn an_unanswered_question_lapses_into_a_decline() {
+        use eclipse_core::question::Answer;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let st = Arc::new(
+            authed(None, store, "m", None).with_approval_timeout(Duration::from_millis(100)),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 1,
+            events: tx,
+        };
+        let asked = eclipse_core::question::Asked::parse(&json!({ "question": "which crate?", "options": [{ "label": "core" }, { "label": "web" }] }))
+            .expect("well-formed");
+        assert_eq!(
+            approver.ask(&asked).await,
+            Answer::Declined("no answer before the deadline".to_string()),
+            "a lapsed question is a decline, not a deferral"
+        );
+        assert_eq!(
+            st.questions.lock().len(),
+            0,
+            "the card is forgotten, so a late answer has nothing to land on"
         );
     }
 

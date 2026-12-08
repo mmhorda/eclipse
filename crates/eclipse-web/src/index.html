@@ -5048,6 +5048,26 @@
   });
 
 
+  // `#1223`: a card that expires has to say when. Both interactive cards carry the fuse the
+  // server sent (`timeout_secs`), and nothing used to tick — the only way to learn the deadline
+  // was to lose the card. `0` means no fuse: no line and no timer, rather than a claim about a
+  // deadline that does not exist. Returns the cancel, so a resolved card stops its clock.
+  function countdown(note, secs, onExpire) {
+    if (!secs) return () => {};
+    const until = Date.now() + secs * 1000;
+    const timer = setInterval(() => {
+      const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+      if (left <= 0) {
+        clearInterval(timer);
+        if (onExpire) onExpire();
+        return;
+      }
+      note.textContent = 'expires in ' + left + 's';
+    }, 1000);
+    note.textContent = 'expires in ' + secs + 's';
+    return () => clearInterval(timer);
+  }
+
   function showApproval(d) {
     // Built before it is appended so the card lands in one mutation and counts as one event. A card
     // that stole the scroll would be this same bug with a better excuse: it marks the button
@@ -5058,7 +5078,6 @@
     text.textContent = 'Allow ' + d.tool + '? ' + d.summary;
     const note = document.createElement('div');
     note.className = 'meta';
-    note.textContent = 'Declined automatically after ' + d.timeout_secs + 's without an answer.';
     const actions = document.createElement('div');
     actions.className = 'actions';
     const decide = async approved => {
@@ -5075,8 +5094,12 @@
       b.addEventListener('click', () => decide(approved));
       actions.appendChild(b);
     }
+    const stop = countdown(note, d.timeout_secs, () => {
+      for (const b of actions.children) b.disabled = true;
+      note.textContent = 'expired — declined without an answer; the run continued';
+    });
     el.append(text, note, actions);
-    pendingApprovals.set(d.id, { note, actions });
+    pendingApprovals.set(d.id, { note, actions, stop });
     log.appendChild(el);
     status.textContent = 'waiting for your approval…';
     follow();
@@ -5086,6 +5109,7 @@
     const p = pendingApprovals.get(d.id);
     if (!p) return;
     pendingApprovals.delete(d.id);
+    p.stop();
     p.actions.remove();
     p.note.textContent = outcomes[d.outcome] || d.outcome;
     status.textContent = 'thinking…';
@@ -5107,6 +5131,8 @@
     note.textContent = d.multi
       ? 'Pick any that apply and send, or type an answer.'
       : 'Pick one, or type an answer of your own.';
+    const clock = document.createElement('div');
+    clock.className = 'meta';
     const rows = document.createElement('div');
     rows.className = 'actions';
     const picked = new Set();
@@ -5152,8 +5178,13 @@
     decline.type = 'button'; decline.className = 'no'; decline.textContent = 'Decline';
     decline.addEventListener('click', () => settle({ decline: 'declined in the dashboard' }));
     typing.appendChild(decline);
-    el.append(text, note, rows, typing);
-    pendingQuestions.set(d.id, { note });
+    const stop = countdown(clock, d.timeout_secs, () => {
+      for (const b of el.querySelectorAll('button')) b.disabled = true;
+      if (line) line.disabled = true;
+      clock.textContent = 'expired — declined without an answer; the run continued';
+    });
+    el.append(text, note, clock, rows, typing);
+    pendingQuestions.set(d.id, { note, stop });
     log.appendChild(el);
     status.textContent = 'waiting for your answer…';
     follow();
@@ -5163,6 +5194,7 @@
     const p = pendingQuestions.get(d.id);
     if (!p) return;
     pendingQuestions.delete(d.id);
+    p.stop();
     const card = p.note.parentElement;
     for (const b of card ? card.querySelectorAll('button') : []) b.disabled = true;
     p.note.textContent = 'Answered.';

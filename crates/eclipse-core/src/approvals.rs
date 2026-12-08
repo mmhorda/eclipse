@@ -420,6 +420,19 @@ impl crate::tools::Approver for Recorded<'_> {
     fn can_ask(&self) -> bool {
         self.inner.can_ask()
     }
+
+    /// The question a paused run replays is asked of the live gate (`#1223`).
+    ///
+    /// A resumed turn replays the assistant message that carried the `question` call, and the
+    /// stored row holds a *decision*, never words — so there is nothing here to answer with. What
+    /// this used to inherit was `Approver::ask`'s default, "nothing in this run can put a question
+    /// to a person", which made the hint `eclipse approve <session> --all` the user sees promise
+    /// something the replay could not deliver: the model was told it was alone and walked on.
+    /// Forwarding is the honest reading of "a person is there, ask them again", and it is the same
+    /// omission `#962` found one layer up.
+    async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
+        self.inner.ask(asked).await
+    }
 }
 
 #[cfg(test)]
