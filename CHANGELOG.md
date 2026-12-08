@@ -6,6 +6,27 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.20] — 2026-12-08
+
+### Dashboard
+- **The panel above the composer belongs to the session on screen** (#1191). 0.24.19 fixed the
+  terminal half of #1183 and handed the page's panel `Scope::All`, on the assumption that the
+  dashboard's panel is the machine's. It is not: the panel is served for the session the URL names
+  and repainted from `GET /api/sessions/:id/activity` for that same session, so the page drew every
+  flare run on the box — and a `failed` row is news, so another session's old failure opened the
+  section by itself on a conversation that had fired nothing. Both paths now read
+  `flare_runs_for(Some(id), …)` and pass `Scope::Session(Some(&id))`, so the served document and the
+  live repaint agree; the Flares tab keeps its box-wide read, because listing the ledger is its job.
+
+### Tests
+- **The lane tests assert which bot answered what, not the order** (#1193). 0.24.19 fixed their
+  count window and they still failed — two runs in six, every reply present, a different order. The
+  lane spawns a turn per addressed message (`#868`, `#1138`), so the sequence is the scheduler's and
+  `sent[0].text` was a claim about tokio rather than about the lane. Both tests now compare the
+  multiset of replies, and the stored user order as a set too, with the reason written beside them.
+  Nothing else was weakened: the counts, the unaddressed update drawing no reply and the
+  one-session-per-bot assertions are unchanged.
+
 ## [0.24.19] — 2026-12-08
 
 ### Terminal
