@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.16] — 2026-12-08
+
+### Telegram
+- **A turn shows what it is doing: one progress message, rewritten as the turn goes** (#1170).
+  `run_bot_turn` passed `run_cancellable_with` a sink that dropped every event and sent
+  `run.reply` alone, so the model's commentary, every tool call and every result went to the
+  store and nowhere a person could see: a chat watched a typing tick for minutes and then got
+  one answer, while the transcript held all four rows. The events now drive a single message —
+  the call with its arguments, its verdict under it, the sentence the model wrote before the
+  call — sent on the first event and edited in place at most every two seconds, trimmed by
+  whole lines to stay inside the Bot API's limit, with a failed call marked rather than
+  dropped. Text is shown as commentary only once a call follows it, because the final answer
+  streams down the same channel and has its own message; the answer waits for the block to
+  finish, so the chat never reads the turn backwards.
+
 ## [0.24.15] — 2026-12-08
 
 ### Dashboard

@@ -3645,10 +3645,14 @@ was told to use. Running `/model` twice does **not** stack cards — the second 
 in place, the way a prompt is redrawn in a shell — and `✖ Close` (on every picker's last row) deletes
 the card and retires its buttons.
 
-**The lane says it is working.** A typing action goes out while a turn runs, and the
-client's "/" menu is filled with the commands this lane serves, so they can be discovered
-instead of guessed. An edited message is answered — "an edit is not a new message" — rather
-than re-run (which would spend a turn and leave two answers) or dropped.
+**The lane says what it is doing.** As soon as a turn calls a tool, one progress message goes
+out and is rewritten in place as the turn goes: the call with its arguments, the verdict under
+it, and the sentence the model wrote before it (`#1170`). A twenty-call turn therefore leaves
+two messages in the chat — the block and the answer — not twenty, and the block stays on screen
+after the answer arrives, so the trail is still readable. A typing action ticks while the turn
+runs, and the client's "/" menu is filled with the commands this lane serves, so they can be
+discovered instead of guessed. An edited message is answered — "an edit is not a new message" —
+rather than re-run (which would spend a turn and leave two answers) or dropped.
 
 **Replies keep their place and their formatting.** A message sent in a forum topic is answered
 in that topic, and the answer goes out as Telegram markdown; if Telegram refuses to parse it,

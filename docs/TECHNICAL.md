@@ -4077,6 +4077,19 @@ seconds while a turn runs; `edited_message` is subscribed to and answered with o
 than re-run, because an edit is a second message in Telegram's model and re-running it would
 double-answer.
 
+**The block a turn writes (`#1170`).** `run_bot_turn` used to pass `run_cancellable_with` a sink
+that did nothing and send `run.reply` alone, so commentary, calls and results reached the store
+and no chat. The run's events now go into an unbounded channel whose task owns one message:
+`Progress` folds them into lines — the call as `icon(name) name · arguments`, the verdict as
+`   ✔`/`   ✖` plus one clipped line of output, inserted directly under the call it belongs to by
+`call_id` — and the model's text only once a call follows it, because the final answer streams
+down the same `Delta` channel and gets its own message. Text still pending when the run ends is
+therefore the answer, and is dropped. The block is sent on the first change and rewritten at
+most every `PROGRESS_EDIT_EVERY` (2 s), trimmed by whole lines to `PROGRESS_BUDGET_UNITS`
+(`TELEGRAM_MAX_MESSAGE_CHARS - 512`, in UTF-16 code units — `#1142`); a refused send or edit
+mutes it instead of retrying every tick, and the answer waits for the task
+(`PROGRESS_SETTLE`, 10 s) so a chat never reads the turn backwards.
+
 **The thread and timeout model — why a wedged poll cannot take the dashboard down.**
 
 1. **Dedicated OS thread + private runtime per lane.** `spawn_lanes` spawns one named OS thread
