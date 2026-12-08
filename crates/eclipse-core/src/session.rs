@@ -1776,6 +1776,29 @@ impl SessionStore {
         })
     }
 
+    /// The runs this screen can see: its own, and anything still going (`#1183`).
+    ///
+    /// `flare_runs` carries no `session_id`; the session that fired a run is the `parent` the
+    /// writer records (`begin_flare_run`), which is why this is a read and not a schema change.
+    /// The second half of the predicate is the argument `#1166` made: a run started in another
+    /// process (the dashboard, a shell) belongs on screen *while it is going*, and has nothing to
+    /// say about itself once it has finished. `None` — a session that does not exist yet — sees
+    /// only what is running now, which is what makes a new screen clean.
+    pub fn flare_runs_for(&self, session: Option<&str>, limit: usize) -> Result<Vec<FlareRunRow>> {
+        let limit = limit.clamp(1, 200) as i64;
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id, task, state, routes, jobs, parent, started_ms, finished_ms,
+                        prompt_tokens, completion_tokens, iterations
+                   FROM flare_runs
+                  WHERE state = 'running' OR parent = ?1
+                  ORDER BY started_ms DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![session.unwrap_or(""), limit], run_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// One run and its children, in the lead's order.
     pub fn flare_run(&self, id: &str) -> Result<Option<(FlareRunRow, Vec<FlareJobRow>)>> {
         self.with_db(|db| {

@@ -1231,7 +1231,13 @@ impl App {
     }
 
     /// Back to a session that does not exist yet, without restarting.
-    pub fn start_new_session(&mut self, welcome: Option<Welcome>) {
+    ///
+    /// It does **not** push a welcome pane (`#1183`). A block that has been printed lives in the
+    /// terminal's scrollback for good — `clear_transcript` asks for a wipe, and a wipe empties only
+    /// the live window — so re-pushing the pane drew a second copy underneath the first one. The
+    /// launch copy stays where it was printed; the note the caller writes (`new session`)
+    /// is what says the screen is new.
+    pub fn start_new_session(&mut self) {
         self.picker = None;
         self.session = None;
         self.status.session = None;
@@ -1240,9 +1246,6 @@ impl App {
         // cleared, and the panel kept drawing the old delegates over a session that has none.
         self.children.clear();
         self.clear_transcript();
-        if let Some(welcome) = welcome {
-            self.blocks.push(Block::Welcome(welcome));
-        }
     }
 
     /// `#657`: put the list the store answered with above the prompt. `None` — a session with no

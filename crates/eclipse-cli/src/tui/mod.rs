@@ -544,7 +544,15 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     // the run's own state — a flare started in another process (the dashboard, a
                     // shell) belongs in the same section, and a row that says `cancelled` says it
                     // because the run wrote that down, not because somebody pressed something.
-                    if let Ok(runs) = l.agent.store().flare_runs(FLARE_ROWS) {
+                    // `#1183`: but only this session's finished runs. The ledger is box-wide, so a
+                    // new screen used to inherit every run the box had ever done, newest first, and
+                    // three old failures popped the section open. A run still going is still news,
+                    // wherever it was started; a run that finished is somebody else's history.
+                    if let Ok(runs) = l
+                        .agent
+                        .store()
+                        .flare_runs_for(app.session.as_deref(), FLARE_ROWS)
+                    {
                         if runs != app.flares {
                             app.set_flare_rows(runs);
                             redraw = true;
@@ -1131,16 +1139,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 );
                             }
                             Command::New => {
-                                let welcome = app.blocks.iter().find_map(|b| match b {
-                                    Block::Welcome(w) => Some(w.clone()),
-                                    _ => None,
-                                });
-                                match welcome {
-                                    // The pane is still the first block in a fresh session, so
-                                    // it can be reused rather than rebuilt.
-                                    Some(welcome) => app.start_new_session(Some(welcome)),
-                                    None => app.start_new_session(None),
-                                }
+                                // `#1183`: no welcome pane. It is a block, and a block that has
+                                // been printed is in the scrollback for good — `terminal.clear()`
+                                // only reaches the live window — so handing the old one back drew
+                                // a second copy under the first, and a third on the next `/new`.
+                                // The note below is what a new screen needs to say; the launch
+                                // pane stays above it, where it was printed.
+                                app.start_new_session();
                                 model = app.model.clone();
                                 app.note(NoteKind::Info, "new session");
                             }
@@ -2754,6 +2759,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
                     &app.queued,
                     &app.children,
                     &app.flares,
+                    eclipse_core::panel::Scope::Session(app.session.as_deref()),
                 );
                 app.note(NoteKind::Info, eclipse_core::panel::render_text(&sections));
                 return Command::Keep;
@@ -3831,15 +3837,13 @@ mod tests {
                         // The command only asks; the loop owns the switch, because clearing the screen is a
                         // decision the loop makes once rather than something a key handler does behind its back.
         assert_eq!(command(&mut a, "/new"), Command::New);
-        a.start_new_session(Some(welcome()));
+        a.start_new_session();
         assert!(a.session.is_none(), "the id goes");
         assert!(a.status.session.is_none(), "and the readout agrees");
-        assert_eq!(
-            a.blocks.len(),
-            1,
-            "the pane, and nothing from the old session"
+        assert!(
+            a.blocks.is_empty(),
+            "nothing from the old session, and no second welcome pane (#1183)"
         );
-        assert!(matches!(a.blocks[0], Block::Welcome(_)));
         assert_eq!(
             a.printed, 0,
             "the watermark belongs to the session it counted"
@@ -3899,6 +3903,23 @@ mod tests {
         }
     }
 
+    /// `#1183`: the welcome pane is printed once, at launch. `/new` clears the transcript and the
+    /// printed copy stays in the scrollback, where a terminal can keep it and this view cannot
+    /// reach it — so a re-pushed block is a second copy, not a second screen.
+    #[test]
+    fn a_new_session_does_not_push_a_second_welcome_pane() {
+        let mut a = app();
+        a.blocks.push(Block::Welcome(welcome()));
+        a.printed = 1;
+        a.start_new_session();
+        assert!(
+            a.blocks.is_empty(),
+            "the launch pane is already printed: {:#?}",
+            a.blocks
+        );
+        assert_eq!(a.printed, 0, "and nothing is left for the printer to print");
+    }
+
     /// `#777`: `/new` cleared the plan but not the delegated children, so a session that had never
     /// delegated opened with the previous session's children in the panel.
     #[test]
@@ -3913,7 +3934,7 @@ mod tests {
             failed: false,
         };
         a.children.push(child);
-        a.start_new_session(None);
+        a.start_new_session();
         assert!(
             a.children.is_empty(),
             "the children of a session that ended"
