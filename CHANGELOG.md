@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.18] — 2026-12-08
+
 ### Dashboard
 - **A call is a card, and it says what it did** (#1179). The transcript's tool rows were the one
   place the dashboard still spoke its own dialect: `shell({"command":"…"})`, the arguments as JSON
