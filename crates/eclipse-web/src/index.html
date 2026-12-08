@@ -633,14 +633,33 @@
   details.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; }
   details.reasoning > summary { font-style:normal; }
   details.reasoning .think { padding:0 12px 8px; white-space:pre-wrap; overflow-wrap:anywhere; }
-  details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; }
-  /* `#1095`: a turn with fifteen calls is fifteen lines, not fifteen cards. The row keeps the
-     verdict and the name; the margin and the padding were between them and the reader. */
+  /* A call is a card (#1179): a rule down its left that tells you how it went, the phrase on the
+     heading, and the one argument worth reading — a command — in a block under it. The words come
+     from `eclipse_core::present`, the same ones the chat lane and the terminal put on the call. */
+  details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; padding:2px 0 4px; }
+  /* `#1095`: a turn with fifteen calls is fifteen cards, not fifteen panels. The margin and the
+     padding were between the row and the reader; the rule down the left is the structure. */
   .msg.tool, details.msg.tool { margin:0; }
-  details.tool > summary { overflow-wrap:anywhere; padding:2px 12px; }
+  details.tool > summary { display:flex; align-items:baseline; gap:6px; overflow-wrap:anywhere; padding:2px 12px 2px 10px; }
   details.tool > summary .face { opacity:.85; }
-  /* The mark is the whole verdict — what the call printed belongs behind the row, not in the
-     conversation, exactly as the terminal prints one line per call. */
+  details.tool .phrase { color:var(--fg); }
+  /* The verdict is the count the tool itself reported (`exit 0 · 14 lines`), not a second mark:
+     the mark says whether, this says how much. Pushed right so a column of cards scans. */
+  details.tool .verdict { margin-left:auto; color:var(--dim); font-size:11px; white-space:nowrap; padding-left:8px; }
+  details.tool.ok .verdict { color:var(--ok); }
+  details.tool.failed .verdict { color:var(--bad); }
+  details.tool.refused .verdict { color:var(--warn); }
+  /* Three identical calls are one card with a count, as the lane draws them (#1174). */
+  details.tool .count { color:var(--warn); font-size:11px; }
+  details.tool.running { border-left-color:var(--warn); }
+  details.tool.refused { border-left-color:var(--warn); }
+  details.tool.ok { border-left-color:var(--ok); }
+  details.tool.failed { border-left-color:var(--bad); }
+  /* The command belongs in its own block, whole: the first line of a shell call is rarely the whole
+     of it, and a block may wrap but must not lie about what ran. */
+  details.tool pre.block { margin:2px 12px 4px 22px; padding:6px 9px; border-radius:3px;
+    background:color-mix(in srgb, var(--fg) 6%, transparent); color:var(--fg);
+    font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; }
   details.tool .mark { margin-right:6px; }
   details.tool.running .mark, details.tool.refused .mark { color:var(--warn); }
   details.tool.ok .mark { color:var(--ok); }
@@ -1568,42 +1587,72 @@
     return body;
   }
 
-  // A tool call is one line: what it was, against what. The arguments are the page of JSON the
-  // reader did not ask for, so they sit behind the row. The statement is built on the server
-  // (`eclipse_web::calls`) where it can be tested; a page that had to guess at `tool_calls`
-  // would be the only implementation of that rule.
+  // A tool call is a card: the phrase, and the one argument worth reading in a block under it.
+  // `#1179`: the words are not the page's. They come from `eclipse_core::present` — the same ones
+  // the chat lane and the terminal put on the same call — because three tables answering one
+  // question is how the three surfaces stopped agreeing. Nothing here reads the arguments; the
+  // server has already decided, and a page that guessed would be a rule no test in the repository
+  // could check.
   // The mark says how the call went, with the same four glyphs the terminal uses: `⏺` while it is
   // running, `✓` when it worked, `⊘` when someone declined it, `✗` when it broke. The state comes
   // from the server (`calls::outcome`), never from the page reading the result text.
   const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗' };
 
-  function addCall(name, args, summary, state, callId, icon) {
+  function addCall(c) {
     const el = document.createElement('details');
     el.className = 'msg tool call';
-    el.dataset.name = name;
-    if (callId) el.dataset.call = callId;
+    el.dataset.name = c.name;
+    if (c.callId) el.dataset.call = c.callId;
+    // Kept only so a repeat can be recognised (`×2`). The arguments are never drawn on the row.
+    el.dataset.args = c.args || '';
     const line = document.createElement('summary');
     const mark = document.createElement('span');
     mark.className = 'mark';
     // The same face the chat and the terminal put on a call (`#1095`): one glyph per kind of
     // tool, so the reader can find the shell among the reads without reading the names. Its own
     // span, not text glued onto the summary: a repainted row rewrites the text and must not take
-    // the glyph with it, and a caller that has to read the row's words should not find a face in
-    // the middle of them.
+    // the glyph with it.
     const face = document.createElement('span');
     face.className = 'face';
-    face.textContent = icon ? icon + '\u00a0' : '';
-    line.append(
-      mark,
-      document.createTextNode('→ '),
-      face,
-      document.createTextNode(summary || (name + '(' + args + ')')),
-    );
+    face.textContent = c.icon ? c.icon + '\u00a0' : '';
+    const phrase = document.createElement('span');
+    phrase.className = 'phrase';
+    phrase.textContent = c.phrase || c.name;
+    // The count the tool reported, filled in when its result arrives (`✔ exit 0 · 14 lines`).
+    const verdict = document.createElement('span');
+    verdict.className = 'verdict';
+    if (c.verdict) verdict.textContent = c.verdict;
+    const count = document.createElement('span');
+    count.className = 'count';
+    line.append(mark, face, phrase, verdict, count);
+    el.append(line);
+    // The command goes in its own block, whole: the first line of a shell call is rarely the whole
+    // of it, and a block may wrap but must not lie about what ran.
+    if (c.block) {
+      const block = document.createElement('pre');
+      block.className = 'block';
+      block.textContent = c.block;
+      el.append(block);
+    }
+    // The arguments stay one click away: they are the page of JSON nobody asked for, kept because a
+    // call that failed is usually understood by reading them.
     const body = document.createElement('pre');
     body.className = 'args';
-    body.textContent = args;
-    el.append(line, body);
-    callState(el, state || 'running');
+    body.textContent = c.args || '';
+    el.append(body);
+    callState(el, c.state || 'running');
+    // `#1179`: the same call made again with the same arguments while the first is still running is
+    // one card with `×2`, as the lane draws it (`#1174`). Only while it is *running*: two finished
+    // identical calls are two facts, and each keeps its own verdict.
+    const prev = log.lastElementChild;
+    if (prev && prev.classList.contains('call') && prev.classList.contains('running')
+        && prev.dataset.name === el.dataset.name && prev.dataset.args === el.dataset.args) {
+      const n = Number(prev.dataset.count || 1) + 1;
+      prev.dataset.count = String(n);
+      const tag = prev.querySelector('summary .count');
+      if (tag) tag.textContent = '×' + n;
+      return prev;
+    }
     log.appendChild(el);
     follow();
     return el;
@@ -1614,6 +1663,13 @@
     el.classList.add(GLYPH[state] ? state : 'ok');
     const mark = el.querySelector('summary .mark');
     if (mark) mark.textContent = GLYPH[state] || GLYPH.ok;
+  }
+
+  // `#1179`: the count the tool reported, set when its result arrives. The mark still says whether
+  // the call worked; this says how much it did (`exit 0 · 14 lines`, `12 matches in 3 files`).
+  function setVerdict(el, text) {
+    const slot = el && el.querySelector('summary .verdict');
+    if (slot && text) slot.textContent = text;
   }
 
   // The output belongs to the call, behind its row — the dashboard's stand-in for the tool log the
@@ -2683,7 +2739,12 @@
       const calls = m.calls || [];
       (m.tool_calls || []).forEach((c, i) => {
         const info = calls[i] || {};
-        const row = addCall(c.function.name, c.function.arguments, info.summary, info.state, undefined, info.icon);
+        const row = addCall({
+          name: c.function.name, args: c.function.arguments, phrase: info.phrase,
+          block: info.block, state: info.state, icon: info.icon,
+        });
+        // `#1179`: a reloaded card carries the same count a live one ended with.
+        if (info.verdict) setVerdict(row, info.verdict);
         // `#656`: an edit's rows come with the call's own record, so replay draws them before the
         // tool message is reached and the result below does not have to re-read the text.
         if (info.change) applyChange(row, info.change);
@@ -5181,7 +5242,10 @@
         follow();
         break;
       case 'tool_call': {
-        const row = addCall(data.name, data.arguments, data.summary, 'running', data.call_id, data.icon);
+        const row = addCall({
+          name: data.name, args: data.arguments, phrase: data.phrase, block: data.block,
+          state: 'running', callId: data.call_id, icon: data.icon,
+        });
         if (composing) { composing.replaceWith(row); composing = null; }
         // `#1028`: the words streamed before a call are that call's own commentary, and core
         // sends `message` only for a reply with no tool calls, so this text never gets an event of
@@ -5225,6 +5289,8 @@
         const row = callRow(data.call_id, data.name);
         if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
         callState(row, data.state);
+        // `#1179`: the tool's own count, beside the mark it already had.
+        setVerdict(row, data.verdict);
         // `#656`: an edit arrives with its parsed rows; everything else is still its output.
         if (data.change) applyChange(row, data.change);
         else attachOutput(row, data.output);

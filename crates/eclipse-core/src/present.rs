@@ -100,7 +100,7 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
         }
         "read_file" => {
             let path = arg(&args, "path").unwrap_or("a file");
-            match arg(&args, "offset") {
+            match number(&args, "offset") {
                 Some(from) => Call::new(icon, format!("Reading {path} from line {from}")),
                 None => Call::new(icon, format!("Reading {path}")),
             }
@@ -450,6 +450,19 @@ fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
+/// A field that may arrive as a number or as a string, as `offset` does (`#1179`).
+///
+/// `read_file`'s `offset` is `"type":"integer"` in the schema, so `arg` — which reads strings —
+/// silently answered `None` for every real call and the phrase lost its "from line 40" on all
+/// three surfaces at once. A model may also write it as a string; both are the same number.
+fn number(args: &Value, key: &str) -> Option<String> {
+    match args.get(key)? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.trim().to_string()).filter(|value| !value.is_empty()),
+        _ => None,
+    }
+}
+
 /// A URL without its scheme: `example.com/status` reads in a chat where `https://example.com/status`
 /// is three quarters noise.
 fn bare_url(url: &str) -> &str {
@@ -686,5 +699,18 @@ mod tests {
     fn a_url_loses_its_scheme() {
         assert_eq!(bare_url("https://example.com/a"), "example.com/a");
         assert_eq!(bare_url("http://example.com/a"), "example.com/a");
+    }
+
+    /// `#1179`: `offset` is `"type":"integer"` in the schema, so a phrase that only read strings
+    /// lost "from line 40" on all three surfaces at once — a bug this test was written to catch
+    /// after the web crate's copy of it failed. A number and its string form are the same number.
+    #[test]
+    fn a_line_number_is_read_whether_it_is_a_number_or_a_string() {
+        let line = call("read_file", r#"{"path":"src/main.rs","offset":40}"#, None);
+        assert_eq!(line.words, "Reading src/main.rs from line 40");
+        let line = call("read_file", r#"{"path":"src/main.rs","offset":"40"}"#, None);
+        assert_eq!(line.words, "Reading src/main.rs from line 40");
+        let line = call("read_file", r#"{"path":"src/main.rs"}"#, None);
+        assert_eq!(line.words, "Reading src/main.rs");
     }
 }

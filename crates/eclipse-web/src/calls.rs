@@ -1,20 +1,17 @@
 //! One line per tool call: the sentence a reader needs, not the JSON the model wrote.
 //!
-//! The dashboard shows a tool call as a single row and keeps its arguments behind a toggle.
-//! What that row says is a rule, and it lives here rather than in the page because a rule in
-//! JavaScript is a rule no test in this repository can check. The message itself is untouched:
-//! `GET /api/sessions/:id` returns the stored messages exactly as the provider would see them and
-//! adds the statements beside them, so nothing here can reach a request.
+//! The dashboard shows a tool call as a card and keeps its arguments behind a toggle. What that
+//! card says is a rule, and the rule is **not** this file's any more (`#1179`): the wording lives in
+//! `eclipse_core::present`, because the chat lane, the terminal and this page are read as one
+//! product and three tables answering the same question is how they stopped agreeing. What stays
+//! here is everything only the page asks — how a call ended, what it changed, and which file it
+//! handed over — and none of it can reach a request: `GET /api/sessions/:id` returns the stored
+//! messages exactly as the provider would see them and adds these facts beside them.
 //!
-//! The shape is "name, then what it acted on": `write_file src/x.rs · 44 KB`, `shell cargo test`.
-//! A path or a URL is the statement for the tools that take one — the braces and the key names are
-//! noise at a glance — and anything this does not know is the arguments themselves, cut.
+//! The shape the reader sees is `present::call`'s: `💻 Running` with the command under it, `📄
+//! Reading plan.md from line 40`. Nothing here may put an argument blob on the line.
 
 use serde_json::{Map, Value};
-
-/// Where a statement is cut. Wide enough for a path and a command, narrow enough that one call
-/// cannot wrap into a paragraph of its own in a half-width window.
-pub const WIDTH: usize = 72;
 
 /// How a call ended, which is what the row's glyph says — the same four marks the full-screen
 /// interface uses (`⏺`, `✓`, `⊘`, `✗`).
@@ -96,61 +93,15 @@ fn exit_code(result: &str) -> Option<i32> {
     rest.parse().ok()
 }
 
-/// One line describing a call: the tool's name and the part of its arguments worth reading.
-pub fn statement(name: &str, arguments: &str) -> String {
-    let parsed = serde_json::from_str::<Value>(arguments);
-    let args = match parsed {
-        Ok(Value::Object(map)) => map,
-        // Arguments that are not an object are not something to guess at; showing them cut is
-        // more honest than inventing a summary of text this does not understand.
-        _ => return cut(&format!("{name} {}", arguments.trim())),
-    };
-    let mut parts: Vec<String> = Vec::new();
-    match name {
-        "shell" => {
-            if let Some(command) = text(&args, "command") {
-                // A command is often several lines; the first one is the statement.
-                parts.push(first_line(command).to_string());
-            }
-        }
-        "write_file" => {
-            if let Some(path) = text(&args, "path") {
-                parts.push(path.to_string());
-            }
-            if let Some(size) = byte_size(&args, "content") {
-                parts.push(format!("· {size}"));
-            }
-        }
-        "patch" => {
-            if let Some(path) = text(&args, "path") {
-                parts.push(path.to_string());
-            }
-        }
-        "execute_code" => {
-            if let Some(code) = text(&args, "code") {
-                parts.push(format!("· {}", lines(code)));
-            }
-        }
-        // The tools whose arguments are a target rather than a payload: the target is the whole
-        // story. `name` is first for the ones that address something by name and path.
-        _ => {
-            for key in ["name", "path", "url"] {
-                if let Some(value) = text(&args, key) {
-                    parts.push(value.to_string());
-                }
-            }
-            if parts.is_empty() {
-                if let Some(query) = text(&args, "query") {
-                    parts.push(query.to_string());
-                }
-            }
-        }
-    }
-    if parts.is_empty() {
-        // Nothing recognised: the arguments as written, which is what the toggle shows anyway.
-        return cut(&format!("{name} {}", arguments.trim()));
-    }
-    cut(&format!("{name} {}", parts.join(" ")))
+/// The phrase a call reads as, and the argument that belongs in its own block (`#1179`).
+///
+/// `described` is a stranger's own sentence about the call — a plugin's, an MCP server's
+/// `describe_call`. The page has no registry to ask from here (the run's tools live in the agent,
+/// not in this crate), so it passes `None` and a tool nobody here has heard of reads as its name:
+/// `present` never falls back to the arguments, which is the whole point of the change. The web
+/// server does hand the lane's description over when it has one — see `app.rs`.
+pub fn phrase(name: &str, arguments: &str) -> eclipse_core::present::Call {
+    eclipse_core::present::call(name, arguments, None)
 }
 
 /// The change a result describes, when it describes one (`#656`).
@@ -162,7 +113,7 @@ pub fn statement(name: &str, arguments: &str) -> String {
 /// Two tools write one path and say it: `write_file` and `patch`. `read_file` is not a delivery —
 /// reading a file does not produce one — and `script` names a script in the scripts directory, not
 /// a file it wrote, so it is not one either. The page draws a control from this field or draws
-/// nothing: it never parses arguments itself, which is the rule `statement` established and
+/// nothing: it never parses arguments itself, which is the rule the phrase established and
 /// `docs/TECHNICAL.md` records — a rule in the page is a rule no test here can check.
 ///
 /// Whether the file is still *reachable* is answered at the click, not here: a row is replayed from
@@ -229,49 +180,34 @@ fn text<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn byte_size(args: &Map<String, Value>, key: &str) -> Option<String> {
-    args.get(key).and_then(Value::as_str).map(|s| size(s.len()))
-}
-
-/// `512 B`, `4.2 KB`, `44 KB`, `1.4 MB`: one significant unit and no more. A reader deciding
-/// whether to open the toggle needs the order of magnitude, not the byte.
-fn size(bytes: usize) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    let b = bytes as f64;
-    if b < KB {
-        format!("{bytes} B")
-    } else if b < 10.0 * KB {
-        format!("{:.1} KB", b / KB)
-    } else if b < MB {
-        format!("{:.0} KB", b / KB)
-    } else {
-        format!("{:.1} MB", b / MB)
-    }
-}
-
-fn lines(code: &str) -> String {
-    let n = code.lines().count().max(1);
-    format!("{n} line{}", if n == 1 { "" } else { "s" })
-}
-
-fn first_line(command: &str) -> &str {
-    command.lines().next().unwrap_or("").trim()
-}
-
-/// `text` cut to [`WIDTH`] characters, on a character boundary, with an ellipsis saying so.
-fn cut(text: &str) -> String {
-    if text.chars().count() <= WIDTH {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(WIDTH - 1).collect();
-    out.push('…');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#1179`: the wording is `eclipse_core::present`'s. A card on this page, a line in the
+    /// terminal and a block in the chat have to say the same thing about the same call, and the
+    /// rule that keeps them agreeing is that none of them owns a table of its own.
+    #[test]
+    fn the_phrase_is_the_lanes_own() {
+        let call = phrase("shell", r#"{"command":"cargo test -q --locked"}"#);
+        assert_eq!(call.words, "Running");
+        assert_eq!(call.block.as_deref(), Some("cargo test -q --locked"));
+        assert_eq!(call.icon, "\u{1F4BB}");
+
+        let call = phrase("read_file", r#"{"path":"src/main.rs","offset":40}"#);
+        assert_eq!(call.words, "Reading src/main.rs from line 40");
+        assert_eq!(call.block, None, "a path is not a block");
+
+        // A tool nobody here has heard of is its name — never the JSON it was called with. That
+        // fallback is the defect this change removes (`#1174`, `#1179`).
+        let call = phrase("notes_add", r#"{"text":"buy milk"}"#);
+        assert_eq!(call.words, "notes_add");
+        assert!(!call.words.contains('{'), "{}", call.words);
+        assert!(!call.words.contains("buy milk"), "{}", call.words);
+
+        // An MCP server's tool is drawn from its own parts, for the same reason.
+        assert_eq!(phrase("mcp__git__log", r#"{"n":3}"#).words, "git · log");
+    }
 
     /// `#812`: only the two tools that write one path hand a file over, and only when the path is
     /// a path. `read_file` reads, `script` runs a script from the scripts directory, and neither
@@ -299,65 +235,6 @@ mod tests {
         }
     }
 
-    fn at(name: &str, arguments: &str) -> String {
-        statement(name, arguments)
-    }
-
-    /// A command is the statement for `shell`. One that runs over several lines says what it
-    /// starts with, because the rest of it is on the row's toggle, not on the row.
-    #[test]
-    fn a_shell_call_shows_the_command_and_not_the_json_around_it() {
-        assert_eq!(
-            at("shell", r#"{"command":"cargo test -q --locked"}"#),
-            "shell cargo test -q --locked"
-        );
-        assert_eq!(
-            at(
-                "shell",
-                r#"{"command":"cargo fmt\ncargo clippy --all-targets","cwd":"/x"}"#
-            ),
-            "shell cargo fmt",
-            "the first line is the sentence; the rest is the script"
-        );
-    }
-
-    /// A write is a path and a size. The content is the wall of text the reader asked to fold,
-    /// so it must not be in the statement.
-    #[test]
-    fn a_write_shows_its_path_and_the_size_of_what_it_wrote() {
-        let content = "x".repeat(45_000);
-        let line = at(
-            "write_file",
-            &serde_json::json!({"path": "crates/x/src/session.rs", "content": content}).to_string(),
-        );
-        assert_eq!(line, "write_file crates/x/src/session.rs · 44 KB");
-        assert!(!line.contains("xxxx"), "{line}");
-
-        let small = at("write_file", r#"{"path":"notes.txt","content":"hello"}"#);
-        assert_eq!(small, "write_file notes.txt · 5 B");
-    }
-
-    /// A patch row names the file; how much changed is a fact about the result, and the row gains
-    /// it when the result arrives (`#656`). It used to show the size of `new_string`, which is not
-    /// the change — a rewrite of ten lines to ten different lines read `· 120 B` and said nothing.
-    #[test]
-    fn a_patch_row_names_the_file_and_leaves_the_count_to_the_result() {
-        let line = at(
-            "patch",
-            &serde_json::json!({"path": "docs/USER.md", "old_string": "a", "new_string": "b".repeat(2048)}).to_string(),
-        );
-        assert_eq!(line, "patch docs/USER.md");
-
-        let change =
-            change("patch", "@@ -1,2 +1,2 @@\n same\n-gone\n+kept\n").expect("a diff is a change");
-        assert_eq!(change.label, "+1 \u{2212}1");
-        assert_eq!((change.added, change.removed), (1, 1));
-        assert!(change
-            .rows
-            .iter()
-            .any(|r| r.kind == eclipse_core::diff::Kind::Add && r.text == "kept"));
-    }
-
     /// Only an edit is a change. Another tool's result and a patch that changed nothing are not
     /// drawn as rows, and the page is told nothing rather than told zero.
     #[test]
@@ -365,74 +242,20 @@ mod tests {
         assert!(change("shell", "@@ -1 +1 @@\n-a\n+b\n").is_none());
         assert!(change("patch", "replaced 3 occurrence(s) of `x`").is_none());
         assert!(change("patch", "").is_none());
+
+        // A patch row names the file and leaves the count to the result: how much changed is a
+        // fact about the result, and the row gains it here (`#656`).
+        let edit =
+            change("patch", "@@ -1,2 +1,2 @@\n same\n-gone\n+kept\n").expect("a diff is a change");
+        assert_eq!(edit.label, "+1 \u{2212}1");
+        assert_eq!((edit.added, edit.removed), (1, 1));
+        assert!(edit
+            .rows
+            .iter()
+            .any(|r| r.kind == eclipse_core::diff::Kind::Add && r.text == "kept"));
+
         let change = change("patch", "@@ -1,3 +1,4 @@\n a\n b\n+c\n d\n").unwrap();
         assert_eq!(change.label, "+1 \u{2212}0");
-    }
-
-    /// The tools whose argument *is* a target read as the target: a skill is named, a file is a
-    /// path, a fetch is a URL. No braces, no key names.
-    #[test]
-    fn a_tool_that_addresses_something_shows_what_it_addresses() {
-        assert_eq!(
-            at("read_file", r#"{"path":"src/main.rs"}"#),
-            "read_file src/main.rs"
-        );
-        assert_eq!(
-            at(
-                "fetch",
-                r#"{"url":"https://example.invalid/page","raw":true}"#
-            ),
-            "fetch https://example.invalid/page"
-        );
-        assert_eq!(
-            at(
-                "skill_view",
-                r#"{"name":"eclipse-dev-lab","path":"references/api.md"}"#
-            ),
-            "skill_view eclipse-dev-lab references/api.md"
-        );
-        assert_eq!(
-            at("session_search", r#"{"query":"gateway restart"}"#),
-            "session_search gateway restart"
-        );
-    }
-
-    /// Anything unrecognised is still one line, cut with an ellipsis, and never more than the
-    /// width. The row is a glance; the toggle holds the truth.
-    #[test]
-    fn an_unknown_tool_is_cut_to_one_line() {
-        let long = serde_json::json!({"weird": "y".repeat(400)}).to_string();
-        let line = at("unknown_tool", &long);
-        assert_eq!(line.chars().count(), WIDTH, "{line}");
-        assert!(line.ends_with('…'), "{line}");
-        assert!(line.starts_with("unknown_tool "), "{line}");
-
-        // Arguments that are not even an object are shown as they came.
-        assert_eq!(at("weird", "not json at all"), "weird not json at all");
-    }
-
-    /// Cutting happens on characters, not bytes: half a multi-byte character is not a string.
-    #[test]
-    fn a_cut_never_splits_a_character() {
-        let line = at("x", &"é".repeat(200));
-        assert_eq!(line.chars().count(), WIDTH, "{line}");
-        assert!(line.ends_with('…'));
-        assert!(line
-            .chars()
-            .all(|c| c == 'é' || c == 'x' || c == ' ' || c == '…'));
-    }
-
-    /// `execute_code` carries a program, not an argument: its length is the honest summary.
-    #[test]
-    fn a_code_block_is_described_by_how_much_of_it_there_is() {
-        assert_eq!(
-            at("execute_code", "{\"code\":\"a\\nb\\nc\"}"),
-            "execute_code · 3 lines"
-        );
-        assert_eq!(
-            at("execute_code", "{\"code\":\"a\"}"),
-            "execute_code · 1 line"
-        );
     }
 
     /// A replayed row has no `is_error` to lean on — the stored result is text and nothing else —
@@ -515,10 +338,10 @@ mod tests {
     /// one product.
     #[test]
     fn the_marks_are_the_terminals_own() {
-        assert_eq!(Outcome::Running.glyph(), "⏺");
-        assert_eq!(Outcome::Ok.glyph(), "✓");
-        assert_eq!(Outcome::Refused.glyph(), "⊘");
-        assert_eq!(Outcome::Failed.glyph(), "✗");
+        assert_eq!(Outcome::Running.glyph(), "\u{23fa}");
+        assert_eq!(Outcome::Ok.glyph(), "\u{2713}");
+        assert_eq!(Outcome::Refused.glyph(), "\u{2298}");
+        assert_eq!(Outcome::Failed.glyph(), "\u{2717}");
         assert_eq!(Outcome::Ok.as_str(), "ok");
         assert_eq!(Outcome::Refused.as_str(), "refused");
         assert_eq!(Outcome::Failed.as_str(), "failed");

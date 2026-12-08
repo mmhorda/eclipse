@@ -3959,17 +3959,34 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                                 .get(c.id.as_str())
                                 .map(|(text, mark)| calls::outcome(text, *mark))
                                 .unwrap_or(calls::Outcome::Running);
+                            // `#1179`: the words are `present`'s — the same ones the chat lane
+                            // and the terminal put on this call.
+                            let phrase = calls::phrase(&c.function.name, &c.function.arguments);
                             let mut row = serde_json::json!({
-                                "summary": calls::statement(&c.function.name, &c.function.arguments),
+                                "phrase": phrase.words,
+                                // The one argument worth its own block (a command), whole.
+                                "block": phrase.block,
                                 "state": state.as_str(),
                                 // `#1155`: the placeholder is drawn on no surface — the page reads
                                 // `""` as "no face", which is the terminal's choice too.
-                                "icon": eclipse_core::tools::face(&c.function.name),
+                                "icon": phrase.icon,
                             });
                             // `#656`: the parsed rows travel beside the stored output, so a
                             // reloaded edit draws the same rows as the live run and neither
                             // surface re-reads the text.
                             if let Some((text, _)) = results.get(c.id.as_str()) {
+                                // `#1179`: the count the lane prints under the call
+                                // (`exit 0 · 14 lines`), so a reloaded card and a live one agree
+                                // about what the tool did and not only about how it ended.
+                                row["verdict"] =
+                                    serde_json::Value::String(eclipse_core::present::verdict(
+                                        &c.function.name,
+                                        text,
+                                        matches!(
+                                            state,
+                                            calls::Outcome::Failed | calls::Outcome::Refused
+                                        ),
+                                    ));
                                 if let Some(change) = calls::change(&c.function.name, text) {
                                     row["change"] = serde_json::to_value(change)
                                         .unwrap_or(serde_json::Value::Null);
@@ -7779,9 +7796,9 @@ async fn chat(
                     // line with no newline yet was already painted in the bubble above the call;
                     // carrying it into the next segment's first completed line drew it twice.
                     turn.seal();
-                    // The row the page draws is one line, and the line is decided here so it can be
-                    // tested; `arguments` still travels whole for the toggle.
-                    let summary = calls::statement(&name, &arguments);
+                    // The card's headline comes from the one vocabulary every surface reads
+                    // (`#1179`); `arguments` still travels whole for the toggle.
+                    let phrase = calls::phrase(&name, &arguments);
                     if let Some(path) = calls::deliverable(&name, &arguments) {
                         files.insert(call_id.clone(), path);
                     }
@@ -7791,8 +7808,9 @@ async fn chat(
                             "call_id": call_id,
                             "name": name,
                             "arguments": arguments,
-                            "summary": summary,
-                            "icon": eclipse_core::tools::face(&name),
+                            "phrase": phrase.words,
+                            "block": phrase.block,
+                            "icon": phrase.icon,
                         }),
                     )
                 }
@@ -7823,6 +7841,9 @@ async fn chat(
                         // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
                         // call that worked. The output travels for the row's toggle, not for the page.
                         "state": calls::outcome(&output, Some(is_error)).as_str(),
+                        // `#1179`: what the tool did, counted — the same string the lane prints
+                        // under the call, so the two surfaces cannot describe one result twice.
+                        "verdict": eclipse_core::present::verdict(&name, &output, is_error),
                         // `#656`: the parse, so the live row and the reloaded row draw the same
                         // rows. `null` for a result that is not an edit.
                         "change": calls::change(&name, &output),
@@ -8461,7 +8482,7 @@ mod tests {
             "a message with no calls grows no array"
         );
         assert_eq!(
-            body[1]["calls"][0]["summary"], "write_file crates/x/src/session.rs · 3 B",
+            body[1]["calls"][0]["phrase"], "Writing crates/x/src/session.rs",
             "the statement the page puts on the row"
         );
         assert_eq!(
@@ -8648,7 +8669,7 @@ mod tests {
             .await
             .unwrap();
         let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
-        assert_eq!(body[1]["calls"][0]["summary"], "patch src/x.rs");
+        assert_eq!(body[1]["calls"][0]["phrase"], "Editing src/x.rs");
         let change = &body[1]["calls"][0]["change"];
         assert_eq!(change["label"], "+1 \u{2212}1", "the count the row carries");
         assert_eq!(
@@ -8732,7 +8753,7 @@ mod tests {
             "the exit code and the refusal are read off the text, one mark each"
         );
         assert_eq!(
-            body[1]["calls"][2]["summary"], "shell date",
+            body[1]["calls"][2]["phrase"], "Running",
             "and every row still has its statement"
         );
     }
@@ -13236,11 +13257,12 @@ mod tests {
         assert!(events.contains(r#""outcome":"approved""#), "{events}");
         assert!(events.contains("event: done") && events.contains("finished"));
         assert_eq!(pending, 0);
-        // The row the page draws is one line, and the line is the server's: if this stops
-        // travelling, the page falls back to printing the arguments and the fold is pointless.
+        // The card's headline is the server's, in the one vocabulary every surface reads (`#1179`):
+        // if this stops travelling, the page falls back to printing the arguments and the card is
+        // pointless.
         assert!(
-            events.contains(r#""summary":"write_file o.txt · 1 B""#),
-            "the call's statement travels with it: {events}"
+            events.contains(r#""phrase":"Writing o.txt""#),
+            "the call's phrase travels with it: {events}"
         );
     }
 
