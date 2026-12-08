@@ -908,12 +908,7 @@ fn build_lines_from(
                 // so `🖥` means the same thing wherever a person meets the call. A tool the map
                 // does not know says nothing rather than wearing a placeholder — the tick already
                 // says how it went, and `▫️` in front of every unfamiliar name is noise.
-                let face = eclipse_core::tools::icon(name);
-                let face = if face == eclipse_core::tools::UNKNOWN_TOOL_ICON {
-                    ""
-                } else {
-                    face
-                };
+                let face = eclipse_core::tools::face(name);
                 // The tick is the signal, so the call itself stays quiet unless it failed.
                 let body = if *state == ToolState::Failed {
                     colour
