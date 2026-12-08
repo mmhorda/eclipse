@@ -6,10 +6,10 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** **0.24.20**, **beta**, **public** (cut 2026-12-08). M1–M27 are done. The tree is
-  **197 213 lines of Rust in four crates** — `eclipse-core` 118 273, `eclipse-cli` 46 174,
-  `eclipse-web` 23 785, `eclipse-gateway` 8 981— plus a hand-written dashboard (`index.html`) and
-  a TOML writer that keeps a file's comments. **2 782 test functions**, `fmt` + `clippy -D
+- **Status:** **0.24.22**, **beta**, **public** (cut 2026-12-08). M1–M27 are done. The tree is
+  **197 735 lines of Rust in four crates** — `eclipse-core` 118 576, `eclipse-cli` 46 290,
+  `eclipse-web` 23 818, `eclipse-gateway` 9 051 — plus a hand-written dashboard (`index.html`) and
+  a TOML writer that keeps a file's comments. **2 791 test functions**, `fmt` + `clippy -D
   warnings` clean, CI green on both jobs (`verify` running the suite, and MSRV 1.95 compiling every
   target) for every push. **The issue backlog is empty.**
 - **What it is now:** a whole agent from one binary, and no service needed to start it. The loop
