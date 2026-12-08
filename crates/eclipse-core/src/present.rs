@@ -1,0 +1,690 @@
+//! How a tool call and its verdict read in a chat (`#1174`).
+//!
+//! [`crate::tools::icon`] is the face a tool wears; this is the sentence beside it, and the one
+//! line that says how the call went. It lives in core, next to the icons, because the dashboard,
+//! the terminal and the chat all draw a running turn and a reader who learned what `💻 Running
+//! \`cargo test\`` means in one of them should not have to learn a second shape in the next.
+//!
+//! The rule this file is written to: **no arm here may print the arguments as JSON.** A call line
+//! is a phrase a person would say out loud — `Reading plan.md (from line 40)`, `Searching for
+//! "sendVoice" in *.rs`. A tool this file has never heard of is described by the tool itself
+//! ([`crate::tools::Tool::describe_call`], passed in as `described`) or by its own name, never by
+//! the blob it was called with.
+//!
+//! Nothing here is allowed to panic on a shape it does not recognise: a result string is a
+//! contract a tool may widen at any time, and a chat that draws a wrong line is better than a
+//! turn that dies drawing one.
+
+use serde_json::Value;
+
+/// A call as a surface draws it: the words after the icon, and a block that belongs under them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    /// The face, from [`crate::tools::icon`] — one vocabulary for every surface.
+    pub icon: &'static str,
+    /// The words after the icon: `Running`, `Reading notes.md`, `Updating memory (add)`.
+    pub words: String,
+    /// A command that belongs in its own block, unclipped. The first line of a shell call is
+    /// rarely the whole of it, and a block may wrap but must not lie about what ran.
+    pub block: Option<String>,
+}
+
+impl Call {
+    fn new(icon: &'static str, words: impl Into<String>) -> Self {
+        Self {
+            icon,
+            words: words.into(),
+            block: None,
+        }
+    }
+
+    fn with_block(mut self, block: Option<String>) -> Self {
+        self.block = block;
+        self
+    }
+
+    /// The line as plain text, which is what a surface without rich text draws.
+    pub fn plain(&self) -> String {
+        line(self.icon, &self.words)
+    }
+}
+
+/// A face and its words as one line, with no dangling space in front of a name that has none
+/// (`#1124`).
+pub fn line(icon: &str, words: &str) -> String {
+    if icon.is_empty() {
+        words.to_string()
+    } else {
+        format!("{icon} {words}")
+    }
+}
+
+/// One call, in the phrase this build uses for it.
+///
+/// `described` is the tool's own one-liner when a registry is at hand
+/// ([`crate::tools::ToolRegistry::describe`]). It is what covers a plugin or an MCP server this
+/// file has never heard of — a tool that knows its own arguments is a better narrator than a table
+/// that does not, and the table stays for the tools whose arguments deserve a phrase rather than a
+/// dump of their keys.
+pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
+    // `face`, not `icon`: a block draws calls beside each other and the verdict already says how
+    // one went, so the placeholder in front of an unfamiliar name is noise (`#1124`, `#1155`).
+    let icon = crate::tools::face(name);
+    let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    match name {
+        // The command is the call: it goes under the words as a block, whole.
+        "shell" => Call::new(icon, "Running")
+            .with_block(arg(&args, "command").map(|c| c.trim().to_string())),
+        "script" => match arg(&args, "name") {
+            Some(script) => Call::new(icon, format!("Running script {script}")),
+            // `{"list": true}` and an empty call both read as the listing.
+            None => Call::new(icon, "Listing scripts"),
+        },
+        "execute_code" => {
+            let language = arg(&args, "language")
+                .unwrap_or("code")
+                .to_ascii_lowercase();
+            let lines = arg(&args, "code")
+                .map(|code| code.lines().count())
+                .unwrap_or(0);
+            let language = match language.as_str() {
+                "python" | "python3" => "Python",
+                "sh" | "bash" => "shell",
+                other => other,
+            };
+            match lines {
+                0 => Call::new(icon, "Running code"),
+                1 => Call::new(icon, format!("Running {language} code, 1 line")),
+                n => Call::new(icon, format!("Running {language} code, {n} lines")),
+            }
+        }
+        "read_file" => {
+            let path = arg(&args, "path").unwrap_or("a file");
+            match arg(&args, "offset") {
+                Some(from) => Call::new(icon, format!("Reading {path} from line {from}")),
+                None => Call::new(icon, format!("Reading {path}")),
+            }
+        }
+        "write_file" => Call::new(
+            icon,
+            format!("Writing {}", arg(&args, "path").unwrap_or("a file")),
+        ),
+        "patch" => {
+            let path = arg(&args, "path").unwrap_or("a file");
+            let every = args["replace_all"].as_bool().unwrap_or(false);
+            Call::new(
+                icon,
+                format!("Editing {path}{}", if every { ", every match" } else { "" }),
+            )
+        }
+        "search_files" => {
+            let pattern = arg(&args, "pattern").unwrap_or("");
+            let named = args["target"].as_str() == Some("files");
+            let mut words = if named {
+                format!("Looking for files named \"{pattern}\"")
+            } else {
+                format!("Searching for \"{pattern}\"")
+            };
+            if let Some(glob) = arg(&args, "file_glob") {
+                words.push_str(&format!(" in {glob}"));
+            }
+            Call::new(icon, words)
+        }
+        "fetch" => match arg(&args, "url") {
+            Some(url) => Call::new(icon, format!("Fetching {}", bare_url(url))),
+            None => Call::new(icon, "Fetching a URL"),
+        },
+        "session_search" => match arg(&args, "query") {
+            Some(query) => Call::new(icon, format!("Searching past sessions for \"{query}\"")),
+            None => Call::new(icon, "Reading past sessions"),
+        },
+        "skill_view" => Call::new(
+            icon,
+            format!("Reading skill {}", arg(&args, "name").unwrap_or("")),
+        )
+        .trimmed(),
+        "skill_search" => Call::new(
+            icon,
+            format!(
+                "Looking for a skill: \"{}\"",
+                arg(&args, "query").unwrap_or("")
+            ),
+        )
+        .trimmed(),
+        "skill_manage" => Call::new(
+            icon,
+            format!(
+                "Updating skill {} ({})",
+                arg(&args, "name").unwrap_or(""),
+                arg(&args, "action").unwrap_or("patch")
+            ),
+        )
+        .trimmed(),
+        "memory" => Call::new(
+            icon,
+            format!(
+                "Updating memory ({})",
+                arg(&args, "action").unwrap_or("add")
+            ),
+        ),
+        "plan" => match args["items"].as_array() {
+            Some(items) if !items.is_empty() => {
+                let live = items
+                    .iter()
+                    .filter(|item| item["status"].as_str() == Some("in_progress"))
+                    .count();
+                Call::new(
+                    icon,
+                    if live > 0 {
+                        format!("Planning, {} steps ({live} in progress)", items.len())
+                    } else {
+                        format!("Planning, {} steps", items.len())
+                    },
+                )
+            }
+            _ => Call::new(icon, "Reading the plan"),
+        },
+        "question" => match arg(&args, "question") {
+            Some(question) => Call::new(icon, format!("Asking: \"{question}\"")).trimmed(),
+            None => Call::new(icon, "Asking a question"),
+        },
+        "delegate" => Call::new(icon, "Delegating to a subagent"),
+        "flares" => match args["jobs"].as_array() {
+            Some(jobs) if !jobs.is_empty() => {
+                Call::new(icon, format!("Running {} agents at once", jobs.len()))
+            }
+            _ => Call::new(icon, "Running a fan-out"),
+        },
+        "cronjob_manage" => Call::new(
+            icon,
+            match arg(&args, "action") {
+                Some(action) => format!("Scheduling ({action})"),
+                None => "Scheduling".to_string(),
+            },
+        ),
+        "speak" => {
+            let words = arg(&args, "text")
+                .map(|text| text.split_whitespace().count())
+                .unwrap_or(0);
+            match words {
+                0 => Call::new(icon, "Speaking"),
+                1 => Call::new(icon, "Speaking 1 word"),
+                n => Call::new(icon, format!("Speaking {n} words")),
+            }
+        }
+        "transcribe" => match arg(&args, "path").or_else(|| arg(&args, "file")) {
+            Some(path) => Call::new(icon, format!("Transcribing {path}")),
+            None => Call::new(icon, "Transcribing audio"),
+        },
+        "tool_search" => Call::new(icon, "Looking for a tool").trimmed(),
+        "tool_describe" => Call::new(icon, "Reading tool docs").trimmed(),
+        "tool_call" => match arg(&args, "name") {
+            Some(called) => Call::new(icon, format!("Calling {called}")),
+            None => Call::new(icon, "Calling a tool"),
+        },
+        "approve" => Call::new(icon, "Asking for approval"),
+        // An MCP server's tool is `mcp__<server>__<tool>`: a name nobody here chose, so it is
+        // drawn from its own parts rather than dumped with its arguments.
+        _ => match name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+        {
+            Some((server, tool)) => Call::new(icon, format!("{server} · {tool}")),
+            None => match described
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !dumps_arguments(line))
+            {
+                Some(line) => Call::new(icon, line),
+                None => Call::new(icon, name),
+            },
+        },
+    }
+}
+
+impl Call {
+    /// Drop a trailing space left by a phrase whose argument was missing.
+    fn trimmed(mut self) -> Self {
+        self.words = self.words.trim_end().to_string();
+        self
+    }
+}
+
+/// How one call went, as one line a person reads.
+///
+/// The caller adds the mark (`✔`/`✖`): a verdict is what happened, not whether it was good.
+pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
+    if is_error {
+        let said = flatten(first_non_empty(output));
+        return match said.as_str() {
+            "" => "failed".to_string(),
+            head => clip(head, 160),
+        };
+    }
+    match name {
+        // `[lines 40-79 of 312 — continue with offset=80]`, written at the end of the body.
+        "read_file" => read_file_verdict(output),
+        "write_file" => match output.strip_prefix("wrote ") {
+            Some(rest) => match rest.split_once(" bytes to ") {
+                Some((bytes, _)) => format!("wrote {}", size(bytes.parse().unwrap_or(0))),
+                None => clip(flatten(first_non_empty(output)), 140),
+            },
+            None => clip(flatten(first_non_empty(output)), 140),
+        },
+        "patch" => patch_verdict(output),
+        "shell" | "script" => shell_verdict(output),
+        "search_files" => search_verdict(output),
+        "fetch" => match output
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("status: "))
+        {
+            Some(status) => {
+                let body = output
+                    .split_once("\n\n")
+                    .map(|(_, body)| body)
+                    .unwrap_or("");
+                match count_lines(body) {
+                    0 => status.trim().to_string(),
+                    1 => format!("{} · 1 line", status.trim()),
+                    n => format!("{} · {} lines", status.trim(), n),
+                }
+            }
+            None => clip(flatten(first_non_empty(output)), 140),
+        },
+        // `wrote \`out.mp3\` (12402 bytes, 6.1s, WAV)` — the tool's own report, re-said in the
+        // units a chat reads.
+        "speak" => speak_verdict(output),
+        "question" => match flatten(output).as_str() {
+            "" => "answered".to_string(),
+            words => format!("answered: \"{}\"", clip(words, 80)),
+        },
+        _ => {
+            let head = flatten(first_non_empty(output));
+            if head.is_empty() {
+                return "done".to_string();
+            }
+            if looks_like_json(output.trim()) {
+                return json_shape(output.trim());
+            }
+            clip(head, 140)
+        }
+    }
+}
+
+/// `40–79 of 312 lines`, or the line count when the notice is absent.
+fn read_file_verdict(output: &str) -> String {
+    if let Some(at) = output.rfind("[lines ") {
+        let rest = output[at..].trim_start_matches('[');
+        if let Some((range, tail)) = rest.split_once(" of ") {
+            let total = tail
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(',');
+            let range = range.trim_start_matches("lines ").replace('-', "–");
+            return format!("{range} of {total} lines");
+        }
+    }
+    match count_lines(output) {
+        0 => "no lines".to_string(),
+        1 => "1 line".to_string(),
+        n => format!("{n} lines"),
+    }
+}
+
+/// `1 hunk · +3 −1`, from the unified diff the tool renders.
+fn patch_verdict(output: &str) -> String {
+    let hunks = output.lines().filter(|line| line.starts_with("@@")).count();
+    if hunks == 0 {
+        return clip(flatten(first_non_empty(output)), 140);
+    }
+    let added = output
+        .lines()
+        .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+        .count();
+    let removed = output
+        .lines()
+        .filter(|line| line.starts_with('-') && !line.starts_with("---"))
+        .count();
+    let noun = if hunks == 1 { "hunk" } else { "hunks" };
+    format!("{hunks} {noun} · +{added} −{removed}")
+}
+
+/// `exit 0 · 14 lines`, or the failure the command itself reported.
+///
+/// Read section by section rather than by `split_once`: an empty `stdout:` puts `stderr:` on the
+/// next line with no body between them, and a split on "\nstderr:" then swallowed the error text
+/// into the output count.
+fn shell_verdict(output: &str) -> String {
+    let mut code = None;
+    let mut in_stdout = false;
+    let mut printed = 0usize;
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("exit code: ") {
+            code = Some(rest.trim().to_string());
+            continue;
+        }
+        match line.trim_end() {
+            "stdout:" => {
+                in_stdout = true;
+                continue;
+            }
+            "stderr:" => {
+                in_stdout = false;
+                continue;
+            }
+            _ => {}
+        }
+        if in_stdout && !line.trim().is_empty() {
+            printed += 1;
+        }
+    }
+    let Some(code) = code else {
+        return clip(flatten(first_non_empty(output)), 140);
+    };
+    match printed {
+        0 => format!("exit {code}"),
+        1 => format!("exit {code} · 1 line"),
+        n => format!("exit {code} · {n} lines"),
+    }
+}
+
+/// `12 matches in 3 files` — the count is what a person is deciding on, not the first hit.
+fn search_verdict(output: &str) -> String {
+    let mut hits = 0usize;
+    let mut files: Vec<&str> = Vec::new();
+    for line in output.lines() {
+        let Some((path, rest)) = line.split_once(':') else {
+            continue;
+        };
+        // `path:line:content` for a content search; a bare path for a name search.
+        let numbered = rest
+            .split_once(':')
+            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let is_hit = numbered || (rest.is_empty() && !path.is_empty());
+        if !is_hit {
+            continue;
+        }
+        hits += 1;
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    match (hits, files.len()) {
+        // A name search answers one path per line and no numbers at all.
+        (0, _) => match count_lines(output) {
+            0 => clip(flatten(first_non_empty(output)), 140),
+            1 => "1 file".to_string(),
+            n => format!("{n} files"),
+        },
+        (1, 1) => "1 match in 1 file".to_string(),
+        (n, 1) => format!("{n} matches in 1 file"),
+        (n, f) => format!("{n} matches in {f} files"),
+    }
+}
+
+/// `12.4 kB · 0:06`, from `wrote \`out.mp3\` (12402 bytes, 6.1s, WAV)`.
+fn speak_verdict(output: &str) -> String {
+    let Some((_, rest)) = output.split_once('(') else {
+        return clip(flatten(first_non_empty(output)), 140);
+    };
+    let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+    let bytes = parts
+        .first()
+        .and_then(|p| p.trim_end_matches(" bytes").trim().parse::<usize>().ok());
+    let seconds = parts
+        .get(1)
+        .and_then(|p| p.trim_end_matches('s').trim().parse::<f64>().ok());
+    match (bytes, seconds) {
+        (Some(bytes), Some(secs)) => format!("{} · {}", size(bytes), clock(secs)),
+        (Some(bytes), None) => size(bytes),
+        _ => clip(flatten(first_non_empty(output)), 140),
+    }
+}
+
+/// The primary string argument of a call, when it is a string and not empty.
+fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// A URL without its scheme: `example.com/status` reads in a chat where `https://example.com/status`
+/// is three quarters noise.
+fn bare_url(url: &str) -> &str {
+    url.trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or_else(|| url.trim())
+}
+
+fn first_non_empty(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
+/// Collapse whitespace, so a one-line slot cannot become a block of its own.
+fn flatten(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn count_lines(text: &str) -> usize {
+    text.lines().filter(|line| !line.trim().is_empty()).count()
+}
+
+/// Truncate on a character boundary, with the ellipsis inside the budget.
+fn clip(text: impl AsRef<str>, max: usize) -> String {
+    let text = text.as_ref();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", head.trim_end())
+}
+
+/// Whether a tool's one-liner is just its arguments (`#1174`).
+///
+/// [`crate::tools::Tool::describe_call`] defaults to `\"{name} {args}\"`, so a plugin that never
+/// overrode it answers with the JSON this file exists to keep out of a chat. A brace in a phrase is
+/// the tell: no description of a call legitimately contains one.
+fn dumps_arguments(line: &str) -> bool {
+    line.contains('{')
+}
+
+/// A result that is a JSON document says what shape it is rather than opening with a brace.
+fn looks_like_json(text: &str) -> bool {
+    let text = text.trim_start();
+    (text.starts_with('{') || text.starts_with('[')) && text.len() > 1
+}
+
+fn json_shape(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => match map.len() {
+            1 => "returned 1 field".to_string(),
+            n => format!("returned {n} fields"),
+        },
+        Ok(Value::Array(items)) => match items.len() {
+            1 => "returned 1 item".to_string(),
+            n => format!("returned {n} items"),
+        },
+        _ => "returned a result".to_string(),
+    }
+}
+
+/// Bytes as a chat reads them: one decimal above a kilobyte, whole units below.
+fn size(bytes: usize) -> String {
+    let bytes = bytes as f64;
+    if bytes >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", bytes / (1024.0 * 1024.0))
+    } else if bytes >= 1024.0 {
+        format!("{:.1} kB", bytes / 1024.0)
+    } else {
+        format!("{bytes:.0} B")
+    }
+}
+
+/// Seconds as `0:06` / `1:02`, which is how every player draws a clip.
+fn clock(seconds: f64) -> String {
+    let total = seconds.round().max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shell_call_is_a_phrase_and_a_whole_command() {
+        let call = call(
+            "shell",
+            r#"{"command":"cargo test -p eclipse-gateway"}"#,
+            None,
+        );
+        assert_eq!(call.words, "Running");
+        assert_eq!(call.block.as_deref(), Some("cargo test -p eclipse-gateway"));
+        assert_eq!(call.plain(), "💻 Running");
+    }
+
+    /// The rule the whole file is written to: the arguments never reach the line as JSON.
+    #[test]
+    fn no_known_tool_prints_its_arguments_as_json() {
+        let cases = [
+            ("read_file", r#"{"path":"a.md","offset":40}"#),
+            ("write_file", r#"{"path":"a.md","content":"x"}"#),
+            (
+                "patch",
+                r#"{"path":"a.rs","old_string":"a","new_string":"b"}"#,
+            ),
+            ("search_files", r#"{"pattern":"voice","file_glob":"*.rs"}"#),
+            ("fetch", r#"{"url":"https://example.com/status"}"#),
+            (
+                "execute_code",
+                r#"{"language":"python","code":"print(1)\nprint(2)"}"#,
+            ),
+            ("memory", r#"{"action":"patch"}"#),
+            ("speak", r#"{"text":"one two three"}"#),
+            ("question", r#"{"question":"restart it?"}"#),
+            ("skill_view", r#"{"name":"eclipse-dev-lab"}"#),
+            ("delegate", r#"{"prompt":"do a thing"}"#),
+            ("cronjob_manage", r#"{"action":"list"}"#),
+        ];
+        for (name, args) in cases {
+            let line = call(name, args, None);
+            assert!(
+                !line.words.contains('{') && !line.words.contains("path\""),
+                "{name} printed its arguments: {}",
+                line.words
+            );
+            assert!(!line.words.is_empty(), "{name} has no words");
+        }
+    }
+
+    #[test]
+    fn a_path_with_no_phrase_of_its_own_is_described_by_its_tool() {
+        // An MCP server's tool is drawn from its own parts.
+        let line = call("mcp__git__log", r#"{"n":3}"#, None);
+        assert_eq!(line.words, "git · log");
+        // A stranger's tool is drawn from what it says about the call — and never from the blob.
+        let line = call(
+            "notes_add",
+            r#"{"text":"buy milk"}"#,
+            Some("add a note: buy milk"),
+        );
+        assert_eq!(line.words, "add a note: buy milk");
+        let line = call(
+            "notes_add",
+            r#"{"text":"buy milk"}"#,
+            Some("notes_add {\"text\":\"buy milk\"}"),
+        );
+        assert_eq!(line.words, "notes_add", "raw arguments are not a phrase");
+    }
+
+    #[test]
+    fn a_missing_argument_does_not_leave_a_dangling_space() {
+        let line = call("skill_view", "{}", None);
+        assert_eq!(line.words, "Reading skill");
+    }
+
+    #[test]
+    fn a_verdict_counts_what_the_tool_did() {
+        assert_eq!(
+            verdict(
+                "read_file",
+                "alpha\nbeta\n\n[lines 40-79 of 312 — end of file]",
+                false
+            ),
+            "40–79 of 312 lines"
+        );
+        assert_eq!(
+            verdict("shell", "exit code: 0\nstdout:\na\nb\nstderr:\n", false),
+            "exit 0 · 2 lines"
+        );
+        assert_eq!(
+            verdict(
+                "shell",
+                "exit code: 127\nstdout:\nstderr:\nsh: nope: not found\n",
+                false
+            ),
+            "exit 127"
+        );
+        assert_eq!(
+            verdict(
+                "search_files",
+                "a.rs:3:voice\nb.rs:9:voice\nb.rs:11:voice\n",
+                false
+            ),
+            "3 matches in 2 files"
+        );
+        assert_eq!(
+            verdict("write_file", "wrote 2048 bytes to a.md", false),
+            "wrote 2.0 kB"
+        );
+        assert_eq!(
+            verdict("patch", "@@ -1,2 +1,2 @@\n a\n-b\n+c\n", false),
+            "1 hunk · +1 −1"
+        );
+        assert_eq!(
+            verdict(
+                "fetch",
+                "status: 200\nhttps://x\ntext/html → text\n\nbody\n",
+                false
+            ),
+            "200 · 1 line"
+        );
+        assert_eq!(
+            verdict("speak", "wrote `out.mp3` (12402 bytes, 6.1s, WAV)", false),
+            "12.1 kB · 0:06"
+        );
+    }
+
+    /// A result this file does not understand is never pasted raw.
+    #[test]
+    fn an_unknown_result_says_what_shape_it_is() {
+        assert_eq!(
+            verdict("plugin_thing", "{\"a\":1,\"b\":2}", false),
+            "returned 2 fields"
+        );
+        assert_eq!(
+            verdict("plugin_thing", "[1,2,3]", false),
+            "returned 3 items"
+        );
+        assert_eq!(verdict("plugin_thing", "all good", false), "all good");
+        assert_eq!(verdict("plugin_thing", "", false), "done");
+    }
+
+    #[test]
+    fn a_failure_keeps_the_reason_and_nothing_else() {
+        let line = verdict("shell", "the command could not start: ENOENT", true);
+        assert_eq!(line, "the command could not start: ENOENT");
+        assert_eq!(verdict("shell", "", true), "failed");
+    }
+
+    #[test]
+    fn a_url_loses_its_scheme() {
+        assert_eq!(bare_url("https://example.com/a"), "example.com/a");
+        assert_eq!(bare_url("http://example.com/a"), "example.com/a");
+    }
+}

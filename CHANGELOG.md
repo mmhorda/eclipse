@@ -6,6 +6,22 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Telegram
+- **A call reads as a sentence, a verdict as a count, and speech as a bubble** (#1174). The
+  progress block showed `name · {"path":"…"}` for every call and the first line of every result —
+  the arguments as JSON, and for `fetch` the words `status: 200`. The line is now a phrase from
+  `eclipse_core::present` (`💻 Running` with the command in a block beneath it, `📄 Reading
+  plan.md from line 40`), the verdict counts what the tool did (`✔ 12 matches in 3 files`,
+  `✔ exit 0 · 14 lines`), a tool this build has never heard of is described by itself or named
+  but never dumped, three identical calls collapse into one row with `×2`, back-to-back commands
+  drop the repeated header, and the block is drawn in Bot API HTML — every value escaped, so a
+  command containing `</b>` cannot break it — with a plain rendering of the same entries that it
+  falls back to if a chat refuses the entities. A transcript used to exist only inside the
+  prompt; it is now echoed into the chat first (`🎙️ "…" (0:11)`), so a clip that was mis-heard is
+  visible before the answer acts on it, and a spoken reply leaves as a `sendVoice` bubble —
+  converted to Ogg/Opus with `ffmpeg` and carrying its duration — instead of a `sendDocument` a
+  phone has to download.
+
 ## [0.24.16] — 2026-12-08
 
 ### Telegram

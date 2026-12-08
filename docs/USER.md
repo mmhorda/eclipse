@@ -3627,13 +3627,20 @@ and one past 50 MB is refused with a line instead of a download — the inbox is
 filesystem, so its bytes are RAM. That inbox keeps itself bounded too: past 128 MB or 32 files
 in one chat, the oldest go first. A voice note is transcribed too when this install
 has an `[audio] transcribe` route (`eclipse doctor` says); with no route the file is kept
-and its path is named, which is still an answer. A photo with no caption is a turn — the
+and its path is named, which is still an answer. What it heard comes back in the chat before
+the answer does — `🎙️ "check the gateway on PC1" (0:11)` — so a clip the model mis-heard is
+visible in the same breath rather than only in the answer it produced; with no route the line
+says `🎙️ voice note (0:11) — not transcribed` instead of staying silent. A photo with no caption is a turn — the
 attachment *is* the message — and a picture past 10 MB is refused as a picture with a line
 saying so, because the model's window is the binding limit.
 
 **Files it hands back.** A reply that writes `MEDIA:/absolute/path` on a line of its own
-hands that file to the chat: a picture goes as a picture, everything else as a document,
-and the line leaves the prose — the sentence above it is the explanation the reader sees.
+hands that file to the chat, as what it is rather than as a download: a picture goes as a
+picture, speech as a **voice bubble** you can play in place (Telegram only draws one for
+Ogg/Opus, so a route that writes MP3 or WAV is converted with `ffmpeg`, and its length goes with
+it), any other audio as the audio player, and the rest as a document. A box with no `ffmpeg`
+still sends speech as a playable audio file rather than failing the delivery. The line leaves
+the prose — the sentence above it is the explanation the reader sees.
 Same marker as every other Eclipse surface, so a model that learned it in the terminal
 needs no second habit here. A file that cannot be sent is reported in the chat instead of
 disappearing.
@@ -3646,8 +3653,17 @@ in place, the way a prompt is redrawn in a shell — and `✖ Close` (on every p
 the card and retires its buttons.
 
 **The lane says what it is doing.** As soon as a turn calls a tool, one progress message goes
-out and is rewritten in place as the turn goes: the call with its arguments, the verdict under
-it, and the sentence the model wrote before it (`#1170`). A twenty-call turn therefore leaves
+out and is rewritten in place as the turn goes: the call in words (`💻 Running` with the command
+in its own block, `📄 Reading plan.md from line 40`, `🔍 Searching for "voice" in *.rs`), the
+verdict under it counting what the tool did (`✔ exit 0 · 14 lines`, `✔ 12 matches in 3 files`), and
+the sentence the model wrote before it (`#1170`, `#1174`). The call is never the arguments as
+JSON: a tool this build knows has a phrase, a plugin or an MCP server describes itself, and
+anything else is named. A call repeated with the same arguments is one row with `×2` rather than
+a wall, two commands in a row read as adjacent blocks, and a block trimmed to fit the message
+limit says how many earlier lines it dropped. The words are Telegram HTML — bold for the call, a
+block for the command, a quote for the verdict — and every value in it is escaped, so a tool's
+output can never break the message; if a client refuses the entities the same entries are drawn
+plain instead of leaving tags on screen. A twenty-call turn therefore leaves
 two messages in the chat — the block and the answer — not twenty, and the block stays on screen
 after the answer arrives, so the trail is still readable. A typing action ticks while the turn
 runs, and the client's "/" menu is filled with the commands this lane serves, so they can be
