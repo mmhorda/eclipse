@@ -1220,6 +1220,20 @@ impl<'a> Reply<'a> {
             markup: Some(markup),
         }
     }
+
+    /// The turn's progress block (`#1170`): the lane's own lines, in the topic the turn came
+    /// from, with no quote and no markdown. It is sent once and rewritten in place, so a tool's
+    /// output cannot carry an unbalanced `*` into a 400, and the answer underneath it stays the
+    /// only message that replies to the person who asked.
+    fn progress(text: &'a str, thread: Option<i64>) -> Self {
+        Self {
+            text,
+            reply_to: None,
+            thread,
+            parse_mode: None,
+            markup: None,
+        }
+    }
 }
 
 async fn poll_updates(
@@ -2114,8 +2128,6 @@ fn split_telegram_chunks(text: &str, max_units: usize) -> Vec<&str> {
     chunks
 }
 
-/// Run one Telegram message on the addressed bot's agent, reusing its `origin = "bot:<name>"`
-/// session and sharing the gateway's chat concurrency semaphore.
 /// The lane's answer to one line: words, or words with buttons attached (`#1095`).
 enum LaneAnswer {
     Text(String),
@@ -2885,6 +2897,12 @@ fn without_target(prompt: &str) -> Cow<'_, str> {
     }
 }
 
+/// Run one Telegram message on the addressed bot's agent, reusing its `origin = "bot:<name>"`
+/// session and sharing the gateway's chat concurrency semaphore.
+///
+/// `#1170`: the turn also owns a progress message, and this function does not return until that
+/// message has stopped being rewritten. The caller sends the answer next, and an answer that
+/// arrived before its own progress would read as a turn running backwards.
 async fn run_bot_turn(
     state: Shared,
     bot_name: String,
@@ -2939,6 +2957,16 @@ async fn run_bot_turn(
             }
         })
     };
+    // `#1170`: the progress goes into one message the chat can watch. A run's sink is a
+    // synchronous `Fn(AgentEvent)`, so the one thing it can do is hand the event to a task — that
+    // task owns the message, and the answer waits for it at the end of the turn.
+    let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    let progress = tokio::spawn(progress_block(lane.clone(), progress_rx));
+    let on_event = move |event: AgentEvent| {
+        // A closed receiver means the block is gone; losing an event then is the state this lane
+        // was in before `#1170`, never an error.
+        let _ = progress_tx.send(event);
+    };
     // `#1095`: the gate is a card in this chat, so the run gets the lane it came from.
     let approver = TelegramApprover {
         lane,
@@ -2957,7 +2985,7 @@ async fn run_bot_turn(
             Some(&session_id),
             &prompt,
             &approver,
-            &|_event: AgentEvent| {},
+            &on_event,
             &cancel,
             &opts,
         )
@@ -2966,7 +2994,302 @@ async fn run_bot_turn(
     drop(registration);
     typing_stop.store(true, Ordering::Relaxed);
     typing.abort();
+    // The block finishes before the answer does. `on_event` holds the sender, so dropping it is
+    // what ends the task's loop; the wait is bounded because a Telegram that stopped answering
+    // must not hold the answer a person is waiting for.
+    drop(on_event);
+    let mut progress = progress;
+    tokio::select! {
+        _ = &mut progress => {}
+        _ = tokio::time::sleep(PROGRESS_SETTLE) => progress.abort(),
+    }
     result.map(|run| run.reply).map_err(|e| format!("{e:#}"))
+}
+
+/// How often the progress block may be rewritten while a turn runs (`#1170`).
+///
+/// The first thing a turn does goes out at once — the point of the block is that a chat stops
+/// being blind — and everything after it is coalesced. `editMessageText` is a Bot API call like
+/// any other, and one per token or per event is a lane spending its rate limit on itself: two
+/// seconds reads as live, and a twenty-call turn costs ten edits instead of forty messages.
+const PROGRESS_EDIT_EVERY: Duration = Duration::from_millis(2_000);
+
+/// How long the answer waits for the block to finish (`#1170`).
+///
+/// The block is rewritten once more when the run ends, and that rewrite has to land before the
+/// answer does or the chat reads the turn backwards. Bounded, because a Telegram that stopped
+/// answering must not hold the answer.
+const PROGRESS_SETTLE: Duration = Duration::from_secs(10);
+
+/// What the block may occupy inside the Bot API's 4096 **UTF-16 code units** (`#1142`).
+///
+/// Under the ceiling on purpose: the block is trimmed by whole lines and the newest line kept, so
+/// this is the budget the trimmer aims at, not a size it will hit.
+const PROGRESS_BUDGET_UNITS: usize = TELEGRAM_MAX_MESSAGE_CHARS - 512;
+
+/// The block a running turn writes into the chat (`#1170`).
+///
+/// A lane used to hand `run_cancellable_with` a sink that did nothing and send `run.reply` alone:
+/// the model's commentary, every tool call and every result reached the store and nothing a
+/// person could see, so a chat watched a typing tick for minutes and then got one answer. This
+/// keeps those events in one message, rewritten as they arrive — the call, the verdict under it,
+/// and the sentence the model wrote before it.
+///
+/// The rule that keeps it honest is where text goes: text is *commentary* only until a tool call
+/// follows it, because a streaming provider sends the final answer down the same `Delta` channel.
+/// Text still pending when the run ends is the answer, which the caller sends as its own message;
+/// showing it in both places would be worse than not showing it here at all.
+#[derive(Default)]
+struct Progress {
+    /// One rendered line per thing that happened, oldest first.
+    lines: Vec<String>,
+    /// Which line each call owns, by the id the model gave it (`#366`), so a verdict lands under
+    /// the call it belongs to even when two calls were in flight.
+    calls: HashMap<String, usize>,
+    /// Text seen since the last tool call: commentary if a call follows, the answer if not.
+    pending: String,
+}
+
+impl Progress {
+    /// Fold one event in, and say whether the block changed.
+    fn apply(&mut self, event: AgentEvent) -> bool {
+        match event {
+            // A streamed fragment. Held, never shown on its own: it is either the commentary the
+            // next call introduces or the answer, which gets its own message.
+            AgentEvent::Delta(text) => {
+                self.pending.push_str(&text);
+                false
+            }
+            // A reply the provider did not stream. The answer arrives this way too, so it is kept
+            // only when nothing was streamed into `pending` — `#1042` emits the commentary first.
+            AgentEvent::Message(text) => {
+                if self.pending.is_empty() {
+                    self.pending = text;
+                }
+                false
+            }
+            AgentEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
+                let said = std::mem::take(&mut self.pending);
+                let said = said.trim();
+                if !said.is_empty() {
+                    self.lines.push(clip_units(said, 400));
+                }
+                self.lines.push(format!(
+                    "{} {}",
+                    eclipse_core::tools::icon(&name),
+                    progress_call(&name, &arguments)
+                ));
+                self.calls.insert(call_id, self.lines.len() - 1);
+                true
+            }
+            AgentEvent::ToolResult {
+                call_id,
+                name,
+                output,
+                is_error,
+            } => {
+                let mark = if is_error { "✖" } else { "✔" };
+                let head = output
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("");
+                let line = if head.is_empty() {
+                    format!("   {mark} {name}")
+                } else {
+                    format!("   {mark} {}", clip_units(head, 120))
+                };
+                match self.calls.remove(&call_id) {
+                    // Directly under its own call. The verdict replaces nothing, so a call and its
+                    // outcome are both readable a minute later.
+                    Some(at) => {
+                        let at = at + 1;
+                        self.lines.insert(at, line);
+                        for index in self.calls.values_mut() {
+                            if *index >= at {
+                                *index += 1;
+                            }
+                        }
+                    }
+                    // A call this block never watched announce itself. Still worth a line.
+                    None => self.lines.push(line),
+                }
+                true
+            }
+            // Reasoning is the model's own thinking and a call typing its arguments is not a
+            // fact yet; everything else (`TurnStats`, `ContextTrimmed`, `Steered`,
+            // `SchemaRejected`) is bookkeeping that belongs in the dashboard, not a phone.
+            _ => false,
+        }
+    }
+
+    /// The block as the chat reads it, trimmed to the budget by dropping the oldest lines.
+    fn render(&self) -> String {
+        let mut start = 0usize;
+        loop {
+            let mut text = String::new();
+            if start > 0 {
+                text.push_str("…\n");
+            }
+            text.push_str(&self.lines[start..].join("\n"));
+            if text.encode_utf16().count() <= PROGRESS_BUDGET_UNITS || start + 1 >= self.lines.len()
+            {
+                return text;
+            }
+            start += 1;
+        }
+    }
+}
+
+/// One call as the chat reads it: the tool's name and its arguments on one clipped line. The
+/// arguments in full are in the transcript, and a chat is not a log viewer.
+fn progress_call(name: &str, arguments: &str) -> String {
+    let args = clip_units(arguments, 100);
+    if args.is_empty() || args == "{}" {
+        name.to_string()
+    } else {
+        format!("{name} · {args}")
+    }
+}
+
+/// One line of text, clipped to `max` UTF-16 code units and flattened: the block is a list of
+/// lines and a tool result is a document.
+fn clip_units(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.encode_utf16().count() <= max {
+        return flat;
+    }
+    let mut used = 0usize;
+    let mut cut = flat.len();
+    for (i, ch) in flat.char_indices() {
+        let width = ch.len_utf16();
+        // One unit is held back for the ellipsis, counted the way the Bot API counts (`#1142`).
+        if used + width + 1 > max {
+            cut = i;
+            break;
+        }
+        used += width;
+    }
+    match flat[..cut].trim_end() {
+        "" => "…".to_string(),
+        head => format!("{head}…"),
+    }
+}
+
+/// The progress block for one turn (`#1170`): send it on the first change, rewrite it after that.
+///
+/// Takes the receiver rather than being handed events, because the run's sink is synchronous —
+/// the one thing it can do is hand the event over. This is the task on the other end, and the task
+/// the answer waits for.
+async fn progress_block(
+    lane: Lane,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+) -> Option<i64> {
+    let mut state = Progress::default();
+    let mut message_id: Option<i64> = None;
+    // What the chat is currently showing: an edit that repeats it is a Bot API call for nothing.
+    let mut shown = String::new();
+    // A refused send or edit silences the block rather than retrying it every tick — a block that
+    // cannot be rewritten has said what it can, and arguing with a 400 is not progress.
+    let mut muted = false;
+    let mut tick = tokio::time::interval(PROGRESS_EDIT_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        // `break` and `continue` inside a `select!` branch belong to the macro's own loop, so the
+        // one exit is a flag read after the select.
+        let mut over = false;
+        tokio::select! {
+            event = events.recv() => match event {
+                // The run is over. Anything still pending is the answer, which the caller sends.
+                None => over = true,
+                Some(event) => {
+                    if state.apply(event) && !muted && message_id.is_none() {
+                        let text = state.render();
+                        message_id = match send_message(
+                            &lane.client,
+                            &lane.api_base,
+                            &lane.token,
+                            lane.chat_id,
+                            Reply::progress(&text, lane.thread),
+                            lane.timeout,
+                        )
+                        .await
+                        {
+                            Ok(id) if id != 0 => Some(id),
+                            // A send with no id is a shape this lane has never seen: the words are
+                            // out, and there is nothing to rewrite.
+                            Ok(_) => {
+                                muted = true;
+                                None
+                            }
+                            Err(why) => {
+                                eprintln!(
+                                    "[telegram] lane ({}): progress message failed: {}",
+                                    lane.bot,
+                                    sanitize(&why, &lane.token)
+                                );
+                                muted = true;
+                                None
+                            }
+                        };
+                        shown = text;
+                    }
+                }
+            },
+            _ = tick.tick() => {
+                if let (Some(id), false) = (message_id, muted) {
+                    let text = state.render();
+                    if text != shown {
+                        match edit_message_text(
+                            &lane.client,
+                            &lane.api_base,
+                            &lane.token,
+                            lane.chat_id,
+                            id,
+                            Reply::progress(&text, lane.thread),
+                            lane.timeout,
+                        )
+                        .await
+                        {
+                            Ok(()) => shown = text,
+                            Err(why) => {
+                                eprintln!(
+                                    "[telegram] lane ({}): progress edit failed: {}",
+                                    lane.bot,
+                                    sanitize(&why, &lane.token)
+                                );
+                                muted = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if over {
+            break;
+        }
+    }
+    // One last rewrite, so the block ends with every verdict in it before the answer goes out.
+    if let (Some(id), false) = (message_id, muted) {
+        let text = state.render();
+        if text != shown {
+            let _ = edit_message_text(
+                &lane.client,
+                &lane.api_base,
+                &lane.token,
+                lane.chat_id,
+                id,
+                Reply::progress(&text, lane.thread),
+                lane.timeout,
+            )
+            .await;
+        }
+    }
+    message_id
 }
 
 /// How long a gate card waits for a press (`#1095`). Long enough to read a refusal on a phone
@@ -3365,13 +3688,13 @@ mod tests {
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use eclipse_core::config::BotConfig;
+    use eclipse_core::config::{BotConfig, Policy};
     use eclipse_core::error::Result as CoreResult;
     use eclipse_core::message::Message;
     use eclipse_core::provider::ChatProvider;
     use eclipse_core::runtime::Agent;
     use eclipse_core::session::SessionStore;
-    use eclipse_core::tools::{ToolRegistry, ToolSpec};
+    use eclipse_core::tools::{Tool, ToolError, ToolRegistry, ToolSpec};
     use eclipse_web::app::AppState;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5386,6 +5709,238 @@ mod tests {
 
         assert_eq!(sent[0].thread, Some(77));
         assert_eq!(sent[0].parse_mode.as_deref(), Some("Markdown"));
+    }
+
+    /// A tool the probe providers call: it answers `pong`, or fails when the test asks it to.
+    /// Registered `Allow`, because a progress test is about the lane drawing a call — a card
+    /// nobody presses would be a different test.
+    struct Probe {
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl Tool for Probe {
+        fn name(&self) -> &str {
+            "probe"
+        }
+        fn description(&self) -> &str {
+            "answers pong, or fails on request"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({ "type": "object", "properties": {} })
+        }
+        fn needs_approval(&self, _args: &serde_json::Value) -> bool {
+            false
+        }
+        async fn call(&self, _args: serde_json::Value) -> Result<String, ToolError> {
+            if self.fail {
+                return Err(ToolError::Failed("the probe refused".into()));
+            }
+            // A second line, so "one clipped line of the result" is a claim a test can check.
+            Ok("pong\nand a second line nobody should read".into())
+        }
+    }
+
+    /// A provider that answers in two passes: commentary plus `calls` tool calls, then the answer.
+    /// This is the sequence the runtime pins in its own test (`#1042`: prose, then the call it
+    /// introduces) and the shape a Telegram chat was blind to (`#1170`).
+    struct Prober {
+        calls: usize,
+    }
+
+    #[async_trait]
+    impl ChatProvider for Prober {
+        async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            if messages
+                .iter()
+                .any(|m| m.role == eclipse_core::message::Role::Tool)
+            {
+                return Ok(Message::assistant("all done"));
+            }
+            let calls = (0..self.calls)
+                .map(|i| eclipse_core::message::ToolCall {
+                    id: format!("c{i}"),
+                    kind: "function".into(),
+                    function: eclipse_core::message::FunctionCall {
+                        name: "probe".into(),
+                        arguments: r#"{"path":"the thing"}"#.into(),
+                    },
+                })
+                .collect();
+            Ok(Message::assistant_tool_calls(
+                Some("Let me probe that.".into()),
+                calls,
+            ))
+        }
+    }
+
+    /// A state whose one bot runs the given provider over the given tool registry: the progress
+    /// block is written by the lane, so the provider only has to make the run call something.
+    fn test_state_with_calls(
+        dir: &std::path::Path,
+        provider: Prober,
+        registry: ToolRegistry,
+    ) -> Shared {
+        let store = SessionStore::new(dir.join("sessions"));
+        let main_agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        let st = AppState::new(
+            Some(main_agent),
+            store.clone(),
+            "test-model".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        );
+        let bot_agent = Arc::new(Agent::new(
+            Arc::new(provider),
+            Arc::new(registry),
+            store.clone(),
+            "you are nox".into(),
+            3,
+        ));
+        let mut bot_cfg = BotConfig::default();
+        bot_cfg.adapter = Some("telegram".into());
+        bot_cfg.token_env = Some("TG_TOKEN".into());
+        st.register_bot("nox", bot_cfg, Ok(bot_agent));
+        Arc::new(st)
+    }
+
+    /// Whatever the chat is showing for the block: the last rewrite, or the first send when the
+    /// turn ended before a rewrite was worth making.
+    fn latest_block(tg: &FakeTelegram, sent: &[RecordedSend]) -> String {
+        tg.edited
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(_, text)| text.clone())
+            .unwrap_or_else(|| sent[0].text.clone())
+    }
+
+    /// `#1170`: a turn used to arrive as one message. The run's events went to a sink that did
+    /// nothing — no commentary, no tool call, no result — so a chat watched a typing tick for
+    /// minutes and then got the answer, while the transcript held all four rows. The block is one
+    /// message written before the answer, and the call, its arguments, its verdict and the prose
+    /// that introduced it are in it.
+    #[tokio::test]
+    async fn a_turn_that_calls_a_tool_writes_its_progress_before_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::default();
+        registry.register(Arc::new(Probe { fail: false }), Policy::Allow);
+        let st = test_state_with_calls(dir.path(), Prober { calls: 1 }, registry);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(
+            400, "probe it", None
+        )])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 2).await;
+        let edited = tg.edited.lock().unwrap().clone();
+        adapters.shutdown();
+
+        let texts: Vec<&str> = sent.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts.len(), 2, "a block and an answer: {texts:?}");
+        let block = &sent[0].text;
+        assert!(
+            block.contains("Let me probe that."),
+            "the commentary reaches the chat: {block}"
+        );
+        assert!(block.contains("probe"), "the call is named: {block}");
+        assert!(
+            block.contains("the thing"),
+            "the call's arguments are on the line: {block}"
+        );
+        assert!(
+            sent[1].text.contains("all done"),
+            "the answer keeps its own message: {}",
+            sent[1].text
+        );
+        assert!(
+            edited.iter().any(|(_, text)| text.contains('✔')),
+            "the verdict is written into the block: {edited:?}"
+        );
+        assert!(
+            edited.iter().any(|(_, text)| text.contains("pong")),
+            "one line of the result is shown: {edited:?}"
+        );
+        assert!(
+            !edited
+                .iter()
+                .any(|(_, text)| text.contains("second line nobody")),
+            "the block is not a log viewer: {edited:?}"
+        );
+        assert_eq!(sent[0].parse_mode, None, "the block is the lane's own text");
+        assert_eq!(sent[1].parse_mode.as_deref(), Some("Markdown"));
+    }
+
+    /// `#1170`: coalescing. The block is rewritten, not appended to — two calls in one turn are
+    /// still one progress message and one answer, or a twenty-call turn is a chat full of rows.
+    #[tokio::test]
+    async fn two_tool_calls_cost_one_progress_message_and_one_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::default();
+        registry.register(Arc::new(Probe { fail: false }), Policy::Allow);
+        let st = test_state_with_calls(dir.path(), Prober { calls: 2 }, registry);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(
+            401,
+            "probe twice",
+            None
+        )])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 2).await;
+        let block = latest_block(&tg, &sent);
+        adapters.shutdown();
+
+        assert_eq!(
+            sent.len(),
+            2,
+            "one block and one answer, not one message per event: {:?}",
+            sent.iter().map(|s| s.text.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            block.matches("probe ·").count(),
+            2,
+            "both calls are in the one block: {block}"
+        );
+        assert_eq!(block.matches('✔').count(), 2, "and both verdicts: {block}");
+    }
+
+    /// `#1170`: a call that failed is a fact the chat needs. A block that quietly drops it reads
+    /// as a call that never happened.
+    #[tokio::test]
+    async fn a_failed_tool_is_marked_failed_in_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::default();
+        registry.register(Arc::new(Probe { fail: true }), Policy::Allow);
+        let st = test_state_with_calls(dir.path(), Prober { calls: 1 }, registry);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(
+            402, "probe it", None
+        )])])
+        .await;
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 2).await;
+        let block = latest_block(&tg, &sent);
+        adapters.shutdown();
+
+        assert!(
+            block.contains('✖') && block.contains("the probe refused"),
+            "the failure is on the line: {block}"
+        );
+        assert!(
+            !block.contains('✔'),
+            "a failed call is not drawn as a success: {block}"
+        );
     }
 
     /// `#1095`: Telegram's markdown is a parser, not a renderer — one unbalanced `*` is a 400 and
