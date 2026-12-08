@@ -43,6 +43,12 @@ use std::time::Duration;
 /// so the one string that needs to mean something is named here, once, for both sides (#865).
 const CANCELLED_RUN: &str = "cancelled";
 
+/// How many flare runs the panel's section lists, newest first (`#1166`). The ledger holds every
+/// run the install ever started and `/activity` prints the stack it built; the panel is a read-out,
+/// so it draws the newest few rather than a history. The same limit is asked of the store both
+/// times — the section and the count come from one answer, so they cannot disagree.
+const FLARE_ROWS: usize = 10;
+
 /// Everything the loop can wake up for.
 pub enum UiEvent {
     Key(KeyEvent),
@@ -531,6 +537,16 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         let rows = spawner.registry.rows();
                         if rows != app.tasks {
                             app.set_task_rows(rows);
+                            redraw = true;
+                        }
+                    }
+                    // `#1166`: the flare runs on the same clock, from the ledger rather than from
+                    // the run's own state — a flare started in another process (the dashboard, a
+                    // shell) belongs in the same section, and a row that says `cancelled` says it
+                    // because the run wrote that down, not because somebody pressed something.
+                    if let Ok(runs) = l.agent.store().flare_runs(FLARE_ROWS) {
+                        if runs != app.flares {
+                            app.set_flare_rows(runs);
                             redraw = true;
                         }
                     }
@@ -1027,6 +1043,83 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     app.set_tasks(spawner.registry.list());
                                 }
                             },
+                            // `#1166`: stop the row a person named. The flare ledger first —
+                            // `cancel_flare_run` writes the flag a running run polls, which is
+                            // exactly what `eclipse flares cancel` and the page's route write —
+                            // then the task registry, whose `stop` is the call the page's row
+                            // makes. Both answer with the ledger's/registry's own words rather
+                            // than with "cancelled", because a flag is a request.
+                            Command::Cancel(id) => {
+                                let asked = l.agent.store().cancel_flare_run(&id);
+                                match asked {
+                                    Ok(true) => {
+                                        app.set_section_open(
+                                            eclipse_core::panel::Kind::Flare,
+                                            true,
+                                        );
+                                        app.note(
+                                            NoteKind::Info,
+                                            format!(
+                                                "flare run {id}: cancel requested — queued \
+                                                 flares are dropped and a running one stops at \
+                                                 its next boundary; the row reads the ledger"
+                                            ),
+                                        );
+                                    }
+                                    Ok(false) => match &l.spawner {
+                                        Some(spawner) => {
+                                            match spawner.registry.stop(&id) {
+                                                eclipse_core::tasks::Stopped::Signalled {
+                                                    pid,
+                                                } => {
+                                                    app.note(
+                                                        NoteKind::Info,
+                                                        format!(
+                                                            "background task {id}: signalled \
+                                                             {pid}, which is what the page's \
+                                                             stop on the row does"
+                                                        ),
+                                                    );
+                                                }
+                                                eclipse_core::tasks::Stopped::AlreadySettled => {
+                                                    app.note(
+                                                        NoteKind::Info,
+                                                        format!(
+                                                            "background task {id}: already \
+                                                             finished — the row says how it \
+                                                             ended"
+                                                        ),
+                                                    );
+                                                }
+                                                eclipse_core::tasks::Stopped::Refused(why) => {
+                                                    app.note(NoteKind::Warn, why);
+                                                }
+                                                eclipse_core::tasks::Stopped::Unknown => {
+                                                    app.note(
+                                                        NoteKind::Warn,
+                                                        format!(
+                                                            "no flare run or background task \
+                                                             `{id}` — /activity prints every row"
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            app.set_task_rows(spawner.registry.rows());
+                                        }
+                                        None => app.note(
+                                            NoteKind::Warn,
+                                            format!(
+                                                "no flare run `{id}`, and this session has no \
+                                                 state directory to hold background tasks"
+                                            ),
+                                        ),
+                                    },
+                                    Err(why) => app.note(
+                                        NoteKind::Warn,
+                                        format!("could not reach the flare ledger: {why:#}"),
+                                    ),
+                                }
+                            }
                             Command::Compress => {
                                 l.agent.compress_now();
                                 app.note(
@@ -2374,6 +2467,10 @@ enum Command {
     Bg(String),
     /// `/tasks`: list the background runs. Also the loop's: it reads the registry.
     Tasks,
+    /// `/cancel <run|session>` (`#1166`): stop one row of the panel. Both kinds of fired work live
+    /// behind the loop's handles — the store for a flare run's cancel flag, the task registry for a
+    /// background session — so the word is parsed here and spent there.
+    Cancel(String),
     /// `/loop …` (`#173`): the words are answered by `loops_cli`, but the session id, the install
     /// root and the timer all belong to the loop.
     Loop(String),
@@ -2630,6 +2727,21 @@ fn command(app: &mut App, cmd: &str) -> Command {
             return Command::Bg(arg.to_string());
         }
         "/tasks" => return Command::Tasks,
+        // `#1166`: the terminal's stop control for a panel row. The id is the one the row prints —
+        // a flare run's, or a background session's — and it is checked in the loop, where the
+        // store and the task registry already are.
+        "/cancel" => {
+            let id = arg.trim();
+            if id.is_empty() {
+                app.note(
+                    NoteKind::Warn,
+                    "usage: /cancel <run|session> — the id of the row in the panel above the prompt \
+                     (`/activity` prints every row)",
+                );
+                return Command::Keep;
+            }
+            return Command::Cancel(id.to_string());
+        }
         // `#723`: the panel above the composer is a read-out and owns no keys, so this is how a
         // section is opened or closed. Bare, it prints every section and every row — which is what
         // the panel's `+N more in /activity` names.
@@ -2641,6 +2753,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
                     &app.tasks,
                     &app.queued,
                     &app.children,
+                    &app.flares,
                 );
                 app.note(NoteKind::Info, eclipse_core::panel::render_text(&sections));
                 return Command::Keep;
@@ -4006,6 +4119,28 @@ mod tests {
         assert_eq!(command(&mut a, "/stop"), Command::Stop);
     }
 
+    /// `#1166`: `/cancel` takes the id a panel row prints and hands it to the loop, where the
+    /// ledger and the task registry are. Bare, it says what it takes rather than guessing a row.
+    #[test]
+    fn cancel_takes_the_row_it_stops_and_says_what_it_needs_when_bare() {
+        let mut a = app();
+        assert_eq!(
+            command(&mut a, "/cancel run-7"),
+            Command::Cancel("run-7".to_string())
+        );
+        assert_eq!(
+            command(&mut a, "/cancel 555-1-0"),
+            Command::Cancel("555-1-0".to_string()),
+            "a background session is the same word"
+        );
+        assert_eq!(command(&mut a, "/cancel   "), Command::Keep);
+        let Some(Block::Note { kind, text }) = a.blocks.last() else {
+            panic!("`/cancel` with no id said nothing");
+        };
+        assert_eq!(*kind, NoteKind::Warn);
+        assert!(text.contains("/cancel <run|session>"), "{text}");
+    }
+
     #[test]
     fn resume_asks_the_loop_for_the_list() {
         let mut a = app();
@@ -4241,6 +4376,7 @@ mod tests {
                 "/bg",
                 "/tasks",
                 "/activity",
+                "/cancel",
                 "/model",
                 "/route",
                 "/id",
@@ -4370,10 +4506,10 @@ mod tests {
             ["/resume", "/stop", "/settings", "/set", "/status"]
         );
         act(&mut a, key(KeyCode::Backspace));
-        // 25 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`) and `/route`
-        // beside `/model` (`#718`), and this asserts the menu shows every command the interface
-        // has rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 26, "back to the bare slash");
+        // 27 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
+        // `/model` (`#718`) and `/cancel` after `/activity` (`#1166`), and this asserts the menu
+        // shows every command the interface has rather than a number that happens to be right.
+        assert_eq!(menu_names(&a).len(), 27, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -4400,7 +4536,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            26,
+            27,
             "and all the way back to everything"
         );
 
@@ -4416,9 +4552,9 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        // 25: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), and `/route`
-        // beside `/model` (`#718`).
-        assert_eq!(menu_names(&a).len(), 26);
+        // 27: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
+        // `/model` (`#718`) and `/cancel` after `/activity` (`#1166`).
+        assert_eq!(menu_names(&a).len(), 27);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

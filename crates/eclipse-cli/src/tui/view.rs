@@ -106,15 +106,21 @@ fn panel_budget(height: u16) -> usize {
     share.min((height as usize).saturating_sub(4))
 }
 
-/// The region above the prompt: the plan, the background runs, the words waiting for the run and
-/// the children it delegated, in that order, inside one height budget (`#723`).
+/// The region above the prompt: the plan, the background runs, the flare runs, the words waiting
+/// for the run and the children it delegated, in that order, inside one height budget (`#723`,
+/// `#1166`).
 ///
 /// Everything here comes from [`eclipse_core::panel`], the same module the dashboard's page reads,
 /// so the two fronts cannot draw a different count for the same session or invent a second
 /// spelling for a state. An empty section draws nothing at all.
 fn panel_lines(app: &App, width: usize, budget: usize) -> Vec<Line<'static>> {
-    let sections =
-        eclipse_core::panel::sections(app.plan.as_ref(), &app.tasks, &app.queued, &app.children);
+    let sections = eclipse_core::panel::sections(
+        app.plan.as_ref(),
+        &app.tasks,
+        &app.queued,
+        &app.children,
+        &app.flares,
+    );
     let stack = eclipse_core::panel::stack(sections, |k| app.section_open(k), budget);
     let room = width.saturating_sub(3);
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -2925,16 +2931,28 @@ mod tests {
 
     #[test]
     fn the_menu_shows_the_command_its_arguments_and_its_help_with_the_cursor_marked() {
-        let lines = menu_lines(&menu_of(8, 7), 8, 100);
+        // A seven-row window cannot hold both ends of a table this long, so the two rows this test
+        // is about are read from two windows: the ceiling, the arguments column and the help — then
+        // the window following the cursor onto `/model`, which `#1166` pushed one row further down
+        // by putting `/cancel` between it and `/activity`.
+        let head = menu_lines(&menu_of(2, 1), 8, 100);
+        assert_eq!(
+            head.len(),
+            2,
+            "the list is its rows, and the cursor is on the second"
+        );
+        let text = text_of(&head);
+        assert!(
+            text.contains("/resume") && text.contains("open a stored session"),
+            "{text}"
+        );
+
+        let lines = menu_lines(&menu_of(9, 8), 8, 100);
         let text = text_of(&lines);
         assert_eq!(
             lines.len(),
             LIST_ROWS,
-            "the menu's ceiling, and the cursor is row 2"
-        );
-        assert!(
-            text.contains("/resume") && text.contains("open a stored session"),
-            "{text}"
+            "the menu's ceiling, and the cursor is on the last row"
         );
         // `/model` takes an argument but the menu does not spell it: the way in is the picker, and
         // `[number|name]` was the first thing a reader learned instead of the thing to press.
@@ -3554,7 +3572,10 @@ mod tests {
         app.cursor = 1;
         app.refilter_menu();
         let total = app.menu.as_ref().expect("the menu is up").items.len();
-        assert_eq!(total, 26, "the command list, /activity included");
+        assert_eq!(
+            total, 27,
+            "the command list, /activity and /cancel included"
+        );
 
         let mut term =
             ratatui::Terminal::new(TestBackend::new(100, crate::tui::LIVE_HEIGHT)).expect("term");
@@ -3570,7 +3591,7 @@ mod tests {
             "seven command rows, not three and seven of chrome:\n{screen}"
         );
         assert!(
-            screen.contains("… 19 more"),
+            screen.contains("… 20 more"),
             "the eighteen that did not fit are counted:\n{screen}"
         );
         // The band under the box is untouched: the rule, the composer and the readout.
@@ -3718,7 +3739,7 @@ mod tests {
             .count();
         assert_eq!(command_rows, 6, "one row fewer than at thirteen:\n{screen}");
         assert!(
-            screen.contains("… 20 more"),
+            screen.contains("… 21 more"),
             "the count stays true:\n{screen}"
         );
         assert!(screen.contains("↑↓ choose"), "the keys survive:\n{screen}");
@@ -4332,8 +4353,25 @@ mod tests {
         }
     }
 
-    /// A session with one of everything: a plan, background runs, two waiting messages and two
-    /// children, one of which failed.
+    /// A flare run as the ledger keeps it, for the panel's third section (`#1166`).
+    fn panel_flare(id: &str, state: &'static str) -> eclipse_core::session::FlareRunRow {
+        eclipse_core::session::FlareRunRow {
+            id: id.into(),
+            task: "audit the docs".into(),
+            state: state.into(),
+            routes: vec!["fast".into(), "slow".into()],
+            jobs: 2,
+            parent: Some("111-1-0".into()),
+            started_ms: 1,
+            finished_ms: (state != "running").then_some(2),
+            prompt_tokens: Some(400),
+            completion_tokens: Some(40),
+            iterations: 3,
+        }
+    }
+
+    /// A session with one of everything: a plan, background runs, flare runs, two waiting messages
+    /// and two children, one of which failed.
     fn panel_app() -> App {
         let mut app = App::new(
             status::Status::new("m", "h:1", 1000, "/w".into()),
@@ -4345,6 +4383,10 @@ mod tests {
         app.set_task_rows(vec![
             panel_task("111-1-0", "running", true),
             panel_task("222-2-0", "died", false),
+        ]);
+        app.set_flare_rows(vec![
+            panel_flare("run-1", "running"),
+            panel_flare("run-2", "failed"),
         ]);
         app.queued = vec![
             "check the tests first".into(),
@@ -4364,10 +4406,11 @@ mod tests {
         rows_of(&term)
     }
 
-    /// `#723`: four headers, in the fixed order, for a session that has one of everything — and a
-    /// session with one section draws one header and no empty ones.
+    /// `#723`: five headers, in the fixed order, for a session that has one of everything — and a
+    /// session with one section draws one header and no empty ones. `#1166`: the flare runs are the
+    /// third of them.
     #[test]
-    fn the_panel_draws_four_headers_in_the_fixed_order_and_only_the_ones_with_content() {
+    fn the_panel_draws_five_headers_in_the_fixed_order_and_only_the_ones_with_content() {
         let app = panel_app();
         let rows = frame_of(&app, 110, 30);
         let screen = rows.join("\n");
@@ -4378,14 +4421,16 @@ mod tests {
         };
         assert!(
             at("plan 1/8") < at("background ·")
-                && at("background ·") < at("queued ·")
+                && at("background ·") < at("flares ·")
+                && at("flares ·") < at("queued ·")
                 && at("queued ·") < at("delegates ·"),
-            "the fixed order is plan, background, queued, delegates:\n{screen}"
+            "the fixed order is plan, background, flares, queued, delegates:\n{screen}"
         );
-        // The four counts, in the words the surfaces already use.
+        // The five counts, in the words the surfaces already use.
         for want in [
             "plan 1/8 · next #551",
             "background · 2 · 1 running · 1 died",
+            "flares · 2 · 1 running · 1 failed",
             "queued · 2",
             "delegates · 2 · 1 failed",
         ] {
@@ -4402,12 +4447,66 @@ mod tests {
         one.set_plan(Some(panel_plan(3, 0)));
         let screen = frame_of(&one, 110, crate::tui::LIVE_HEIGHT).join("\n");
         assert!(screen.contains("plan 0/3"), "{screen}");
-        for empty in ["background", "queued", "delegates"] {
+        for empty in ["background", "flares", "queued", "delegates"] {
             assert!(
                 !screen.contains(empty),
                 "an empty {empty} section drew a header:\n{screen}"
             );
         }
+    }
+
+    /// `#1166`: a flare run is drawn in the panel above the prompt — the run id and its state, on
+    /// the row, with no tab opened and no command typed — and a failed run opens the section by
+    /// itself. The id on the row is what a front stops it by.
+    #[test]
+    fn the_panel_draws_a_flare_run_and_a_failed_one_opens_the_section() {
+        let mut app = panel_app();
+        app.panel_open = [false; 5];
+        let screen = frame_of(&app, 110, 30).join("\n");
+        // A tight frame spends the flare section's one row on the news: the failed run.
+        let failed = screen
+            .lines()
+            .find(|l| l.contains("run-2"))
+            .unwrap_or_else(|| panic!("the failed flare is not named:\n{screen}"));
+        assert!(failed.contains("failed"), "{failed}");
+        assert!(
+            screen.lines().any(|l| l.contains("▾ flares")),
+            "a failed run is news: the section opens itself\n{screen}"
+        );
+
+        // Whole, both rows are drawn, in the ledger's order, with the state the run wrote down.
+        let whole = text_of(&panel_lines(&app, 120, 20));
+        for want in [
+            "flares · 2 · 1 running · 1 failed",
+            "run-1",
+            "run-2",
+            "2 flare(s)",
+            "fast, slow",
+            "440 tok",
+        ] {
+            assert!(whole.contains(want), "{want:?} is missing:\n{whole}");
+        }
+        let running = whole
+            .lines()
+            .find(|l| l.contains("run-1"))
+            .unwrap_or_else(|| panic!("the running flare is not named:\n{whole}"));
+        assert!(running.contains("running"), "{running}");
+
+        // The row a person would stop carries the id, and only the running one does: a finished
+        // run has nothing left to stop.
+        let sections = eclipse_core::panel::sections(
+            app.plan.as_ref(),
+            &app.tasks,
+            &app.queued,
+            &app.children,
+            &app.flares,
+        );
+        let flares = sections
+            .iter()
+            .find(|s| s.kind == eclipse_core::panel::Kind::Flare)
+            .expect("a flare section");
+        assert_eq!(flares.stop_of(&flares.rows[0]), Some("run-1"));
+        assert_eq!(flares.stop_of(&flares.rows[1]), None);
     }
 
     /// `#723`: the geometry the issue names — thirty rows, an eight-step plan, five background
@@ -4426,7 +4525,7 @@ mod tests {
             .map(|i| panel_child("fast", &format!("{i}33-3-0"), i == 2))
             .collect();
         // Everything asked for: the whole stack, at its tallest.
-        app.panel_open = [true; 4];
+        app.panel_open = [true; 5];
 
         let rows = frame_of(&app, 120, 30);
         let screen = rows.join("\n");
@@ -4467,7 +4566,7 @@ mod tests {
     #[test]
     fn a_died_task_and_a_failed_child_open_their_section_and_name_the_row() {
         let mut app = panel_app();
-        app.panel_open = [false; 4];
+        app.panel_open = [false; 5];
         let screen = frame_of(&app, 110, 30).join("\n");
         let died = screen
             .lines()
@@ -4554,7 +4653,7 @@ mod tests {
     fn the_panel_takes_no_key_with_an_approval_up_or_on_a_collapsed_header() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent};
         let mut app = panel_app();
-        app.panel_open = [false; 4];
+        app.panel_open = [false; 5];
 
         // A collapsed header, no approval: `enter` has nothing to act on. The line is empty, so it
         // is not a turn either, and the panel's state is exactly where it was.

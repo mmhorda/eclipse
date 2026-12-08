@@ -2661,32 +2661,50 @@ to anything by then. `/bg` is refused by `eclipse run`,
 `eclipse cron add`, the gateway's `/v1` and the dashboard's `/api/chat` — all four through
 `tasks::bg_prompt` + `tasks::bg_refusal`, so the sentence cannot drift.
 
-## The panel above the composer: four sections, one budget (#723)
+## The panel above the composer: five sections, one budget (#723, #1166)
 
 `#657` built the region above the prompt for the plan and gave it the rule that makes it a read-out
 rather than a second transcript. `#723` made it the one home for everything else a run is doing:
-background runs, the words waiting for the run, and the children it delegated.
+background runs, the words waiting for the run, and the children it delegated. `#1166` added the one
+kind of fired work that still had no home there — the flare runs — and gave a row of fired work a
+stop control, in both fronts.
 
 **One module builds it, both fronts draw it.** `eclipse-core/src/panel.rs` is the single definition:
 
-- `Kind` is `Plan | Background | Queued | Delegates`, and `ORDER` is that list — the order is fixed,
-  not by recency, because a panel that reorders itself is a panel nobody learns to read.
-- `sections(plan, tasks, queued, children)` returns the sections with content, in `ORDER`, and
-  nothing for an empty one. `sections_whole` is the same stack with the plan whole: the terminal's
-  region lists three steps and counts the rest (thirteen rows, four sections), the page's section is
-  bounded by CSS and lists them all, and `/activity` promises every row.
+- `Kind` is `Plan | Background | Flare | Queued | Delegates`, and `ORDER` is that list — the order is
+  fixed, not by recency, because a panel that reorders itself is a panel nobody learns to read. The
+  flare section sits beside the background one: both are fired work, and "what did I set going" is
+  one question.
+- `sections(plan, tasks, queued, children, flares)` returns the sections with content, in `ORDER`,
+  and nothing for an empty one. `sections_whole` is the same stack with the plan whole: the
+  terminal's region lists three steps and counts the rest (thirteen rows, five sections), the page's
+  section is bounded by CSS and lists them all, and `/activity` promises every row.
 - A `Section` is `{ kind, header, rows, news }`. **The header is the existing words and nothing
   invented**: `Plan::summary` (`plan 3/8 · next #550`), `tasks::State::word` counted by state
-  (`background · 2 running · 1 died`), the queued count, and `describe_children`'s `failed`
-  (`delegates · 3 · 1 failed`). `news` is what opens a section without a keystroke: a `died` or
-  `failed` task, a failed child, a message still waiting.
+  (`background · 2 running · 1 died`), the queued count, `describe_children`'s `failed`
+  (`delegates · 3 · 1 failed`), and the flare ledger's own states (`flares · 2 · 1 running ·
+  1 failed`). `news` is what opens a section without a keystroke: a `died` or `failed` task, a
+  failed or cancelled flare run, a failed child, a message still waiting.
 - A `PanelRow` is **cells, not a formatted line** — `[session, state, age, last]`,
-  `[route, session, tokens]`, `[mark, step]`, `[text]` — plus the `session` it opens (`background`,
-  `delegates`), `bad` for the news row, and `current` for the step being done. The terminal pads the
-  columns; the page joins them; neither re-parses a string to find out which cell is which.
-- `counts(...)` answers the four numbers (`plan` as `(finished, total)`) from the same four sources,
+  `[route, session, tokens]`, `[mark, step]`, `[text]`, `[run, state, jobs, routes, tokens]` — plus
+  the `session` it opens (`background`, `delegates`), the `run` it can be cancelled (`flares`; a run
+  is not a session, its children are), `bad` for the news row, and `current` for the step being done
+  or the run that is still going. The terminal pads the columns; the page joins them; neither
+  re-parses a string to find out which cell is which.
+- `Section::stop_of(row)` is the one reader of "what would stop this row": `Kind::Flare` answers the
+  run id, `Kind::Background` the session, the other three answer `None`, and so does a row that has
+  stopped moving (`current`, which is the registry's `alive` and the ledger's "still running") — so a
+  plan step, a child, a task that died and a run that finished never grow a control that could do
+  nothing. The page spends it on
+  `POST /api/flares/<run>/cancel` or `POST /api/tasks/<session>/kill`, the same routes the Flares and
+  Tasks panes use; the terminal spends it as `/cancel <run|session>`, which tries the ledger's
+  `cancel_flare_run` first and the task registry's `stop` second. A flare cancel is a **request**
+  (`cancel_requested` is a column a running run polls, `CANCEL_POLL` 200 ms), so the row reads
+  `cancelled` only once the run writes that state — a button that said it first would be lying about
+  a child still reading files.
+- `counts(...)` answers the five numbers (`plan` as `(finished, total)`) from the same five sources,
   and both fronts show *these* — the page computes none of its own, which is what makes "the same
-  four counts in the interface and in the page" a fact rather than a hope.
+  five counts in the interface and in the page" a fact rather than a hope.
 - `stack(sections, open, budget)` is the one height budget. Every section keeps its header while any
   header is drawn; rows are then handed out one at a time — **news first**, then fixed order, so no
   section starves another and a `died` task is named on a tight frame; whole sections are dropped
@@ -4292,7 +4310,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
 | `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one statement per tool call, by index; absent when the message made none) — the messages themselves are unchanged; 400 invalid id, 404 missing |
 | `GET /api/sessions/:id/plan` | login | `#657`: `{revision, summary, done, total, counts, items:[{id, label, content, status, parent, current}]}`, or `null` for a session with no plan. `plan_json` is the one function that builds it, and the live `tool_result` event carries the same object under `plan` — which is what makes a reloaded panel equal the one a run painted |
-| `GET /api/sessions/:id/activity` | login | `#723`: the whole panel — `{counts:{plan, plan_total, background, queued, delegates}, sections:[{kind, header, news, rows:[{cells, text, session, bad}]}]}`. Built by `eclipse_core::panel`, the same functions the terminal's region draws from; the queued rows come from the live run's own `Steer` queue, so they disappear when it is drained. An empty session is `sections: []`, not an error |
+| `GET /api/sessions/:id/activity` | login | `#723`: the whole panel — `{counts:{plan, plan_total, background, flares, queued, delegates}, sections:[{kind, header, news, rows:[{cells, text, session, run, stop, bad}]}]}`. Built by `eclipse_core::panel`, the same functions the terminal's region draws from; the queued rows come from the live run's own `Steer` queue, so they disappear when it is drained. `#1166`: `stop` is the id a row can be cancelled by (`Section::stop_of`), `null` for a row that cannot be — plus `run` for the flare run itself. An empty session is `sections: []`, not an error |
 | `GET /api/sessions/:id/children` | login | `#723`: the children one chat run delegated, from `Store::children` — `{children:[{route, session_id, prompt_tokens, completion_tokens, iterations, failed}]}`. A session that delegated nothing is an empty list |
 | `GET /api/fs/list?path=.` | login | `#810`: one directory level of the workspace — `{path, entries:[{name, kind, size}], more, truncated}`, `kind` one of `dir`/`file`/`link`, directories first then names, capped at 500 with `more` counting what was left out. `.env` and its variants are absent, and so is every path under `[tools] shell_isolate_hide` |
 | `GET /api/fs/read-text?path=…` | login | a bounded preview: `{path, binary, bytes, text}`. Binary is answered as `binary: true` with no `text`, never as mojibake or a 500; a file over 256 KiB is refused naming its size |
