@@ -1996,14 +1996,18 @@ struct PendingCard {
 }
 
 enum CardKind {
-    /// The provider step: the routes the config declares, by name.
-    Routes { options: Vec<String> },
+    /// The provider step: the routes the config declares, drawn as `RouteRow`s so the card can be
+    /// redrawn from what was remembered instead of looking the endpoints up a second time.
+    Routes { rows: Vec<RouteRow> },
     /// The model step: what that route's endpoint said it serves, as they were drawn.
     Models {
         route: Option<String>,
         options: Vec<String>,
-        /// Whether a `‹ routes` button was drawn under them.
+        /// Whether a `Back` button was drawn under them.
         back: bool,
+        /// The provider step this card came from, so going back is the *same* card and not a
+        /// second, subtly different one (`#1123`).
+        routes: Vec<RouteRow>,
     },
     /// A gate (`#1095`): something in the run is *waiting* on this press. `done[i]` is what the
     /// card says once button `i` is pressed, and `reply` is where the choice goes.
@@ -2059,6 +2063,77 @@ fn card_token() -> Option<String> {
     eclipse_core::token::random_hex(16).ok()
 }
 
+/// One row of the provider step: an endpoint, the lanes that share it, and how many models it
+/// serves (`#1123`).
+///
+/// The count is the reason to pick one endpoint over another, so it belongs on the row. `None` is
+/// an endpoint that would not answer in time — saying nothing is honest about that, and a `0` is
+/// not.
+#[derive(Clone)]
+struct RouteRow {
+    id: String,
+    label: String,
+    models: Option<usize>,
+}
+
+impl RouteRow {
+    /// What the button says. No icon: a button is already a button, and a glyph in front of every
+    /// row in a list of three is decoration (`#1123`).
+    fn text(&self) -> String {
+        match self.models {
+            Some(1) => format!("{} · 1 model", self.label),
+            Some(n) => format!("{} · {n} models", self.label),
+            None => self.label.clone(),
+        }
+    }
+}
+
+/// How long one endpoint gets to say how many models it serves. A picker that waits on a dead
+/// endpoint is worse than a picker without that row's count.
+const COUNT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The provider step, in one place, so the first `/model` and a `Back` press cannot drift.
+///
+/// `current` is the model in force: the same line the first card carries, kept on the way back so
+/// the card a person returns to is the card they left.
+fn routes_card(
+    rows: &[RouteRow],
+    token: &str,
+    current: Option<&str>,
+) -> (String, serde_json::Value) {
+    let buttons: Vec<(String, String)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (row.text(), format!("{token}:{i}")))
+        .collect();
+    let head = match current {
+        Some(model) => format!(
+            "model: {model}\n{} endpoint(s) — pick the provider:",
+            rows.len()
+        ),
+        None => format!("{} endpoint(s) — pick the provider:", rows.len()),
+    };
+    // `picker_keyboard` is the one with `✖ Close`: every way into this card has a way out.
+    (head, picker_keyboard(&buttons, token))
+}
+
+/// The routes the config declares, each with the size of the model list its endpoint reports.
+async fn route_rows(agent: &eclipse_core::runtime::Agent) -> Vec<RouteRow> {
+    let mut rows = Vec::new();
+    for (id, label) in eclipse_web::verb::providers_on(agent) {
+        let models = tokio::time::timeout(
+            COUNT_TIMEOUT,
+            eclipse_web::verb::models_on(agent, Some(&id)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|models| models.len());
+        rows.push(RouteRow { id, label, models });
+    }
+    rows
+}
+
 /// A picker's keyboard: one row per name, and the way out on the last row (`#1095`).
 fn picker_keyboard(buttons: &[(String, String)], token: &str) -> serde_json::Value {
     let mut rows: Vec<Vec<(String, String)>> =
@@ -2103,25 +2178,18 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
         return LaneAnswer::Text("could not draw a picker: no token".to_string());
     };
     if providers.len() > 1 {
-        let ids: Vec<String> = providers.iter().map(|(id, _)| id.clone()).collect();
-        let buttons: Vec<(String, String)> = providers
-            .iter()
-            .enumerate()
-            .map(|(i, (_, label))| (format!("📡 {label}"), format!("{token}:{i}")))
-            .collect();
+        let rows = route_rows(agent).await;
         remember(
             &token,
             PendingCard {
                 bot: bot_name.to_string(),
-                kind: CardKind::Routes { options: ids },
+                kind: CardKind::Routes { rows: rows.clone() },
             },
         );
+        let (text, markup) = routes_card(&rows, &token, Some(&current));
         return LaneAnswer::Card {
-            text: format!(
-                "🤖 model: {current}\n📡 {} endpoint(s) — pick the provider:",
-                providers.len()
-            ),
-            markup: picker_keyboard(&buttons, &token),
+            text,
+            markup,
             slot: Some(CardSlot {
                 key: (bot_name.to_string(), chat.to_string()),
                 token: token.clone(),
@@ -2146,11 +2214,13 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
                         route: route.clone(),
                         options: models.clone(),
                         back: false,
+                        // One endpoint: there is no provider step above this card to return to.
+                        routes: Vec::new(),
                     },
                 },
             );
             LaneAnswer::Card {
-                text: format!("🤖 model: {current}\n🧩 pick the model for `{label}`:"),
+                text: format!("model: {current}\npick the model for `{label}`:"),
                 markup: picker_keyboard(&buttons_for(&models, &token), &token),
                 slot: Some(CardSlot {
                     key: (bot_name.to_string(), chat.to_string()),
@@ -2276,11 +2346,11 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                 redraw: Some((done[i].clone(), no_keyboard())),
             }
         }
-        CardKind::Routes { options } => {
-            let Some(i) = picked(options.len()) else {
+        CardKind::Routes { rows } => {
+            let Some(i) = picked(rows.len()) else {
                 return stale_press();
             };
-            let route = options[i].clone();
+            let route = rows[i].id.clone();
             match eclipse_web::verb::models_on(agent, Some(&route)).await {
                 Ok(models) if models.is_empty() => Pressed {
                     toast: format!("route `{route}` lists no models"),
@@ -2293,10 +2363,13 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                     let Some(token) = card_token() else {
                         return stale_press();
                     };
-                    let back = options.len() > 1;
+                    let back = rows.len() > 1;
+                    // The model list closes as well as climbs (`#1124`); `Back` is not a way out
+                    // of the picker, only of that step of it.
                     let mut buttons = buttons_for(&models, &token);
                     if back {
-                        buttons.push(("‹ routes".to_string(), format!("{token}:b")));
+                        // A word, not a glyph: `‹ routes` read as decoration (`#1123`).
+                        buttons.push(("Back".to_string(), format!("{token}:b")));
                     }
                     remember(
                         &token,
@@ -2306,6 +2379,7 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                                 route: Some(route.clone()),
                                 options: models,
                                 back,
+                                routes: rows.clone(),
                             },
                         },
                     );
@@ -2313,7 +2387,9 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                         toast: String::new(),
                         redraw: Some((
                             format!("route: `{route}`\npick the model:"),
-                            keyboard(&buttons),
+                            // `Back` and `Close` together (`#1124`): a step with a step above it
+                            // needs a way up, and a step at all needs a way out.
+                            picker_keyboard(&buttons, &token),
                         )),
                     }
                 }
@@ -2330,28 +2406,28 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
             route,
             options,
             back,
+            routes,
         } => {
             if choice == "b" && back {
                 let Some(token) = card_token() else {
                     return stale_press();
                 };
-                let providers = eclipse_web::verb::providers_on(agent);
-                let ids: Vec<String> = providers.iter().map(|(id, _)| id.clone()).collect();
-                let buttons: Vec<(String, String)> = providers
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, label))| (label.clone(), format!("{token}:{i}")))
-                    .collect();
+                // The rows the first card was drawn from, not a second look at the endpoints —
+                // and the same renderer, so the card comes back whole: counts, model line, and
+                // the `✖ Close` the first one had (`#1123`).
                 remember(
                     &token,
                     PendingCard {
                         bot: card.bot.clone(),
-                        kind: CardKind::Routes { options: ids },
+                        kind: CardKind::Routes {
+                            rows: routes.clone(),
+                        },
                     },
                 );
+                let (text, markup) = routes_card(&routes, &token, agent.model().as_deref());
                 return Pressed {
                     toast: String::new(),
-                    redraw: Some(("pick the provider:".to_string(), keyboard(&buttons))),
+                    redraw: Some((text, markup)),
                 };
             }
             let Some(i) = picked(options.len()) else {
@@ -3556,6 +3632,93 @@ mod tests {
         assert!(flat.contains("small") && flat.contains("big"), "{flat}");
         assert!(sent[0].text.contains("pick the model"), "{}", sent[0].text);
         assert!(markup.contains(':'), "the payload names the card: {markup}");
+    }
+
+    /// `#1124`: the model step has a way out as well as a way up — `Back` climbs to the provider
+    /// step, `✖ Close` leaves the picker, and a card with three endpoints is worth closing without
+    /// going back first.
+    #[test]
+    fn the_model_step_offers_close_beside_back() {
+        let rows = vec![RouteRow {
+            id: "default".into(),
+            label: "default · pc1, aux".into(),
+            models: Some(3),
+        }];
+        let mut buttons = vec![("small".to_string(), "tok:0".to_string())];
+        buttons.push(("Back".to_string(), "tok:b".to_string()));
+        let json = picker_keyboard(&buttons, "tok").to_string();
+        assert!(json.contains("Back"), "{json}");
+        assert!(json.contains("\"tok:b\""), "Back climbs: {json}");
+        assert!(json.contains("✖ Close"), "and Close is there too: {json}");
+        assert!(json.contains("\"tok:x\""), "Close leaves: {json}");
+        assert!(
+            json.find("Back").unwrap() < json.find("Close").unwrap(),
+            "the way up sits above the way out: {json}"
+        );
+        // The provider step still carries the rows it was drawn from.
+        assert!(routes_card(&rows, "tok", Some("m"))
+            .0
+            .contains("endpoint(s)"));
+    }
+
+    /// `#1123`: the provider row says how many models the endpoint serves, because that is the
+    /// reason to pick one over another.
+    #[test]
+    fn a_provider_row_says_how_many_models_it_serves() {
+        let row = |models| RouteRow {
+            id: "default".into(),
+            label: "default · pc1, aux".into(),
+            models,
+        };
+        assert_eq!(row(Some(4)).text(), "default · pc1, aux · 4 models");
+        assert_eq!(row(Some(1)).text(), "default · pc1, aux · 1 model");
+        // An endpoint that did not answer in time keeps its name and says nothing about a count.
+        assert_eq!(row(None).text(), "default · pc1, aux");
+    }
+
+    /// `#1123`: one renderer, so the card a person arrives at is the card they return to — no
+    /// icons, the model line, and the way out on every drawing of it.
+    #[test]
+    fn the_provider_card_is_icon_free_and_always_has_a_way_out() {
+        let rows = vec![
+            RouteRow {
+                id: "default".into(),
+                label: "default · pc1, aux".into(),
+                models: Some(3),
+            },
+            RouteRow {
+                id: "ollama-cloud".into(),
+                label: "ollama-cloud".into(),
+                models: Some(12),
+            },
+        ];
+        let first = routes_card(&rows, "tok", Some("mmnuc/qwen4-35b-a3b"));
+        let back = routes_card(&rows, "tok", Some("mmnuc/qwen4-35b-a3b"));
+        assert_eq!(
+            first, back,
+            "the first draw and a return to it are the same card"
+        );
+
+        let (text, markup) = first;
+        assert!(text.contains("model: mmnuc/qwen4-35b-a3b"), "{text}");
+        assert!(text.contains("2 endpoint(s)"), "{text}");
+        assert!(
+            !text.chars().any(|c| matches!(c, '📡' | '🤖' | '🧩')),
+            "no icon on the card: {text}"
+        );
+
+        let json = markup.to_string();
+        assert!(json.contains("default · pc1, aux · 3 models"), "{json}");
+        assert!(json.contains("ollama-cloud · 12 models"), "{json}");
+        assert!(!json.contains("📡"), "no icon on a row: {json}");
+        assert!(
+            json.contains("✖ Close"),
+            "every way into the card has a way out: {json}"
+        );
+        assert!(
+            json.contains("\"tok:x\""),
+            "and the way out is the close payload: {json}"
+        );
     }
 
     /// `#1095`: `/model` twice redraws one card instead of leaving two live ones in the chat. A

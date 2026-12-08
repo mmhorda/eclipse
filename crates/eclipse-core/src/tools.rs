@@ -2694,7 +2694,10 @@ pub fn icon(name: &str) -> &'static str {
         "skill" | "skills" | "skill_view" => "📚",
         "question" => "❓",
         "plan" => "🗺",
-        "cron" => "⏰",
+        // The name the build actually registers is `cronjob_manage`, not `cron` (`#1124`).
+        "cron" | "cronjob" | "cronjob_manage" => "⏰",
+        "tool_call" => "🧩",
+        "plugin" | "plugin_publish" | "plugin_install" => "🧩",
         "flares" | "flare" => "🔥",
         "approve" => "✋",
         // A hand-written list goes stale the moment a tool is added, and a tool this map has never
@@ -2709,6 +2712,14 @@ pub fn icon(name: &str) -> &'static str {
 fn family(name: &str) -> &'static str {
     if name.starts_with("skill") {
         "📚"
+    } else if name.starts_with("mcp") {
+        // A tool an MCP server offers has a name nobody here chose, so it is drawn by family:
+        // `mcp__files__read`, `mcp__git__log` — one face for "this came from a server" (`#1124`).
+        "🔌"
+    } else if name.starts_with("plugin") {
+        "🧩"
+    } else if name.starts_with("cron") {
+        "⏰"
     } else if name.starts_with("hindsight") || name.starts_with("memory") || name.contains("recall")
     {
         "🧠"
@@ -2729,9 +2740,14 @@ fn family(name: &str) -> &'static str {
     } else if name.starts_with("delegate") || name.starts_with("child") {
         "🧵"
     } else {
-        "▫️"
+        UNKNOWN_TOOL_ICON
     }
 }
+
+/// The face a tool this map has never heard of gets. A surface that would rather say nothing than
+/// draw a placeholder compares against this, so the placeholder stays defined in one place
+/// (`#1124`).
+pub const UNKNOWN_TOOL_ICON: &str = "▫️";
 
 #[cfg(test)]
 mod tests {
