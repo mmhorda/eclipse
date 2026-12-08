@@ -2685,9 +2685,12 @@ stop control, in both fronts.
   (`delegates · 3 · 1 failed`), and the flare ledger's own states (`flares · 2 · 1 running ·
   1 failed`). `news` is what opens a section without a keystroke: a `died` or `failed` task, a
   failed or cancelled flare run, a failed child, a message still waiting.
-- `Scope` (`#1183`) is whose rows a panel may draw and whose failures are news: `Scope::All` for
-  the dashboard's panel, which is the machine's, and `Scope::Session(Option<&str>)` for the
-  terminal's, which is one session's screen. The flare rows are `session::flare_runs_for`, the same
+- `Scope` (`#1183`, `#1191`) is whose rows a panel may draw and whose failures are news. Both
+  fronts draw one session's panel — the terminal's for the session on screen, the page's for the
+  session the URL names — so both pass `Scope::Session(Option<&str>)`, and `None` (a session that
+  does not exist yet) owns nothing. `Scope::All` says "every row this panel draws is its own", and
+  only a genuinely box-wide caller may pass it: passing it for the page was the bug `#1191` fixed,
+  because the ledger is the whole machine's and the page is not. The flare rows are `session::flare_runs_for`, the same
   rule in SQL (`state = 'running' OR parent = ?`) — `parent` is the session that fired the run,
   since `flare_runs` has no `session_id` and a run's children are sessions of their own. A run still
   going is drawn from anywhere (that is `#1166`'s argument, and it is about a run that has not
