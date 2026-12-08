@@ -3250,7 +3250,9 @@ bridge (you ran it outside a run) — so `&&` chains behave.
 
 `execute_code` is the same machinery without a file that keeps its name: the model writes code for
 one job, it runs in the **workspace**, and the file is deleted afterwards. Use `script` for a
-program worth keeping and `execute_code` for a one-off.
+program worth keeping and `execute_code` for a one-off. A shebang in the code picks the interpreter
+when it is one this tool runs, and its flags are kept — `#!/bin/bash -e` still stops on the first
+error — and a shebang below a blank first line counts as the declaration just the same.
 
 ### Deferring tools
 

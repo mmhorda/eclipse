@@ -427,11 +427,15 @@ impl Tool for SpeakTool {
         // Name the container the bytes actually are. The speech endpoint this repository's own
         // route talks to answers WAV whatever `response_format` asked for, so a reply that only
         // echoes the requested extension describes a file that is not on disk (#1071).
-        let container = crate::audio::container_of(&audio_bytes).unwrap_or("audio");
-        let container_note = if container.eq_ignore_ascii_case(&format) {
-            format!(", {container}")
-        } else {
-            format!(", {container} bytes rather than {format}")
+        //
+        // `#1154`: raw `pcm` has no header for the sniffer to find, so a missing container is the
+        // format, not a contradiction of it — the tool used to complain "audio bytes rather than
+        // pcm" about exactly the reply `#1087` taught it to accept.
+        let container_note = match crate::audio::container_of(&audio_bytes) {
+            Some(container) if container.eq_ignore_ascii_case(&format) => format!(", {container}"),
+            Some(container) => format!(", {container} bytes rather than {format}"),
+            None if format == "pcm" => ", pcm (headerless)".to_string(),
+            None => ", audio".to_string(),
         };
         Ok(format!(
             "wrote `{display_path}` ({} bytes, {duration_label}{container_note})",
@@ -887,6 +891,38 @@ mod tests {
         assert!(
             out.output.contains("WAV bytes rather than mp3"),
             "the reply must name the container that arrived: {}",
+            out.output
+        );
+    }
+
+    /// `#1154`: a `pcm` reply is headerless by definition, so the sniffer finds nothing — and the
+    /// old note read that as a disagreement: "audio bytes rather than pcm" about the one format that
+    /// cannot carry a header.
+    #[tokio::test]
+    async fn a_headerless_pcm_reply_is_reported_as_pcm_not_as_a_contradiction() {
+        let ws = tempfile::tempdir().unwrap();
+        let pcm: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+        let (base, _req_rx) = mock_http("200 OK", "audio/pcm", pcm).await;
+
+        let route = AudioRoute {
+            route_name: "tts".into(),
+            base_url: base,
+            model: "kokoro".into(),
+            api_key: None,
+            timeout: Duration::from_secs(5),
+        };
+        let tool = Arc::new(SpeakTool::new(route, ws.path().to_path_buf()));
+        let out = dispatch(tool, "speak", json!({"text": "hello", "format": "pcm"})).await;
+
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("pcm (headerless)"),
+            "the reply must name the format it wrote: {}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("rather than"),
+            "and must not call the format a mismatch: {}",
             out.output
         );
     }

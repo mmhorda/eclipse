@@ -48,21 +48,63 @@ fn language_list() -> String {
         .join(", ")
 }
 
-/// The interpreter a program's `#!` line names, if it carries one.
+/// What a `#!` line names: the interpreter, by name, and the flags it was given.
+struct Declared {
+    program: String,
+    flags: Vec<String>,
+}
+
+/// The body of a program's `#!` line, if the first line that holds anything is one.
 ///
-/// Only a *name* is read from the line — never a path and never a flag set — because the one guess
-/// this tool must not make is "run this file with whatever it says" ([`LANGUAGES`] is a closed list
-/// for exactly that reason). `#!/usr/bin/env python3`, `#!/usr/bin/python3 -u` and
-/// `#!/usr/bin/env -S python3 -u` all answer `python3`.
-fn shebang_program(code: &str) -> Option<String> {
-    let first = code.trim_start_matches('\u{feff}').lines().next()?.trim();
-    let rest = first.strip_prefix("#!")?.trim();
-    let mut words = rest.split_whitespace();
-    let mut program = words.next()?;
-    if program.rsplit('/').next() == Some("env") {
-        program = words.find(|w| !w.starts_with('-'))?;
-    }
-    Some(program.rsplit('/').next().unwrap_or(program).to_string())
+/// "The first line that holds anything", not `lines().next()`: a shebang below a blank line was
+/// invisible, so the program fell to [`DEFAULT_LANGUAGE`] and ran under `sh` whatever the file
+/// said — silently, with the wrong interpreter's semantics. A person reading the code means the
+/// first thing in it, and line one of the file this tool writes is ours to set, so the declaration
+/// is read from there.
+fn declared_line(code: &str) -> Option<&str> {
+    code.trim_start_matches('\u{feff}')
+        .lines()
+        .find(|line| !line.trim().is_empty())?
+        .trim()
+        .strip_prefix("#!")
+        .map(str::trim)
+}
+
+/// The interpreter and the flags a program's `#!` line names.
+///
+/// Only a *name* is read from the line — never a path — because the one guess this tool must not
+/// make is "run this file with whatever it says" ([`LANGUAGES`] is a closed list for exactly that
+/// reason). `#!/usr/bin/env python3`, `#!/usr/bin/python3 -u` and `#!/usr/bin/env -S python3 -u`
+/// all answer `python3`, and the flags after it are kept so the approved interpreter can be given
+/// them back.
+///
+/// The flags are *data* from the tool argument, so they are held to the same rule as the program:
+/// they are handed to an interpreter from [`LANGUAGES`], never used to pick one.
+fn declared_shebang(code: &str) -> Option<Declared> {
+    let mut words = declared_line(code)?.split_whitespace();
+    let first = words.next()?;
+    let (program, rest): (&str, Vec<&str>) = if first.rsplit('/').next() == Some("env") {
+        // `env` runs the first word that is not one of its own flags (`-S`, `-i`, …) and not a
+        // `VAR=value` it was asked to set; the words after that one are the interpreter's.
+        let mut found = None;
+        let mut rest = Vec::new();
+        for word in words {
+            if found.is_none() && (word.starts_with('-') || word.contains('=')) {
+                continue;
+            }
+            match found {
+                None => found = Some(word),
+                Some(_) => rest.push(word),
+            }
+        }
+        (found?, rest)
+    } else {
+        (first, words.collect())
+    };
+    Some(Declared {
+        program: program.rsplit('/').next().unwrap_or(program).to_string(),
+        flags: rest.into_iter().map(str::to_string).collect(),
+    })
 }
 
 /// The `LANGUAGES` name an interpreter maps to, if this tool runs it.
@@ -84,11 +126,12 @@ fn language_for<'a>(language: Option<&'a str>, code: &'a str) -> Result<&'a str,
     if let Some(name) = language {
         return Ok(name);
     }
-    match shebang_program(code) {
-        Some(program) => approved_language(&program).ok_or_else(|| {
+    match declared_shebang(code) {
+        Some(declared) => approved_language(&declared.program).ok_or_else(|| {
             ToolError::InvalidArgs(format!(
-                "the shebang names {program:?}, which this tool does not run; it runs {}. Name \
+                "the shebang names {:?}, which this tool does not run; it runs {}. Name \
                  `language` to pick one",
+                declared.program,
                 language_list()
             ))
         }),
@@ -108,6 +151,44 @@ fn shebang_of(language: &str) -> Result<&'static str, ToolError> {
                 language_list()
             ))
         })
+}
+
+/// The flags the code's own `#!` line asked for, kept only when that line names the interpreter
+/// that will actually run (#1150).
+///
+/// `#!/bin/bash -e` under an explicit `language: "sh"` would be bash's flag set on `sh`, and a flag
+/// set is part of an interpreter's contract, so an override drops it. `#!/bin/bash -e` with no
+/// `language` keeps it: the caller declared the interpreter *and* what it was told.
+fn flags_for(language: &str, code: &str) -> Vec<String> {
+    match declared_shebang(code) {
+        Some(declared) if approved_language(&declared.program) == Some(language) => declared.flags,
+        _ => Vec::new(),
+    }
+}
+
+/// The `#!` line to write: the approved interpreter, plus the caller's flags in the one form the
+/// kernel and `env` both accept (#1150).
+///
+/// The kernel hands everything after the interpreter on a `#!` line to it as a **single** argument,
+/// so `#!/usr/bin/env bash -e` asks for a program called `bash -e` and `#!/bin/bash -e -u` gives
+/// bash one argument. `env -S` splits the words itself, which is where the flags go.
+fn shebang_for(language: &str, flags: &[String]) -> Result<String, ToolError> {
+    let base = shebang_of(language)?;
+    if flags.is_empty() {
+        return Ok(base.to_string());
+    }
+    for flag in flags {
+        if flag.chars().any(char::is_control) {
+            return Err(ToolError::InvalidArgs(format!(
+                "the shebang's {flag:?} holds a control character; a `#!` line is one line"
+            )));
+        }
+    }
+    let program = base
+        .strip_prefix("#!/usr/bin/env ")
+        .or_else(|| base.strip_prefix("#!"))
+        .unwrap_or(base);
+    Ok(format!("#!/usr/bin/env -S {program} {}", flags.join(" ")))
 }
 
 /// The largest program this tool will write out. The code is a tool argument that stays in the
@@ -178,19 +259,34 @@ impl ExecuteCode {
     }
 }
 
-/// The file to run: the shebang for `language`, then the code, ending in a newline.
+/// The code without the `#!` line it carries: the line written above it is the one that runs, and
+/// a second `#!` inside the file would only be a comment to the interpreter.
+fn body_of(code: &str) -> &str {
+    let code = code.trim_start_matches('\u{feff}');
+    let mut offset = 0;
+    for line in code.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\n', '\r']);
+        if text.trim().is_empty() {
+            offset += line.len();
+            continue;
+        }
+        if text.trim_start().starts_with("#!") {
+            return &code[offset + line.len()..];
+        }
+        break;
+    }
+    code
+}
+
+/// The file to run: the shebang for `language` — with the flags the caller's own `#!` named — then
+/// the code, ending in a newline.
 fn script_text(language: &str, code: &str) -> Result<String, ToolError> {
-    let shebang = shebang_of(language)?;
+    let shebang = shebang_for(language, &flags_for(language, code))?;
     let mut text = String::with_capacity(shebang.len() + code.len() + 2);
-    text.push_str(shebang);
+    text.push_str(&shebang);
     text.push('\n');
     // A `#!` the caller wrote is not repeated: the shebang above is the one that runs.
-    let body = code.trim_start_matches('\u{feff}');
-    let body = match body.strip_prefix("#!") {
-        Some(rest) => rest.split_once('\n').map(|(_, tail)| tail).unwrap_or(""),
-        None => body,
-    };
-    text.push_str(body);
+    text.push_str(body_of(code));
     if !text.ends_with('\n') {
         text.push('\n');
     }
@@ -243,7 +339,7 @@ impl Tool for ExecuteCode {
 
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
-            "code":{"type":"string","description":"The program. A shebang is optional; the one for `language` is added."},
+            "code":{"type":"string","description":"The program. A shebang is optional: one this tool runs picks the interpreter, its flags are kept, and the line for `language` is written above the code."},
             "language":{"type":"string","description":"sh (default), bash, python or python3."},
             "args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}
         },"required":["code"]})
@@ -310,7 +406,8 @@ impl Tool for ExecuteCode {
             }
         };
         let text = script_text(language, code)?;
-        let shebang = shebang_of(language)?;
+        // The line that will run, as written — flags included, since they are part of what ran.
+        let shebang = text.lines().next().unwrap_or_default().to_string();
 
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| ToolError::Failed(format!("cannot create {}: {e}", self.dir.display())))?;
@@ -443,6 +540,67 @@ mod tests {
         assert_eq!(
             language_for(Some("sh"), "#!/usr/bin/env python3\nprint(1)").unwrap(),
             "sh"
+        );
+    }
+
+    /// `#1150`: the flags on the shebang are part of the interpreter's contract — `#!/bin/bash -e`
+    /// stops on the first error and `-u` on `python3` unbuffers — and they used to be dropped, so a
+    /// script that asked for `-e` carried on after a failure. The kernel gives the interpreter one
+    /// argument, so the flags are written through `env -S`.
+    #[test]
+    fn the_flags_a_shebang_names_are_kept_for_that_interpreter() {
+        assert_eq!(
+            script_text("bash", "#!/bin/bash -eu\necho hi").unwrap(),
+            "#!/usr/bin/env -S bash -eu\necho hi\n"
+        );
+        assert_eq!(
+            script_text("python3", "#!/usr/bin/env -S python3 -u\nprint(1)").unwrap(),
+            "#!/usr/bin/env -S python3 -u\nprint(1)\n"
+        );
+        // An explicit `language` is not handed another interpreter's flags.
+        assert_eq!(
+            script_text("sh", "#!/bin/bash -e\necho hi").unwrap(),
+            "#!/bin/sh\necho hi\n"
+        );
+    }
+
+    /// `#1150`: and the flag reaches the interpreter, not just the file. `false` under a dropped
+    /// `-e` let the next line run and the whole program report success.
+    #[tokio::test]
+    async fn a_shebang_flag_stops_the_program_the_way_it_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let out = tool(dir.path())
+            .call_scoped(
+                json!({"code": "#!/bin/sh -e\nfalse\necho should-not-print"}),
+                &s,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !out.contains("should-not-print"),
+            "`-e` was dropped and the program carried on: {out}"
+        );
+        assert!(out.contains("exit code: 1"), "{out}");
+        assert!(
+            out.contains("ran under #!/usr/bin/env -S /bin/sh -e"),
+            "{out}"
+        );
+    }
+
+    /// `#1150`: a shebang below a blank line was invisible — the program then ran as `sh` whatever
+    /// the file said. The first line that holds anything is the declaration.
+    #[test]
+    fn a_shebang_below_a_blank_line_is_still_the_declaration() {
+        assert_eq!(
+            language_for(None, "\n#!/usr/bin/env python3\nprint(1)").unwrap(),
+            "python3"
+        );
+        assert_eq!(
+            script_text("python3", "\n#!/usr/bin/env python3\nprint(1)").unwrap(),
+            "#!/usr/bin/env python3\nprint(1)\n"
         );
     }
 

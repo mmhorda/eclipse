@@ -61,7 +61,14 @@ impl EnvSink for tokio::process::Command {
 /// be left to the caller is the list of what is inherited: a second copy of it is a second place
 /// to forget a key.
 pub fn scrub<C: EnvSink + ?Sized>(cmd: &mut C) {
+    scrub_with(cmd, crate::loginpath::path_floor);
+}
+
+/// The body of [`scrub`], with the `PATH` floor passed in so a test can hand it the `None` a merge
+/// with no answer returns (#1148). Production always passes [`crate::loginpath::path_floor`].
+fn scrub_with<C: EnvSink + ?Sized>(cmd: &mut C, floor: impl FnOnce() -> Option<OsString>) {
     cmd.clear_env();
+    let floor = floor();
     for key in KEPT {
         // `#1109`: `PATH` is the one entry whose *value* is decided here rather than copied.
         // Inherited from this process it is whatever started Eclipse — under a systemd unit that
@@ -70,10 +77,15 @@ pub fn scrub<C: EnvSink + ?Sized>(cmd: &mut C) {
         // from [`crate::loginpath::path_floor`], which is also what `path_with` builds on, so the
         // three surfaces that run code (`shell`, `script`, `execute_code`) cannot disagree.
         //
+        // `#1148`: a floor with no answer is not "no `PATH`". `clear_env` has already run, so the
+        // old `if let Some(..)` left the child with no `PATH` variable at all and every command
+        // came back "not found"; the inherited value is what this child had before the widening,
+        // and it is still an answer.
+        //
         // The allowlist is unchanged: this widens what `PATH` *contains*, not which variables a
         // child inherits, so `printenv` through a script still shows nothing of Eclipse's own.
         if key == "PATH" {
-            if let Some(path) = crate::loginpath::path_floor() {
+            if let Some(path) = floor.clone().or_else(|| std::env::var_os(key)) {
                 cmd.set_env(key, path);
             }
             continue;
@@ -104,6 +116,28 @@ mod tests {
             );
         }
         assert!(KEPT.contains(&"PATH"), "a child that cannot find `ls`");
+    }
+
+    /// `#1148`: `clear_env()` runs first, so a floor that answers nothing used to leave the child
+    /// with the `PATH` variable *absent* — every command "not found" rather than found on the
+    /// service's own `PATH`. The inherited value is the fallback, and this reads it back off a real
+    /// child.
+    #[tokio::test]
+    async fn a_child_whose_floor_answers_nothing_still_gets_the_inherited_path() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("printf %s \"$PATH\"");
+        scrub_with(&mut cmd, || None);
+        let out = cmd.output().await.unwrap();
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        assert!(
+            !inherited.is_empty(),
+            "the test host has no PATH to fall back on"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            inherited,
+            "the child got no PATH (or one of its own making) instead of the inherited one"
+        );
     }
 
     /// `#1109`: the child's `PATH` is the widened floor, and it is the same value `shell`,
