@@ -1019,6 +1019,17 @@ impl ToolRegistry {
         entry.tool.describe_call_scoped(&args, run)
     }
 
+    /// What this build would say about one call, for a front end that draws a line per call and
+    /// holds nothing but the name and the arguments (`#1174`).
+    ///
+    /// `None` for a tool this registry does not hold, so the caller can draw its own fallback
+    /// instead of describing an unknown tool with the blob it was called with.
+    pub fn describe(&self, name: &str, raw_args: &str) -> Option<String> {
+        let entry = self.tools.get(name)?;
+        let args = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+        Some(entry.tool.describe_call_scoped(&args, &RunScope::default()))
+    }
+
     /// [`dispatch`](Self::dispatch), telling the plugin hooks which tool call this is. With
     /// `[tools] concurrency` above 1 several calls are in flight at once and their
     /// `before_tool` / `after_tool` payloads interleave, so the id is how a hook tells them
@@ -2717,6 +2728,11 @@ pub fn icon(name: &str) -> &'static str {
         "fetch" | "web_fetch" | "web_search" | "research" => "🌐",
         "delegate" | "child" => "🧵",
         "memory" | "recall" => "🧠",
+        // The two tools a configured `[audio]` adds. Both glyphs are *Wide*, which is the rule
+        // `#1129` paid for: a Neutral one (`🎙`, U+1F399) may advance a single cell and sits flush
+        // against the name it labels.
+        "speak" => "🔊",
+        "transcribe" => "🎤",
         "skill" | "skills" | "skill_view" => "📚",
         "question" => "❓",
         "plan" => "🗺",
@@ -3104,6 +3120,10 @@ mod tests {
             "tool_call",
             "tool_describe",
             "mcp__files__read",
+            // `#1174`: the two tools a configured `[audio]` adds wore the placeholder until they
+            // were added to the map, and this list is the guard that could not see them.
+            "speak",
+            "transcribe",
         ] {
             assert_eq!(face(name), icon(name));
             assert_ne!(face(name), "", "{name} keeps its face");

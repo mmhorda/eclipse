@@ -45,6 +45,7 @@ pub mod panel;
 pub mod paste;
 pub mod plans;
 pub mod plugins;
+pub mod present;
 pub mod problems;
 pub mod prompt_blocks;
 pub mod provider;

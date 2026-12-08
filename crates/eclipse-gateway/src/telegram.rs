@@ -682,6 +682,26 @@ fn run_lane_thread(
                         send_timeout,
                     )
                     .await;
+                    // `#1174`: say what was heard before the answer. A transcript nobody sees is a
+                    // fact the turn is acting on that the person cannot check.
+                    for heard in &got.heard {
+                        let line = transcript_echo(heard);
+                        if let Err(err) = send_message(
+                            &turn_client,
+                            &turn_base,
+                            &turn_token,
+                            chat_id,
+                            Reply::progress(&line, thread),
+                            send_timeout,
+                        )
+                        .await
+                        {
+                            let clean = sanitize(&err, &turn_token);
+                            eprintln!(
+                                "[telegram] lane ({turn_label}): could not echo a transcript: {clean}"
+                            );
+                        }
+                    }
                     let prompt = if got.notes.is_empty() {
                         prompt
                     } else {
@@ -1178,6 +1198,11 @@ struct Reply<'a> {
     thread: Option<i64>,
     parse_mode: Option<&'a str>,
     markup: Option<&'a serde_json::Value>,
+    /// Whether a `400` on the entities may be answered by sending the same words without them
+    /// (`#1174`). True for an answer, whose words survive losing their markdown; false for the
+    /// progress block, whose plain form is a different rendering rather than the same text with
+    /// `<b>` left in it — that fallback belongs to the block, and it owns both renderings.
+    downgrade: bool,
 }
 
 impl<'a> Reply<'a> {
@@ -1190,6 +1215,7 @@ impl<'a> Reply<'a> {
             thread,
             parse_mode: Some("Markdown"),
             markup: None,
+            downgrade: true,
         }
     }
 
@@ -1206,6 +1232,7 @@ impl<'a> Reply<'a> {
             thread,
             parse_mode: Some("Markdown"),
             markup: Some(markup),
+            downgrade: true,
         }
     }
 
@@ -1218,6 +1245,7 @@ impl<'a> Reply<'a> {
             thread: None,
             parse_mode: Some("Markdown"),
             markup: Some(markup),
+            downgrade: true,
         }
     }
 
@@ -1232,6 +1260,24 @@ impl<'a> Reply<'a> {
             thread,
             parse_mode: None,
             markup: None,
+            downgrade: false,
+        }
+    }
+
+    /// The same block with its weight (`#1174`): bold words, a `<pre>` for a command, and a
+    /// `<blockquote>` for the verdict under it.
+    ///
+    /// Safe for arbitrary text for the reason `progress` was safe with no parser at all: every
+    /// value is escaped before it reaches the text, and `downgrade: false` keeps this message from
+    /// being retried as the same tags with no parser — the block draws its own plain fallback.
+    fn progress_html(text: &'a str, thread: Option<i64>) -> Self {
+        Self {
+            text,
+            reply_to: None,
+            thread,
+            parse_mode: Some("HTML"),
+            markup: None,
+            downgrade: false,
         }
     }
 }
@@ -1350,10 +1396,10 @@ async fn send_message(
                 } else {
                     format!("sendMessage answered HTTP {}: {detail}", status.as_u16())
                 };
-                if status.as_u16() == 400 && parse_mode.is_some() {
+                if status.as_u16() == 400 && parse_mode.is_some() && reply.downgrade {
                     parse_mode = None;
                     (Duration::from_millis(200), said)
-                } else if status.as_u16() == 400 && reply_to.is_some() {
+                } else if status.as_u16() == 400 && reply_to.is_some() && reply.downgrade {
                     reply_to = None;
                     (Duration::from_millis(200), said)
                 } else if status.as_u16() == 429 || status.is_server_error() {
@@ -1398,6 +1444,18 @@ struct Ingested {
     notes: Vec<String>,
     /// Pictures, as the runtime's own part — the model sees the bytes, not a path.
     images: Vec<eclipse_core::message::ImagePart>,
+    /// The clips the chat is told it heard (`#1174`). The transcript used to exist only inside the
+    /// prompt: whoever spoke got an answer and no evidence of what was understood, so a mis-hearing
+    /// could be caught only after the turn had spent money acting on it.
+    heard: Vec<Heard>,
+}
+
+/// One clip, as the chat is told about it (`#1174`).
+struct Heard {
+    /// What it said, or `None` when no transcription route answered for it.
+    words: Option<String>,
+    /// Seconds Telegram reported, when it said.
+    seconds: Option<u32>,
 }
 
 impl TelegramMessage {
@@ -1718,6 +1776,12 @@ async fn ingest(
                         } else {
                             None
                         };
+                        if message.spoken() {
+                            got.heard.push(Heard {
+                                words: said.clone(),
+                                seconds: file.duration,
+                            });
+                        }
                         let mut line =
                             mention(what, &name, bytes_len, Some(&path), said.as_deref());
                         if let Some(secs) = file.duration {
@@ -1807,10 +1871,63 @@ async fn transcribe(state: &Shared, name: &str, bytes: &[u8]) -> Option<String> 
     }
 }
 
-/// Hand a file to the chat (`#1095`).
+/// What a file becomes in the chat (`#1174`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    /// A picture the client draws.
+    Picture,
+    /// The round player with a waveform: `sendVoice`, which takes Ogg/Opus and nothing else.
+    Voice,
+    /// The audio player with a progress bar: `sendAudio`, which takes MP3 and M4A.
+    Audio,
+    /// A file to download.
+    Document,
+}
+
+/// Audio this lane will spend an `ffmpeg` run on before handing it over (`#1174`). Past this it is
+/// a file to send, not a clip to convert.
+const MAX_VOICE_SOURCE_BYTES: usize = 25 * 1024 * 1024;
+
+/// How a file should be handed over, from what it is rather than what it is called (`#1174`).
 ///
-/// A picture the client can draw goes as a picture and everything else as a document: `sendVideo`
-/// re-encodes on some clients, and a chat is a delivery, not a preview.
+/// The extension is the fallback, not the answer: a speech route that answers WAV to a request for
+/// MP3 has already made a name a lie once (`#1071`, `#1154`), and a chat that plays a file in place
+/// is a better delivery than one that hands over a download.
+fn delivery_of(ext: &str, bytes: &[u8]) -> Delivery {
+    if matches!(ext, "jpg" | "jpeg" | "png" | "webp") && bytes.len() <= MAX_PICTURE_BYTES as usize {
+        return Delivery::Picture;
+    }
+    match eclipse_core::audio::sniff_media(bytes).map(|container| container.name) {
+        Some("Ogg") => Delivery::Voice,
+        Some("MP3" | "M4A" | "AAC" | "WAV" | "FLAC") => Delivery::Audio,
+        _ => match ext {
+            "ogg" | "opus" => Delivery::Voice,
+            "mp3" | "m4a" | "aac" | "wav" | "flac" => Delivery::Audio,
+            _ => Delivery::Document,
+        },
+    }
+}
+
+/// Where one upload goes (`#1174`): the five facts every media send shares.
+///
+/// A struct rather than five more parameters: `post_media` is a shim over one Bot API call, and a
+/// call spelled `None, None, "sendPhoto"` is a call nobody can read.
+#[derive(Clone, Copy)]
+struct Hop<'a> {
+    client: &'a reqwest::Client,
+    api_base: &'a str,
+    token: &'a str,
+    chat_id: i64,
+    thread: Option<i64>,
+}
+
+/// Hand a file to the chat (`#1095`, `#1174`).
+///
+/// A picture goes as a picture. Speech goes as a **voice bubble** — the round player a phone puts
+/// under a thumb — which means Ogg/Opus: a speech route writes MP3 or WAV, so the bytes are
+/// converted with `ffmpeg` (already this tree's tool for pictures, `attachments.rs`) and a box
+/// without it still gets a playable audio file rather than a download. Anything else is a file,
+/// because `sendVideo` re-encodes on some clients and a chat is a delivery, not a preview.
 async fn send_file(
     client: &reqwest::Client,
     api_base: &str,
@@ -1834,29 +1951,75 @@ async fn send_file(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let picture = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp")
-        && bytes.len() <= MAX_PICTURE_BYTES as usize;
-    let (method, field) = if picture {
-        ("sendPhoto", "photo")
-    } else {
-        ("sendDocument", "document")
+    let mut kind = delivery_of(&ext, &bytes);
+    let mut body = bytes;
+    let mut file_name = name;
+    if kind == Delivery::Voice {
+        // Already Ogg/Opus: the container is right, and only the name a chat shows has to say so.
+        file_name = ogg_name(&file_name);
+    } else if kind == Delivery::Audio && body.len() <= MAX_VOICE_SOURCE_BYTES {
+        // `#1174`: off the runtime thread — a subprocess is a second of wall clock, and the lane's
+        // runtime also carries the poll and the other chats.
+        let source = body.clone();
+        if let Ok(Some(ogg)) =
+            tokio::task::spawn_blocking(move || to_voice_container(&source)).await
+        {
+            body = ogg;
+            file_name = ogg_name(&file_name);
+            kind = Delivery::Voice;
+        }
+    }
+    let hop = Hop {
+        client,
+        api_base,
+        token,
+        chat_id,
+        thread,
     };
+    let extra = duration_field(&body);
+    match kind {
+        Delivery::Picture => post_media(hop, "sendPhoto", "photo", &file_name, body, &[]).await,
+        Delivery::Voice => post_media(hop, "sendVoice", "voice", &file_name, body, &extra).await,
+        // `sendAudio` accepts MP3 and M4A only. Anything else that is audio — an FLAC, a WAV the
+        // converter above could not turn into a bubble — is the file it is.
+        Delivery::Audio if matches!(ext.as_str(), "mp3" | "m4a" | "aac") => {
+            post_media(hop, "sendAudio", "audio", &file_name, body, &extra).await
+        }
+        Delivery::Audio | Delivery::Document => {
+            post_media(hop, "sendDocument", "document", &file_name, body, &[]).await
+        }
+    }
+}
+
+/// One media upload, whichever method carries it (`#1174`).
+async fn post_media(
+    hop: Hop<'_>,
+    method: &str,
+    field: &str,
+    name: &str,
+    bytes: Vec<u8>,
+    extra: &[(&str, String)],
+) -> Result<(), String> {
     let mut form = reqwest::multipart::Form::new()
-        .text("chat_id", chat_id.to_string())
+        .text("chat_id", hop.chat_id.to_string())
         .part(
             field.to_string(),
-            reqwest::multipart::Part::bytes(bytes).file_name(name),
+            reqwest::multipart::Part::bytes(bytes).file_name(name.to_string()),
         );
-    if let Some(thread) = thread {
+    for (key, value) in extra {
+        form = form.text(key.to_string(), value.clone());
+    }
+    if let Some(thread) = hop.thread {
         form = form.text("message_thread_id", thread.to_string());
     }
-    let sent = client
-        .post(format!("{api_base}/bot{token}/{method}"))
+    let sent = hop
+        .client
+        .post(format!("{}/bot{}/{method}", hop.api_base, hop.token))
         .timeout(Duration::from_secs(300))
         .multipart(form)
         .send()
         .await
-        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+        .map_err(|e| sanitize(&e.without_url().to_string(), hop.token))?;
     let status = sent.status();
     let answer: ApiResponse<serde_json::Value> = sent.json().await.unwrap_or(ApiResponse {
         ok: status.is_success(),
@@ -1871,6 +2034,67 @@ async fn send_file(
     Ok(())
 }
 
+/// `duration`, when the file says how long it is (`#1174`): Telegram draws `0:00` on a clip it has
+/// to guess, and a voice message that claims to be empty is a delivery that reads as broken.
+fn duration_field(bytes: &[u8]) -> Vec<(&'static str, String)> {
+    match eclipse_core::audio::duration_seconds(bytes) {
+        Some(seconds) if seconds >= 0.5 => {
+            vec![("duration", format!("{}", seconds.round() as u32))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Speech as Ogg/Opus, the one container Telegram draws as a voice bubble (`#1174`).
+///
+/// Best effort and bounded, on a scratch file that is removed either way: this box may have no
+/// `ffmpeg`, and a clip that will not convert is still an audio file the chat can play, so the
+/// caller falls back rather than refusing the delivery.
+fn to_voice_container(bytes: &[u8]) -> Option<Vec<u8>> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir();
+    let input = dir.join(format!("eclipse-voice-{}-{stamp}.in", std::process::id()));
+    let output = dir.join(format!("eclipse-voice-{}-{stamp}.ogg", std::process::id()));
+    std::fs::write(&input, bytes).ok()?;
+    let ran = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&input)
+        .args([
+            "-vn", "-c:a", "libopus", "-b:a", "48k", "-ar", "24000", "-ac", "1",
+        ])
+        .arg(&output)
+        .output();
+    let _ = std::fs::remove_file(&input);
+    let ogg = match ran {
+        Ok(done) if done.status.success() => std::fs::read(&output).ok(),
+        Ok(done) => {
+            let said = String::from_utf8_lossy(&done.stderr);
+            eprintln!(
+                "[telegram] ffmpeg could not make a voice bubble: {}",
+                said.trim().chars().take(200).collect::<String>()
+            );
+            None
+        }
+        Err(why) => {
+            eprintln!("[telegram] no ffmpeg for a voice bubble ({why}); sending audio as a file");
+            None
+        }
+    };
+    let _ = std::fs::remove_file(&output);
+    ogg.filter(|bytes| !bytes.is_empty())
+}
+
+/// A file name with the extension a voice bubble needs, for the name the chat shows.
+fn ogg_name(name: &str) -> String {
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("voice");
+    format!("{stem}.ogg")
+}
 /// Publish the lane's commands to the client (`#1095`).
 ///
 /// Without this the "/" menu is empty and the whole surface is undiscoverable: a person has to
@@ -2961,7 +3185,13 @@ async fn run_bot_turn(
     // synchronous `Fn(AgentEvent)`, so the one thing it can do is hand the event to a task — that
     // task owns the message, and the answer waits for it at the end of the turn.
     let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
-    let progress = tokio::spawn(progress_block(lane.clone(), progress_rx));
+    // `#1174`: a tool this build has never heard of is described by the tool itself, so the block
+    // needs the registry the run dispatches through.
+    let progress = tokio::spawn(progress_block(
+        lane.clone(),
+        Some(Arc::clone(agent.tools())),
+        progress_rx,
+    ));
     let on_event = move |event: AgentEvent| {
         // A closed receiver means the block is gone; losing an event then is the state this lane
         // was in before `#1170`, never an error.
@@ -3027,6 +3257,39 @@ const PROGRESS_SETTLE: Duration = Duration::from_secs(10);
 /// this is the budget the trimmer aims at, not a size it will hit.
 const PROGRESS_BUDGET_UNITS: usize = TELEGRAM_MAX_MESSAGE_CHARS - 512;
 
+/// What one entry of the block is, kept as its parts rather than as a finished string (`#1174`).
+///
+/// Two renderings come out of the same entries — HTML for the chat, and a plain one for the day a
+/// chat refuses the entities — and neither is the other with tags left in.
+enum Piece {
+    /// The model's own text between two calls.
+    Said(String),
+    /// A call, in the phrase [`eclipse_core::present::call`] gave it.
+    Call {
+        icon: &'static str,
+        words: String,
+        /// A command that belongs in its own block, unclipped.
+        block: Option<String>,
+        /// False for the second of two back-to-back commands: one block under another reads as a
+        /// run, while six identical `💻 Running` headers read as noise.
+        header: bool,
+        /// How many identical calls this line stands for, so a retry loop is one row and not forty.
+        count: usize,
+    },
+    /// What a call produced, under it.
+    Verdict { ok: bool, text: String },
+}
+
+/// Which rendering of the block is being drawn (`#1174`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flavour {
+    /// Bold words, a `<pre>` for a command, a quote for a verdict.
+    Html,
+    /// The same words with nothing around them: what a chat that refused the entities gets, and
+    /// the only thing [`progress_block`] falls back to.
+    Plain,
+}
+
 /// The block a running turn writes into the chat (`#1170`).
 ///
 /// A lane used to hand `run_cancellable_with` a sink that did nothing and send `run.reply` alone:
@@ -3041,16 +3304,26 @@ const PROGRESS_BUDGET_UNITS: usize = TELEGRAM_MAX_MESSAGE_CHARS - 512;
 /// showing it in both places would be worse than not showing it here at all.
 #[derive(Default)]
 struct Progress {
-    /// One rendered line per thing that happened, oldest first.
-    lines: Vec<String>,
-    /// Which line each call owns, by the id the model gave it (`#366`), so a verdict lands under
+    /// One entry per thing that happened, oldest first.
+    pieces: Vec<Piece>,
+    /// Which entry each call owns, by the id the model gave it (`#366`), so a verdict lands under
     /// the call it belongs to even when two calls were in flight.
     calls: HashMap<String, usize>,
     /// Text seen since the last tool call: commentary if a call follows, the answer if not.
     pending: String,
+    /// The registry the run dispatches through (`#1174`). A tool this build has never heard of is
+    /// described by the tool itself, which is what keeps a plugin or an MCP server from being
+    /// drawn as the JSON it was called with. `None` in a test that feeds its own events.
+    registry: Option<Arc<eclipse_core::tools::ToolRegistry>>,
 }
 
 impl Progress {
+    /// Draw from a registry, so a tool this file has never heard of speaks for itself.
+    fn with_registry(mut self, registry: Arc<eclipse_core::tools::ToolRegistry>) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
     /// Fold one event in, and say whether the block changed.
     fn apply(&mut self, event: AgentEvent) -> bool {
         match event {
@@ -3076,14 +3349,42 @@ impl Progress {
                 let said = std::mem::take(&mut self.pending);
                 let said = said.trim();
                 if !said.is_empty() {
-                    self.lines.push(clip_units(said, 400));
+                    self.pieces.push(Piece::Said(clip_units(said, 400)));
                 }
-                self.lines.push(format!(
-                    "{} {}",
-                    eclipse_core::tools::icon(&name),
-                    progress_call(&name, &arguments)
-                ));
-                self.calls.insert(call_id, self.lines.len() - 1);
+                // `#1174`: the phrase, from core, with the tool's own one-liner for a name this
+                // build has never heard of. The arguments never reach the chat as JSON.
+                let described = self
+                    .registry
+                    .as_ref()
+                    .and_then(|registry| registry.describe(&name, &arguments));
+                let call = eclipse_core::present::call(&name, &arguments, described.as_deref());
+                // The same call again — a loop asking for one file forty times — is that row with
+                // a count, not forty rows.
+                if let Some(Piece::Call {
+                    icon, words, count, ..
+                }) = self.pieces.last_mut()
+                {
+                    if *icon == call.icon && *words == call.words {
+                        *count += 1;
+                        return true;
+                    }
+                }
+                let header = match self.pieces.last() {
+                    Some(Piece::Call {
+                        icon: previous,
+                        block: Some(_),
+                        ..
+                    }) => *previous != call.icon,
+                    _ => true,
+                };
+                self.pieces.push(Piece::Call {
+                    icon: call.icon,
+                    words: call.words,
+                    block: call.block,
+                    header,
+                    count: 1,
+                });
+                self.calls.insert(call_id, self.pieces.len() - 1);
                 true
             }
             AgentEvent::ToolResult {
@@ -3092,23 +3393,16 @@ impl Progress {
                 output,
                 is_error,
             } => {
-                let mark = if is_error { "✖" } else { "✔" };
-                let head = output
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .unwrap_or("");
-                let line = if head.is_empty() {
-                    format!("   {mark} {name}")
-                } else {
-                    format!("   {mark} {}", clip_units(head, 120))
+                let piece = Piece::Verdict {
+                    ok: !is_error,
+                    text: eclipse_core::present::verdict(&name, &output, is_error),
                 };
                 match self.calls.remove(&call_id) {
                     // Directly under its own call. The verdict replaces nothing, so a call and its
                     // outcome are both readable a minute later.
                     Some(at) => {
                         let at = at + 1;
-                        self.lines.insert(at, line);
+                        self.pieces.insert(at, piece);
                         for index in self.calls.values_mut() {
                             if *index >= at {
                                 *index += 1;
@@ -3116,7 +3410,7 @@ impl Progress {
                         }
                     }
                     // A call this block never watched announce itself. Still worth a line.
-                    None => self.lines.push(line),
+                    None => self.pieces.push(piece),
                 }
                 true
             }
@@ -3127,33 +3421,146 @@ impl Progress {
         }
     }
 
-    /// The block as the chat reads it, trimmed to the budget by dropping the oldest lines.
-    fn render(&self) -> String {
+    /// The block as the chat reads it, trimmed to the budget by dropping the oldest entries.
+    fn render(&self, flavour: Flavour) -> String {
         let mut start = 0usize;
         loop {
-            let mut text = String::new();
-            if start > 0 {
-                text.push_str("…\n");
-            }
-            text.push_str(&self.lines[start..].join("\n"));
-            if text.encode_utf16().count() <= PROGRESS_BUDGET_UNITS || start + 1 >= self.lines.len()
+            let text = self.render_from(start, flavour);
+            if text.encode_utf16().count() <= PROGRESS_BUDGET_UNITS
+                || start + 1 >= self.pieces.len()
             {
                 return text;
             }
             start += 1;
         }
     }
+
+    /// [`render`](Self::render) from entry `start` on, saying how much was left out: a bare `…`
+    /// read as a rendering glitch, and the reader had no way to tell a quiet turn from a trimmed
+    /// block.
+    fn render_from(&self, start: usize, flavour: Flavour) -> String {
+        let mut out = String::new();
+        if start > 0 {
+            let noun = if start == 1 { "line" } else { "lines" };
+            out.push_str(&format!("… {start} earlier {noun}\n"));
+        }
+        for piece in &self.pieces[start..] {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            match (piece, flavour) {
+                (Piece::Said(text), Flavour::Html) => out.push_str(&escape(text)),
+                (Piece::Said(text), Flavour::Plain) => out.push_str(text),
+                (
+                    Piece::Call {
+                        icon,
+                        words,
+                        block,
+                        header,
+                        count,
+                    },
+                    Flavour::Html,
+                ) => {
+                    if *header {
+                        let head = eclipse_core::present::line(icon, words);
+                        out.push_str(&format!("<b>{}</b>", escape(&head)));
+                        if *count > 1 {
+                            out.push_str(&format!(" ×{count}"));
+                        }
+                        if block.is_some() {
+                            out.push('\n');
+                        }
+                    }
+                    if let Some(block) = block {
+                        out.push_str(&format!("<pre>{}</pre>", escape(block)));
+                    }
+                }
+                (
+                    Piece::Call {
+                        icon,
+                        words,
+                        block,
+                        header,
+                        count,
+                    },
+                    Flavour::Plain,
+                ) => {
+                    if *header {
+                        out.push_str(&eclipse_core::present::line(icon, words));
+                        if *count > 1 {
+                            out.push_str(&format!(" ×{count}"));
+                        }
+                    }
+                    if let Some(block) = block {
+                        if *header {
+                            out.push('\n');
+                        }
+                        out.push_str(block);
+                    }
+                }
+                (Piece::Verdict { ok, text }, Flavour::Html) => {
+                    out.push_str(&format!(
+                        "<blockquote>{} {}</blockquote>",
+                        mark(*ok),
+                        escape(text)
+                    ));
+                }
+                (Piece::Verdict { ok, text }, Flavour::Plain) => {
+                    out.push_str(&format!("   {} {text}", mark(*ok)));
+                }
+            }
+        }
+        out
+    }
 }
 
-/// One call as the chat reads it: the tool's name and its arguments on one clipped line. The
-/// arguments in full are in the transcript, and a chat is not a log viewer.
-fn progress_call(name: &str, arguments: &str) -> String {
-    let args = clip_units(arguments, 100);
-    if args.is_empty() || args == "{}" {
-        name.to_string()
+/// `✔`/`✖`, the pair every Eclipse surface draws a verdict with.
+fn mark(ok: bool) -> &'static str {
+    if ok {
+        "✔"
     } else {
-        format!("{name} · {args}")
+        "✖"
     }
+}
+
+/// The three characters Telegram's HTML mode reads as markup (`#1174`).
+///
+/// Nothing else in the block is formatted: a tool's output is arbitrary text, and a rendering
+/// that guessed at it would be one `400` waiting for the first stray angle bracket. This is the
+/// whole reason the block may carry a parser at all.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// What the chat is told it heard, before the answer it is about to be given (`#1174`).
+///
+/// Plain text on purpose: a transcript is whatever the person said, and the one message that can
+/// never afford a `400` on its entities is the one that says what was understood.
+fn transcript_echo(heard: &Heard) -> String {
+    let length = match heard.seconds.filter(|seconds| *seconds > 0) {
+        Some(seconds) => format!(" ({})", clip_clock(seconds)),
+        None => String::new(),
+    };
+    match heard.words.as_deref().map(str::trim) {
+        Some(words) if !words.is_empty() => {
+            format!("\u{1F399}\u{FE0F} \"{}\"{length}", clip_units(words, 600))
+        }
+        _ => format!("\u{1F399}\u{FE0F} voice note{length} — not transcribed"),
+    }
+}
+
+/// `0:11`, the way every player in the chat draws a clip.
+fn clip_clock(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 /// One line of text, clipped to `max` UTF-16 code units and flattened: the block is a list of
@@ -3185,12 +3592,21 @@ fn clip_units(text: &str, max: usize) -> String {
 /// Takes the receiver rather than being handed events, because the run's sink is synchronous —
 /// the one thing it can do is hand the event over. This is the task on the other end, and the task
 /// the answer waits for.
+///
+/// `#1174`: drawn in HTML, with a plain rendering of the same entries behind it. The fallback is
+/// not `send_message`'s — dropping a parse mode off an HTML payload shows a person `<blockquote>`
+/// for the rest of the turn — so the block owns both and stays plain once it has fallen back.
 async fn progress_block(
     lane: Lane,
+    registry: Option<Arc<eclipse_core::tools::ToolRegistry>>,
     mut events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
 ) -> Option<i64> {
-    let mut state = Progress::default();
+    let mut state = match registry {
+        Some(registry) => Progress::default().with_registry(registry),
+        None => Progress::default(),
+    };
     let mut message_id: Option<i64> = None;
+    let mut flavour = Flavour::Html;
     // What the chat is currently showing: an edit that repeats it is a Bot API call for nothing.
     let mut shown = String::new();
     // A refused send or edit silences the block rather than retrying it every tick — a block that
@@ -3208,62 +3624,25 @@ async fn progress_block(
                 None => over = true,
                 Some(event) => {
                     if state.apply(event) && !muted && message_id.is_none() {
-                        let text = state.render();
-                        message_id = match send_message(
-                            &lane.client,
-                            &lane.api_base,
-                            &lane.token,
-                            lane.chat_id,
-                            Reply::progress(&text, lane.thread),
-                            lane.timeout,
-                        )
-                        .await
-                        {
-                            Ok(id) if id != 0 => Some(id),
-                            // A send with no id is a shape this lane has never seen: the words are
-                            // out, and there is nothing to rewrite.
-                            Ok(_) => {
-                                muted = true;
-                                None
-                            }
-                            Err(why) => {
-                                eprintln!(
-                                    "[telegram] lane ({}): progress message failed: {}",
-                                    lane.bot,
-                                    sanitize(&why, &lane.token)
-                                );
-                                muted = true;
-                                None
-                            }
-                        };
-                        shown = text;
+                        let drawn = draw_progress(&lane, None, &state, flavour).await;
+                        // A send with no id is a shape this lane has never seen: the words are out,
+                        // and there is nothing to rewrite.
+                        muted = drawn.muted || drawn.message_id.is_none();
+                        message_id = drawn.message_id;
+                        flavour = drawn.flavour;
+                        shown = drawn.text;
                     }
                 }
             },
             _ = tick.tick() => {
                 if let (Some(id), false) = (message_id, muted) {
-                    let text = state.render();
-                    if text != shown {
-                        match edit_message_text(
-                            &lane.client,
-                            &lane.api_base,
-                            &lane.token,
-                            lane.chat_id,
-                            id,
-                            Reply::progress(&text, lane.thread),
-                            lane.timeout,
-                        )
-                        .await
-                        {
-                            Ok(()) => shown = text,
-                            Err(why) => {
-                                eprintln!(
-                                    "[telegram] lane ({}): progress edit failed: {}",
-                                    lane.bot,
-                                    sanitize(&why, &lane.token)
-                                );
-                                muted = true;
-                            }
+                    if state.render(flavour) != shown {
+                        let drawn = draw_progress(&lane, Some(id), &state, flavour).await;
+                        muted = drawn.muted;
+                        message_id = drawn.message_id;
+                        flavour = drawn.flavour;
+                        if !muted {
+                            shown = drawn.text;
                         }
                     }
                 }
@@ -3275,21 +3654,113 @@ async fn progress_block(
     }
     // One last rewrite, so the block ends with every verdict in it before the answer goes out.
     if let (Some(id), false) = (message_id, muted) {
-        let text = state.render();
-        if text != shown {
-            let _ = edit_message_text(
-                &lane.client,
-                &lane.api_base,
-                &lane.token,
-                lane.chat_id,
-                id,
-                Reply::progress(&text, lane.thread),
-                lane.timeout,
-            )
-            .await;
+        if state.render(flavour) != shown {
+            let _ = draw_progress(&lane, Some(id), &state, flavour).await;
         }
     }
     message_id
+}
+
+/// What one drawing of the block came to.
+struct Drawn {
+    message_id: Option<i64>,
+    flavour: Flavour,
+    text: String,
+    muted: bool,
+}
+
+/// Draw the block once, falling back from HTML to the plain rendering when the chat refuses it
+/// (`#1174`). The flavour that worked is returned so the rest of the turn keeps it: re-learning a
+/// refused parse mode every two seconds is a lane spending its rate limit on itself.
+async fn draw_progress(
+    lane: &Lane,
+    message_id: Option<i64>,
+    state: &Progress,
+    flavour: Flavour,
+) -> Drawn {
+    let text = state.render(flavour);
+    let said = match draw_once(lane, message_id, &text, flavour).await {
+        Ok(id) => {
+            return Drawn {
+                message_id: id,
+                flavour,
+                text,
+                muted: false,
+            }
+        }
+        Err(why) => sanitize(&why, &lane.token),
+    };
+    if flavour == Flavour::Html {
+        let plain = state.render(Flavour::Plain);
+        match draw_once(lane, message_id, &plain, Flavour::Plain).await {
+            Ok(id) => {
+                eprintln!(
+                    "[telegram] lane ({}): progress block fell back to plain text: {said}",
+                    lane.bot
+                );
+                return Drawn {
+                    message_id: id,
+                    flavour: Flavour::Plain,
+                    text: plain,
+                    muted: false,
+                };
+            }
+            Err(why) => {
+                eprintln!(
+                    "[telegram] lane ({}): progress block is neither HTML nor plain: {}",
+                    lane.bot,
+                    sanitize(&why, &lane.token)
+                );
+            }
+        }
+    } else {
+        eprintln!(
+            "[telegram] lane ({}): progress block failed: {said}",
+            lane.bot
+        );
+    }
+    Drawn {
+        message_id,
+        flavour: Flavour::Plain,
+        text,
+        muted: true,
+    }
+}
+
+/// One send (`message_id` is `None`) or one rewrite of the block, in the flavour given.
+async fn draw_once(
+    lane: &Lane,
+    message_id: Option<i64>,
+    text: &str,
+    flavour: Flavour,
+) -> Result<Option<i64>, String> {
+    let reply = match flavour {
+        Flavour::Html => Reply::progress_html(text, lane.thread),
+        Flavour::Plain => Reply::progress(text, lane.thread),
+    };
+    match message_id {
+        None => send_message(
+            &lane.client,
+            &lane.api_base,
+            &lane.token,
+            lane.chat_id,
+            reply,
+            lane.timeout,
+        )
+        .await
+        .map(Some),
+        Some(id) => edit_message_text(
+            &lane.client,
+            &lane.api_base,
+            &lane.token,
+            lane.chat_id,
+            id,
+            reply,
+            lane.timeout,
+        )
+        .await
+        .map(|()| Some(id)),
+    }
 }
 
 /// How long a gate card waits for a press (`#1095`). Long enough to read a refusal on a phone
@@ -4036,7 +4507,11 @@ mod tests {
                             fetched.fetch_add(1, Ordering::SeqCst);
                             raw = Some(srv.lock().unwrap().clone());
                             ("200 OK", String::new())
-                        } else if path.contains("/sendDocument") || path.contains("/sendPhoto") {
+                        } else if path.contains("/sendDocument")
+                            || path.contains("/sendPhoto")
+                            || path.contains("/sendVoice")
+                            || path.contains("/sendAudio")
+                        {
                             let method = path.rsplit('/').next().unwrap_or("").to_string();
                             let name = req
                                 .split("filename=\"")
@@ -5852,9 +6327,11 @@ mod tests {
             "the commentary reaches the chat: {block}"
         );
         assert!(block.contains("probe"), "the call is named: {block}");
+        // `#1174`: a tool that says nothing about itself is named, never described by the JSON it
+        // was called with. `Probe` overrides no `describe_call`, so this is that default.
         assert!(
-            block.contains("the thing"),
-            "the call's arguments are on the line: {block}"
+            !block.contains("\"path\""),
+            "the arguments are not the line: {block}"
         );
         assert!(
             sent[1].text.contains("all done"),
@@ -5875,7 +6352,14 @@ mod tests {
                 .any(|(_, text)| text.contains("second line nobody")),
             "the block is not a log viewer: {edited:?}"
         );
-        assert_eq!(sent[0].parse_mode, None, "the block is the lane's own text");
+        // `#1174`: the block is drawn in HTML — bold words, a `<pre>` for a command, a quote for
+        // a verdict — and its own plain rendering is the fallback, never a parse mode dropped out
+        // of an HTML payload. The answer keeps the model's markdown.
+        assert_eq!(
+            sent[0].parse_mode.as_deref(),
+            Some("HTML"),
+            "the block is drawn in HTML"
+        );
         assert_eq!(sent[1].parse_mode.as_deref(), Some("Markdown"));
     }
 
@@ -5906,11 +6390,14 @@ mod tests {
             "one block and one answer, not one message per event: {:?}",
             sent.iter().map(|s| s.text.as_str()).collect::<Vec<_>>()
         );
+        // `#1174`: two calls with the same arguments are one row carrying a count, and each call
+        // still gets its own verdict under it.
         assert_eq!(
-            block.matches("probe ·").count(),
-            2,
-            "both calls are in the one block: {block}"
+            block.matches("<b>").count(),
+            1,
+            "the two identical calls are one row with a count: {block}"
         );
+        assert!(block.contains('×'), "the repeat is counted: {block}");
         assert_eq!(block.matches('✔').count(), 2, "and both verdicts: {block}");
     }
 
@@ -6692,5 +7179,217 @@ allowed_chats = []
         }
         adapters.shutdown();
         server.abort();
+    }
+
+    // ── `#1174`: a call is a phrase, a verdict a sentence, a file what it is ──────────────
+
+    fn call_event(call_id: &str, name: &str, arguments: &str) -> AgentEvent {
+        AgentEvent::ToolCall {
+            call_id: call_id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    fn result_event(call_id: &str, name: &str, output: &str, is_error: bool) -> AgentEvent {
+        AgentEvent::ToolResult {
+            call_id: call_id.into(),
+            name: name.into(),
+            output: output.into(),
+            is_error,
+        }
+    }
+
+    /// The rule the block is written to: a call is a phrase, never its arguments as JSON.
+    #[test]
+    fn a_tool_call_reads_as_a_phrase_not_as_json() {
+        let mut block = Progress::default();
+        assert!(block.apply(call_event(
+            "c1",
+            "shell",
+            r#"{"command":"cargo test -p eclipse-gateway"}"#,
+        )));
+        let html = block.render(Flavour::Html);
+        assert!(html.contains("<b>\u{1F4BB} Running</b>"), "{html}");
+        assert!(
+            html.contains("<pre>cargo test -p eclipse-gateway</pre>"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("command"),
+            "the arguments are not the line: {html}"
+        );
+    }
+
+    /// A command is arbitrary text and the block carries a parser: escape first, always.
+    #[test]
+    fn a_command_cannot_break_the_progress_message() {
+        let mut block = Progress::default();
+        block.apply(call_event(
+            "c1",
+            "shell",
+            r#"{"command":"echo '</b>' && echo '<&>'"}"#,
+        ));
+        let html = block.render(Flavour::Html);
+        assert!(html.contains("&lt;/b&gt;"), "{html}");
+        assert!(html.contains("&lt;&amp;&gt;"), "{html}");
+        // The only `</b>` left is the one the block wrote itself.
+        assert_eq!(html.matches("</b>").count(), 1, "{html}");
+    }
+
+    /// A loop that asks for the same file forty times is one row with a count, not forty rows.
+    #[test]
+    fn three_identical_calls_are_one_line() {
+        let mut block = Progress::default();
+        for id in ["c1", "c2", "c3"] {
+            block.apply(call_event(id, "read_file", r#"{"path":"plan.md"}"#));
+        }
+        let html = block.render(Flavour::Html);
+        assert_eq!(html.matches("Reading plan.md").count(), 1, "{html}");
+        assert!(html.contains("\u{00D7}3"), "{html}");
+    }
+
+    /// A verdict sits under the call it belongs to, even when two calls were in flight.
+    #[test]
+    fn a_verdict_lands_under_its_own_call() {
+        let mut block = Progress::default();
+        block.apply(call_event("a", "read_file", r#"{"path":"one.md"}"#));
+        block.apply(call_event("b", "read_file", r#"{"path":"two.md"}"#));
+        block.apply(result_event(
+            "a",
+            "read_file",
+            "x\n[lines 1-9 of 9 — end of file]",
+            false,
+        ));
+        let plain = block.render(Flavour::Plain);
+        let one = plain.find("Reading one.md").expect("the first call");
+        let verdict = plain.find("1\u{2013}9 of 9 lines").expect("the verdict");
+        let two = plain.find("Reading two.md").expect("the second call");
+        assert!(one < verdict && verdict < two, "{plain}");
+    }
+
+    /// A trimmed block says how much it dropped: a bare `…` read as a rendering glitch.
+    #[test]
+    fn a_trimmed_block_says_how_much_it_left_out() {
+        let mut block = Progress::default();
+        for step in 0..40 {
+            block.apply(AgentEvent::Delta("x".repeat(300)));
+            block.apply(call_event(
+                &format!("c{step}"),
+                "read_file",
+                &format!(r#"{{"path":"file{step}.md"}}"#),
+            ));
+        }
+        let html = block.render(Flavour::Html);
+        assert!(
+            html.starts_with("\u{2026} "),
+            "{}",
+            &html[..40.min(html.len())]
+        );
+        assert!(
+            html.contains("earlier lines"),
+            "{}",
+            &html[..60.min(html.len())]
+        );
+        assert!(
+            html.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+            "the block is over its budget"
+        );
+    }
+
+    /// The plain rendering is the fallback a refused parse mode lands on, and it is not the HTML
+    /// with the tags left in.
+    #[test]
+    fn the_fallback_rendering_carries_no_markup() {
+        let mut block = Progress::default();
+        block.apply(call_event("c1", "shell", r#"{"command":"ls"}"#));
+        block.apply(result_event(
+            "c1",
+            "shell",
+            "exit code: 0\nstdout:\na\nstderr:\n",
+            false,
+        ));
+        let plain = block.render(Flavour::Plain);
+        assert!(!plain.contains('<'), "{plain}");
+        assert!(plain.contains("\u{1F4BB} Running"), "{plain}");
+        assert!(
+            plain.contains("   \u{2714} exit 0 \u{00B7} 1 line"),
+            "{plain}"
+        );
+    }
+
+    /// `#1174`: speech leaves as a bubble. `sendVoice` is the round player a phone puts under a
+    /// thumb; a document is a download, which is what a spoken reply used to be.
+    #[tokio::test]
+    async fn speech_leaves_as_a_voice_bubble() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let ogg = dir.path().join("memo.ogg");
+        std::fs::write(&ogg, b"OggS\0\x02\0\0\0\0\0\0\0\0\0").unwrap();
+
+        send_file(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            None,
+            ogg.to_str().unwrap(),
+        )
+        .await
+        .expect("the upload is answered");
+
+        let uploaded = tg.uploaded.lock().unwrap().clone();
+        assert_eq!(uploaded.len(), 1, "{uploaded:?}");
+        assert_eq!(uploaded[0].0, "sendVoice", "a voice bubble, not a document");
+        assert_eq!(uploaded[0].1, "memo.ogg");
+    }
+
+    /// A container that will not convert is still audio the chat can play: the fallback is
+    /// `sendAudio`, not a document and not a refusal. This is the path a box with no `ffmpeg`
+    /// takes, and a real converter fails on these bytes too.
+    #[tokio::test]
+    async fn audio_that_will_not_convert_still_plays_in_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let mp3 = dir.path().join("speech-1.mp3");
+        std::fs::write(&mp3, b"ID3\x03\0\0\0\0\0\0\x0f").unwrap();
+
+        send_file(
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            None,
+            mp3.to_str().unwrap(),
+        )
+        .await
+        .expect("the upload is answered");
+
+        let uploaded = tg.uploaded.lock().unwrap().clone();
+        assert_eq!(uploaded.len(), 1, "{uploaded:?}");
+        assert_eq!(uploaded[0].0, "sendAudio", "{uploaded:?}");
+    }
+
+    /// `#1174`: the chat says what it heard — and says so when it heard nothing.
+    #[test]
+    fn a_transcript_is_echoed_with_its_length() {
+        let heard = transcript_echo(&Heard {
+            words: Some("restart the gateway".into()),
+            seconds: Some(11),
+        });
+        assert_eq!(heard, "\u{1F399}\u{FE0F} \"restart the gateway\" (0:11)");
+        let silent = transcript_echo(&Heard {
+            words: None,
+            seconds: Some(3),
+        });
+        assert_eq!(
+            silent,
+            "\u{1F399}\u{FE0F} voice note (0:03) \u{2014} not transcribed"
+        );
+        let untimed = transcript_echo(&Heard {
+            words: Some("yes".into()),
+            seconds: None,
+        });
+        assert_eq!(untimed, "\u{1F399}\u{FE0F} \"yes\"");
     }
 }
