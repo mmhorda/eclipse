@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.12] — 2026-12-08
+
 ### Telegram
 - **`✖ Close` closes the card it was pressed on, and `/model` keeps working afterwards** (#1127).
   A press redraws the card under a fresh token, and the conversation's slot kept naming the old
