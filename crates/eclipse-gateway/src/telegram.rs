@@ -676,6 +676,11 @@ fn run_lane_thread(
                 let Some((bot_name, prompt)) = select_lead(&lane.bots, words) else {
                     continue;
                 };
+                // `#1141`: "is this a command?" is a question about the words the person typed,
+                // so the line the table will be asked about is kept before anything is prefixed
+                // to it. `/stop` sent as a reply used to arrive as `[reply to …]\n/stop` and go
+                // to the model — the command table never saw a word of it.
+                let line = prompt.clone();
                 // `#1070`: the words may have come from a photo's caption, and a reply carries the
                 // message it quotes as context — the turn needs to see what it is answering.
                 let prompt = message.with_quote(prompt);
@@ -754,7 +759,7 @@ fn run_lane_thread(
                         gate: Duration::from_secs(GATE_SECS),
                     };
                     let outcome =
-                        match lane_command(turn_state.clone(), &turn_bot, chat_id, &prompt).await {
+                        match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
                             Some(answer) => Ok(answer),
                             None => run_bot_turn(
                                 turn_state,
@@ -3819,6 +3824,70 @@ mod tests {
         assert!(
             texts.iter().any(|t| t.contains("full-screen interface")),
             "a command the lane does not have says where it lives: {texts:?}"
+        );
+    }
+
+    /// `#1141`: a command is a command however it was sent. A reply's quote and an attachment's
+    /// note are both prefixed to the prompt, and the command table was consulted on the decorated
+    /// line — so `/stop` sent as a reply, or `/help` as a caption, became prose for the model.
+    #[tokio::test]
+    async fn a_command_sent_as_a_reply_or_with_an_attachment_still_reaches_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([
+            {
+                "update_id": 320,
+                "message": {
+                    "message_id": 60,
+                    "chat": { "id": 42, "type": "private" },
+                    "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+                    "text": "/stop",
+                    "reply_to_message": {
+                        "message_id": 59,
+                        "chat": { "id": 42, "type": "private" },
+                        "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+                        "text": "deploy the thing"
+                    }
+                }
+            },
+            {
+                "update_id": 321,
+                "message": {
+                    "message_id": 61,
+                    "chat": { "id": 42, "type": "private" },
+                    "from": { "id": 7, "is_bot": false },
+                    "caption": "/help",
+                    "document": {
+                        "file_id": "d2",
+                        "file_name": "notes.txt",
+                        "mime_type": "text/plain",
+                        "file_size": 5
+                    }
+                }
+            }
+        ])])
+        .await;
+        *tg.served.lock().unwrap() = b"notes".to_vec();
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 2).await;
+        adapters.shutdown();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a command may not spend a turn"
+        );
+        let texts: Vec<&str> = sent.iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            texts.contains(&"nothing is running"),
+            "`/stop` as a reply answers through the table: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("/set <key> <value>")),
+            "`/help` as a caption lists the table: {texts:?}"
         );
     }
 
