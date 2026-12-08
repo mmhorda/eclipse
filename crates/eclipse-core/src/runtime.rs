@@ -944,9 +944,10 @@ impl Agent {
             attachments: None,
             system_prompt,
             max_iterations: max_iterations.max(1),
-            // The safe default: state the outcome, never block. `from_config_for` sets both from
-            // the config, so only a hand-built agent runs on these.
-            verify_gate: crate::verify_gate::Gate::Warn,
+            // Off for a hand-built agent: the gate belongs to the configured agent, and
+            // `from_config_for` sets it (config default `warn`). Anything else - a test fixture, a
+            // future constructor - is inert rather than surprising.
+            verify_gate: crate::verify_gate::Gate::Off,
             workspace_root: std::path::PathBuf::from("."),
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
@@ -3891,6 +3892,9 @@ Rules, and an answer that breaks them is thrown away whole:
         // a failure back. Both outlive a turn, because a retry *is* another turn.
         let mut wrote: Vec<std::path::PathBuf> = Vec::new();
         let mut gate_attempts: usize = 0;
+        // Provenance for the verify gate: a recipe file newer than this moment was written by this
+        // run, and a run cannot be certified by the recipe it just wrote.
+        let run_started = std::time::SystemTime::now();
         // The budget this run was given, not the agent's default: `run --max-iterations 3`
         // and the dashboard's POST body are per run, and the error has to name the number
         // that actually applied.
@@ -4272,6 +4276,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     self.verify_gate,
                     &wrote,
                     &self.workspace_root,
+                    run_started,
                     &mut gate_attempts,
                 ) {
                     crate::verify_gate::Decision::Silent => {}

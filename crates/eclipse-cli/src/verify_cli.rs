@@ -69,20 +69,32 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
         return Ok(EXIT_PASS);
     }
 
-    let Some(recipe) = stored else {
-        println!("no recipe at {}", root.join(verify::RECIPE_FILE).display());
-        if verify::detect(&root).is_some() {
-            println!(
-                "this build recognises the tree: run `eclipse verify --detect-only` to see the \
-                 recipe it would propose, then `--save` to commit it"
-            );
-        } else {
-            println!(
-                "write {} to declare how this project is built and tested",
-                verify::RECIPE_FILE
-            );
+    // No declared recipe: run the proposal instead of refusing. A detected recipe is evidence
+    // about the shape of a tree, not a promise the project made, so the report says which it is
+    // and the gate never blocks on one (`verify_gate::decide`). Refusing outright made the command
+    // useless on a fresh install, which is where it is needed most.
+    let detected;
+    let recipe = match stored {
+        Some(recipe) => {
+            detected = false;
+            recipe
         }
-        return Ok(EXIT_NO_RECIPE);
+        None => match verify::detect(&root) {
+            Some(recipe) => {
+                detected = true;
+                recipe
+            }
+            None => {
+                println!("no recipe at {}", root.join(verify::RECIPE_FILE).display());
+                println!(
+                    "and no recognizable project at {} either: write {} to declare how it is \
+                     built and tested",
+                    root.display(),
+                    verify::RECIPE_FILE
+                );
+                return Ok(EXIT_NO_RECIPE);
+            }
+        },
     };
 
     let mut only = Vec::new();
@@ -100,11 +112,20 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
             .unwrap_or(verify::DEFAULT_PHASE_TIMEOUT),
     };
 
-    let report = verify::run(&root, &recipe, &opts);
+    let report = if detected {
+        verify::run_detected(&root, &recipe, &opts)
+    } else {
+        verify::run(&root, &recipe, &opts)
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report.to_json())?);
     } else {
-        println!("{}: {}", report.recipe, root.display());
+        println!(
+            "{} ({}): {}",
+            report.recipe,
+            report.source.name(),
+            root.display()
+        );
         for phase in &report.phases {
             println!(
                 "  {:<10} {:<11} {:>6.2}s  {}",

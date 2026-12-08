@@ -128,6 +128,34 @@ impl Verdict {
     }
 }
 
+/// Where a recipe came from.
+///
+/// A *declared* recipe is a promise the project made, in a file somebody committed. A *detected*
+/// one is this build's guess about the shape of a tree. The distinction is not cosmetic: only a
+/// declared recipe may stop a run, because blocking on a guess turns a wrong table entry into a
+/// broken afternoon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    #[default]
+    Declared,
+    Detected,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Declared => "declared",
+            Source::Detected => "detected",
+        }
+    }
+
+    /// Whether a report from this recipe may hold a run open. Only a promise may.
+    pub fn may_block(self) -> bool {
+        self == Source::Declared
+    }
+}
+
 /// A project's declared way of being verified.
 ///
 /// Every field but `name` is optional, so a recipe can be three lines for a small project. An
@@ -267,7 +295,24 @@ pub fn detect(root: &Path) -> Option<Recipe> {
             },
         });
     }
-    if root.join("index.html").exists() {
+    if let Ok(html) = std::fs::read_to_string(root.join("index.html")) {
+        // A page with no inline script has nothing to parse. Proposing a build that would fail on
+        // `None.group()` reports "does not pass" about a perfectly good document, so this arm
+        // proposes nothing and says why.
+        if !html.contains("<script") {
+            return Some(Recipe {
+                name: "Static HTML (no inline script)".into(),
+                kind: "static-html".into(),
+                evidence: vec![
+                    "index.html in the project root, with no inline `<script>`".into(),
+                    "There is nothing here for a generic detector to parse, so no phase is \
+                     proposed: a document that renders is not a claim anyone can check from a \
+                     shell"
+                        .into(),
+                ],
+                ..Recipe::default()
+            });
+        }
         return Some(Recipe {
             name: "Static HTML app".into(),
             kind: "static-html".into(),
@@ -286,6 +331,83 @@ pub fn detect(root: &Path) -> Option<Recipe> {
                     .into(),
                 "No test command is proposed on purpose: a generic detector cannot invent the \
                  assertions a game needs, so the honest verdict is unverified"
+                    .into(),
+            ],
+            ..Recipe::default()
+        });
+    }
+    if root.join("CMakeLists.txt").exists() {
+        let cmake = std::fs::read_to_string(root.join("CMakeLists.txt")).unwrap_or_default();
+        let ctest = cmake.contains("enable_testing") || cmake.contains("include(CTest)");
+        return Some(Recipe {
+            name: "CMake project".into(),
+            kind: "cmake".into(),
+            build: vec!["cmake -S . -B build && cmake --build build".into()],
+            test: if ctest {
+                vec!["ctest --test-dir build --output-on-failure".into()]
+            } else {
+                Vec::new()
+            },
+            evidence: vec![
+                "CMakeLists.txt in the project root".into(),
+                "The build configures into `build/` and compiles it: for C and C++ a compiler \
+                 error is the one unambiguous piece of evidence the toolchain gives"
+                    .into(),
+                if ctest {
+                    "CTest is enabled in the build, so the test phase is `ctest`".to_string()
+                } else {
+                    "CTest is not enabled, so there is nothing to run: a compile is not a working \
+                     program, and the report stays unverified"
+                        .to_string()
+                },
+            ],
+            ..Recipe::default()
+        });
+    }
+    if root.join("pyproject.toml").exists() {
+        let declared = std::fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
+        let pytest = root.join("tests").is_dir()
+            || root.join("test").is_dir()
+            || declared.contains("pytest");
+        return Some(Recipe {
+            name: "Python project".into(),
+            kind: "python".into(),
+            build: vec!["python3 -m compileall -q .".into()],
+            test: if pytest {
+                vec!["python3 -m pytest -q".into()]
+            } else {
+                Vec::new()
+            },
+            evidence: vec![
+                "pyproject.toml in the project root".into(),
+                "The build compiles every module: it catches a syntax error and an import that \
+                 cannot be found, and proves nothing about behaviour"
+                    .into(),
+                if pytest {
+                    "pytest is present, so the test phase runs it".to_string()
+                } else {
+                    "No pytest and no tests directory, so nothing is run and the report stays \
+                     unverified"
+                        .to_string()
+                },
+            ],
+            ..Recipe::default()
+        });
+    }
+    if root.join("Makefile").exists() {
+        // Recognised, and deliberately given no commands. `cargo test` means one thing; `make`
+        // means whatever the author typed into the first target. A detector that runs it could
+        // deploy, delete or upload on the strength of a file name.
+        return Some(Recipe {
+            name: "Makefile (nothing proposed)".into(),
+            kind: "make".into(),
+            evidence: vec![
+                "Makefile in the project root".into(),
+                "No phase is proposed on purpose: the default target may be a deploy or a delete, \
+                 so running it is not this build's decision to make"
+                    .into(),
+                "Write .eclipse/environment.json naming the target that really builds and the one \
+                 that really checks, and the report stops being unverified"
                     .into(),
             ],
             ..Recipe::default()
@@ -343,6 +465,12 @@ pub struct Report {
     pub recipe: String,
     pub verdict: Verdict,
     pub phases: Vec<PhaseOutcome>,
+    /// What the verdict is a judgement about: a promise the project made, or a guess this build
+    /// made about the shape of the tree.
+    pub source: Source,
+    /// True when the recipe was written or changed during the run being judged. Such a report can
+    /// never be a pass — the run that wrote the exam must not sit it.
+    pub written_this_run: bool,
 }
 
 impl Report {
@@ -425,7 +553,19 @@ pub fn run(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
         recipe: recipe.name.clone(),
         verdict,
         phases,
+        source: Source::Declared,
+        written_this_run: false,
     }
+}
+
+/// Run a recipe this build *proposed* rather than one the project declared.
+///
+/// The report is identical except for [`Report::source`], which is what stops a proposal from
+/// ever blocking a run: see [`Source::may_block`].
+pub fn run_detected(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
+    let mut report = run(root, recipe, opts);
+    report.source = Source::Detected;
+    report
 }
 
 /// Run one command in the project root, draining both pipes while it runs.
@@ -559,6 +699,8 @@ impl Report {
             "root": self.root,
             "recipe": self.recipe,
             "verdict": self.verdict.name(),
+            "source": self.source.name(),
+            "writtenThisRun": self.written_this_run,
             "phases": self.phases.iter().map(|p| serde_json::json!({
                 "phase": p.phase.name(),
                 "command": p.command,
@@ -744,6 +886,73 @@ mod tests {
             Verdict::Pass,
             "a parsed file is not a working one, whatever the parser said"
         );
+    }
+
+    #[test]
+    fn a_cmake_tree_without_ctest_proposes_a_build_and_no_test() {
+        let root = scratch("cmake-plain");
+        std::fs::write(
+            root.join("CMakeLists.txt"),
+            "project(game CXX)\nadd_executable(game main.cpp)\n",
+        )
+        .unwrap();
+        let proposed = detect(&root).expect("a CMakeLists.txt is a recognised shape");
+        assert_eq!(proposed.kind, "cmake");
+        assert!(proposed.build.iter().any(|c| c.contains("cmake --build")));
+        assert!(
+            proposed.test.is_empty(),
+            "no CTest, so nothing is run and nothing is claimed"
+        );
+    }
+
+    #[test]
+    fn a_cmake_tree_with_ctest_proposes_the_test_runner() {
+        let root = scratch("cmake-ctest");
+        std::fs::write(
+            root.join("CMakeLists.txt"),
+            "project(game CXX)\nenable_testing()\n",
+        )
+        .unwrap();
+        let proposed = detect(&root).unwrap();
+        assert_eq!(
+            proposed.test,
+            vec!["ctest --test-dir build --output-on-failure".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_python_tree_with_tests_proposes_pytest() {
+        let root = scratch("python");
+        std::fs::write(root.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        let proposed = detect(&root).expect("a pyproject.toml is a recognised shape");
+        assert_eq!(proposed.kind, "python");
+        assert_eq!(proposed.test, vec!["python3 -m pytest -q".to_string()]);
+    }
+
+    /// `make` may mean anything; a detector that runs it could deploy or delete on the strength
+    /// of a file name, so the arm is recognised and given no commands at all.
+    #[test]
+    fn a_makefile_is_recognised_and_given_no_commands_at_all() {
+        let root = scratch("make");
+        std::fs::write(root.join("Makefile"), "all:\n\trm -rf /tmp/nothing-here\n").unwrap();
+        let proposed = detect(&root).expect("a Makefile is recognised");
+        assert_eq!(proposed.kind, "make");
+        assert!(proposed.commands(Phase::Build).is_empty());
+        assert!(proposed.commands(Phase::Test).is_empty());
+        let report = run(&root, &proposed, &Options::default());
+        assert_eq!(report.verdict, Verdict::Unverified);
+    }
+
+    #[test]
+    fn a_detected_run_is_tagged_as_detected() {
+        let root = scratch("detected-tag");
+        std::fs::write(root.join("CMakeLists.txt"), "project(x CXX)\n").unwrap();
+        let proposed = detect(&root).unwrap();
+        let report = run_detected(&root, &proposed, &Options::default());
+        assert_eq!(report.source, Source::Detected);
+        assert!(!report.written_this_run);
+        assert_eq!(report.to_json()["source"], "detected");
     }
 
     #[test]
