@@ -1191,11 +1191,38 @@ last thing written, and a phase that printed a megabyte must not cost a megabyte
 Exit codes live in the CLI, not the engine, because they are a contract with a shell: `0` pass,
 `1` fail, `2` unverified, `4` no recipe.
 
-Not yet written, and deliberately not faked: the `start` phase and its readiness poll. The gate that
-makes any of this unavoidable — `verify` against the workspaces a run wrote into, driven by
-`checkpoints`, behind `[agent] verify_gate = off|warn|block` defaulting to `warn` — is part B of
-`#1229` and does not exist yet. Until it does, `eclipse verify` is a command you can run, not a gate
-a run cannot skip.
+### The gate (`#1229` part B)
+
+A command nobody has to run changes nothing, so the runtime runs it. In `run_cancellable_with`, a
+turn that ends in an answer is checked before it is handed back: if this run wrote a file into the
+workspace with `write_file` or `patch`, and the workspace declares a recipe, the recipe is run.
+
+The split is deliberate. `crates/eclipse-core/src/verify_gate.rs` holds the policy — a [`Gate`] mode
+plus a [`Report`] becomes a `Decision` — and it runs no process and touches no state, so the whole
+table is tested without a model or a filesystem. The runtime's part is four lines: record the paths,
+ask, and act.
+
+- `Pass`, or no recipe, or a run that wrote nothing outside the workspace → `Silent`.
+- `Unverified` → **stated, never blocking**, in every mode. It is the report that nothing was proven;
+  there is nothing for the model to fix, and blocking on it would hold a run hostage to a recipe that
+  declares no test command.
+- `Fail` in `warn` (the default) → stated, and the run ends. A project's recipe can be stale, and a
+  stale command must not stop work on a tree somebody else configured months ago.
+- `Fail` in `block` → the failing phase, its exit code and its last 20 lines go back to the model as
+  a user message, and the run continues. Twice at most (`MAX_ATTEMPTS`): the first retry is the model
+  getting a real diagnosis, the second is a chance after a partial fix. Past that, the loop is a model
+  failing to converge and the honest output is the failure, stated.
+
+`Off` is honoured inside `decide` as well as in `gate` — a mode a function accepts but ignores is a
+trap for the next caller, and the tests check the table, not the wiring.
+
+Which files count is a stated limit, not a guess: only `write_file` and `patch`, because they name
+the file they write. A `shell` heredoc can write anything and cannot be seen from the runtime, so a
+run that only used shell is not gated. The same limit is why the gate keys on the *workspace* rather
+than on a discovered subdirectory: one tree, one recipe, one report.
+
+Nothing about the gate depends on the model's good behaviour: the mode is config, the trigger is a
+tool call that already happened, and the report comes from a process the runtime started.
 
 ## Resuming: blocks are rebuilt, not re-run
 

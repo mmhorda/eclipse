@@ -82,6 +82,7 @@ pub mod tools_web_search;
 pub mod update;
 pub mod usage;
 pub mod verify;
+pub mod verify_gate;
 pub mod vision;
 pub mod worktree;
 pub mod yolo;

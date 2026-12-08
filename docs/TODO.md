@@ -2866,8 +2866,9 @@ required, `verify` must pass, force pushes and deletions are refused.
 - Part A — the command: `eclipse verify` with a recipe at `.eclipse/environment.json`, the three
   verdicts, `--detect-only` / `--save` / `--json` / `--phase` / `--timeout`, and exit codes
   `0`/`1`/`2`/`4`. Engine in `eclipse-core/src/verify.rs`, door in `eclipse-cli/src/verify_cli.rs`.
-- Part B — the gate: after a run writes files, `verify` against those workspaces (the write set is
-  already recorded by `checkpoints`). `fail` means the run is not finished and the failing phase's
+- Part B — the gate (**shipped**): after a run writes files (`write_file`, `patch`), `verify` runs
+  against the workspace it wrote into. A shell heredoc write is invisible to it, which is stated in
+  `docs/TECHNICAL.md` rather than guessed at. `fail` means the run is not finished and the failing phase's
   output goes back to the model; `unverified` is stated in the report and never blocks. New config
   key `[agent] verify_gate = off|warn|block`, default `warn` — a wrong recipe on someone's tree must
   never brick daily work. A config key is a shape change: bump `CONFIG_VERSION` and write the next

@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 12;
+pub const CONFIG_VERSION: u32 = 13;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -903,6 +903,12 @@ pub struct AgentConfig {
     /// every block whose gate matches the model, a list names them, `off` sends none. The library is
     /// [`crate::prompt_blocks`]; `config check` prints what this model is actually being told.
     pub prompt_blocks: crate::prompt_blocks::Choice,
+    /// What a run does when the workspace it wrote into declares a verification recipe
+    /// (`.eclipse/environment.json`) and that recipe does not pass (`#1229`): `off` says nothing,
+    /// `warn` states the outcome and lets the run end, `block` hands a failing phase back to the
+    /// model — twice at most — before the run may finish. `unverified` is stated in both modes and
+    /// never blocks: it is the report that nothing was proven, not a failure to fix.
+    pub verify_gate: crate::verify_gate::Gate,
 }
 
 /// No cap. `usize::MAX` rather than an `Option` so every caller that multiplies, counts or
@@ -969,6 +975,7 @@ Use tools only when they are needed, and explain briefly what you did."
             context_files_budget_chars: crate::context_files::DEFAULT_BUDGET_CHARS,
             trace_content: false,
             prompt_blocks: crate::prompt_blocks::Choice::Auto,
+            verify_gate: crate::verify_gate::Gate::Warn,
         }
     }
 }
