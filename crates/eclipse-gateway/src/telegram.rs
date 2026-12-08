@@ -1740,14 +1740,37 @@ async fn ingest(
     got
 }
 
+/// The config this gateway was started with (`#1144`).
+///
+/// Not `Config::load(None)`, which resolves the default path for whatever `HOME` the process
+/// happens to have: a gateway started with `--config`/`ECLIPSE_CONFIG`, or with a profile overlay
+/// that sets `[audio] transcribe`, would have transcribed a voice note on a different route than
+/// the agent it feeds — or not at all. `AppState` holds the two facts that name it.
+///
+/// `None` is said out loud once: the old `.ok()?` dropped a load error with no line anywhere.
+fn lane_config(state: &Shared) -> Option<eclipse_core::config::Config> {
+    match eclipse_core::config::Config::load_with_profile(
+        state.config_path.as_deref(),
+        state.profile.as_deref(),
+        &eclipse_core::config::process_env,
+    ) {
+        Ok(cfg) => Some(cfg),
+        Err(why) => {
+            eprintln!("[telegram] could not read the config for a voice note: {why}");
+            None
+        }
+    }
+}
+
 /// A voice note, as words — when this install has a transcription route (`#1095`).
 ///
 /// `None` is not a failure of the message: an install with no `[audio] transcribe` keeps the
 /// file and says where it is, and the model can still answer about it.
 async fn transcribe(state: &Shared, name: &str, bytes: &[u8]) -> Option<String> {
-    let _ = state;
-    // The lane has no request to inherit a config from: it reads the same file the daemon read.
-    let cfg = eclipse_core::config::Config::load(None).ok()?;
+    let cfg = match lane_config(state) {
+        Some(cfg) => cfg,
+        None => return None,
+    };
     let route = eclipse_core::audio::AudioRoute::transcribe_from(&cfg)?;
     match eclipse_core::audio::transcribe_bytes(
         &route,
@@ -3711,6 +3734,13 @@ mod tests {
                                 ));
                             }
                             ("200 OK", r#"{"ok":true,"result":{}}"#.to_string())
+                        } else if path.contains("/audio/transcriptions") {
+                            // `#1144`: what the route the config names answers, so a voice note
+                            // proves which config it was read against.
+                            (
+                                "200 OK",
+                                r#"{"text":"transcribed by the lane's own config"}"#.to_string(),
+                            )
                         } else if path.contains("/models") {
                             // The provider endpoint the picker asks, served by the same stub:
                             // an OpenAI-shaped list is all `list_models_for` reads.
@@ -4679,6 +4709,69 @@ mod tests {
         assert!(dir.path().join("new.bin").exists());
         assert!(!dir.path().join("middle.bin").exists());
         assert!(!dir.path().join("old.bin").exists());
+    }
+
+    /// A state whose config is the file a test wrote (`#1144`): the lane reads the config the
+    /// gateway was started with, not the default path for `HOME`.
+    fn test_state_with_config(dir: &std::path::Path, config: std::path::PathBuf) -> Shared {
+        Arc::new(
+            AppState::new(
+                None,
+                SessionStore::new(dir.join("sessions")),
+                "test-model".into(),
+                None,
+                WEB_TOKEN.into(),
+                Duration::from_secs(3600),
+            )
+            .with_config_path(Some(config), None),
+        )
+    }
+
+    /// `#1144`: a voice note is transcribed on the route the gateway was *started* with. The lane
+    /// re-read the default config path, so a gateway given `--config` or a profile overlay — the
+    /// config that built the agent it feeds — transcribed somewhere else, or nowhere.
+    #[tokio::test]
+    async fn a_voice_note_is_transcribed_on_the_config_the_lane_was_started_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        *tg.served.lock().unwrap() = eclipse_core::audio::silent_wav_one_second();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+                 [[provider.route]]\nname = \"lane-stt\"\nbase_url = \"{}\"\n\
+                 model = \"whisper-from-state\"\n\n\
+                 [audio]\ntranscribe = \"lane-stt\"\n",
+                tg.base_url
+            ),
+        )
+        .unwrap();
+        let st = test_state_with_config(dir.path(), cfg_path);
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 88,
+            "chat": { "id": 42, "type": "private" },
+            "voice": { "file_id": "v1", "file_name": "memo.ogg", "duration": 1 }
+        }))
+        .expect("a voice message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(
+            got.notes
+                .iter()
+                .any(|note| note.contains("transcribed by the lane's own config")),
+            "the voice note is transcribed on the state's route: {:?}",
+            got.notes
+        );
     }
 
     /// `#1095`: everything that is not a picture lands on disk, and the prompt carries the path —
