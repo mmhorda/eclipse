@@ -345,6 +345,33 @@ pub fn delegates_section(children: &[ChildRun]) -> Option<Section> {
     })
 }
 
+/// Whose rows a panel may draw, and whose failures are news (`#1183`).
+///
+/// The terminal's panel belongs to one screen and one session; the dashboard's belongs to the box
+/// and shows the whole ledger. That difference is a property of the *caller*, not of a row, which
+/// is why it is named here rather than guessed at the draw site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope<'a> {
+    /// The whole ledger: every failure this panel draws is one of its own (the dashboard).
+    All,
+    /// One session (`None` — one that does not exist yet, so it owns nothing).
+    Session(Option<&'a str>),
+}
+
+impl Scope<'_> {
+    /// Whether this run belongs to the panel asking.
+    ///
+    /// `parent` is the session that fired the run (`begin_flare_run`): the ledger has no
+    /// `session_id` column, and the run's children are sessions of their own.
+    fn owns(&self, run: &FlareRunRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Session(Some(me)) => !me.is_empty() && run.parent.as_deref() == Some(*me),
+            Self::Session(None) => false,
+        }
+    }
+}
+
 /// The flare runs, as a section (`#1166`): one row per run, in [`FlareRunRow`]'s own words.
 ///
 /// A flare run is fired work with no session of its own — the run is a parent and its children are
@@ -356,18 +383,28 @@ pub fn delegates_section(children: &[ChildRun]) -> Option<Section> {
 ///
 /// The header counts by state rather than listing a total, for the same reason the background one
 /// does: "2 running · 1 failed" is the question a fired run makes a person ask.
-pub fn flare_section(runs: &[FlareRunRow]) -> Option<Section> {
-    if runs.is_empty() {
+///
+/// `#1183`: what is drawn and what is news both follow [`Scope`]. A run still going is drawn
+/// wherever it was started — that is `#1166`'s argument, and it is about a run that has not
+/// finished — while a run that has finished is drawn only for the session that fired it, and only
+/// that session's failure opens the section. Another session's old failure is history, and a header
+/// that pops itself open over it is a screen that looks broken on a clean start.
+pub fn flare_section(runs: &[FlareRunRow], scope: Scope<'_>) -> Option<Section> {
+    let shown: Vec<&FlareRunRow> = runs
+        .iter()
+        .filter(|r| r.state == "running" || scope.owns(r))
+        .collect();
+    if shown.is_empty() {
         return None;
     }
-    let mut header = format!("flares · {}", runs.len());
+    let mut header = format!("flares · {}", shown.len());
     for state in ["running", "done", "cancelled", "failed"] {
-        let n = runs.iter().filter(|r| r.state == state).count();
+        let n = shown.iter().filter(|r| r.state == state).count();
         if n > 0 {
             header.push_str(&format!(" · {n} {state}"));
         }
     }
-    let rows: Vec<PanelRow> = runs
+    let rows: Vec<PanelRow> = shown
         .iter()
         .map(|r| {
             let routes = if r.routes.is_empty() {
@@ -389,7 +426,7 @@ pub fn flare_section(runs: &[FlareRunRow]) -> Option<Section> {
                 ],
                 session: None,
                 run: Some(r.id.clone()),
-                bad: r.state == "failed" || r.state == "cancelled",
+                bad: scope.owns(r) && (r.state == "failed" || r.state == "cancelled"),
                 current: !r.finished(),
             }
         })
@@ -411,8 +448,17 @@ pub fn sections(
     queued: &[String],
     children: &[ChildRun],
     flares: &[FlareRunRow],
+    scope: Scope<'_>,
 ) -> Vec<Section> {
-    build(plan, tasks, queued, children, flares, Some(PLAN_ROWS))
+    build(
+        plan,
+        tasks,
+        queued,
+        children,
+        flares,
+        scope,
+        Some(PLAN_ROWS),
+    )
 }
 
 /// The same stack with the plan whole.
@@ -426,8 +472,9 @@ pub fn sections_whole(
     queued: &[String],
     children: &[ChildRun],
     flares: &[FlareRunRow],
+    scope: Scope<'_>,
 ) -> Vec<Section> {
-    build(plan, tasks, queued, children, flares, None)
+    build(plan, tasks, queued, children, flares, scope, None)
 }
 
 fn build(
@@ -436,12 +483,13 @@ fn build(
     queued: &[String],
     children: &[ChildRun],
     flares: &[FlareRunRow],
+    scope: Scope<'_>,
     plan_rows: Option<usize>,
 ) -> Vec<Section> {
     [
         plan_section(plan, plan_rows),
         background_section(tasks),
-        flare_section(flares),
+        flare_section(flares, scope),
         queued_section(queued),
         delegates_section(children),
     ]
@@ -756,7 +804,7 @@ mod tests {
         let queued = vec!["check the tests first".to_string()];
         let children = vec![child("fast", "222-2-0", false)];
         let flares = vec![flare("run-1", "running")];
-        let all = sections(Some(&plan), &tasks, &queued, &children, &flares);
+        let all = sections(Some(&plan), &tasks, &queued, &children, &flares, Scope::All);
         let kinds: Vec<Kind> = all.iter().map(|s| s.kind).collect();
         assert_eq!(kinds, ORDER.to_vec());
         assert_eq!(
@@ -773,10 +821,10 @@ mod tests {
 
         // A session with nothing but a plan draws one section, and the other four are not empty
         // lines with nothing in them.
-        let only_plan = sections(Some(&plan), &[], &[], &[], &[]);
+        let only_plan = sections(Some(&plan), &[], &[], &[], &[], Scope::All);
         assert_eq!(only_plan.len(), 1);
         assert_eq!(only_plan[0].kind, Kind::Plan);
-        assert!(sections(None, &[], &[], &[], &[]).is_empty());
+        assert!(sections(None, &[], &[], &[], &[], Scope::All).is_empty());
     }
 
     /// A flare row is the run's own id, state and cost, and the id is what a front stops it by:
@@ -785,7 +833,7 @@ mod tests {
     #[test]
     fn a_flare_row_names_the_run_a_front_can_cancel() {
         let runs = vec![flare("run-1", "running"), flare("run-2", "failed")];
-        let section = flare_section(&runs).expect("one run is a section");
+        let section = flare_section(&runs, Scope::All).expect("one run is a section");
         assert_eq!(section.kind, Kind::Flare);
         assert_eq!(section.header, "flares · 2 · 1 running · 1 failed");
         assert_eq!(section.rows.len(), 2);
@@ -815,16 +863,62 @@ mod tests {
 
         // A cancelled run is news for the same reason a failed one is: it is the answer to "what
         // happened to what I fired".
-        assert!(flare_section(&[flare("run-3", "cancelled")])
+        assert!(flare_section(&[flare("run-3", "cancelled")], Scope::All)
             .expect("one run")
             .has_news());
         assert!(
-            !flare_section(&[flare("run-4", "done")])
+            !flare_section(&[flare("run-4", "done")], Scope::All)
                 .expect("one run")
                 .has_news(),
             "a run that finished cleanly is not news"
         );
-        assert!(flare_section(&[]).is_none(), "no runs, no line");
+        assert!(flare_section(&[], Scope::All).is_none(), "no runs, no line");
+    }
+
+    /// `#1183`: whose failure is news. The terminal's panel is drawn on a screen that belongs to
+    /// one session, so another session's finished failure is history there — and it must not pop
+    /// the section open — while a run still going anywhere is worth the row, because it is still
+    /// going.
+    #[test]
+    fn another_sessions_finished_flares_are_neither_rows_nor_news() {
+        let mut theirs = flare("run-theirs", "failed");
+        theirs.parent = Some("other".into());
+        let mut mine = flare("run-mine", "failed");
+        mine.parent = Some("me".into());
+        let mut going = flare("run-going", "running");
+        going.parent = Some("other".into());
+        let runs = vec![mine, theirs, going];
+
+        let section = flare_section(&runs, Scope::Session(Some("me"))).expect("a section");
+        assert_eq!(
+            section.rows.len(),
+            2,
+            "mine and the running one: {:#?}",
+            section.rows
+        );
+        assert_eq!(section.header, "flares · 2 · 1 running · 1 failed");
+        let ids: Vec<&str> = section
+            .rows
+            .iter()
+            .filter_map(|r| r.run.as_deref())
+            .collect();
+        assert_eq!(ids, ["run-mine", "run-going"]);
+        assert!(section.has_news(), "a failure of mine opens the section");
+        assert!(!section.rows[1].bad, "a run still going is never news");
+
+        // A session that does not exist yet owns nothing: it sees only what is going now, and
+        // nothing that opens the section. That is what makes a new screen clean.
+        let fresh = flare_section(&runs, Scope::Session(None)).expect("the running one");
+        assert_eq!(fresh.rows.len(), 1);
+        assert!(
+            !fresh.has_news(),
+            "someone else's failure does not pop a clean screen open"
+        );
+
+        // The dashboard draws the whole ledger, so every failure it draws is its own.
+        assert!(flare_section(&runs, Scope::All)
+            .expect("all three")
+            .has_news());
     }
 
     /// The headers are the existing words: `Plan::summary`'s `3/8`, `tasks::State`'s own state
@@ -841,7 +935,7 @@ mod tests {
         let queued = vec!["one".to_string(), "two".to_string()];
         let children = vec![child("fast", "s-1", false), child("fast", "s-2", true)];
         let flares = vec![flare("run-1", "running"), flare("run-2", "cancelled")];
-        let all = sections(Some(&plan), &tasks, &queued, &children, &flares);
+        let all = sections(Some(&plan), &tasks, &queued, &children, &flares, Scope::All);
         assert_eq!(all[0].header, plan.summary());
         assert_eq!(all[0].header, "plan 3/8 · next #553");
         assert_eq!(all[1].header, "background · 3 · 2 running · 1 died");
@@ -909,7 +1003,7 @@ mod tests {
         let tasks = vec![task("a", "running"), task("b", "died")];
         let queued = vec!["hello".to_string()];
         let children = vec![child("fast", "s", false)];
-        let all = sections(Some(&plan), &tasks, &queued, &children, &[]);
+        let all = sections(Some(&plan), &tasks, &queued, &children, &[], Scope::All);
 
         // Four headers, one row and the count of the rest: the row belongs to the section with
         // news, not to the plan.
@@ -946,7 +1040,7 @@ mod tests {
 
         // A closed section is its header and no rows, even with budget to spare.
         let closed = stack(
-            sections(Some(&plan_with(8, 0)), &[], &[], &[], &[]),
+            sections(Some(&plan_with(8, 0)), &[], &[], &[], &[], Scope::All),
             |_| false,
             8,
         );
@@ -964,7 +1058,7 @@ mod tests {
         let queued = vec!["hello".to_string()];
         let children = vec![child("fast", "s", false)];
         let flares = vec![flare("run-1", "running"), flare("run-2", "failed")];
-        let all = sections(Some(&plan), &tasks, &queued, &children, &flares);
+        let all = sections(Some(&plan), &tasks, &queued, &children, &flares, Scope::All);
         assert_eq!(all.len(), 5);
 
         // Headers only, five lines: nothing dropped, nothing to say about the rest.
@@ -1019,7 +1113,7 @@ mod tests {
         assert_eq!(c.delegates, 1);
         assert_eq!(c.flares, 1);
         let headers: Vec<(Kind, String)> =
-            sections(Some(&plan), &tasks, &queued, &children, &flares)
+            sections(Some(&plan), &tasks, &queued, &children, &flares, Scope::All)
                 .into_iter()
                 .map(|s| (s.kind, s.header))
                 .collect();

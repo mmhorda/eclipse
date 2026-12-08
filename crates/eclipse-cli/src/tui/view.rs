@@ -120,6 +120,7 @@ fn panel_lines(app: &App, width: usize, budget: usize) -> Vec<Line<'static>> {
         &app.queued,
         &app.children,
         &app.flares,
+        eclipse_core::panel::Scope::Session(app.session.as_deref()),
     );
     let stack = eclipse_core::panel::stack(sections, |k| app.section_open(k), budget);
     let room = width.saturating_sub(3);
@@ -688,6 +689,59 @@ pub fn stable_line_count(app: &App, width: usize, height: usize) -> usize {
     line_offset_of(app, finished_blocks(app), width, height)
 }
 
+/// How many calls each tool row stands for (`#1179`).
+///
+/// The lane collapses `shell ls` twice in a row into one row with `×2`, and it can, because a chat
+/// message is editable. A terminal only appends, so the count has to be decided before the row is
+/// printed — and once a row *is* printed it cannot be rewritten. Hence the one rule here: a repeat
+/// is collapsed only while its first member is still on screen (`i >= app.printed`). If the leader
+/// is already in the scrollback, the second call is drawn as its own row: skipping it would drop a
+/// call that nobody would ever see, which is worse than a duplicate.
+///
+/// `1` is a solo call, a count is a row that leads its run, and `0` is a member drawn by its leader.
+fn repeated_calls(app: &App) -> Vec<usize> {
+    let mut counts = vec![1usize; app.blocks.len()];
+    let mut i = 0;
+    while i < app.blocks.len() {
+        let (name, args, running) = match &app.blocks[i] {
+            Block::Tool {
+                name, args, state, ..
+            } => (name, args, *state == ToolState::Running),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        // A call still running is nobody's repeat: its row is the one that says what is happening.
+        if running {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        loop {
+            match app.blocks.get(end) {
+                Some(Block::Tool {
+                    name: next_name,
+                    args: next_args,
+                    state,
+                    ..
+                }) if next_name == name && next_args == args && *state != ToolState::Running => {
+                    end += 1;
+                }
+                _ => break,
+            }
+        }
+        if end - i > 1 && i >= app.printed {
+            counts[i] = end - i;
+            for count in counts.iter_mut().take(end).skip(i + 1) {
+                *count = 0;
+            }
+        }
+        i = end;
+    }
+    counts
+}
+
 /// A rule across the transcript. A turn is easier to find with the eye when it is framed than when
 /// it is only a line of differently coloured text: the frame says "this is one exchange" without a
 /// word of explanation.
@@ -732,6 +786,10 @@ fn build_lines_from(
     // reads as a mistake, and it is the one thing that gives a framed transcript away as assembled.
     // At a seam the block before the window supplies it, from its own shape rather than its lines.
     let mut on_rule = start > 0 && ends_on_rule(&blocks[start - 1]);
+    // `#1179`: how many calls each tool row stands for. A repeated call is a count on one row, not
+    // a second row — the same collapse the chat lane draws — and it is worked out here because a
+    // terminal can only append: see `repeated_calls`.
+    let repeats = repeated_calls(app);
     for (out_block_index, block) in blocks.iter().enumerate().skip(start) {
         match block {
             Block::Welcome(welcome) => {
@@ -895,6 +953,16 @@ fn build_lines_from(
                 // conversation: three lines of exit code and stdout per call buries the answer the
                 // reader is actually waiting for. The glyph says how it went without a word.
                 //
+                // `#1179`: the words are `present`'s, so one call reads one way in a chat, on the
+                // dashboard and here. The view holds no tool registry, so an unfamiliar tool is
+                // named rather than described — `present`'s own fallback for exactly that case.
+                let phrase = eclipse_core::present::call(name, args, None);
+                // A repeat is drawn by its leader (`repeated_calls`): a row that stands for one of
+                // several identical calls has nothing of its own to say.
+                let repeat = repeats.get(out_block_index).copied().unwrap_or(1);
+                if repeat == 0 {
+                    continue;
+                }
                 // A refusal is not a failure — nothing broke, someone said no — so it gets its own
                 // mark rather than the cross.
                 let refused = *state == ToolState::Failed && output.contains("declined");
@@ -904,38 +972,53 @@ fn build_lines_from(
                     ToolState::Failed if refused => ("⊘", WARN),
                     ToolState::Failed => ("✗", BAD),
                 };
-                let call = one_line(args);
-                let call = if call.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{name}({call})")
-                };
-                // The face the dashboard and the lane draw for this tool (`#1124`): the same map,
-                // so `🖥` means the same thing wherever a person meets the call. A tool the map
-                // does not know says nothing rather than wearing a placeholder — the tick already
-                // says how it went, and `▫️` in front of every unfamiliar name is noise.
-                let face = eclipse_core::tools::face(name);
-                // The tick is the signal, so the call itself stays quiet unless it failed.
+                // The face comes with the phrase (`present::call`), from the one map the lane and
+                // the dashboard draw (`#1124`), so `💻` means the same thing wherever a person meets
+                // the call. The tick is the signal, so the line stays quiet unless it failed.
                 let body = if *state == ToolState::Failed {
                     colour
                 } else {
                     DIM
                 };
+                let mut head = phrase.plain();
+                if repeat > 1 {
+                    head.push_str(&format!(" · ×{repeat}"));
+                }
+                // `#1179`: what it did, as a count rather than the first line of its output —
+                // `exit 0 · 14 lines`, `12 matches in 3 files`. The glyph already says whether it
+                // went well, so the verdict is the quiet half of the line and it arrives with the
+                // result, never while the call is still running.
+                if *state != ToolState::Running {
+                    let verdict =
+                        eclipse_core::present::verdict(name, output, *state == ToolState::Failed);
+                    if !verdict.is_empty() {
+                        head.push_str(" · ");
+                        head.push_str(&verdict);
+                    }
+                }
                 let room = width.saturating_sub(indent.len() + 2);
-                // The face sits in front of the call, so it eats the cells the call would have
-                // had: measured in cells, like every other cut in this view.
-                let body_text = if face.is_empty() {
-                    truncate(&call, room)
-                } else {
-                    let room = room.saturating_sub(
-                        unicode_width::UnicodeWidthStr::width(face).saturating_add(1),
-                    );
-                    format!("{face} {}", truncate(&call, room))
-                };
                 out.push(Line::from(vec![
                     Span::styled(format!("{indent}{glyph} "), Style::default().fg(colour)),
-                    Span::styled(body_text, Style::default().fg(body)),
+                    Span::styled(
+                        truncate(&crate::ui::sanitize(&head, false), room),
+                        Style::default().fg(body),
+                    ),
                 ]));
+                // The one argument worth showing as a block — a command — goes under the call,
+                // whole. A command clipped to fit a row is a row that lies about what ran (`#1179`
+                // makes the same point for the card the dashboard draws).
+                if let Some(block) = &phrase.block {
+                    let room = width.saturating_sub(indent.len() + 6);
+                    for line in block.lines() {
+                        for piece in wrap(&crate::ui::sanitize(line, false), room) {
+                            out.push(Line::from(vec![
+                                Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
+                                Span::styled("│ ", Style::default().fg(FAINT)),
+                                Span::styled(piece, Style::default().fg(DIM)),
+                            ]));
+                        }
+                    }
+                }
                 // An edit is the one call that draws more than its row (`#656`): the diff is the
                 // deliverable of the turn, and a reader deciding whether to keep it should not
                 // have to open the log. The marker column is the fallback a page or a pipe needs;
@@ -3074,7 +3157,7 @@ mod tests {
                 name: name.into(),
                 args: r#"{"command":"date"}"#.into(),
                 state: ToolState::Ok,
-                output: String::new(),
+                output: "exit code: 0\nstdout:\n2026-11-30\n".into(),
                 diff: Vec::new(),
             });
             rendered(app).remove(0)
@@ -3089,10 +3172,15 @@ mod tests {
         ] {
             let line = draw(&mut app, name);
             assert!(line.contains(want), "{name} wants {want}: {line}");
-            assert!(line.contains(name), "and still names the call: {line}");
             assert!(
                 line.trim_start().starts_with('✓'),
                 "the tick still leads: {line}"
+            );
+            // `#1179`: the row says what the call is doing, in `present`'s words — never the
+            // arguments, which is the dump the three surfaces drifted apart over.
+            assert!(
+                !line.contains("\"command\""),
+                "the arguments stay out of the row: {line}"
             );
         }
         // `#1129`: the shell face must be a glyph whose advance everybody agrees on. `🖥` is
@@ -3115,7 +3203,7 @@ mod tests {
 
     /// A tool call is one line: what it printed is in the log, not in the conversation.
     #[test]
-    fn a_tool_call_is_one_line_and_says_how_it_went() {
+    fn a_shell_call_says_its_phrase_its_command_and_its_verdict() {
         let mut app = App::new(
             status::Status::new("m", "h:1", 1000, "/w".into()),
             "m",
@@ -3123,10 +3211,25 @@ mod tests {
             None,
         );
         app.blocks.clear();
-        for (state, output, want) in [
-            (ToolState::Ok, "2026-11-30", "✓"),
-            (ToolState::Failed, "exit code: 1", "✗"),
-            (ToolState::Failed, "declined: not mine to write", "⊘"),
+        for (state, output, want, verdict) in [
+            (
+                ToolState::Ok,
+                "exit code: 0\nstdout:\n2026-11-30\n",
+                "✓",
+                "exit 0 · 1 line",
+            ),
+            (
+                ToolState::Failed,
+                "exit code: 1\nstdout:\n",
+                "✗",
+                "exit code: 1",
+            ),
+            (
+                ToolState::Failed,
+                "declined: not mine to write",
+                "⊘",
+                "declined",
+            ),
         ] {
             app.blocks.clear();
             app.blocks.push(Block::Tool {
@@ -3140,25 +3243,68 @@ mod tests {
             let lines = rendered(&app);
             assert_eq!(
                 lines.len(),
-                1,
-                "one line per call, whatever it printed: {lines:#?}"
+                2,
+                "the phrase and the command under it: {lines:#?}"
             );
             assert!(
                 lines[0].contains(want),
                 "{state:?} wants {want}: {}",
                 lines[0]
             );
+            // `#1179`: the words are `present`'s, and a command is the one argument drawn whole.
             assert!(
-                lines[0].contains(r#"shell({"command":"date"})"#),
-                "the call is named, not its output: {}",
+                lines[0].contains("Running"),
+                "the phrase, not the arguments: {}",
                 lines[0]
             );
             assert!(
-                !lines[0].contains("exit code") && !lines[0].contains("stdout"),
-                "the output stays in the log: {}",
+                lines[0].contains(verdict),
+                "{verdict:?} is the verdict: {}",
                 lines[0]
+            );
+            assert_eq!(lines[1].trim(), "│ date", "the command, as a block");
+            assert!(
+                !lines.iter().any(|l| l.contains("2026-11-30")),
+                "the output stays in the log: {lines:#?}"
             );
         }
+    }
+
+    /// `#1179`: the same call twice in a row is one row with a count, the collapse the chat lane
+    /// draws — and only while the first copy is still on screen, because a terminal cannot rewrite
+    /// a row it has already printed. Skipping the second one there would drop a call nobody would
+    /// ever see, which is worse than a repeated row.
+    #[test]
+    fn a_repeated_call_is_one_row_with_a_count_until_it_is_printed() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let twice = |app: &mut App| {
+            app.blocks.clear();
+            for _ in 0..2 {
+                app.blocks.push(Block::Tool {
+                    call_id: "c1".into(),
+                    name: "read_file".into(),
+                    args: r#"{"path":"plan.md"}"#.into(),
+                    state: ToolState::Ok,
+                    output: "one line".into(),
+                    diff: Vec::new(),
+                });
+            }
+        };
+        twice(&mut app);
+        let lines = rendered(&app);
+        assert_eq!(lines.len(), 1, "one row, not two: {lines:#?}");
+        assert!(lines[0].contains("×2"), "the count is said: {}", lines[0]);
+
+        twice(&mut app);
+        app.printed = 1;
+        let lines = rendered(&app);
+        assert_eq!(lines.len(), 2, "printed means both rows: {lines:#?}");
+        assert!(!lines[0].contains("×2"), "and no count on a printed row");
     }
 
     /// An edit is the one call that draws more than its row (`#656`). The diff is the deliverable
@@ -3190,8 +3336,8 @@ mod tests {
             text_of(&lines)
         );
         assert!(
-            lines[0].spans[1].content.contains("patch"),
-            "the call is still one line"
+            lines[0].spans[1].content.contains("Editing src/x.rs"),
+            "the call is still one line, in `present`'s words"
         );
         // The row under the call is the hunk header, kept as it was written.
         assert_eq!(lines[1].spans[1].content, "@@ -1,10 +1,10 @@");
@@ -4280,8 +4426,8 @@ mod tests {
 
         let transcript = text_of(&transcript_lines(&a, 80, 24));
         assert!(
-            transcript.contains("plan("),
-            "the call is one line: {transcript}"
+            transcript.contains("Planning, 1 step"),
+            "the call is one line, in `present`'s words: {transcript}"
         );
         assert!(
             !transcript.contains("#551 the writer"),
@@ -4388,6 +4534,9 @@ mod tests {
             panel_flare("run-1", "running"),
             panel_flare("run-2", "failed"),
         ]);
+        // `#1183`: the panel is drawn on one session's screen, and the rows are that session's
+        // runs — the one `panel_flare` fires them from (its `parent`).
+        app.session = Some("111-1-0".into());
         app.queued = vec![
             "check the tests first".into(),
             "and then the changelog".into(),
@@ -4500,6 +4649,7 @@ mod tests {
             &app.queued,
             &app.children,
             &app.flares,
+            eclipse_core::panel::Scope::Session(app.session.as_deref()),
         );
         let flares = sections
             .iter()
