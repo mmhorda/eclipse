@@ -191,6 +191,13 @@ pub fn prompt(ask: &str, call: &Pending) -> [Message; 2] {
 /// twenty messages. The check is narrow on purpose: it fires only when the reason claims absence
 /// *and* names a path the facts report as present, and it can only ever downgrade a refusal into a
 /// question, never into permission.
+///
+/// `#1151`: naming is not the test. A reason that quotes one path and makes its claim about another
+/// ("cannot patch `src/main.rs` because `src/missing.rs` does not exist") mentions a file the facts
+/// report present while refusing over one they say nothing about, and `str::contains` turned that
+/// correct refusal into a question. So the path compared is the one the claim *is about* — the
+/// nearest path to it — and the comparison is a path, not a substring: `catalog` is not the fact
+/// `log`.
 fn contradicts_facts(reason: &str, facts: &[String]) -> bool {
     const ABSENCE: [&str; 5] = [
         "does not exist",
@@ -200,19 +207,98 @@ fn contradicts_facts(reason: &str, facts: &[String]) -> bool {
         "not been created",
     ];
     let lowered = reason.to_ascii_lowercase();
-    if !ABSENCE.iter().any(|claim| lowered.contains(claim)) {
+    let mut claims = Vec::new();
+    for claim in ABSENCE {
+        for (at, _) in lowered.match_indices(claim) {
+            claims.push((at, at + claim.len()));
+        }
+    }
+    if claims.is_empty() {
         return false;
     }
-    facts.iter().any(|fact| {
-        if !fact.contains("exists") || fact.contains("absent") {
-            return false;
-        }
-        // The fact line names the path in backticks; a reason that mentions it is talking about it.
-        match fact.split('`').nth(1) {
-            Some(path) => reason.contains(path),
+    let present: Vec<&str> = facts
+        .iter()
+        .filter(|fact| fact.contains("exists") && !fact.contains("absent"))
+        // The fact line names the path in backticks; that is the only part that is a path.
+        .filter_map(|fact| fact.split('`').nth(1))
+        .collect();
+    if present.is_empty() {
+        return false;
+    }
+    let paths = named_paths(reason);
+    claims.iter().any(|(start, end)| {
+        // The subject of the claim: the nearest path before it, else the nearest after it — the
+        // order a sentence puts "`path` does not exist" and "does not exist yet … `path`" in.
+        let subject = paths
+            .iter()
+            .rfind(|(at, _)| at < start)
+            .or_else(|| paths.iter().find(|(at, _)| at >= end));
+        match subject {
+            Some((_, path)) => present.iter().any(|fact| same_path(path, fact)),
             None => false,
         }
     })
+}
+
+/// The paths a sentence names, each with the byte it starts at.
+///
+/// A fact line names a path and a reason only *mentions* paths, so which one a refusal is about has
+/// to be recovered from the sentence: [`contradicts_facts`] takes the nearest one to the claim.
+fn named_paths(reason: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in reason.char_indices() {
+        if !c.is_whitespace() {
+            continue;
+        }
+        if let Some(path) = path_token(&reason[start..i]) {
+            out.push((start, path));
+        }
+        start = i + c.len_utf8();
+    }
+    if let Some(path) = path_token(&reason[start..]) {
+        out.push((start, path));
+    }
+    out
+}
+
+/// One word as a path, when it can be one: punctuation trimmed, a leading `./` dropped.
+///
+/// A word with neither `/` nor `.` is not a path — that is what keeps `catalog` from being the fact
+/// `log` — and a word that is only dots is punctuation wearing a path's clothes.
+fn path_token(word: &str) -> Option<String> {
+    let trimmed = word.trim_matches(|c: char| {
+        !(c.is_alphanumeric() || c == '/' || c == '.' || c == '_' || c == '-')
+    });
+    let path = trimmed
+        .strip_prefix("./")
+        .unwrap_or(trimmed)
+        .trim_end_matches('.');
+    if path.is_empty()
+        || !(path.contains('/') || path.contains('.'))
+        || path.chars().all(|c| c == '.')
+    {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+/// Whether two spellings name the same path: equal, or one a suffix of the other on a `/` boundary.
+///
+/// A reason may write `main.rs` for the fact `src/main.rs`; it may not write `catalog` for `log`.
+fn same_path(one: &str, other: &str) -> bool {
+    let one = one.strip_prefix("./").unwrap_or(one).trim_end_matches('/');
+    let other = other
+        .strip_prefix("./")
+        .unwrap_or(other)
+        .trim_end_matches('/');
+    one == other
+        || one
+            .strip_suffix(other)
+            .is_some_and(|head| head.ends_with('/'))
+        || other
+            .strip_suffix(one)
+            .is_some_and(|head| head.ends_with('/'))
 }
 
 /// The gate's judge: one aux call per call that would otherwise be a card.
@@ -624,6 +710,33 @@ mod tests {
         assert!(!contradicts_facts(
             "that file does not exist",
             &["`notes.md`: absent".to_string()]
+        ));
+    }
+
+    /// `#1151`: the check has to be about the path the absence claim *is*, not about any path the
+    /// sentence mentions. A refusal over a missing file that also quotes an existing one went to the
+    /// person as a question, and a short fact path matched inside longer words.
+    #[test]
+    fn a_denial_about_one_path_is_not_escalated_by_another_path_that_exists() {
+        let facts = vec!["`src/main.rs`: exists, 120 bytes".to_string()];
+        // The claim is about `src/missing.rs`; `src/main.rs` is only mentioned.
+        assert!(!contradicts_facts(
+            "cannot patch `src/main.rs` because `src/missing.rs` does not exist",
+            &facts
+        ));
+        // A path is compared as a path, not as a substring of a word: `catalog` is not `log`.
+        assert!(!contradicts_facts(
+            "the changelog does not exist",
+            &["`log`: exists, 10 bytes".to_string()]
+        ));
+        // ...and the case the rule exists for still fires, however the path is spelled.
+        assert!(contradicts_facts(
+            "`src/main.rs` does not exist yet",
+            &facts
+        ));
+        assert!(contradicts_facts(
+            "`./src/main.rs` has not been created",
+            &facts
         ));
     }
 
