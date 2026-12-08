@@ -3315,7 +3315,10 @@ one tool call per file.
 directory. A script addresses its neighbours; inline code addresses the user's project, and a
 program that quietly wrote `notes.txt` into a config directory would be a surprise. The file
 itself is created `0700` with `O_CREAT|O_EXCL` so nobody else can read it while it exists, and it
-is removed whether the run succeeded or not.
+is removed whether the run succeeded or not. Line one is the shebang — the one for `language`, or
+the code's own when that names an interpreter this tool runs — and a flag set on that line is
+written through `env -S`, because the kernel hands everything after the interpreter to it as a
+single argument.
 
 ### Deferral: `tool_search`, `tool_describe`, `tool_call`
 

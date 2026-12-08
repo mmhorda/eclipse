@@ -3,7 +3,7 @@
 //! Under a systemd user unit the process inherits
 //! `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin` — the systemd default — and nothing of
 //! the person's own: `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin` are not on it. `PATH` is
-//! on [`crate::childenv::KEPT`] and is inherited *from this process*, so every child Eclipse starts
+//! on [`crate::childenv::KEPT`] and is inherited *from this process*, so every child Eclipse started
 //! saw that narrower world. A live run on the reporting host asked `which node`, got nothing, and
 //! told the person "no JS runtime on this box" while `node` sat in `~/.local/bin` — and then
 //! shipped a page it could not check (#1109).
@@ -12,10 +12,11 @@
 //! snapshots the installing shell's value and goes stale on the next toolchain, and it fixes one
 //! surface while `cron run` under a timer stays blind in exactly the same way.
 //!
-//! One resolution per process, bounded, falling back to the inherited value on every failure. A
-//! login shell that blocks is a hang: `fish` waits ten seconds for a device-attribute answer when
-//! it believes it is interactive, which is why the invocation is `-lc` — login, not interactive —
-//! and why the wait is bounded.
+//! One resolution per process, bounded, falling back to the inherited value on every failure. The
+//! ask is made with no lock held (a spawn can wait out the whole timeout) and only an *answer* is
+//! remembered (a timeout is not a fact about the shell). A login shell that blocks is a hang:
+//! `fish` waits ten seconds for a device-attribute answer when it believes it is interactive, which
+//! is why the invocation is `-lc` — login, not interactive — and why the wait is bounded.
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -39,7 +40,10 @@ static CACHE: Mutex<Option<Keyed>> = Mutex::new(None);
 struct Keyed {
     shell: OsString,
     home: Option<OsString>,
-    value: Option<OsString>,
+    /// Only an answer is ever stored. A `None` is not a fact about the shell — it is one ask that
+    /// did not work out (a shell that waited on a terminal, a run before `~/.local/bin` existed) —
+    /// and remembering it turned a transient failure into a permanent one.
+    value: OsString,
 }
 
 /// The person's login `PATH`, asked of their own `$SHELL` once per process.
@@ -48,20 +52,39 @@ struct Keyed {
 /// back to the inherited value, which is what it had before.
 pub fn login_path() -> Option<OsString> {
     let shell = std::env::var_os("SHELL")?;
-    let home = std::env::var_os("HOME");
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = cache.as_ref() {
-        if entry.shell == shell && entry.home == home {
-            return entry.value.clone();
-        }
+    login_path_for(&shell, std::env::var_os("HOME"))
+}
+
+/// The login `PATH` `shell` reports for `home`, asked once per process and remembered on success.
+///
+/// The ask happens with the cache lock *not* held. A cold resolve can spend up to [`TIMEOUT`] in a
+/// subprocess spawn, and it used to do that holding a `std::sync::Mutex` every other thread that
+/// builds a child also needs — `path_floor()` runs on a tokio worker for each tool call, so one
+/// slow shell stalled all of them. Two callers arriving during the same ask both spawn, which is
+/// bounded, idempotent and rare; making them wait on each other is neither.
+fn login_path_for(shell: &OsStr, home: Option<OsString>) -> Option<OsString> {
+    if let Some(value) = remembered(shell, home.as_deref()) {
+        return Some(value);
     }
-    let value = resolve_with(&shell, TIMEOUT);
+    let value = resolve_with(shell, TIMEOUT)?;
+    remember(shell, home, &value);
+    Some(value)
+}
+
+/// The answer already cached for exactly this shell and home, if there is one.
+fn remembered(shell: &OsStr, home: Option<&OsStr>) -> Option<OsString> {
+    let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = cache.as_ref()?;
+    (entry.shell.as_os_str() == shell && entry.home.as_deref() == home).then(|| entry.value.clone())
+}
+
+fn remember(shell: &OsStr, home: Option<OsString>, value: &OsString) {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     *cache = Some(Keyed {
-        shell,
+        shell: shell.to_os_string(),
         home,
         value: value.clone(),
     });
-    value
 }
 
 /// The `PATH` a child gets: the person's login `PATH`, widened by this process's own and
@@ -70,7 +93,19 @@ pub fn login_path() -> Option<OsString> {
 /// The inherited value is a *floor*, not the truth: a service may legitimately have been given a
 /// directory the login shell does not have, and dropping it would trade one blind spot for another.
 pub fn path_floor() -> Option<OsString> {
-    merge(std::env::var_os("PATH"), login_path())
+    floor_of(std::env::var_os("PATH"), login_path())
+}
+
+/// The floor with its fallback made explicit (#1148).
+///
+/// `merge` answers nothing in two cases — neither side held a directory, or one of them cannot be
+/// written into a `PATH` — and its own comment has always said the inherited value is the safe
+/// answer there. The caller used to discard that: with `clear_env()` already run, a `None` left the
+/// child with **no `PATH` variable at all**, so every command was "not found" rather than "not on
+/// the service PATH" — a rare trigger with a total failure.
+fn floor_of(inherited: Option<OsString>, login: Option<OsString>) -> Option<OsString> {
+    let fallback = inherited.clone();
+    merge(inherited, login).or(fallback)
 }
 
 /// Login first (so the person's own directories win), then anything the inherited value adds.
@@ -147,10 +182,22 @@ fn resolve_with(shell: &OsStr, timeout: Duration) -> Option<OsString> {
     }
 }
 
-/// The `PATH=` line out of `env`'s output.
+/// The `PATH` entry out of `env`'s output.
+///
+/// The **last** one wins, not the first: the shell runs the person's rc files before it runs `env`,
+/// so anything they print beginning `PATH=` lands earlier in the output and shadowed the real
+/// answer. Nothing is trimmed either — a directory may legitimately hold a space. `env -0`'s
+/// NUL-separated form is read the same way, so a future change of [`QUERY`] cannot break the parse.
 fn parse_env(out: &str) -> Option<OsString> {
-    let value = out.lines().find_map(|line| line.strip_prefix("PATH="))?;
-    let value = value.trim();
+    let value = if out.contains('\0') {
+        out.split('\0')
+            .filter_map(|entry| entry.strip_prefix("PATH="))
+            .next_back()?
+    } else {
+        out.lines()
+            .filter_map(|line| line.strip_prefix("PATH="))
+            .next_back()?
+    };
     if value.is_empty() {
         return None;
     }
@@ -205,6 +252,19 @@ pub fn doctor_row(found: &mut Vec<crate::doctor::Finding>) {
              the unit can spawn it); `eclipse doctor` run from a login shell shows the widened one",
         ),
     );
+}
+
+/// Wait for `path` to appear, up to `within` — the test seam for "the ask is in flight".
+#[cfg(test)]
+fn wait_for(path: &std::path::Path, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    path.exists()
 }
 
 #[cfg(test)]
@@ -287,6 +347,96 @@ mod tests {
             resolve_with(quiet.as_os_str(), Duration::from_secs(3)),
             None,
             "a shell that prints no PATH is not an answer"
+        );
+    }
+
+    /// `#1149`: the spawn used to happen under a held `std::sync::Mutex`. `path_floor()` runs on
+    /// the thread that builds every child, so one cold resolve stalled each of those threads for up
+    /// to three seconds and every other caller queued behind the same lock. The ask is made with
+    /// the lock free, which this test reads directly while the shell is provably still running.
+    #[test]
+    fn asking_the_login_shell_does_not_hold_the_cache_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("asking");
+        let shell = fake_shell(
+            dir.path(),
+            &format!(
+                ": > {}\nsleep 2\necho PATH=/late/bin:/usr/bin",
+                started.display()
+            ),
+        );
+        let asked_in_thread = shell.clone();
+        let asking = std::thread::spawn(move || login_path_for(asked_in_thread.as_os_str(), None));
+        assert!(
+            wait_for(&started, Duration::from_secs(5)),
+            "the fake shell never ran, so nothing was proved"
+        );
+        // A transient hold from another test's cache read is not the finding; a two-second one is.
+        // The window is a fraction of the shell's own sleep, so this does not race a loaded box.
+        let window = Instant::now() + Duration::from_millis(300);
+        let mut free = CACHE.try_lock().is_ok();
+        while !free && Instant::now() < window {
+            std::thread::sleep(Duration::from_millis(5));
+            free = CACHE.try_lock().is_ok();
+        }
+        assert!(
+            free,
+            "the cache lock is held while the login shell is asked: every child builder waits"
+        );
+        assert_eq!(
+            asking
+                .join()
+                .unwrap()
+                .map(|p| p.to_string_lossy().to_string()),
+            Some("/late/bin:/usr/bin".into())
+        );
+    }
+
+    /// `#1149`: the `Option` was stored unconditionally, so one timeout — or one ask made before
+    /// `~/.local/bin` existed — disabled the widening for the life of the process. Only an answer
+    /// is remembered now, so the next ask tries again.
+    #[test]
+    fn a_failure_is_not_cached_so_the_next_ask_tries_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "exit 7");
+        assert_eq!(login_path_for(shell.as_os_str(), None), None);
+        let cached = {
+            let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .as_ref()
+                .map(|entry| entry.shell.as_os_str() == shell.as_os_str() && entry.home.is_none())
+                .unwrap_or(false)
+        };
+        assert!(!cached, "a failed ask was written to the cache");
+        // Same shell, same cache key, and now it answers: the failure was not a fact.
+        std::fs::write(&shell, "#!/bin/sh\necho PATH=/second/try/bin\n").unwrap();
+        assert_eq!(
+            login_path_for(shell.as_os_str(), None).map(|p| p.to_string_lossy().to_string()),
+            Some("/second/try/bin".into()),
+            "a failure is not a cached answer"
+        );
+    }
+
+    /// `#1149`: the person's rc files run before `env`, so a line they print beginning `PATH=`
+    /// arrived first and shadowed the real answer. And a directory may hold a space, so the value
+    /// is not trimmed.
+    #[test]
+    fn the_last_path_line_is_the_one_the_shell_exported() {
+        let out = "PATH=/shadowed/by/rc\nEDITOR=vi\nPATH=/opt/my dir/bin:/usr/bin\n";
+        assert_eq!(
+            parse_env(out).map(|p| p.to_string_lossy().to_string()),
+            Some("/opt/my dir/bin:/usr/bin".into())
+        );
+        // The NUL-separated form `env -0` would answer, read the same way.
+        assert_eq!(
+            parse_env("PATH=/shadowed\0FOO=1\0PATH=/real/bin\0")
+                .map(|p| p.to_string_lossy().to_string()),
+            Some("/real/bin".into())
+        );
+        assert_eq!(
+            parse_env("PATH=\n"),
+            None,
+            "an empty value is not an answer"
         );
     }
 
