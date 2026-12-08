@@ -144,6 +144,13 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fi
 fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
     for segment in command.split(|c: char| ";|&()<>`\n".contains(c)) {
         let words: Vec<&str> = segment.split_whitespace().collect();
+        // `#1146`: a wrapper can hand a whole command line to itself — `flock -c 'rm -rf build'`,
+        // `env -S 'rm -rf build'` — and that payload is a program to classify, not a value to skip.
+        if depth < SHELL_DEPTH {
+            for payload in wrapper_payloads(&words) {
+                programs_into(&payload, out, depth + 1);
+            }
+        }
         let Some(at) = program_position(&words) else {
             continue;
         };
@@ -171,13 +178,18 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
 fn program_position(words: &[&str]) -> Option<usize> {
     // `#1085`: `timeout`, `stdbuf`, `flock`, `setsid` and `ionice` were missing, so the wrapper
     // itself was read as the program and the command behind it was never classified.
+    //
+    // `#1146`: `chroot NEWROOT` and `busybox APPLET` are the same shape, and the table is compared
+    // against a word's *basename*, so a wrapper reached through a path (`/usr/bin/env rm …`,
+    // `/bin/nice -n 5 rm …`) is still the wrapper the shell runs.
     const WRAPPERS: &[&str] = &[
         "nohup", "time", "command", "exec", "env", "nice", "xargs", "timeout", "stdbuf", "flock",
-        "setsid", "ionice",
+        "setsid", "ionice", "chroot", "busybox",
     ];
     let mut i = 0;
     while i < words.len() {
         let word = words[i];
+        let name = basename(word);
         if word.contains('=') && !word.starts_with('-') {
             i += 1;
             continue;
@@ -186,13 +198,13 @@ fn program_position(words: &[&str]) -> Option<usize> {
             word,
             // Shell keywords that end one command and introduce the next.
             "do" | "then" | "else" | "elif" | "while" | "until" | "if" | "{" | "}" | "!"
-        ) || WRAPPERS.contains(&word)
+        ) || WRAPPERS.contains(&name)
         {
             i += 1;
             // A wrapper carries its own flags, and some of those take a value.
             while i < words.len() {
                 let next = words[i];
-                if value_flags(word).contains(&next) {
+                if value_flags(name).contains(&next) {
                     i += 2;
                     continue;
                 }
@@ -205,7 +217,7 @@ fn program_position(words: &[&str]) -> Option<usize> {
             // `#1085`: a wrapper can take a bare argument of its own before the program —
             // `timeout 5 cmd`, `flock /tmp/l cmd` — and the loop above stops on it, so the
             // duration or the lock file was returned as the program.
-            let mut own = wrapper_operands(word);
+            let mut own = wrapper_operands(name);
             while own > 0 && i < words.len() && !words[i].starts_with('-') {
                 i += 1;
                 own -= 1;
@@ -257,11 +269,11 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
             "--replace",
         ],
         "nice" => &["-n", "--adjustment"],
-        // `-u NAME`, `-C DIR`, `-S STRING` take a value; `-i` and `-0` do not.
+        // `-u NAME`, `-C DIR` take a value; `-i` and `-0` do not. `-S STRING` is absent on purpose:
+        // the string it takes is a command line, walked by [`wrapper_payloads`] (`#1146`).
         "env" => &[
             "-u",
             "-C",
-            "-S",
             "--unset",
             "--chdir",
             "--block-signal",
@@ -273,29 +285,74 @@ fn value_flags(wrapper: &str) -> &'static [&'static str] {
         // `timeout 5 cmd`: the duration is a bare word, counted by [`wrapper_operands`].
         "timeout" => &["-s", "-k", "--signal", "--kill-after"],
         "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
-        // `flock FILE cmd`: `-c CMD` takes the command as a value, the file is the bare operand.
-        "flock" => &[
-            "-w",
-            "-E",
-            "-c",
-            "--timeout",
-            "--conflict-exit-code",
-            "--command",
-        ],
+        // `flock FILE cmd`: the file is the bare operand. `-c CMD` is absent on purpose — its
+        // argument is a command line, walked by [`wrapper_payloads`], not a value to skip (`#1146`).
+        "flock" => &["-w", "-E", "--timeout", "--conflict-exit-code"],
         "ionice" => &["-c", "-n", "-p", "--class", "--classdata", "--pid"],
+        // `chroot NEWROOT cmd`: the root is the bare operand, counted by [`wrapper_operands`].
+        "chroot" => &["--userspec", "--groups"],
         _ => &[],
     }
+}
+
+/// The flags whose next word is a *command line* the wrapper runs, not a value it consumes.
+///
+/// `#1146`: both used to sit in [`value_flags`], so the skip consumed the payload's first word and
+/// `flock -c 'rm -rf build'` was classified as `flock` — harmless — with the `rm` never looked at.
+fn command_flags(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        "flock" => &["-c", "--command"],
+        "env" => &["-S", "--split-string"],
+        _ => &[],
+    }
+}
+
+/// The command lines a wrapper's command flag carries, ready to be classified as programs.
+///
+/// `flock -c 'rm -rf build' /tmp/l` and `env -S 'rm -rf build'` hand a whole line to themselves;
+/// the payload is joined back into one string because the quotes the shell strips are not part of
+/// it, and a value that is not a command (nothing follows the flag) yields nothing.
+fn wrapper_payloads(words: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        let flags = command_flags(basename(word));
+        let Some(flag) = words.get(i + 1) else {
+            continue;
+        };
+        if !flags.contains(flag) {
+            continue;
+        }
+        let rest = &words[i + 2..];
+        if rest.is_empty() {
+            continue;
+        }
+        out.push(
+            rest.join(" ")
+                .trim_matches(|c: char| c == '"' || c == '\'' || c == '\\')
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// The last component of a word: `/usr/bin/env` is the program `env`, and `\env` is `env`.
+///
+/// `#1146`: the wrapper table was compared against the raw token, so a wrapper written with a path
+/// was read as the program and the command behind it went unclassified.
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
 }
 
 /// How many bare words after a wrapper's flags are the wrapper's own arguments, not the program.
 ///
 /// `#1085`: `timeout` and `flock` take one each — `timeout 5 rm -rf build`, `flock /tmp/l rm -rf
 /// build` — and with the duration or the lock file read as the program, the destructive command
-/// behind the wrapper never reached [`program_danger`]. The rest take none: `setsid rm …` and
-/// `stdbuf -oL rm …` are a wrapper and then the program.
+/// behind the wrapper never reached [`program_danger`]. `#1146` added `chroot NEWROOT cmd` to the
+/// same shape. The rest take none: `setsid rm …` and `stdbuf -oL rm …` are a wrapper and then the
+/// program.
 fn wrapper_operands(wrapper: &str) -> usize {
     match wrapper {
-        "timeout" | "flock" => 1,
+        "timeout" | "flock" | "chroot" => 1,
         _ => 0,
     }
 }
@@ -490,6 +547,36 @@ mod tests {
             "stdbuf -oL grep x y",
         ] {
             assert_eq!(danger(cmd), None, "{cmd}");
+        }
+    }
+
+    /// `#1146`: the fourth round on the same hole. A wrapper reached through a path
+    /// (`/usr/bin/env rm`, `/bin/nice -n 5 rm`), one the table never named (`chroot`, `busybox`),
+    /// and a wrapper's *command* flag (`flock -c`, `env -S`) each hid the program, so all eight
+    /// ran with no approval card under the default `dangerous` policy.
+    #[test]
+    fn a_wrapper_behind_a_path_or_a_command_flag_still_names_the_program() {
+        for cmd in [
+            "rm -rf build",
+            "/usr/bin/env rm -rf build",
+            "/bin/nice -n 5 rm -rf build",
+            "chroot /x rm -rf build",
+            "busybox rm -rf build",
+            "flock -c 'rm -rf build' /tmp/l",
+            "env -S 'rm -rf build'",
+            "env -i rm -rf build",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // ...and the same wrappers over ordinary work are still not a reason to stop.
+        for cmd in [
+            "/usr/bin/env true",
+            "busybox ls",
+            "chroot /x ls",
+            "flock -c 'cargo fmt --all' /tmp/l",
+            "env -S 'echo hi'",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }
     }
 
