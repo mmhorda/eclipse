@@ -44,9 +44,12 @@ const MAX_LINKED_DEPTH: usize = 4;
 pub const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 
 pub(crate) const PREAMBLE: &str =
-    "Skills are saved procedures. When a task matches one, call `skill_view` \
-with its name to load it before you start, and follow it. `skill_view` with a `path` loads a \
-file the skill links.";
+    "Skills are saved procedures, and this install's standards for a kind of work. Before \
+replying, scan the list below: if a skill matches, or is even partly relevant, you MUST load it \
+with `skill_view` before you start and follow it. Err on the side of loading — carrying context \
+you did not need costs far less than missing a step. Load it even when you believe `shell` and \
+`read_file` alone would do; that belief is exactly when the skill gets skipped. `skill_view` with \
+a `path` loads a file the skill links.";
 
 /// Where a skill was found. Decides who wins a name clash, and is what `skills list` prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1447,6 +1450,65 @@ do not edit it to make this test pass."
         assert!(
             resolve_inside(&dir, "references/inside").is_ok(),
             "a link that stays inside is fine"
+        );
+    }
+
+    /// The preamble is the only pressure to load anything, and it used to be one polite
+    /// sentence: measured on a live install, three prompts that plainly matched a shipped skill
+    /// loaded none of them (`#1197`). The wording below is what made the local model load the
+    /// right skill first, every time, so each clause is pinned here.
+    #[test]
+    fn the_preamble_says_to_load_a_relevant_skill_and_pre_empts_the_excuse() {
+        assert!(
+            PREAMBLE.contains("MUST"),
+            "loading is an instruction, not a suggestion: {PREAMBLE}"
+        );
+        assert!(
+            PREAMBLE.contains("partly relevant"),
+            "a near match has to count, or the model waits for an exact one"
+        );
+        assert!(
+            PREAMBLE.contains("shell") && PREAMBLE.contains("read_file"),
+            "the excuse that has to be overruled is 'I could do this with the tools alone'"
+        );
+        assert!(
+            PREAMBLE.contains("`path`"),
+            "the linked-file form of `skill_view` still has to be described"
+        );
+    }
+
+    /// A shipped skill that does not parse is invisible on the machine that installed it, and
+    /// nothing there prints the warning — a release install has no checkout to notice it in
+    /// (`#1198`). So the repository's own skills are parsed by the repository's own parser.
+    #[test]
+    fn every_shipped_skill_parses_and_says_when_to_use_it() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).expect("the repository ships a skills/ directory") {
+            let path = entry.unwrap().path();
+            if !path.is_dir() {
+                continue;
+            }
+            let file = path.join(SKILL_FILE);
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let skill = parse(&text).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            assert!(
+                skill.meta.description.starts_with("Use "),
+                "{}: the description is the trigger and has to name one — {:?}",
+                file.display(),
+                skill.meta.description
+            );
+            assert!(
+                !skill.meta.requires.is_empty(),
+                "{}: say which tools it expects (`requires:`) so the index can show it",
+                file.display()
+            );
+            seen += 1;
+        }
+        assert!(
+            seen >= 8,
+            "the install ships {seen} skills; six were added with the two original ones"
         );
     }
 }
