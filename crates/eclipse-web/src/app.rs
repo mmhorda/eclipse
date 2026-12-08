@@ -7292,6 +7292,14 @@ async fn steer_run(
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return error(StatusCode::BAD_REQUEST, "invalid run id").into_response();
     }
+    // `#1157`: a `!` line is neither a verb nor prose — `chat` refuses it, and this path queued it
+    // as a prompt instead, so `!ls` typed while a run was streaming reached the model as a
+    // follow-up. The refusal is answered before the run is looked up: a settled run answers 404,
+    // which the page reads as "this becomes the next turn", and that is exactly the road a `!` line
+    // must not take. The sentence is `chat`'s own — one table, one wording.
+    if let Some(answer) = verb::bang_refusal(&req.message, st.terminal.enabled) {
+        return error(StatusCode::CONFLICT, answer.text).into_response();
+    }
     let steer = st
         .cancels
         .lock()
@@ -16558,6 +16566,49 @@ mod tests {
             eclipse_core::tools::icon("read_file"),
             "a tool the map knows keeps its face"
         );
+    }
+
+    /// `#1157`: `chat()` refuses a leading `!` — the dashboard runs no shell, and forwarding the
+    /// line would turn "run this" into "ask the model about this". The steer path had no such check
+    /// and pushed the text into the run's queue, so `!ls` typed while a run was streaming reached
+    /// the model as a follow-up: the exact behaviour `bang_refusal` exists to prevent, reachable by
+    /// waiting for a run to start.
+    #[tokio::test]
+    async fn a_bang_line_is_refused_on_the_steer_path_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let steer = eclipse_core::steer::Steer::new();
+        st.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            "abc123".to_string(),
+            LiveRun {
+                session: "s1".into(),
+                cancel: Cancel::new(),
+                steer: steer.clone(),
+            },
+        );
+        let app = router(st);
+        let r = app
+            .clone()
+            .oneshot(steer_req("abc123", json!("!ls -la")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let said = text(r).await;
+        assert!(
+            said.contains("`!command` runs a shell in a terminal and nowhere else"),
+            "the refusal is the one `chat` gives: {said}"
+        );
+        assert!(
+            steer.waiting().is_empty(),
+            "nothing was queued for the model"
+        );
+        // Words that are not a bang still queue: the refusal is about the `!`, not the steer path.
+        let r = app
+            .oneshot(steer_req("abc123", json!("use the smaller file")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(steer.waiting().len(), 1);
     }
 
     /// `#645`: the word reaches the run by the session the composer is holding, because a page has
