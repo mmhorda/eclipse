@@ -28,8 +28,10 @@ not be verified are marked **(unverified)** and collected under
 ## Workspace and crate layout
 
 Cargo workspace, version `0.12.3`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`.
-The floor is checked: `ci.yml`'s `msrv` job builds and tests on exactly that toolchain, and 1.95 is
-the number that job found rather than the 1.75 the manifests used to claim (#241).
+The floor is checked: `ci.yml`'s `msrv` job builds every target, the tests included, on exactly
+that toolchain, and 1.95 is the number that job found rather than the 1.75 the manifests used to
+claim (#241). It compiles and does not run the suite: `verify` is the one home for that, so a
+wall-clock test that flakes on a shared runner cannot block a release (#1134).
 
 ```
 eclipse-cli      → eclipse-core
@@ -4822,8 +4824,8 @@ Other honest limits found while documenting:
 - Whether `fetch` SSRF pinning holds behind `HTTP(S)_PROXY` is **unverified**.
 - Non-Unix behaviour is untested; Unix-only protections (`0600`, process-group kill)
   are compiled out or weaker there.
-- ~~The MSRV is declared but not checked in CI.~~ `ci.yml`'s `msrv` job builds and tests on
-  `rust-version = 1.95`, so the floor is enforced (#241).
+- ~~The MSRV is declared but not checked in CI.~~ `ci.yml`'s `msrv` job builds every target on
+  `rust-version = 1.95`, so the floor is enforced (#241); the suite runs in `verify` only (#1134).
 - Release packaging: see the README. `cargo package --workspace --allow-dirty --offline`
   was re-run while writing these docs: `eclipse-core` verifies green; `eclipse-cli` and
   `eclipse-web` package but their verification builds fail offline, because a packaged

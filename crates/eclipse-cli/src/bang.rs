@@ -305,8 +305,19 @@ pub async fn run_within(script: &str, cwd: &Path, sandbox: &Sandbox, ceiling: Du
         false
     };
     // Belt and braces: even a reader whose pipe is somehow still open must not hold the pane.
+    //
+    // One deadline for the set (`#1134`). `DRAIN_GRACE` is what the *person* waits, so spent per
+    // reader it is two waits on any command that writes both streams: the loop below is a `for`,
+    // and a broken drain therefore froze the composer for twice the window the constant names. A
+    // reader gets whatever is left of the window, and the last one may get nothing — which is the
+    // honest answer, because the pane is already late.
+    let deadline = tokio::time::Instant::now() + DRAIN_GRACE;
     for reader in readers {
-        let _ = tokio::time::timeout(DRAIN_GRACE, reader).await;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let _ = tokio::time::timeout(left, reader).await;
     }
     let output = seen.lock().map(|t| t.clone()).unwrap_or_default();
     let truncated = cut.load(std::sync::atomic::Ordering::Relaxed);
@@ -352,8 +363,9 @@ fn kill_group(pid: u32) {
     let _ = pid;
 }
 
-/// How long a reader may take to see EOF after the command's group has been stopped. A pipe held
-/// open by something outside the group is not worth freezing the pane for.
+/// How long the readers may take, together, to see EOF after the command's group has been
+/// stopped. A pipe held open by something outside the group is not worth freezing the pane for,
+/// and the window is shared rather than granted per pipe (`#1134`).
 const DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 /// Stop the command and everything it started, then reap it (`#583`).
@@ -531,8 +543,13 @@ mod tests {
             Duration::from_secs(10),
         ));
         let took = started.elapsed();
+        // Three seconds, not two (#1134). The sleeper is five seconds and the ceiling is ten, so
+        // three still fails a drain that waits for the background process outright — and two was
+        // a bound measured against a one-window worst case on an idle machine, where a loaded CI
+        // runner came back at 2.14 s. What this test owns is "did not wait for the sleeper", not
+        // "this box scheduled a subshell inside 900 ms".
         assert!(
-            took < Duration::from_secs(2),
+            took < Duration::from_secs(3),
             "`sleep 5 &` held the call for {took:?}: the drain waited for the background process"
         );
         assert!(
