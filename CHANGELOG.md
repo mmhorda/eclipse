@@ -6,6 +6,120 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Telegram
+- **An attachment is fetched inside the turn, not in the poll loop** (#1138). `ingest` was awaited
+  in the `getUpdates` loop while its download allowed 300 s, so one large photo on a slow link froze
+  the poll for every chat and every bot on the token — the same rule `#868` already wrote down for
+  replies, applied to the other half of the work. The allow check still runs first.
+- **An inbound file is bounded before it is buffered, and the inbox is pruned** (#1139). The whole
+  body was read into memory and only then compared to the picture cap, and documents, video and
+  audio were written out at any size into a `tmpfs`. A declared `file_size` past the ceiling is now
+  answered with no request at all, the body is streamed against a hard ceiling, and a per-chat inbox
+  drops its oldest files past 128 MB / 32 files.
+- **A cancelled gate takes its card down instead of leaving it pressable** (#1140). `/stop`, Ctrl-C
+  or a gateway going away dropped the `PendingCard` future while it was suspended on the receiver,
+  so the entry stayed, the token stayed live and a press then rewrote the card to
+  `✅ allowed — running it` for a call that would never run. The guard removes the entry on drop and
+  rewrites the card as expired.
+- **A command is read from the words sent, before the quote and the notes** (#1141). The prompt was
+  decorated with the quoted message and with a note per attachment and the command table was then
+  consulted on the decorated line, so `/stop` sent as a reply arrived as `[reply to Max: …]\n/stop`
+  and went to the model — the exact behaviour `#1095` shipped the table to end.
+- **A reply is split by UTF-16 code units, which is what 4096 counts** (#1142). `chars()` counted
+  Unicode scalar values, so every astral-plane character cost one unit instead of two and a reply of
+  2049 to 4096 emoji went out as one chunk of up to 8192 units; `sendMessage` answered 400, which
+  no retry policy makes go away, and the answer was lost after the turn had spent itself.
+- **A press is acknowledged before the work it starts, and the card calls retry a 429** (#1143).
+  `answerCallbackQuery` was sent after `press` had made its own model-list or model-switch calls, so
+  the spinner could hang past the Bot API's window, and only `sendMessage` carried a retry policy:
+  `answerCallbackQuery`, `editMessageText` and `deleteMessage` treated a 429 as a plain failure and
+  lost the acknowledgement, the card and the delete with it.
+- **A voice note is transcribed on the config the lane was started with** (#1144). `transcribe`
+  resolved `Config::load(None)`, so a gateway started with `--config` or a profile overlay that sets
+  `[audio] transcribe` transcribed on a different route than the agent it feeds — or not at all, the
+  error swallowed by `.ok()?`. The lane now reads the `config_path` and `profile` its state holds.
+- **"Allow for this session" is scoped to the chat it was pressed in** (#1145). The grant was keyed
+  on the bot's session id, which is one row per bot, so in a group chat one person pressing
+  `🟢 Allow for this session` auto-approved that tool for the same bot in every allowed chat,
+  including a DM with somebody else, and the grant never died. The key is `(bot, chat, tool)`, and
+  `/new` drops the grants of the conversation it files.
+
+### Sandbox
+- **The risk classifier sees a wrapper behind a path, a `chroot`/`busybox` call, and a command flag**
+  (#1146). `program_position` tested the raw token against the wrapper table before any prefix was
+  stripped, and `-c`/`-S` were treated as flags whose following word is a value, so `/usr/bin/env rm
+  -rf build`, `chroot /x rm -rf build`, `busybox rm -rf build`, `flock -c 'rm -rf build'` and
+  `env -S 'rm -rf build'` all classified as harmless and ran with no approval card under the default
+  `shell = "dangerous"` policy. The table is read from the word's basename, `chroot` and `busybox`
+  carry their operand rules, and a command flag's argument is walked as a command line; all eight
+  spellings are in the module's own tests.
+- **A denial is not escalated by a different path that happens to exist** (#1151). `contradicts_facts`
+  matched the path a claim was about as a substring anywhere in the recorded facts, so a `deny` that
+  named `src/missing.rs` was overturned because `src/main.rs` existed. The comparison is now on the
+  path the claim is about, by equality or a `/`-boundary suffix.
+
+### CLI
+- **`/reasoning --global` under a profile writes where `config set` writes** (#1152). `Change::Global`
+  still called `set_one` with the base path, so under `--profile work` it wrote the base
+  `config.toml`, left the overlay untouched, and printed "written to <base>, and in force here" for
+  a value the overlay could be pinning. It goes through the same `Where`-based writer as `config
+  set`, so the file named in the answer is the file that won.
+
+### Tools
+- **`read_file` reads an empty file with a `limit`, and names why a page fitted nothing** (#1147). An
+  empty file answered `Ok("")` alone but `line 1 is past the end (0 lines)` once a `limit` was
+  given, and a single line of `max_bytes - 95 … max_bytes - 1` bytes was refused as "longer than
+  `tools.max_output_bytes`" because the 96-byte trailer is reserved inside the same cap. An empty
+  file is empty for any `first == 1`, and a line that misses the page is refused by its own size
+  against the page's room.
+- **`execute_code` keeps a shebang's flags, and honours one below a blank line** (#1150). The
+  interpreter was resolved from `language` and the flags a shebang named were dropped, so
+  `#!/usr/bin/env python3 -u` ran unbuffered-nowhere and a shebang on line 2 silently ran as `sh`
+  even though the schema says the declaration is optional, not positional. The flags are written
+  back to the same approved interpreter through `env -S`, and the declaration is read from the first
+  non-blank line.
+- **An audiobook is audio, and a giant WAVE is still wave** (#1153). `M4B ` was labelled
+  `video/mp4`, so a chaptered audiobook was served with a video type, and `RF64`/WAVE64 had no arm
+  at all. `M4B` is `audio/mp4` (`M4V` stays video) and both large-WAVE forms sniff as WAV.
+- **A headerless `pcm` reply is reported as pcm, not as a contradiction** (#1154). `speak` said "the
+  route answered audio bytes rather than pcm" for a pcm body with no container header — which is
+  exactly what a pcm route sends. The note names the format instead.
+- **`tool_describe` has a face, and the placeholder is decided once** (#1155). The icon table had an
+  exact arm for `tool_call` and reached `tool_search` through `family()`, but `tool_describe` wore
+  `▫️`; the guard shipped with `#1124` could not see it because `tool_describe` is not in its
+  `OFFERED` list. It wears `📋`, the test covers the deferral trio and a plugin-shaped name, and an
+  unknown tool is drawn with no face at all — the TUI's choice — through one core helper the
+  dashboard rows share.
+
+### Environment
+- **A child whose floor answers nothing still gets the inherited `PATH`** (#1148). When
+  `path_floor()` returned nothing, `scrub` handed the child no `PATH` at all, so a command that
+  would have found its tool by the inherited path did not. Both the floor and `scrub` fall back to
+  the inherited value; `KEPT` is untouched, so the provider-key scrub is unchanged.
+- **The login shell is asked without holding the cache lock, and a failure is not remembered**
+  (#1149). A 3 s bounded spawn ran under a held `std::sync::Mutex`, so one slow ask stalled every
+  other child builder; a timeout was cached as "no login PATH" for the life of the process; and the
+  parse took the first `PATH=` line, which is rc output rather than `env`'s. The lock is released
+  across the spawn, only an answer is cached, and the last `PATH=` line wins.
+
+### Dashboard
+- **`+ New session`, delete and submit disown the read in flight** (#1156). A `loadSession` that was
+  still streaming repainted the pane after the list had moved on, so a new session could be filled
+  with the old conversation's tail. `disownRead()` bumps the read sequence at all three points, and
+  the reader also refuses while a run is busy.
+- **`!command` is refused on the steer path too** (#1157). `chat()` answered a leading `!` with the
+  sentence that says `!command` only runs in a terminal, but `steer_run` pushed the text straight
+  into the run's queue, and the page routes every non-`/` line there while a run is active — so
+  `!ls` typed mid-run reached the model as a follow-up prompt. The same refusal now runs before the
+  run lookup, answered in the shape the page's steer path reads.
+
+### Docs
+- **Three Telegram sentences the code contradicts** (#1158). `USER.md` still said `📡` marks an
+  endpoint row (`#1123` removed the glyph) and that the provider step appears when the configuration
+  declares more than one *route* (the gate is on endpoints, and lanes sharing one endpoint are one
+  row), and the grant sentence described the key the bot no longer uses. Neighbouring sentences
+  found false by the same grep are corrected with them.
+
 ## [0.24.13] — 2026-12-08
 
 ### Tests
