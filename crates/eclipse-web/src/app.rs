@@ -20114,6 +20114,63 @@ model = \"small\"
         );
     }
 
+    /// `#1156`: the counter is what disowns a read in flight, and only `loadSession` bumped it — so
+    /// `+ New session`, a delete and a submitted line emptied the pane and then let the read they had
+    /// overtaken paint the transcript it was holding, over the new one, and set `sessionId` back to
+    /// the session the person had left. Every takeover bumps the same counter the guard compares
+    /// against, and the guard also asks whether a run has taken the pane.
+    #[test]
+    fn a_new_session_a_delete_and_a_submit_disown_the_read_in_flight() {
+        let bump = function_body(INDEX_HTML, "disownRead").expect("one way to disown a read");
+        assert!(
+            bump.contains("sessionSeq++"),
+            "the helper bumps the counter the guard reads: {bump}"
+        );
+        let loads = function_body(INDEX_HTML, "loadSession").expect("loadSession");
+        assert!(
+            loads.contains("const owner = () => seq === sessionSeq && !busy;"),
+            "the guard is the counter and the run that may have taken the pane: {loads}"
+        );
+        // `+ New session`: the empty pane is a takeover, and the disown comes before it is emptied.
+        let new_btn = INDEX_HTML
+            .split("document.getElementById('new').addEventListener")
+            .nth(1)
+            .expect("the new-session button");
+        let disowned = new_btn
+            .find("disownRead()")
+            .expect("the empty pane disowns a read in flight");
+        let cleared = new_btn
+            .find("setView('session')")
+            .expect("the pane is switched");
+        assert!(
+            disowned < cleared,
+            "the read is disowned before the pane is emptied: {new_btn}"
+        );
+        // The delete: the list is rebuilt from the store, so a read that started before it cannot
+        // paint the pane afterwards.
+        let branch = INDEX_HTML
+            .split("if (act === 'delete')")
+            .nth(1)
+            .expect("the delete branch");
+        let write = branch
+            .find("sessionWrite(id, 'delete')")
+            .expect("the write");
+        assert!(
+            branch[write..].contains("disownRead()"),
+            "the delete disowns the read: {branch}"
+        );
+        // And a submitted line, which takes the pane over from whatever was being read.
+        let submit = function_body(INDEX_HTML, "submit").expect("submit");
+        assert!(
+            submit.contains("disownRead()"),
+            "a turn owns the pane it paints into: {submit}"
+        );
+        assert!(
+            INDEX_HTML.matches("disownRead()").count() >= 4,
+            "the helper plus the three takeovers"
+        );
+    }
+
     /// `#1104`: the stream is read by the wire format, not by a blank line in a string. The old
     /// shape split on `\n\n` and welded `data:` lines with `.trim()`, which tore a multi-line
     /// payload in half and lost the JSON; `\r\n` never framed at all.
