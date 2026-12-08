@@ -6,6 +6,38 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.19] — 2026-12-08
+
+### Terminal
+- **A new session starts clean** (#1183). `/new` found the welcome pane still in the transcript and
+  handed it back to be reused — right about the model, wrong about the screen. A block that has been
+  printed lives in the terminal's scrollback for good (`terminal.clear()` reaches only the live
+  window), so the pane was printed a second time underneath the first, and a third on the next
+  `/new`. The command now pushes no pane at all: the note it already wrote (`· new session`) is what
+  a new screen says, and the launch copy stays where it was printed. `start_new_session` takes no
+  argument, so the reuse cannot come back.
+- **The panel's flare rows are this session's** (#1183). The section read the box-wide ledger, so a
+  brand-new session inherited every run the machine had ever done and three old failures popped the
+  section open on a clean screen. The rows come from `flare_runs_for` — `state = 'running' OR parent
+  = ?`, where `parent` is the session that fired the run — and a run still going is drawn wherever it
+  was started, because `#1166`'s case is a run that has not finished. `panel::Scope` decides whose
+  failure is news, so the dashboard's panel keeps its box-wide view while a new screen stays closed.
+- **A call reads the way the other two surfaces say it** (#1179, part C). The terminal's last private
+  vocabulary is gone: `Block::Tool` draws `present`'s phrase (`Running`), the one argument worth a
+  block — a command — as a `│`-gutter line under it, and the verdict as a count (`exit 0 · 14 lines`)
+  beside the glyph, arriving with the result and never while the call is running. Two identical
+  finished calls in a row collapse to `×2` while the first is still on screen; once it is in the
+  scrollback both are drawn, because a terminal cannot rewrite a row it has already printed.
+
+### Tests
+- **The lane-ordering tests wait on events, not on a window** (#1176).
+  `a_stubbed_telegram_update_reaches_the_right_bot_and_reuses_its_session_id` and
+  `two_bots_sharing_a_lane_answer_only_when_addressed` asserted how many replies arrived inside five
+  seconds, which under the full suite is a race with the runner's scheduler: it failed on untouched
+  `develop`, and took out `msrv` on a release pull request. The count is still the assertion;
+  `FakeTelegram` publishes it over a `watch` channel and the tests await the nth event, with the
+  ceiling a hang guard rather than the substance of the claim.
+
 ## [0.24.18] — 2026-12-08
 
 ### Dashboard
