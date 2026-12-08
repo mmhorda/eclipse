@@ -2859,3 +2859,19 @@ neither takes a direct push. A change is a short-lived branch (`feat/…`, `fix/
 `main` moves only by a pull request from `develop`, and the tag is cut on `main` after the
 release workflow has attached the artefacts. Both branches are protected: a pull request is
 required, `verify` must pass, force pushes and deletions are refused.
+
+
+## Verification (`#1229`)
+
+- Part A — the command: `eclipse verify` with a recipe at `.eclipse/environment.json`, the three
+  verdicts, `--detect-only` / `--save` / `--json` / `--phase` / `--timeout`, and exit codes
+  `0`/`1`/`2`/`4`. Engine in `eclipse-core/src/verify.rs`, door in `eclipse-cli/src/verify_cli.rs`.
+- Part B — the gate (**shipped**): after a run writes files (`write_file`, `patch`), `verify` runs
+  against the workspace it wrote into. A shell heredoc write is invisible to it, which is stated in
+  `docs/TECHNICAL.md` rather than guessed at. `fail` means the run is not finished and the failing phase's
+  output goes back to the model; `unverified` is stated in the report and never blocks. New config
+  key `[agent] verify_gate = off|warn|block`, default `warn` — a wrong recipe on someone's tree must
+  never brick daily work. A config key is a shape change: bump `CONFIG_VERSION` and write the next
+  `tests/fixtures/starter-v<N>.keys` in the same commit.
+- Not in either part: the `start` phase and its readiness poll, which a recipe may declare and
+  which reports `unverified` until it is written.

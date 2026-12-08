@@ -355,6 +355,12 @@ pub struct Agent {
     attachments: Option<crate::attachments::Store>,
     system_prompt: String,
     max_iterations: usize,
+    /// `[agent] verify_gate` (`#1229` part B): what a run does when the workspace it wrote into
+    /// declares a verification recipe and that recipe does not pass.
+    verify_gate: crate::verify_gate::Gate,
+    /// The tree a run's writes belong to, for the gate. Kept here rather than recomputed so the
+    /// gate and the tools agree about where "the workspace" is.
+    workspace_root: std::path::PathBuf,
     context_budget_tokens: usize,
     /// Set by `/compress`: plan every request from here on as if the budget were reached, so the
     /// middle of the session is replaced by the handoff even when it would have fitted.
@@ -938,6 +944,10 @@ impl Agent {
             attachments: None,
             system_prompt,
             max_iterations: max_iterations.max(1),
+            // The safe default: state the outcome, never block. `from_config_for` sets both from
+            // the config, so only a hand-built agent runs on these.
+            verify_gate: crate::verify_gate::Gate::Warn,
+            workspace_root: std::path::PathBuf::from("."),
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
@@ -986,6 +996,17 @@ impl Agent {
     /// [`RunOptions::max_iterations`]. 0 is read as 1.
     pub fn with_max_iterations(mut self, iterations: usize) -> Self {
         self.max_iterations = iterations.max(1);
+        self
+    }
+
+    /// `#1229` part B: the mode for the verify gate, and the tree it gates.
+    pub fn with_verify_gate(
+        mut self,
+        gate: crate::verify_gate::Gate,
+        workspace: std::path::PathBuf,
+    ) -> Self {
+        self.verify_gate = gate;
+        self.workspace_root = workspace;
         self
     }
 
@@ -2363,6 +2384,7 @@ impl Agent {
         )
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_autotitle(cfg.sessions.autotitle)
+        .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
         .with_routes(routes, chain.source)
         .with_off_chain(off_chain)
         .with_off_chain_dials(off_chain_dials)
@@ -3865,6 +3887,10 @@ Rules, and an answer that breaks them is thrown away whole:
         // the retry can happen: the run then reports the parse error rather than a budget error it
         // did not really hit.
         let mut schema_miss: Option<(String, String)> = None;
+        // `#1229` part B: the paths this run wrote, and how many times the verify gate has handed
+        // a failure back. Both outlive a turn, because a retry *is* another turn.
+        let mut wrote: Vec<std::path::PathBuf> = Vec::new();
+        let mut gate_attempts: usize = 0;
         // The budget this run was given, not the agent's default: `run --max-iterations 3`
         // and the dashboard's POST body are per run, and the error has to name the number
         // that actually applied.
@@ -4206,7 +4232,7 @@ Rules, and an answer that breaks them is thrown away whole:
             let reply_seq = self.store.last_seq(session_id)?;
 
             if reply.tool_calls.is_empty() {
-                let text = reply.content.unwrap_or_default();
+                let mut text = reply.content.unwrap_or_default();
                 if let Some(validate) = validate {
                     if let Err(error) = validate(&text) {
                         // One retry, and the parse error is the feedback: a model that is told
@@ -4236,6 +4262,29 @@ Rules, and an answer that breaks them is thrown away whole:
                         });
                         *turns = turn + 1;
                         return Err(Error::Unparsed { error, reply: text });
+                    }
+                }
+                // `#1229` part B: a run that wrote into a workspace with a recipe is not
+                // finished until the recipe has run. `block` turns a failing phase into work for
+                // the model; `warn` states it and lets the run end; `unverified` is stated in
+                // both modes and never blocks.
+                match crate::verify_gate::gate(
+                    self.verify_gate,
+                    &wrote,
+                    &self.workspace_root,
+                    &mut gate_attempts,
+                ) {
+                    crate::verify_gate::Decision::Silent => {}
+                    crate::verify_gate::Decision::Notify(sentence) => {
+                        text.push_str("\n\n");
+                        text.push_str(&sentence);
+                    }
+                    crate::verify_gate::Decision::Retry(note) => {
+                        let note = Message::user(note);
+                        self.store.append(session_id, &note)?;
+                        history.push(note);
+                        *turns = turn + 1;
+                        continue;
                     }
                 }
                 on_event(AgentEvent::Message(text.clone()));
@@ -4274,6 +4323,25 @@ Rules, and an answer that breaks them is thrown away whole:
             // about one call, and checking them one call at a time would make "did anything
             // run?" depend on how many tools run at once.
             let mut calls: Vec<crate::message::ToolCall> = reply.tool_calls.clone();
+            // Which files this run wrote, for the verify gate. Only the two tools whose purpose
+            // is writing a file: a `shell` heredoc can write anything and cannot be seen from
+            // here, which is a stated limit rather than a guessed one (docs/TECHNICAL.md).
+            for call in &calls {
+                if !matches!(call.function.name.as_str(), "write_file" | "patch") {
+                    continue;
+                }
+                let path = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                    .ok()
+                    .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string));
+                if let Some(path) = path {
+                    let path = std::path::PathBuf::from(path);
+                    wrote.push(if path.is_absolute() {
+                        path
+                    } else {
+                        self.workspace_root.join(path)
+                    });
+                }
+            }
             for call in &mut calls {
                 if cancel.is_cancelled() {
                     *turns = turn + 1;

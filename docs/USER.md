@@ -636,6 +636,75 @@ fix to somebody's file is worse than a sentence naming the line — it is the fi
 exit code is 1. And a **broken skill is named and left alone**: there is no `[skills] disabled` list,
 so there is nothing to repair it into.
 
+### Does it work? `eclipse verify`
+
+`eclipse doctor` says whether the things you configured are reachable. `eclipse verify` answers a
+different question — does the project in front of you actually work — by running the commands the
+project itself declares:
+
+```text
+$ eclipse verify
+Static HTML app: /home/you/proj
+  build      pass          0.08s  node --check /tmp/eclipse-verify-app.js
+  test       unverified    0.00s  (nothing declared)
+             the recipe declares no test commands
+verdict: unverified
+```
+
+The recipe lives at `.eclipse/environment.json` in the project root, and can be as short as a build
+and a test command:
+
+```json
+{
+  "version": 1,
+  "recipe": {
+    "name": "FastAPI app",
+    "kind": "fastapi",
+    "bootstrap": ["uv sync"],
+    "test": ["uv run pytest"],
+    "start": "uv run uvicorn app:app --port 8088",
+    "port": 8088
+  }
+}
+```
+
+**Three verdicts, not two.** A phase that did not run is not a pass: a recipe with a green build and
+no test command reports `unverified`, because parsing a file is not evidence that it does anything,
+and one empty phase cannot be averaged away by a green one. The report is the worst of its phases.
+
+The exit code carries the verdict, so a script can tell "it works" from "nothing was checked":
+`0` pass · `1` fail · `2` unverified · `4` no recipe.
+
+- `--detect-only` prints the recipe this build would propose and runs nothing. Detection never
+  writes, and a tree it does not recognise is a plain refusal rather than a green no-op.
+- `--save` writes the recipe to `.eclipse/environment.json` — the only way one is created.
+- `--json` prints the report as one object: per phase, its command, verdict, exit code, duration,
+  the last lines of its output, and a note when it did not run.
+- `--phase test` runs one phase; the others are reported `unverified`, not omitted.
+- `--timeout N` bounds each phase (default 600 seconds).
+
+`start` is accepted in a recipe and reported `unverified` in this build: the readiness poll and the
+teardown that survives a server are not written yet, and a phase that silently did nothing would be
+worse than one that says so.
+
+#### The gate: `[agent] verify_gate`
+
+A command nobody runs changes nothing, so a run that wrote a file into the workspace is gated by the
+recipe the workspace declares. `[agent] verify_gate` says what happens when it does not pass:
+
+| value | what a run does |
+| --- | --- |
+| `off` | nothing. The command is still there for you to run. |
+| `warn` (default) | states the outcome in the answer and finishes. |
+| `block` | hands the failing phase back to the model as work to do — twice at most — before it may finish. |
+
+`unverified` is stated in every mode and never blocks: it is the report that nothing was proven, not
+a failure to fix. And a workspace with no recipe is silent — a project that has never said how it is
+checked is not being failed by this.
+
+Only `write_file` and `patch` count as writes. A file written through a `shell` heredoc cannot be
+seen, so a run that only used `shell` is not gated.
+
 ### A key nothing reads: `config check`
 
 A typo in the config is not an error. `shell_allowist = ["ls"]` loads, the file looks right, and the

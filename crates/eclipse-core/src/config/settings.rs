@@ -575,6 +575,7 @@ pub fn about(path: &str) -> &'static str {
         ("agent.output_schema", "JSON Schema path or inline JSON every `eclipse run` reply must satisfy; ignored interactively, empty = none"),
         ("agent.system_prompt", "The standing instructions every run starts with, added to the built-in prompt rather than replacing it"),
         ("agent.trace_content", "Record full prompts, tool arguments and results in trace spans (off by default; may log sensitive data)"),
+        ("agent.verify_gate", "After a run writes files: `off`, `warn` (state the recipe's outcome) or `block` (a failing phase goes back to the model, twice)"),
         (
             "agent.prompt_blocks",
             "Standing prompt blocks after system_prompt: `auto` (per model family), a list of names, or `off`",
@@ -945,6 +946,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "vision.mode" => &["native", "text", "auto"],
         // `smart` shipped in #340 and was missing here, so the dashboard's select could not offer
         // the mode the build supports (#546).
+        "agent.verify_gate" => &["off", "warn", "block"],
         "cli.approval" => &["ask", "auto", "smart"],
         "cli.clear_on_exit" => &["screen", "all", "off"],
         "cli.reasoning_display" => &["folded", "full", "hidden"],
