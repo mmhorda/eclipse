@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.17] — 2026-12-08
+
 ### Telegram
 - **A call reads as a sentence, a verdict as a count, and speech as a bubble** (#1174). The
   progress block showed `name · {"path":"…"}` for every call and the first line of every result —
