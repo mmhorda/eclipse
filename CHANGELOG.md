@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.13] — 2026-12-08
+
 ### Tests
 - **`msrv` compiles the workspace instead of running the suite a second time** (#1134). The job ran
   `cargo test --workspace --locked` — the same command `verify.sh` runs, on the same runner image —
