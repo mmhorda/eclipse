@@ -6,6 +6,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Dashboard
+- **A call is a card, and it says what it did** (#1179). The transcript's tool rows were the one
+  place the dashboard still spoke its own dialect: `shell({"command":"…"})`, the arguments as JSON
+  with a size cut to 72 characters, and the result's first line. The words now come from
+  `eclipse_core::present` — the vocabulary `#1174` gave the chat lane — so the same call reads the
+  same way in a chat, on this page and in the terminal: a phrase (`Running`, `Reading plan.md`,
+  `Searching for "voice" in *.rs`), a command in its own monospace block when there is one, and a
+  verdict that counts (`✔ exit 0 · 14 lines`, `12 matches in 3 files`) beside the mark instead of
+  repeating it. The card is a rule down its left tinted by outcome rather than a box, a second
+  identical call while the first is still running collapses to `×2`, and the raw arguments stay
+  one click away because a call that failed is usually understood by reading them. Replay draws
+  the identical card from the store: the live event and `GET /api/sessions/:id` both call
+  `present`, which is the point — one table, three surfaces.
+
 ## [0.24.17] — 2026-12-08
 
 ### Telegram
