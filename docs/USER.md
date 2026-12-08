@@ -705,6 +705,45 @@ checked is not being failed by this.
 Only `write_file` and `patch` count as writes. A file written through a `shell` heredoc cannot be
 seen, so a run that only used `shell` is not gated.
 
+#### No recipe? It runs what it can infer
+
+Writing the file by hand is not a requirement. Where a tree has no declared recipe, `eclipse
+verify` proposes one from the project's shape — `Cargo.toml`, `package.json`,
+`pyproject.toml`, `CMakeLists.txt`, or a single-file `index.html` — runs it, and says which kind of
+recipe it was:
+
+```text
+$ eclipse verify
+Python project (detected): /home/you/proj
+  build      pass          0.42s  python3 -m compileall -q .
+  test       pass          1.10s  python3 -m pytest -q
+verdict: pass
+```
+
+- `declared` is a promise the project made in `.eclipse/environment.json`.
+- `detected` is this build's guess about the shape of a tree. It is run and reported when you ask
+  for it, and **the gate never runs one**: a guess can be expensive and can have side effects, so it
+  stays a command a person invokes, or `--save` to make it a promise.
+
+Two arms propose deliberately nothing. A `Makefile` may put a deploy or a delete in its default
+target, and a page with no inline `<script>` has nothing to parse — both are recognised, both report
+`unverified`, and neither pretends otherwise.
+
+#### The run that writes a recipe cannot pass on it
+
+A recipe is a promise made **before** the work. So when the file is created or modified *during* a
+run, that run's verdict is `unverified` however green the phases were, with the reason stated:
+
+```text
+verification: `C++ game` was written by this run, so it cannot certify it - the recipe states
+nothing before the work and everything after. The build was run and is reported above; from the
+next run in this directory it counts.
+```
+
+The next run in that directory is held to it normally. That is what makes a model-authored recipe
+safe: a model can raise the bar or lower it, but it can never award itself a tick in the same breath,
+and a weakened recipe shows up in the diff and in the report.
+
 ### A key nothing reads: `config check`
 
 A typo in the config is not an error. `shell_allowist = ["ls"]` loads, the file looks right, and the

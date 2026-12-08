@@ -1224,6 +1224,59 @@ than on a discovered subdirectory: one tree, one recipe, one report.
 Nothing about the gate depends on the model's good behaviour: the mode is config, the trigger is a
 tool call that already happened, and the report comes from a process the runtime started.
 
+### Auto-detection, and why a guess may not block (`#1229`, follow-up)
+
+The first cut of `verify` refused a tree with no declared recipe, which made it useless on a fresh
+install — the place it is needed most. It now proposes one from the shape of the tree and runs it,
+under three rules.
+
+**The split is command versus loop, and the loop only accepts promises.** `eclipse verify` uses
+detection because a person typed it and can read the answer; `verify_gate::inspect` loads a declared
+recipe and returns `None` otherwise. That is not caution, it is a bug that ate a box: `cargo test`
+runs test binaries with the crate directory as their cwd, the crate holds a `Cargo.toml`, a detected
+recipe therefore proposes `cargo test --workspace`, and a gate that runs it re-enters the suite that
+is already running — 569 nested cargo processes at load 478 before it was killed. A guess run from
+inside the loop can be both expensive and side-effecting; a declaration is something somebody chose
+and can own.
+
+**`Report::source` is `Declared` or `Detected`, and only a declaration may block.** A detected recipe
+is a guess derived from a file name; a wrong guess that could stop a run would turn a bad table entry
+into a broken afternoon. So `verify_gate::decide` gates the retry on `Source::may_block()`, and the
+CLI prints which kind it ran.
+
+**A guess reports failures and stays quiet about the rest.** The policy table is not symmetric:
+
+| verdict | declared | detected |
+| --- | --- | --- |
+| `Pass` | silent | silent |
+| `Unverified` | **stated** — the project promised a check and did not run one | silent — a guess that proves nothing is not news |
+| `Fail` | stated, or handed back in `block` | stated, never handed back |
+
+The asymmetry is deliberate. "You said how this is checked and it is not being checked" is the draw
+that shipped on `node --check` while reporting "verified", so it stays loud. "My guess about your
+tree proves nothing" is nagging, and a gate that nags gets turned off.
+
+**Two arms propose nothing at all.** A `Makefile` can put a deploy in its default target, and
+`cargo test` means one thing while `make` means whatever the author typed. A single-file HTML page
+with no `<script>` has nothing to parse, and proposing a build for it reported "does not pass" about
+a perfectly good document. Both shapes are recognised, both return no commands, and both report
+`unverified` with the reason in `evidence`.
+
+### Provenance: the run that writes the recipe does not sit the exam (`#1229`)
+
+`verify_gate::inspect` takes the moment the run began. If the project's recipe file was modified at
+or after that moment, the report gets `written_this_run` and its verdict is raised to at least
+`Unverified`. `decide` then states it and never retries it — there is nothing to fix; the next run
+is held to the recipe normally.
+
+The reason is arithmetic rather than distrust of a particular model: a recipe is a promise made
+before the work, and a run that can write the exam and sit it in the same breath would pass a
+`test: ["true"]` and call it verification. The stamp means a model can only ever make promises for
+the *next* run, and a promise it made is honoured by a run with nothing to gain from it.
+
+`[agent] verify_gate` still decides whether any of this is said or acted on at all; `off` skips the
+whole path.
+
 ## Resuming: blocks are rebuilt, not re-run
 
 `tui::app::blocks_from` turns stored records into blocks, and it is the only place that knows the

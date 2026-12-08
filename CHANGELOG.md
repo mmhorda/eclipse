@@ -10,6 +10,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - `eclipse verify`: run the recipe a project declares (`bootstrap`, `build`, `test`) and report
   `pass`, `fail` or `unverified`, each with its own exit code. A tree with no recipe is refused
   rather than guessed at, and detection only proposes (`--detect-only` / `--save`) (`#1229`).
+- `eclipse verify` proposes a recipe when a tree declares none (`Cargo.toml`, `package.json`,
+  `pyproject.toml`, `CMakeLists.txt`, `index.html`) and reports whether the recipe was `declared` or
+  `detected`; a detected recipe never blocks a run, and a `Makefile` or a script-less page is
+  recognised without being run. A recipe written *during* a run cannot certify that run (`#1229`).
+
 
 
 ## [0.24.22] — 2026-12-08

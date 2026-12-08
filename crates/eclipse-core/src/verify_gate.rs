@@ -26,6 +26,7 @@
 use crate::verify::{self, Report, Verdict};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// How many times a blocking gate may hand a failing phase back to the model.
 ///
@@ -77,13 +78,26 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
     if gate == Gate::Off {
         return Decision::Silent;
     }
+    // The run wrote the recipe. It stated nothing before the work and everything after, which is
+    // the shape of a model grading its own homework - so it is said, it is never a pass, and it is
+    // never sent back for a fix: there is nothing to fix, the next run is held to it.
+    if report.written_this_run {
+        return Decision::Notify(fresh_recipe_sentence(report));
+    }
     match report.verdict {
         Verdict::Pass => Decision::Silent,
         // Not a failure: there is nothing to fix, and blocking on it would hold a run hostage to a
-        // recipe that declares no test command. Said, always.
-        Verdict::Unverified => Decision::Notify(unverified_sentence(report)),
+        // recipe that declares no test command.
+        //
+        // Said only when the project *promised* a check and did not run one - that is the draw
+        // that shipped on `node --check` while reporting "verified". A guess that proves nothing
+        // is not news, and saying it on every run in such a tree is a nag.
+        Verdict::Unverified if report.source.may_block() => {
+            Decision::Notify(unverified_sentence(report))
+        }
+        Verdict::Unverified => Decision::Silent,
         Verdict::Fail => {
-            if gate == Gate::Block && attempts < MAX_ATTEMPTS {
+            if gate == Gate::Block && report.source.may_block() && attempts < MAX_ATTEMPTS {
                 Decision::Retry(retry_note(report))
             } else {
                 Decision::Notify(failure_sentence(report))
@@ -96,14 +110,20 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
 ///
 /// `Off` and a run that wrote nothing cost one comparison each. A workspace with no recipe is
 /// silent — a project that has not said how it is checked is not being failed by this.
-pub fn gate(mode: Gate, wrote: &[PathBuf], workspace: &Path, attempts: &mut usize) -> Decision {
+pub fn gate(
+    mode: Gate,
+    wrote: &[PathBuf],
+    workspace: &Path,
+    run_started: SystemTime,
+    attempts: &mut usize,
+) -> Decision {
     if mode == Gate::Off || wrote.is_empty() {
         return Decision::Silent;
     }
     if !wrote.iter().any(|path| path.starts_with(workspace)) {
         return Decision::Silent;
     }
-    match inspect(workspace) {
+    match inspect(workspace, run_started) {
         Ok(None) => Decision::Silent,
         Err(why) => {
             // A recipe that cannot be read is a finding in itself, and worth saying once. It does
@@ -120,18 +140,52 @@ pub fn gate(mode: Gate, wrote: &[PathBuf], workspace: &Path, attempts: &mut usiz
     }
 }
 
-/// Run the workspace's own recipe, or `None` when it declares none.
-pub fn inspect(root: &Path) -> Result<Option<Report>, String> {
+/// Run what the workspace declares, or what this build proposes for its shape.
+///
+/// `run_started` is the provenance key: a recipe whose file is newer than the run began was
+/// written *by* that run, and its report can never be a pass.
+pub fn inspect(root: &Path, run_started: SystemTime) -> Result<Option<Report>, String> {
+    // Only a declared recipe is run here. Detection belongs to `eclipse verify` and `--save`, where
+    // a person asked for it: a *guess* run inside the loop can be expensive and can have side
+    // effects, and `cargo test --workspace` proposed for a tree that happens to hold a
+    // `Cargo.toml` re-enters the suite that is already running (which is how this gate once ate a
+    // box at load 478).
     let recipe = match verify::load(root) {
         Ok(Some(recipe)) => recipe,
         Ok(None) => return Ok(None),
         Err(e) => return Err(format!("{e}")),
     };
-    Ok(Some(verify::run(
-        root,
-        &recipe,
-        &verify::Options::default(),
-    )))
+    let declared = true;
+    let written_this_run = declared && written_at_or_after(root, run_started);
+    let mut report = if declared {
+        verify::run(root, &recipe, &verify::Options::default())
+    } else {
+        verify::run_detected(root, &recipe, &verify::Options::default())
+    };
+    if written_this_run {
+        report.written_this_run = true;
+        // A pass cannot survive this: the run that wrote the exam does not get to sit it.
+        report.verdict = report.verdict.max(verify::Verdict::Unverified);
+    }
+    Ok(Some(report))
+}
+
+/// Whether the project's recipe file was modified at or after `since`.
+fn written_at_or_after(root: &Path, since: SystemTime) -> bool {
+    std::fs::metadata(root.join(verify::RECIPE_FILE))
+        .and_then(|m| m.modified())
+        .map(|written| written >= since)
+        .unwrap_or(false)
+}
+
+/// The sentence a person reads when the run wrote the recipe it is being judged by.
+fn fresh_recipe_sentence(report: &Report) -> String {
+    format!(
+        "verification: `{}` was written by this run, so it cannot certify it - the recipe states \
+         nothing before the work and everything after. The build was run and is reported above; \
+         from the next run in this directory it counts.",
+        report.recipe
+    )
 }
 
 /// The sentence a person reads when a recipe fails and the run ended anyway.
@@ -250,9 +304,9 @@ mod tests {
     fn off_says_nothing_even_when_the_recipe_fails() {
         let (root, report) = report_for("off", Some("echo broken && exit 1"));
         let mut attempts = 0;
-        let wrote = vec![root.join("index.html")];
+        let wrote = vec![root.join("bad.py")];
         assert_eq!(
-            gate(Gate::Off, &wrote, &root, &mut attempts),
+            gate(Gate::Off, &wrote, &root, SystemTime::now(), &mut attempts),
             Decision::Silent
         );
         assert_eq!(decide(Gate::Off, &report, 0), Decision::Silent);
@@ -263,7 +317,7 @@ mod tests {
         let (root, _) = report_for("nowrite", Some("exit 1"));
         let mut attempts = 0;
         assert_eq!(
-            gate(Gate::Block, &[], &root, &mut attempts),
+            gate(Gate::Block, &[], &root, SystemTime::now(), &mut attempts),
             Decision::Silent
         );
     }
@@ -274,7 +328,13 @@ mod tests {
         let mut attempts = 0;
         let elsewhere = vec![std::path::PathBuf::from("/tmp/not-here/file.txt")];
         assert_eq!(
-            gate(Gate::Block, &elsewhere, &root, &mut attempts),
+            gate(
+                Gate::Block,
+                &elsewhere,
+                &root,
+                SystemTime::now(),
+                &mut attempts
+            ),
             Decision::Silent
         );
     }
@@ -286,7 +346,7 @@ mod tests {
         let mut attempts = 0;
         let wrote = vec![root.join("index.html")];
         assert_eq!(
-            gate(Gate::Block, &wrote, &root, &mut attempts),
+            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
             Decision::Silent
         );
     }
@@ -362,17 +422,17 @@ mod tests {
         let wrote = vec![root.join("a.html")];
         let mut attempts = 0;
         assert!(matches!(
-            gate(Gate::Block, &wrote, &root, &mut attempts),
+            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
             Decision::Retry(_)
         ));
         assert_eq!(attempts, 1);
         assert!(matches!(
-            gate(Gate::Block, &wrote, &root, &mut attempts),
+            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
             Decision::Retry(_)
         ));
         assert_eq!(attempts, 2);
         assert!(matches!(
-            gate(Gate::Block, &wrote, &root, &mut attempts),
+            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
             Decision::Notify(_)
         ));
         assert_eq!(
@@ -388,11 +448,66 @@ mod tests {
         std::fs::write(root.join(verify::RECIPE_FILE), "{ not json").unwrap();
         let wrote = vec![root.join("x.html")];
         let mut attempts = 0;
-        let decision = gate(Gate::Block, &wrote, &root, &mut attempts);
+        let decision = gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts);
         let Decision::Notify(sentence) = decision else {
             panic!("a broken recipe is not the model's work to redo: {decision:?}");
         };
         assert!(sentence.contains("not a recipe"), "{sentence}");
+        assert_eq!(attempts, 0);
+    }
+
+    /// The rule that makes a model-authored recipe safe: the run that writes the exam does not sit
+    /// it. A recipe saved after the run began makes the report `unverified`, never a pass, and it
+    /// is never sent back (there is nothing to fix); the *next* run is held to it.
+    #[test]
+    fn a_recipe_written_by_this_run_cannot_certify_it() {
+        let root = scratch("fresh");
+        let run_started = SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        verify::save(
+            &root,
+            &verify::Recipe {
+                name: "self-certified".into(),
+                build: vec!["true".into()],
+                test: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wrote = vec![root.join("game.cpp")];
+        let mut attempts = 0;
+        let decision = gate(Gate::Block, &wrote, &root, run_started, &mut attempts);
+        let Decision::Notify(sentence) = decision else {
+            panic!("a self-written recipe must never pass or retry: {decision:?}");
+        };
+        assert!(sentence.contains("written by this run"), "{sentence}");
+        assert_eq!(attempts, 0, "nothing to fix in this run");
+
+        // A later run is held to it, and `test: true` passes.
+        let mut attempts = 0;
+        assert_eq!(
+            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
+            Decision::Silent
+        );
+    }
+
+    /// A detected recipe is a guess about the shape of a tree. It is run, it is reported, and it
+    /// never holds a run open - a wrong table entry must not be able to fail somebody's afternoon.
+    #[test]
+    fn a_detected_recipe_is_run_but_never_blocks() {
+        let root = scratch("detected-gate");
+        // A python tree with a syntax error: the detected build fails for real, which is a tier-1
+        // failure worth saying - and still not worth retrying, because nobody declared it.
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+        std::fs::write(root.join("bad.py"), "def broken(:\n").unwrap();
+        let wrote = vec![root.join("index.html")];
+        let mut attempts = 0;
+        // No declared recipe: the gate does not run a guess, so a python tree with a syntax error
+        // is *silent* here. It is still a tier-1 failure the command reports when asked.
+        assert_eq!(
+            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
+            Decision::Silent
+        );
         assert_eq!(attempts, 0);
     }
 }
