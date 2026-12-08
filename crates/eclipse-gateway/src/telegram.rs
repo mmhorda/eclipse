@@ -699,30 +699,18 @@ fn run_lane_thread(
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                // After the allow check, never before: an unlisted chat does not get to make
-                // this box download bytes. Before the turn, because the prompt is what the turn
-                // reads — and a voice note that arrives as a path is a question with no words.
-                let got = ingest(
-                    &state,
-                    &client,
-                    &lane.api_base,
-                    &lane.token,
-                    &message,
-                    timings.send_timeout,
-                )
-                .await;
-                let prompt = if got.notes.is_empty() {
-                    prompt
-                } else {
-                    format!("{}\n\n{prompt}", got.notes.join("\n"))
-                };
-                // `#868`: the turn gets its own task and the poll loop keeps reading. Awaiting the
-                // reply inline froze `getUpdates` for every other chat and every other bot on this
-                // token until the slowest tool run finished, with the offset sitting still and the
-                // updates piling up at Telegram. Two turns in one chat still serialise on the
-                // session lock, which is where that rule already lives.
+                // `#868`, `#1138`: the turn gets its own task and the poll loop keeps reading.
+                // Awaiting the reply inline froze `getUpdates` for every other chat and every
+                // other bot on this token until the slowest tool run finished, with the offset
+                // sitting still and the updates piling up at Telegram. The attachment download
+                // belongs in that task for the same reason: `fetch_file` allows a 300 s transfer,
+                // and a 300 s download awaited here was 300 s of a dead lane for every chat on
+                // the token. Two turns in one chat still serialise on the session lock, which is
+                // where that rule already lives.
+                //
+                // The allow check above still comes first: an unlisted chat does not get to make
+                // this box download bytes, and it is a comparison, not a fetch.
                 let turn_rx = shutdown_rx.clone();
-                let got_images = got.images;
                 let turn_state = state.clone();
                 let turn_bot = bot_name.clone();
                 let turn_status = Arc::clone(&status);
@@ -735,6 +723,22 @@ fn run_lane_thread(
                 let reply_to = message.message_id;
                 let thread = message.message_thread_id;
                 main_handle.spawn(async move {
+                    // `#1138`: the bytes are fetched inside the turn, so the lane has already
+                    // asked Telegram for the next update while this one is still downloading.
+                    let got = ingest(
+                        &turn_state,
+                        &turn_client,
+                        &turn_base,
+                        &turn_token,
+                        &message,
+                        send_timeout,
+                    )
+                    .await;
+                    let prompt = if got.notes.is_empty() {
+                        prompt
+                    } else {
+                        format!("{}\n\n{prompt}", got.notes.join("\n"))
+                    };
                     // `#1095`: a line that names a command is answered by the table, in this
                     // task and before the agent can see it. `/help` used to be a prompt — the
                     // model answered what it thought the word meant — and `/stop` could not stop
@@ -751,18 +755,18 @@ fn run_lane_thread(
                     };
                     let outcome =
                         match lane_command(turn_state.clone(), &turn_bot, chat_id, &prompt).await {
-                        Some(answer) => Ok(answer),
-                        None => run_bot_turn(
-                            turn_state,
-                            turn_bot.clone(),
-                            prompt,
-                            got_images,
-                            turn_lane,
-                            turn_rx,
-                        )
-                        .await
-                        .map(LaneAnswer::Text),
-                    };
+                            Some(answer) => Ok(answer),
+                            None => run_bot_turn(
+                                turn_state,
+                                turn_bot.clone(),
+                                prompt,
+                                got.images,
+                                turn_lane,
+                                turn_rx,
+                            )
+                            .await
+                            .map(LaneAnswer::Text),
+                        };
                     let answer = match outcome {
                         Ok(answer) => answer,
                         // The offset has already moved past this update, so Telegram will not
@@ -3171,12 +3175,13 @@ mod tests {
         /// The batches `getUpdates` still has to hand out, so a test can make an update
         /// arrive after it has read what the first one produced.
         queue: Arc<Mutex<VecDeque<serde_json::Value>>>,
+        /// A gate the test can hold the file download open with (`#1138`), so "the lane got on
+        /// with something else first" is a fact rather than a race.
+        held_download: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
     }
 
     impl FakeTelegram {
         async fn start(batches: Vec<serde_json::Value>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
             let queue = Arc::new(Mutex::new(VecDeque::from(batches)));
             let sent = Arc::new(Mutex::new(Vec::<RecordedSend>::new()));
             let offsets = Arc::new(Mutex::new(Vec::<Option<i64>>::new()));
@@ -3187,6 +3192,8 @@ mod tests {
             let uploaded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
             let deleted = Arc::new(Mutex::new(Vec::<i64>::new()));
             let served = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let held_download: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
+                Arc::new(Mutex::new(None));
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
@@ -3198,7 +3205,25 @@ mod tests {
             let upd = Arc::clone(&uploaded);
             let del = Arc::clone(&deleted);
             let srv = Arc::clone(&served);
-            tokio::spawn(async move {
+            let hold_dl = Arc::clone(&held_download);
+            // The stub answers on a thread and a runtime of its own (`#1138`). A test that holds
+            // one route open and then joins the lane blocks its *own* runtime in the join; a stub
+            // served from that runtime could then never finish the held response, and the lane
+            // and the test would wait on each other for ever.
+            let (bound, addr) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                let listener = match TcpListener::bind("127.0.0.1:0").await {
+                    Ok(listener) => listener,
+                    Err(_) => return,
+                };
+                let _ = bound.send(listener.local_addr().expect("a bound port"));
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let q = Arc::clone(&q);
                     let s = Arc::clone(&s);
@@ -3210,6 +3235,7 @@ mod tests {
                     let upd = Arc::clone(&upd);
                     let del = Arc::clone(&del);
                     let srv = Arc::clone(&srv);
+                    let hold_dl = Arc::clone(&hold_dl);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
                         let first_line = req.lines().next().unwrap_or("");
@@ -3306,6 +3332,12 @@ mod tests {
                                 r#"{"ok":true,"result":{"file_path":"in/b1.jpg"}}"#.to_string(),
                             )
                         } else if path.contains("/file/bot") {
+                            // `#1138`: a test can hold the download open — the bytes are what a
+                            // slow link delays, and the lane must not wait on them.
+                            let held = hold_dl.lock().unwrap().clone();
+                            if let Some(sem) = held {
+                                let _ = sem.acquire().await;
+                            }
                             raw = Some(srv.lock().unwrap().clone());
                             ("200 OK", String::new())
                         } else if path.contains("/sendDocument") || path.contains("/sendPhoto") {
@@ -3380,7 +3412,9 @@ mod tests {
                         let _ = sock.write_all(&payload).await;
                     });
                 }
+                });
             });
+            let addr = addr.recv().expect("the stub binds a port");
 
             Self {
                 base_url: format!("http://{addr}"),
@@ -3394,7 +3428,15 @@ mod tests {
                 deleted,
                 served,
                 queue,
+                held_download,
             }
+        }
+
+        /// Make the file download wait until the test hands back a permit (`#1138`).
+        fn hold_download(&self) -> Arc<tokio::sync::Semaphore> {
+            let sem = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.held_download.lock().unwrap() = Some(Arc::clone(&sem));
+            sem
         }
 
         /// Make the next `sendMessage` that carries `parse_mode` fail the way Telegram fails
@@ -3502,6 +3544,16 @@ mod tests {
             message["message_thread_id"] = serde_json::json!(thread);
         }
         serde_json::json!({ "update_id": id, "message": message })
+    }
+
+    /// One stubbed update carrying a photo, as Telegram sends it (`#1138`).
+    fn update_photo(id: i64) -> serde_json::Value {
+        serde_json::json!({ "update_id": id, "message": {
+            "message_id": id,
+            "chat": { "id": 42, "type": "private" },
+            "from": { "id": 7, "is_bot": false },
+            "photo": [{ "file_id": "big", "file_size": 900 }]
+        }})
     }
 
     /// Spawn one lane against the stub, for the bots named.
@@ -4095,6 +4147,52 @@ mod tests {
             got.notes
         );
         assert!(got.notes.is_empty(), "{:?}", got.notes);
+    }
+
+    /// `#1138`: the attachment is downloaded *inside* the turn. It used to be ingested in the
+    /// poll loop, so one large photo on a slow link froze `getUpdates` — and every chat on that
+    /// token — for as long as the transfer took, up to `fetch_file`'s 300 s.
+    #[tokio::test]
+    async fn a_slow_attachment_does_not_stall_the_poll_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_photo(400)])]).await;
+        let held = tg.hold_download();
+        tg.push(serde_json::json!([update_text(
+            401,
+            "the next message",
+            None
+        )]));
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        // An offset past the photo is the poll loop asking Telegram for more while the first
+        // message's bytes are still on the wire.
+        let asked_on = || {
+            tg.offsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&Some(401))
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut asked = false;
+        while !asked && tokio::time::Instant::now() < deadline {
+            asked = asked_on();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // What the lane had asked for *while* the download was outstanding — taken before the
+        // bytes land, because asking past the photo afterwards is the one thing a stuck lane
+        // will eventually do too.
+        let while_downloading = tg.offsets.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // The bytes land either way before the join: a lane still waiting on the download cannot
+        // be joined while this runtime — which serves the stub — is blocked in the join.
+        held.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        adapters.shutdown();
+        assert!(
+            asked,
+            "the poll loop never asked past the photo while it downloaded; offsets {while_downloading:?}"
+        );
     }
 
     /// `#1095`: everything that is not a picture lands on disk, and the prompt carries the path —
@@ -4829,16 +4927,18 @@ allowed_chats = []
         adapters.shutdown();
 
         let sent = tg.sent.lock().unwrap().clone();
-        // `#1095`: the prompt may now open with what the message carried; the caption is still
-        // the message, and the picture is still a picture.
+        // `#1138`: the two turns are spawned together and fetch their own attachments, so the
+        // order their answers land in is not the order the updates arrived in any more. What is
+        // asserted is what matters: both reached the lane, and the reply carried its quote.
         assert!(
-            sent[0].text.contains("why is this build red?"),
-            "the caption is the message, not a reason to drop it: {}",
-            sent[0].text
+            sent.iter()
+                .any(|s| s.text.ends_with("why is this build red?")),
+            "the caption is the message, not a reason to drop it: {sent:?}"
         );
-        assert_eq!(
-            sent[1].text, "nox: [reply to Max: why is this build red?]\nfix that",
-            "the reply must carry what it points at"
+        assert!(
+            sent.iter()
+                .any(|s| s.text == "nox: [reply to Max: why is this build red?]\nfix that"),
+            "the reply must carry what it points at: {sent:?}"
         );
 
         // And the turn saw them, not just the echo: the same two lines are in the store.
@@ -4855,12 +4955,14 @@ allowed_chats = []
         // is still the message, and the quote still travels.
         assert_eq!(user_texts.len(), 2, "{user_texts:?}");
         assert!(
-            user_texts[0].ends_with("why is this build red?"),
+            user_texts
+                .iter()
+                .any(|t| t.ends_with("why is this build red?")),
             "{user_texts:?}"
         );
-        assert_eq!(
-            user_texts[1],
-            "[reply to Max: why is this build red?]\nfix that"
+        assert!(
+            user_texts.contains(&"[reply to Max: why is this build red?]\nfix that"),
+            "{user_texts:?}"
         );
     }
 
