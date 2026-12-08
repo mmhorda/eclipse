@@ -2723,6 +2723,8 @@ pub fn icon(name: &str) -> &'static str {
         // The name the build actually registers is `cronjob_manage`, not `cron` (`#1124`).
         "cron" | "cronjob" | "cronjob_manage" => "⏰",
         "tool_call" => "🧩",
+        // The third of the deferral trio (`#1155`): it read a tool's schema, so a clipboard.
+        "tool_describe" => "📋",
         "plugin" | "plugin_publish" | "plugin_install" => "🧩",
         "flares" | "flare" => "🔥",
         "approve" => "✋",
@@ -2774,6 +2776,23 @@ fn family(name: &str) -> &'static str {
 /// draw a placeholder compares against this, so the placeholder stays defined in one place
 /// (`#1124`).
 pub const UNKNOWN_TOOL_ICON: &str = "▫️";
+
+/// The face a surface draws in front of a tool name, or `""` when [`icon`] has no face for it
+/// (`#1124`, `#1155`).
+///
+/// [`icon`] answers the placeholder because a caller listing names in a column still needs a glyph
+/// of some width; every surface that draws a call *beside other calls* draws nothing instead — a
+/// tick already says how the call went, and `▫️` in front of an unfamiliar name is noise. The
+/// terminal made that choice first and the dashboard serialised the placeholder anyway; the choice
+/// lives here now so the two cannot drift apart again.
+pub fn face(name: &str) -> &'static str {
+    let drawn = icon(name);
+    if drawn == UNKNOWN_TOOL_ICON {
+        ""
+    } else {
+        drawn
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -3061,6 +3080,34 @@ mod tests {
         // The model request and the listing cannot drift apart.
         assert_eq!(r.specs()[0].function.parameters, d[0].parameters);
         assert_eq!(r.specs()[0].function.description, d[0].description);
+    }
+
+    /// `#1155`: the map has two answers, and they are for two different questions. `icon` still
+    /// names a glyph for a tool it has never heard of, because a list of names reads better in a
+    /// column; `face` answers nothing, because a call drawn beside other calls does not need `▫️`
+    /// in front of an unfamiliar name. Every surface draws `face`, so the terminal and the dashboard
+    /// say the same thing.
+    #[test]
+    fn a_tool_the_map_does_not_know_is_drawn_with_no_face_at_all() {
+        assert_eq!(
+            icon("nonesuch_tool"),
+            UNKNOWN_TOOL_ICON,
+            "the placeholder is still defined, for callers that want a glyph for every name"
+        );
+        assert_eq!(
+            face("nonesuch_tool"),
+            "",
+            "a surface draws nothing in front of an unfamiliar name"
+        );
+        for name in [
+            "read_file",
+            "tool_call",
+            "tool_describe",
+            "mcp__files__read",
+        ] {
+            assert_eq!(face(name), icon(name));
+            assert_ne!(face(name), "", "{name} keeps its face");
+        }
     }
 
     #[test]

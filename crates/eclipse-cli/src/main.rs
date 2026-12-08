@@ -5904,6 +5904,9 @@ mod tests {
             "execute_code",
             "fetch",
             "flares",
+            // A name nobody here chose: a plugin's tool arrives with its server's name, and is drawn
+            // by family rather than by the exact list.
+            "mcp__files__read",
             "memory",
             "patch",
             "plan",
@@ -5916,6 +5919,12 @@ mod tests {
             "skill_manage",
             "skill_search",
             "skill_view",
+            // The deferral trio: the runtime registers these by hand, so neither `build_registry`
+            // nor a walk over the registry could see them — which is how `tool_describe` kept
+            // wearing the placeholder `#1124` said no tool wore (`#1155`).
+            "tool_call",
+            "tool_describe",
+            "tool_search",
             "web_search",
             "write_file",
         ];

@@ -3954,7 +3954,9 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                             let mut row = serde_json::json!({
                                 "summary": calls::statement(&c.function.name, &c.function.arguments),
                                 "state": state.as_str(),
-                                "icon": eclipse_core::tools::icon(&c.function.name),
+                                // `#1155`: the placeholder is drawn on no surface — the page reads
+                                // `""` as "no face", which is the terminal's choice too.
+                                "icon": eclipse_core::tools::face(&c.function.name),
                             });
                             // `#656`: the parsed rows travel beside the stored output, so a
                             // reloaded edit draws the same rows as the live run and neither
@@ -7733,7 +7735,7 @@ async fn chat(
                             "name": name,
                             "arguments": arguments,
                             "summary": summary,
-                            "icon": eclipse_core::tools::icon(&name),
+                            "icon": eclipse_core::tools::face(&name),
                         }),
                     )
                 }
@@ -16509,6 +16511,52 @@ mod tests {
                 .await
                 .contains(&eclipse_core::steer::STEER_CAP.to_string()),
             "the sentence has to name the cap"
+        );
+    }
+
+    /// `#1155`: the row a reloaded transcript draws carries the same face the terminal draws, and a
+    /// tool this build has never heard of carries none. The dashboard used to serialise
+    /// `UNKNOWN_TOOL_ICON` here, which the page then painted as `▫️ ` in front of the name — the one
+    /// placeholder the terminal had already decided not to draw.
+    #[tokio::test]
+    async fn a_stored_call_to_a_tool_the_map_does_not_know_is_drawn_with_no_face() {
+        use eclipse_core::message::{FunctionCall, ToolCall};
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let id = st.store.new_id();
+        st.store.append(&id, &Message::user("go")).unwrap();
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: "{}".into(),
+            },
+        };
+        st.store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![call("c1", "no_such_tool"), call("c2", "read_file")],
+                ),
+            )
+            .unwrap();
+        let resp = router(st)
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        let calls = body[1]["calls"].as_array().expect("the stored calls");
+        assert_eq!(
+            calls[0]["icon"], "",
+            "no placeholder in front of an unfamiliar tool: {calls:?}"
+        );
+        assert_eq!(
+            calls[1]["icon"],
+            eclipse_core::tools::icon("read_file"),
+            "a tool the map knows keeps its face"
         );
     }
 
