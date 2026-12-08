@@ -304,7 +304,12 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
                 return "done".to_string();
             }
             if looks_like_json(output.trim()) {
-                return json_shape(output.trim());
+                // `#1213`: a shape test is not a parse. `[INFO] 42 rows processed` began with a
+                // bracket, failed `serde_json`, and became "returned a result" — the output was
+                // simply lost, so an unparsable body falls through to the head.
+                if let Some(shape) = json_shape(output.trim()) {
+                    return shape;
+                }
             }
             clip(head, 140)
         }
@@ -313,16 +318,25 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
 
 /// `40–79 of 312 lines`, or the line count when the notice is absent.
 fn read_file_verdict(output: &str) -> String {
-    if let Some(at) = output.rfind("[lines ") {
-        let rest = output[at..].trim_start_matches('[');
-        if let Some((range, tail)) = rest.split_once(" of ") {
-            let total = tail
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_end_matches(',');
-            let range = range.trim_start_matches("lines ").replace('-', "–");
-            return format!("{range} of {total} lines");
+    // `#1214`: the notice is the tool's own last line — `[lines 40-79 of 312 — continue with
+    // offset=80]` — so only that line is read, and only when both counts are digits. Searching the
+    // whole body with `rfind` let a file whose *content* mentioned `[lines …]` replace the file's
+    // honest count with whatever it happened to say.
+    if let Some(line) = output.lines().rev().find(|line| !line.trim().is_empty()) {
+        if let Some((range, tail)) = line
+            .trim()
+            .strip_prefix("[lines ")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|notice| notice.split_once(" of "))
+        {
+            let total = tail.split_whitespace().next().unwrap_or("");
+            let (first, last) = range.split_once('-').unwrap_or((range, ""));
+            if [first, last, total]
+                .iter()
+                .all(|field| !field.is_empty() && field.chars().all(|c| c.is_ascii_digit()))
+            {
+                return format!("{first}–{last} of {total} lines");
+            }
         }
     }
     match count_lines(output) {
@@ -412,11 +426,25 @@ fn search_verdict(output: &str) -> String {
     }
     match (hits, files.len()) {
         // A name search answers one path per line and no numbers at all.
-        (0, _) => match count_lines(output) {
-            0 => clip(flatten(first_non_empty(output)), 140),
-            1 => "1 file".to_string(),
-            n => format!("{n} files"),
-        },
+        //
+        // `#1212`: a content search that found nothing answers prose (`no file name matches …`),
+        // and a paginated name search ends with a `[…]` notice. Neither is a file: the prose is
+        // passed through, and the notice is not counted — the old count read one line as "1 file".
+        (0, _) => {
+            let prose = output.trim_start();
+            let counted = output
+                .lines()
+                .filter(|line| {
+                    let line = line.trim();
+                    !line.is_empty() && !line.starts_with('[')
+                })
+                .count();
+            match (prose.starts_with("no "), counted) {
+                (true, _) | (false, 0) => clip(flatten(first_non_empty(output)), 140),
+                (false, 1) => "1 file".to_string(),
+                (false, n) => format!("{n} files"),
+            }
+        }
         (1, 1) => "1 match in 1 file".to_string(),
         (n, 1) => format!("{n} matches in 1 file"),
         (n, f) => format!("{n} matches in {f} files"),
@@ -513,17 +541,18 @@ fn looks_like_json(text: &str) -> bool {
     (text.starts_with('{') || text.starts_with('[')) && text.len() > 1
 }
 
-fn json_shape(text: &str) -> String {
+/// `Some` only for a body that really parses as an object or an array (`#1213`).
+fn json_shape(text: &str) -> Option<String> {
     match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(map)) => match map.len() {
+        Ok(Value::Object(map)) => Some(match map.len() {
             1 => "returned 1 field".to_string(),
             n => format!("returned {n} fields"),
-        },
-        Ok(Value::Array(items)) => match items.len() {
+        }),
+        Ok(Value::Array(items)) => Some(match items.len() {
             1 => "returned 1 item".to_string(),
             n => format!("returned {n} items"),
-        },
-        _ => "returned a result".to_string(),
+        }),
+        _ => None,
     }
 }
 
@@ -562,8 +591,15 @@ mod tests {
     }
 
     /// The rule the whole file is written to: the arguments never reach the line as JSON.
+    ///
+    /// `#1215`: twelve hand-written names cannot guard a registry — a tool added tomorrow is
+    /// uncovered by construction and the test stays green, which is `#1129`'s trap one layer over.
+    /// So the registry is read and every name in it must have a case here: adding a tool to
+    /// `ToolRegistry::from_config` fails this test until the table covers it. The runtime-owned
+    /// tools that are registered later (`memory`, `delegate`, `flares`, `plan`, the deferral set)
+    /// are not in this registry and are the cases below.
     #[test]
-    fn no_known_tool_prints_its_arguments_as_json() {
+    fn no_registered_tool_prints_its_arguments_as_json() {
         let cases = [
             ("read_file", r#"{"path":"a.md","offset":40}"#),
             ("write_file", r#"{"path":"a.md","content":"x"}"#),
@@ -573,6 +609,7 @@ mod tests {
             ),
             ("search_files", r#"{"pattern":"voice","file_glob":"*.rs"}"#),
             ("fetch", r#"{"url":"https://example.com/status"}"#),
+            ("shell", r#"{"command":"cargo test -p eclipse-gateway"}"#),
             (
                 "execute_code",
                 r#"{"language":"python","code":"print(1)\nprint(2)"}"#,
@@ -584,6 +621,15 @@ mod tests {
             ("delegate", r#"{"prompt":"do a thing"}"#),
             ("cronjob_manage", r#"{"action":"list"}"#),
         ];
+        let cfg = crate::config::ToolsConfig::default();
+        let registry = crate::tools::ToolRegistry::from_config(&cfg, std::path::PathBuf::from("."));
+        let known: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
+        for name in registry.names() {
+            assert!(
+                known.contains(&name.as_str()),
+                "`{name}` is registered and no case here covers it"
+            );
+        }
         for (name, args) in cases {
             let line = call(name, args, None);
             assert!(
@@ -592,7 +638,76 @@ mod tests {
                 line.words
             );
             assert!(!line.words.is_empty(), "{name} has no words");
+            assert!(
+                !dumps_arguments(&line.words),
+                "{name} has no phrase of its own"
+            );
         }
+    }
+
+    /// `#1212`: a content search that found nothing answers prose, and a paginated name search
+    /// ends with a `[…]` notice — counting either as a file read "1 file" for an empty search.
+    #[test]
+    fn a_search_that_found_nothing_says_so_instead_of_counting_a_line() {
+        assert_eq!(
+            verdict("search_files", "no file name matches `zzz` under /w", false),
+            "no file name matches `zzz` under /w"
+        );
+        assert_eq!(
+            verdict(
+                "search_files",
+                "a.rs\nb.rs\n[2 of 40 files — raise `limit` to see more]",
+                false
+            ),
+            "2 files"
+        );
+        assert_eq!(
+            verdict(
+                "search_files",
+                "a.rs:12:let x = 1;\na.rs:40:let y = 2;",
+                false
+            ),
+            "2 matches in 1 file"
+        );
+    }
+
+    /// `#1213`: `[INFO] 42 rows processed` is not a JSON document, and saying "returned a result"
+    /// about it threw the output away.
+    #[test]
+    fn output_that_starts_with_a_bracket_but_is_not_json_is_clipped_not_summarised() {
+        assert_eq!(
+            verdict("execute_code", "[INFO] 42 rows processed", false),
+            "[INFO] 42 rows processed"
+        );
+        assert_eq!(
+            verdict("execute_code", r#"{"a":1,"b":2}"#, false),
+            "returned 2 fields"
+        );
+        assert_eq!(
+            verdict("execute_code", "[1,2,3]", false),
+            "returned 3 items"
+        );
+    }
+
+    /// `#1214`: a `[lines …]` notice inside a file's own content is not the file's count.
+    #[test]
+    fn a_line_notice_in_a_files_content_is_not_the_files_count() {
+        assert_eq!(
+            verdict(
+                "read_file",
+                "one\ntwo\n[lines 1-900 of 900 — end of file]\n",
+                false
+            ),
+            "1–900 of 900 lines"
+        );
+        assert_eq!(
+            verdict(
+                "read_file",
+                "the log said: [lines 1-900 of 900 — end of file]\nand then stopped\n",
+                false
+            ),
+            "2 lines"
+        );
     }
 
     #[test]

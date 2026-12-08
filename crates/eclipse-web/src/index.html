@@ -1649,6 +1649,11 @@
         && prev.dataset.name === el.dataset.name && prev.dataset.args === el.dataset.args) {
       const n = Number(prev.dataset.count || 1) + 1;
       prev.dataset.count = String(n);
+      // `#1206`: the count swallowed this call's identity as well, so the row remembers every
+      // `call_id` it stands for — a result that names the second one has to land here.
+      const ids = (prev.dataset.calls || prev.dataset.call || '').split(' ').filter(Boolean);
+      if (el.dataset.call && !ids.includes(el.dataset.call)) ids.push(el.dataset.call);
+      prev.dataset.calls = ids.join(' ');
       const tag = prev.querySelector('summary .count');
       if (tag) tag.textContent = '×' + n;
       return prev;
@@ -2131,7 +2136,9 @@
 
   function callRow(id, name) {
     if (id) {
-      const exact = Array.from(log.querySelectorAll('details.tool')).find(el => el.dataset.call === id);
+      // `#1206`: a collapsed row owns every `call_id` it swallowed, not only the first.
+      const exact = Array.from(log.querySelectorAll('details.tool')).find(el =>
+        el.dataset.call === id || (el.dataset.calls || '').split(' ').includes(id));
       if (exact) return exact;
     }
     // A result whose call this tab never saw (a resumed run) still lands somewhere sensible: the

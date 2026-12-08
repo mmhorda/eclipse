@@ -41,7 +41,9 @@ use eclipse_core::message::Role;
 use eclipse_core::plugins;
 use eclipse_core::router::describe_hops;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions, Validator};
-use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
+use eclipse_core::session::{
+    now_ms, AutoPrune, CancelRun, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE,
+};
 use eclipse_core::tasks;
 use eclipse_core::tools::{AllowAll, Approver, ToolRegistry};
 use eclipse_core::tools_delegate::describe_children;
@@ -4959,15 +4961,18 @@ async fn real_main() -> Result<()> {
                         row.id
                     );
                 }
-                FlaresCmd::Cancel { run } => {
-                    if !store.cancel_flare_run(run)? {
-                        bail!("no flare run {run:?}");
-                    }
-                    println!(
+                FlaresCmd::Cancel { run } => match store.cancel_flare_run(run)? {
+                    CancelRun::Requested => println!(
                         "cancelled {run}: queued flares are dropped, running ones stop at their \
                          next boundary"
-                    );
-                }
+                    ),
+                    // `#1216`: a finished run is not a missing one.
+                    CancelRun::Settled => bail!(
+                        "flare run {run:?} has already finished — `eclipse flares list` says how \
+                         it ended"
+                    ),
+                    CancelRun::Unknown => bail!("no flare run {run:?}"),
+                },
             }
         }
         Some(Cmd::Sessions { action }) => {

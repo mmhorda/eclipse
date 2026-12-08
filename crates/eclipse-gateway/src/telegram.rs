@@ -1908,6 +1908,19 @@ fn delivery_of(ext: &str, bytes: &[u8]) -> Delivery {
     }
 }
 
+/// Whether `sendAudio` will take these bytes (`#1211`).
+///
+/// `sendAudio` plays MP3, M4A and AAC. `delivery_of` already sniffed the container eight lines
+/// above; re-deciding from the extension sent WAV bytes named `.mp3` to a method that refuses them,
+/// and downgraded MP3 bytes named `.wav` to a download the chat could have played. The extension is
+/// the answer only when there is no header to read.
+fn plays_in_place(bytes: &[u8], ext: &str) -> bool {
+    match eclipse_core::audio::sniff_media(bytes).map(|container| container.name) {
+        Some(name) => matches!(name, "MP3" | "M4A" | "AAC"),
+        None => matches!(ext, "mp3" | "m4a" | "aac"),
+    }
+}
+
 /// Where one upload goes (`#1174`): the five facts every media send shares.
 ///
 /// A struct rather than five more parameters: `post_media` is a shim over one Bot API call, and a
@@ -1982,7 +1995,7 @@ async fn send_file(
         Delivery::Voice => post_media(hop, "sendVoice", "voice", &file_name, body, &extra).await,
         // `sendAudio` accepts MP3 and M4A only. Anything else that is audio — an FLAC, a WAV the
         // converter above could not turn into a bubble — is the file it is.
-        Delivery::Audio if matches!(ext.as_str(), "mp3" | "m4a" | "aac") => {
+        Delivery::Audio if plays_in_place(&body, &ext) => {
             post_media(hop, "sendAudio", "audio", &file_name, body, &extra).await
         }
         Delivery::Audio | Delivery::Document => {
@@ -2297,7 +2310,12 @@ async fn edit_message_text(
             // A press that rewrites a card into what it already says is not a failure: Telegram
             // refuses the no-op edit, and the card is right either way.
             Attempted::Failed(said) if said.contains("message is not modified") => return Ok(()),
-            Attempted::Failed(said) if said.contains("HTTP 400") && parse_mode.is_some() => {
+            // `#1209`: a `downgrade: false` is a promise only on the path that honours it.
+            // `send_message` checks it; this path did not, so a 400 resent the raw `<b>` tags and
+            // the chat kept showing them.
+            Attempted::Failed(said)
+                if said.contains("HTTP 400") && parse_mode.is_some() && reply.downgrade =>
+            {
                 parse_mode = None;
             }
             Attempted::Failed(said) => return Err(format!("editMessageText answered {said}")),
@@ -2757,9 +2775,12 @@ async fn press(
     let agent = match bots.agent(&card.bot) {
         Some(Ok(agent)) => agent,
         Some(Err(why)) => {
+            // `#1205`: the card is live, so it is redrawn without buttons rather than left as a
+            // picker that cannot act.
+            let said = format!("bot `{}` cannot run: {why}", card.bot);
             return Pressed {
-                toast: format!("bot `{}` cannot run: {why}", card.bot),
-                redraw: None,
+                toast: said.clone(),
+                redraw: Some((said, no_keyboard())),
             };
         }
         None => return stale_press(),
@@ -2789,11 +2810,14 @@ async fn press(
                 .await
                 .is_ok();
                 if !deleted {
-                    // Older than 48 hours, or not this bot's message: the buttons are already
-                    // gone, but the card is not, and saying "closed" would be a lie.
+                    // Older than 48 hours, or not this bot's message: the card stays, so it is
+                    // rewritten into the sentence and loses its buttons (`#1205`) — a live button
+                    // under a dead token is the lie, and the toast alone never arrived because the
+                    // callback had already been answered once.
+                    let said = "closed — the message itself stays".to_string();
                     return Pressed {
-                        toast: "closed — the message itself stays".to_string(),
-                        redraw: None,
+                        toast: said.clone(),
+                        redraw: Some((said, no_keyboard())),
                     };
                 }
             }
@@ -2980,45 +3004,36 @@ async fn serve_press(
         }
         return;
     }
+    let pressed = press(state, Some(transport), chat, &api_base, data).await;
+    // `#1205`: exactly one answer per `callback_query.id`, and the toast rides it. The lane used to
+    // answer here and then answer *again* with the toast on every path that drew nothing;
+    // Telegram refuses the second answer, so "closed — the message itself stays" never appeared.
+    let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
     if let Err(err) =
-        answer_callback_query(&client, &api_base, &token, &query.id, None, timeout).await
+        answer_callback_query(&client, &api_base, &token, &query.id, toast, timeout).await
     {
         let clean = sanitize(&err, &token);
         eprintln!("[telegram] lane ({label}): answerCallbackQuery failed: {clean}");
     }
-    let pressed = press(state, Some(transport), chat, &api_base, data).await;
     // The card becomes the answer: what was chosen, or why nothing was.
-    match (pressed.redraw, query.message.as_ref()) {
-        (Some((text, markup)), Some(card)) => {
-            if let Err(err) = edit_message_text(
-                &client,
-                &api_base,
-                &token,
-                card.chat.id,
-                card.message_id,
-                Reply::redraw(&text, &markup),
-                timeout,
-            )
-            .await
-            {
-                let clean = sanitize(&err, &token);
-                eprintln!("[telegram] lane ({label}): editMessageText failed: {clean}");
-            }
-        }
-        _ => {
-            if !pressed.toast.is_empty() {
-                let _ = answer_callback_query(
-                    &client,
-                    &api_base,
-                    &token,
-                    &query.id,
-                    Some(&pressed.toast),
-                    timeout,
-                )
-                .await;
-            }
+    if let (Some((text, markup)), Some(card)) = (pressed.redraw, query.message.as_ref()) {
+        if let Err(err) = edit_message_text(
+            &client,
+            &api_base,
+            &token,
+            card.chat.id,
+            card.message_id,
+            Reply::redraw(&text, &markup),
+            timeout,
+        )
+        .await
+        {
+            let clean = sanitize(&err, &token);
+            eprintln!("[telegram] lane ({label}): editMessageText failed: {clean}");
         }
     }
+    // A press with nothing to redraw has already said its sentence: the answer above carried it
+    // (`#1205`), and a second one would be refused and dropped.
 }
 
 /// The answer to a line that names a command, or `None` when the line is prose (`#1095`).
@@ -3429,10 +3444,42 @@ impl Progress {
             if text.encode_utf16().count() <= PROGRESS_BUDGET_UNITS
                 || start + 1 >= self.pieces.len()
             {
-                return text;
+                // `#1210`: dropping the oldest entries is not enough when one entry is over the
+                // budget by itself — a shell command goes into the block unclipped — and a message
+                // past the ceiling is a 400 that mutes the block for the rest of the turn.
+                return Self::clip_units(&text, PROGRESS_BUDGET_UNITS);
             }
             start += 1;
         }
+    }
+
+    /// Clip a rendered block to `max` UTF-16 units (`#1210`), never leaving half an HTML entity.
+    ///
+    /// What arrives here is the string Telegram will be sent — already escaped for
+    /// [`Flavour::Html`], where `<` has become `&lt;` — so the count is the count that matters.
+    fn clip_units(text: &str, max: usize) -> String {
+        if text.encode_utf16().count() <= max {
+            return text.to_string();
+        }
+        let budget = max.saturating_sub(1);
+        let mut out = String::new();
+        let mut used = 0usize;
+        for ch in text.chars() {
+            let width = ch.len_utf16();
+            if used + width > budget {
+                break;
+            }
+            out.push(ch);
+            used += width;
+        }
+        // A cut through an entity (`&lt;` → `&l`) is not text Telegram accepts.
+        if let Some(at) = out.rfind('&') {
+            if !out[at..].contains(';') {
+                out.truncate(at);
+            }
+        }
+        out.push('…');
+        out
     }
 
     /// [`render`](Self::render) from entry `start` on, saying how much was left out: a bare `…`
@@ -7327,6 +7374,29 @@ allowed_chats = []
             html.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
             "the block is over its budget"
         );
+    }
+
+    /// `#1210`: one entry can be over the budget by itself — a shell command goes into the block
+    /// unclipped — and the block used to return it whole, which is a 400 that mutes the block for
+    /// the rest of the turn.
+    #[test]
+    fn a_single_oversized_piece_is_clipped_to_the_budget() {
+        let command = "echo ".to_string() + &"x".repeat(PROGRESS_BUDGET_UNITS * 2);
+        let mut block = Progress::default();
+        block.apply(call_event(
+            "c1",
+            "shell",
+            &format!(r#"{{"command":"{command}"}}"#),
+        ));
+        for (flavour, name) in [(Flavour::Plain, "plain"), (Flavour::Html, "html")] {
+            let text = block.render(flavour);
+            assert!(
+                text.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+                "{name} is over its budget: {}",
+                text.encode_utf16().count()
+            );
+            assert!(text.ends_with('…'), "the cut is said ({name})");
+        }
     }
 
     /// The plain rendering is the fallback a refused parse mode lands on, and it is not the HTML
