@@ -39,6 +39,12 @@ jobs:
   # `cfg_select!`, stable only in 1.95. This job is what keeps the declaration honest — the number
   # in Cargo.toml and the toolchain here are the same number, and a dependency (or a feature of our
   # own) that moves past it fails here rather than in someone's `cargo install`.
+  #
+  # It compiles and does not run the suite (#1134). `verify` above already runs `cargo test
+  # --workspace --locked` on the same image, so a second run here bought nothing and cost the
+  # release gate twice: the session lock probe on 0.24.10 and `sleep 5 &` on 0.24.12, each green
+  # under `verify` on the same commit. `--all-targets` keeps the floor honest over the test and
+  # example code as well, which is the part a plain `cargo build` would miss.
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -47,5 +53,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
-      - run: cargo build --workspace --locked
-      - run: cargo test --workspace --locked
+      - run: cargo build --workspace --all-targets --locked
