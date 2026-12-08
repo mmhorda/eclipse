@@ -2676,12 +2676,16 @@ impl Tool for Fetch {
 /// The face a tool wears on every surface (`#1095`).
 ///
 /// One map, in core, because three surfaces draw tool calls — the dashboard, the chat and the
-/// terminal — and a reader who learned what `🖥` means in one of them should not have to learn a
+/// terminal — and a reader who learned what `💻` means in one of them should not have to learn a
 /// second vocabulary in the next. The fallback is a plain bullet rather than nothing: a tool this
 /// build does not know still has to line up with the others.
 pub fn icon(name: &str) -> &'static str {
     match name {
-        "shell" | "script" => "🖥",
+        // `💻` (U+1F4BB, East_Asian_Width=Wide), not `🖥` (U+1F5A5): the desktop-computer glyph
+        // is *Neutral* and carries a text presentation, so a terminal is free to advance it one
+        // cell while the name starts right after it — `🖥shell({…})` sat flush while every other
+        // face had a gap (`#1129`). Do not swap it back for a monochrome monitor.
+        "shell" | "script" => "💻",
         "execute_code" => "🐍",
         "read_file" => "📄",
         "write_file" => "📝",

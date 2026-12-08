@@ -537,7 +537,16 @@ fn run_lane_thread(
                             token: press_token.clone(),
                             timeout: press_timeout,
                         };
-                        let pressed = press(press_state, Some(transport), data).await;
+                        // `#1127`: a slot is a conversation, so a press has to name the one its
+                        // message is in — a press never carries a chat of its own.
+                        let press_chat = query
+                            .message
+                            .as_ref()
+                            .map(|message| message.chat.id)
+                            .unwrap_or_default();
+                        let pressed =
+                            press(press_state, Some(transport), press_chat, &press_base, data)
+                                .await;
                         let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
                         if let Err(err) = answer_callback_query(
                             &press_client,
@@ -822,36 +831,32 @@ fn run_lane_thread(
                         LaneAnswer::Card { slot: Some(slot), .. } => card_slots()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .remove(&(
-                                slot.key.0.clone(),
-                                slot.key.1.clone(),
-                                turn_base.clone(),
-                            )),
+                            .remove(&slot_key(&slot.key.0, chat_id, &turn_base)),
                         _ => None,
                     };
-                    if let Some((old_token, _)) = &previous {
+                    if let Some(old) = &previous {
                         cards()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .remove(old_token);
+                            .remove(&old.token);
                     }
                     let mut drawn: Option<i64> = None;
                     for (i, chunk) in chunks.iter().enumerate() {
                         let sent = match (&answer, previous.as_ref().filter(|_| i == 0)) {
                             // The card this replaces: redraw it, buttons and all.
-                            (LaneAnswer::Card { markup, .. }, Some((_, old_id))) => {
+                            (LaneAnswer::Card { markup, .. }, Some(prev)) => {
                                 let edited = edit_message_text(
                                     &turn_client,
                                     &turn_base,
                                     &turn_token,
                                     chat_id,
-                                    *old_id,
+                                    prev.message_id,
                                     Reply::redraw(chunk, markup),
                                     send_timeout,
                                 )
                                 .await;
                                 match edited {
-                                    Ok(()) => Ok(*old_id),
+                                    Ok(()) => Ok(prev.message_id),
                                     // Too old to edit, or deleted by hand: a fresh card beats
                                     // none, and the old one is already out of the registry.
                                     Err(_) => {
@@ -910,7 +915,10 @@ fn run_lane_thread(
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(
                                 (slot.key.0.clone(), slot.key.1.clone(), turn_base.clone()),
-                                (slot.token.clone(), id),
+                                LiveCard {
+                                    token: slot.token.clone(),
+                                    message_id: id,
+                                },
                             );
                     }
                 });
@@ -1973,11 +1981,27 @@ struct CardSlot {
     token: String,
 }
 
-/// The live picker per conversation: `(bot, chat)` → `(token, message id, api_base)` (`#1095`).
+/// A card that is on screen in one conversation (`#1095`, `#1127`).
+struct LiveCard {
+    /// The token the card's *current* buttons carry. A press that redraws the card mints a new
+    /// one, so this field is rewritten with it — a slot naming a token no message carries is how
+    /// `✖ Close` came to delete nothing and still say "closed" (`#1127`).
+    token: String,
+    message_id: i64,
+}
+
+/// The live picker per conversation: `(bot, chat, api_base)` → its card (`#1095`).
 ///
-/// The lane that drew the card travels with it: an edit goes to the server that has the message,
-/// and a card in a chat is only replaced by the bot serving that chat.
-type Slots = std::sync::Mutex<std::collections::HashMap<(String, String, String), (String, i64)>>;
+/// One entry per conversation, not per token (`#1127`). The token identifies a *card*, and the map
+/// used to be keyed by it, so a slot was recovered with an arbitrary `HashMap::iter().find()` and
+/// went stale the first time a press redrew the card under a new token. The lane stays in the key:
+/// a chat id is only unique per Telegram bot account, and two accounts can front one eclipse bot.
+type Slots = std::sync::Mutex<std::collections::HashMap<(String, String, String), LiveCard>>;
+
+/// Where a pressed card lives (`#1127`): one prompt per conversation, per lane.
+fn slot_key(bot: &str, chat: i64, api_base: &str) -> (String, String, String) {
+    (bot.to_string(), chat.to_string(), api_base.to_string())
+}
 
 fn card_slots() -> &'static Slots {
     static SLOTS: std::sync::OnceLock<Slots> = std::sync::OnceLock::new();
@@ -2142,6 +2166,24 @@ fn picker_keyboard(buttons: &[(String, String)], token: &str) -> serde_json::Val
     keyboard_rows(&rows)
 }
 
+/// A model step's keyboard: one row per name, then one row for both ways out (`#1128`).
+///
+/// `⬅ Back` and `✖ Close` leave the step, so they belong on a row of their own — stacked they read
+/// as two more models, and the card grows a fifth row for buttons nobody picks. `⬅` and not `←`
+/// because a button label wants the emoji-presentation arrow; `⬅` and not `‹` because the tiny
+/// glyph read as decoration (`#1124`).
+fn model_keyboard(buttons: &[(String, String)], token: &str, back: bool) -> serde_json::Value {
+    let mut rows: Vec<Vec<(String, String)>> =
+        buttons.iter().map(|button| vec![button.clone()]).collect();
+    let mut nav: Vec<(String, String)> = Vec::new();
+    if back {
+        nav.push(("⬅ Back".to_string(), format!("{token}:b")));
+    }
+    nav.push(("✖ Close".to_string(), format!("{token}:x")));
+    rows.push(nav);
+    keyboard_rows(&rows)
+}
+
 fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
     options
         .iter()
@@ -2234,14 +2276,6 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
     }
 }
 
-/// The token a callback payload names, for a card that has to find its own message (`#1095`).
-fn card_token_of(data: &str) -> String {
-    data.split_once(':')
-        .map(|(token, _)| token)
-        .unwrap_or("")
-        .to_string()
-}
-
 /// What a press needs to answer in the chat it came from (`#1095`): closing a card deletes it,
 /// and only the bot's own client and token can do that.
 #[derive(Clone)]
@@ -2265,8 +2299,50 @@ fn stale_press() -> Pressed {
     }
 }
 
+/// What a `✖ Close` says when there is nothing left to delete (`#1127`): the card is gone, or the
+/// message is. A second press on that button is the person doing what it offered, twice.
+fn closed_press() -> Pressed {
+    Pressed {
+        toast: "closed".to_string(),
+        redraw: None,
+    }
+}
+
+/// Point the conversation's slot at the card that was just drawn in it (`#1127`).
+///
+/// A `Back` and a provider press both redraw the same message under a fresh token. The slot is
+/// what `✖ Close` deletes by, so it has to name the card that is *live*, not the one that was
+/// pressed.
+fn retoken(bot: &str, chat: i64, api_base: &str, token: &str) {
+    if let Some(slot) = card_slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&slot_key(bot, chat, api_base))
+    {
+        slot.token = token.to_string();
+    }
+}
+
+/// A card that has been answered is no longer a picker: the message stays, the slot goes
+/// (`#1127`), so the next `/model` draws a fresh card instead of editing a dead one.
+fn forget_card(bot: &str, chat: i64, api_base: &str) {
+    card_slots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&slot_key(bot, chat, api_base));
+}
+
 /// One press on one card (`#1095`): a route chosen, a model chosen, back, or nothing.
-async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Pressed {
+///
+/// `chat` and `api_base` are the conversation the pressed message is in, because the *slot* is
+/// rewritten here as well as the message (`#1127`).
+async fn press(
+    state: Shared,
+    transport: Option<Transport>,
+    chat: i64,
+    api_base: &str,
+    data: &str,
+) -> Pressed {
     let Some((token, choice)) = data.split_once(':') else {
         return stale_press();
     };
@@ -2275,7 +2351,12 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
         .unwrap_or_else(|e| e.into_inner())
         .remove(token);
     let Some(card) = card else {
-        return stale_press();
+        // `✖ Close` on a card that is already gone is not a lost card — it is the second press
+        // on a button that did what it offered (`#1127`).
+        return match choice {
+            "x" => closed_press(),
+            _ => stale_press(),
+        };
     };
     let bots = state.bots();
     let agent = match bots.agent(&card.bot) {
@@ -2290,26 +2371,24 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
     };
     // `✖ Close` (`#1095`): the card goes away, and so does the right to press it. A prompt you
     // have finished with should not sit in the chat with live buttons under it.
+    //
+    // The slot is keyed by the *conversation*, so this deletes the card the person pressed
+    // (`#1127`). It used to search the map for a matching token, which after a `Back` found
+    // nothing — the redraw had minted a token the slot never learned — so the live card stayed on
+    // screen and the toast claimed it was closed.
     if choice == "x" {
-        let dropped = card_slots()
+        let slot = card_slots()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(_, (token, _))| token == &card_token_of(data))
-            .map(|(key, value)| (key.clone(), value.clone()));
-        if let Some((key, (_, message_id))) = dropped {
-            card_slots()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+            .remove(&slot_key(&card.bot, chat, api_base));
+        if let Some(slot) = slot {
             if let Some(transport) = transport {
                 let deleted = delete_message(
                     &transport.client,
                     &transport.api_base,
                     &transport.token,
-                    // The key is `(bot, chat, api_base)`; the chat is what Telegram needs.
-                    key.1.parse().unwrap_or_default(),
-                    message_id,
+                    chat,
+                    slot.message_id,
                     transport.timeout,
                 )
                 .await
@@ -2324,10 +2403,7 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                 }
             }
         }
-        return Pressed {
-            toast: "closed".to_string(),
-            redraw: None,
-        };
+        return closed_press();
     }
     let picked = |len: usize| -> Option<usize> {
         let i: usize = choice.parse().ok()?;
@@ -2365,12 +2441,9 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                     };
                     let back = rows.len() > 1;
                     // The model list closes as well as climbs (`#1124`); `Back` is not a way out
-                    // of the picker, only of that step of it.
-                    let mut buttons = buttons_for(&models, &token);
-                    if back {
-                        // A word, not a glyph: `‹ routes` read as decoration (`#1123`).
-                        buttons.push(("Back".to_string(), format!("{token}:b")));
-                    }
+                    // of the picker, only of that step of it. Both sit on the last row (`#1128`):
+                    // they leave the step, so they are buttons, not two more models.
+                    let markup = model_keyboard(&buttons_for(&models, &token), &token, back);
                     remember(
                         &token,
                         PendingCard {
@@ -2383,14 +2456,12 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                             },
                         },
                     );
+                    // The redrawn card answers to a new token, and the slot has to follow it —
+                    // otherwise the next `✖ Close` deletes nothing (`#1127`).
+                    retoken(&card.bot, chat, api_base, &token);
                     Pressed {
                         toast: String::new(),
-                        redraw: Some((
-                            format!("route: `{route}`\npick the model:"),
-                            // `Back` and `Close` together (`#1124`): a step with a step above it
-                            // needs a way up, and a step at all needs a way out.
-                            picker_keyboard(&buttons, &token),
-                        )),
+                        redraw: Some((format!("route: `{route}`\npick the model:"), markup)),
                     }
                 }
                 Err(why) => Pressed {
@@ -2424,6 +2495,7 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                         },
                     },
                 );
+                retoken(&card.bot, chat, api_base, &token);
                 let (text, markup) = routes_card(&routes, &token, agent.model().as_deref());
                 return Pressed {
                     toast: String::new(),
@@ -2434,6 +2506,9 @@ async fn press(state: Shared, transport: Option<Transport>, data: &str) -> Press
                 return stale_press();
             };
             let model = options[i].clone();
+            // The card has been answered: the message becomes the answer and stops being a
+            // picker (`#1127`).
+            forget_card(&card.bot, chat, api_base);
             match eclipse_web::verb::pick_model(agent, &model, route.as_deref()).await {
                 Ok(said) => Pressed {
                     toast: "model switched".to_string(),
@@ -3151,11 +3226,36 @@ mod tests {
                                 })
                             });
                             o.lock().unwrap().push(offset);
-                            let batch = q
-                                .lock()
-                                .unwrap()
-                                .pop_front()
-                                .unwrap_or_else(|| serde_json::json!([]));
+                            // `#1130`: an update is redelivered until the client asks past it,
+                            // which is what real Telegram does with `offset`. Popping the batch as
+                            // soon as it was served lost it for good whenever the *response*
+                            // never arrived — the lane's poll ceiling is 250 ms, shorter than a
+                            // loaded runner takes to schedule a task, so one wedged poll ate an
+                            // update and the test waited five seconds for a reply that could not
+                            // come. Nothing is popped here; the offset is the ack.
+                            let batch = {
+                                let mut pending = q.lock().unwrap();
+                                while let Some(front) = pending.front() {
+                                    let acked = match (offset, front.as_array()) {
+                                        (Some(offset), Some(updates)) => match updates.last() {
+                                            None => true,
+                                            Some(last) => last["update_id"]
+                                                .as_i64()
+                                                .map(|id| id < offset)
+                                                .unwrap_or(false),
+                                        },
+                                        _ => false,
+                                    };
+                                    if !acked {
+                                        break;
+                                    }
+                                    pending.pop_front();
+                                }
+                                pending
+                                    .front()
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!([]))
+                            };
                             (
                                 "200 OK",
                                 serde_json::json!({ "ok": true, "result": batch }).to_string(),
@@ -3634,27 +3734,42 @@ mod tests {
         assert!(markup.contains(':'), "the payload names the card: {markup}");
     }
 
-    /// `#1124`: the model step has a way out as well as a way up — `Back` climbs to the provider
-    /// step, `✖ Close` leaves the picker, and a card with three endpoints is worth closing without
-    /// going back first.
+    /// `#1124`/`#1128`: the model step has a way out as well as a way up, and both are *buttons*
+    /// on one row — `⬅ Back` with its arrow, `✖ Close` with its cross, side by side so they stop
+    /// reading as two more models in the list.
     #[test]
-    fn the_model_step_offers_close_beside_back() {
+    fn the_model_step_offers_close_beside_back_on_one_row() {
         let rows = vec![RouteRow {
             id: "default".into(),
             label: "default · pc1, aux".into(),
             models: Some(3),
         }];
-        let mut buttons = vec![("small".to_string(), "tok:0".to_string())];
-        buttons.push(("Back".to_string(), "tok:b".to_string()));
-        let json = picker_keyboard(&buttons, "tok").to_string();
-        assert!(json.contains("Back"), "{json}");
-        assert!(json.contains("\"tok:b\""), "Back climbs: {json}");
-        assert!(json.contains("✖ Close"), "and Close is there too: {json}");
-        assert!(json.contains("\"tok:x\""), "Close leaves: {json}");
-        assert!(
-            json.find("Back").unwrap() < json.find("Close").unwrap(),
-            "the way up sits above the way out: {json}"
+        let buttons = vec![("small".to_string(), "tok:0".to_string())];
+        let json = model_keyboard(&buttons, "tok", true);
+        let keyboard = json["inline_keyboard"].as_array().expect("a keyboard");
+        let last = keyboard.last().expect("a nav row");
+        let nav = last.as_array().expect("a row of two");
+        assert_eq!(nav.len(), 2, "one row for both ways out: {json}");
+        assert_eq!(
+            nav[0]["text"].as_str(),
+            Some("⬅ Back"),
+            "an arrow and a word"
         );
+        assert_eq!(nav[0]["callback_data"].as_str(), Some("tok:b"));
+        assert_eq!(nav[1]["text"].as_str(), Some("✖ Close"));
+        assert_eq!(nav[1]["callback_data"].as_str(), Some("tok:x"));
+
+        // A step with nothing above it carries the way out alone (`#1128`).
+        let alone = model_keyboard(&buttons, "tok", false);
+        let last = alone["inline_keyboard"]
+            .as_array()
+            .expect("a keyboard")
+            .last()
+            .and_then(serde_json::Value::as_array)
+            .expect("a nav row")
+            .len();
+        assert_eq!(alone["inline_keyboard"].as_array().unwrap().len(), 2);
+        assert_eq!(last, 1, "no Back on the first step: {alone}");
         // The provider step still carries the rows it was drawn from.
         assert!(routes_card(&rows, "tok", Some("m"))
             .0
@@ -3770,17 +3885,111 @@ mod tests {
             token: "111:test-secret".into(),
             timeout: Duration::from_secs(2),
         };
-        let pressed = press(st.clone(), Some(transport), &close).await;
-        adapters.shutdown();
+        let conv = &tg.base_url;
+        let pressed = press(st.clone(), Some(transport), 42, conv, &close).await;
 
         assert_eq!(pressed.toast, "closed");
         assert!(
             !tg.deleted.lock().unwrap().is_empty(),
             "the card is deleted from the chat"
         );
-        // And it is dead: a second press finds nothing.
-        let again = press(st, None, &close).await;
-        assert!(again.toast.contains("no longer live"), "{}", again.toast);
+        // A second press is the person doing what the button offered, twice (`#1127`).
+        let again = press(st.clone(), None, 42, conv, &close).await;
+        assert_eq!(again.toast, "closed");
+
+        // `#1127`: with the slot gone, `/model` draws a *new* card rather than editing the dead
+        // one — which is what the person saw as "no card at all".
+        tg.push(serde_json::json!([update_text(391, "/model", None)]));
+        let after = wait_for_sends(&tg, 2).await;
+        adapters.shutdown();
+        assert_eq!(after.len(), 2, "a second, fresh card: {after:?}");
+        assert!(
+            tg.edited.lock().unwrap().is_empty(),
+            "no edit against the deleted message: {:?}",
+            tg.edited.lock().unwrap()
+        );
+    }
+
+    /// `#1127`: a press redraws the card under a *new* token, and the conversation's slot has to
+    /// follow it. It did not, so `Back` → `✖ Close` deleted nothing while saying "closed", and the
+    /// card stayed on screen with buttons that could not do anything.
+    #[tokio::test]
+    async fn a_card_that_went_back_still_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::new(AtomicUsize::new(0)))]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let chat = 42_424;
+        remember(
+            "tok-life",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Models {
+                    route: Some("default".into()),
+                    options: vec!["small".into(), "big".into()],
+                    back: true,
+                    routes: vec![RouteRow {
+                        id: "default".into(),
+                        label: "default · pc1".into(),
+                        models: Some(2),
+                    }],
+                },
+            },
+        );
+        card_slots().lock().unwrap().insert(
+            slot_key("nox", chat, &tg.base_url),
+            LiveCard {
+                token: "tok-life".into(),
+                message_id: 777,
+            },
+        );
+
+        // Back: the provider card is redrawn, and the slot now names the token it answers to.
+        let back = press(st.clone(), None, chat, &tg.base_url, "tok-life:b").await;
+        assert!(back.redraw.is_some(), "Back redraws the provider card");
+        let live = card_slots()
+            .lock()
+            .unwrap()
+            .get(&slot_key("nox", chat, &tg.base_url))
+            .map(|slot| slot.token.clone())
+            .expect("the conversation still has a card");
+        assert_ne!(live, "tok-life", "the redraw minted a new token");
+        assert!(
+            cards().lock().unwrap().contains_key(&live),
+            "and the redrawn card is live: {live}"
+        );
+
+        // Close on the redrawn card deletes the message the slot points at.
+        let transport = Transport {
+            client: reqwest::Client::new(),
+            api_base: tg.base_url.clone(),
+            token: "111:test-secret".into(),
+            timeout: Duration::from_secs(2),
+        };
+        let closed = press(
+            st.clone(),
+            Some(transport),
+            chat,
+            &tg.base_url,
+            &format!("{live}:x"),
+        )
+        .await;
+        assert_eq!(closed.toast, "closed");
+        assert_eq!(
+            tg.deleted.lock().unwrap().clone(),
+            vec![777],
+            "the card that was on screen is the one deleted"
+        );
+        assert!(
+            !card_slots()
+                .lock()
+                .unwrap()
+                .contains_key(&slot_key("nox", chat, &tg.base_url)),
+            "and the conversation has no card left"
+        );
+
+        // And a second Close is "closed", not "no longer live".
+        let again = press(st, None, chat, &tg.base_url, &format!("{live}:x")).await;
+        assert_eq!(again.toast, "closed");
     }
 
     /// `#1095`: the press is what makes the card a picker rather than a picture — it switches the
@@ -4061,7 +4270,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_at(&sent[0], 0).expect("an Allow button");
-        let pressed = press(st.clone(), None, &data).await;
+        let pressed = press(st.clone(), None, 42, &tg.base_url, &data).await;
         assert_eq!(
             pressed.redraw.expect("the card is rewritten").0,
             "✅ allowed — running it"
@@ -4104,7 +4313,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_in(&sent[0], 0, 1).expect("an 'allow for this session' button");
-        let _ = press(st.clone(), None, &data).await;
+        let _ = press(st.clone(), None, 42, &tg.base_url, &data).await;
         assert!(matches!(asked.await.unwrap(), Decision::Allow));
 
         // The same tool, the same session: no card, still a yes.
@@ -4186,7 +4395,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_at(&sent[0], 1).expect("a button for sqlite");
-        let _ = press(st, None, &data).await;
+        let _ = press(st, None, 42, &tg.base_url, &data).await;
 
         match waiting.await.unwrap() {
             eclipse_core::question::Answer::Answered(words) => {

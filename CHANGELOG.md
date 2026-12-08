@@ -6,6 +6,36 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.12] — 2026-12-08
+
+### Telegram
+- **`✖ Close` closes the card it was pressed on, and `/model` keeps working afterwards** (#1127).
+  A press redraws the card under a fresh token, and the conversation's slot kept naming the old
+  one: after a `Back` the close button searched the slot map for a token no message carried, found
+  nothing, said "closed" and left the card on screen with dead buttons — and every later `/model`
+  redrew that dead message instead of drawing a picker. The slot now follows the token a redraw
+  mints, `✖ Close` resolves its message through the conversation rather than by a token search, a
+  second `Close` answers "closed" instead of "no longer live", and an answered card gives up its
+  slot so the next `/model` is a fresh card.
+- **`⬅ Back` and `✖ Close` share one row on the model step** (#1128). `Back` lost its arrow when
+  `‹ routes` was replaced by a bare word, and the two leave-the-step buttons were stacked, so they
+  read as two more models in the list. One row, `⬅ Back` on the left and `✖ Close` on the right;
+  the provider step keeps `✖ Close` alone, because there is nothing above it to go back to.
+
+### Terminal
+- **The `shell` row has a gap after its face** (#1129). `🖥` (U+1F5A5) is East_Asian_Width
+  *Neutral* with a text presentation, so a terminal may advance it one cell while the name starts
+  right after it — `🖥shell({…})` sat flush beside `🔍 search_files`. The row wears `💻`, which is
+  two cells everywhere.
+
+### Tests
+- **The stubbed Telegram lane no longer loses an update when a poll's response is lost** (#1130).
+  The stub popped a batch the moment it was served, so a `getUpdates` that outlived the client's
+  timeout ate the update, and the test waited five seconds for a reply that could never arrive —
+  which is what blocked `msrv` on the release pull request. An update is now redelivered until an
+  `offset` past it arrives, which is what Telegram itself does and what makes the lane's wedged-poll
+  retry a redelivery rather than a loss.
+
 ## [0.24.11] — 2026-12-07
 
 ### Telegram

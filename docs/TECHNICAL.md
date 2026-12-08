@@ -4012,6 +4012,20 @@ gates or the questions — is drawn through `card_slots()`, keyed `(bot, chat, a
 token with it. The `api_base` in the key is what keeps two lanes in one chat — and two tests in one
 process — from redrawing each other's cards.
 
+**A press re-tokens the card, so the slot has to follow it (`#1127`).** Every press that redraws a
+step — a provider press, a `Back` — mints a new token, and the buttons now on screen carry it. The
+slot's token is rewritten with it (`retoken`), and `✖ Close` resolves the message through the
+conversation (`bot`, `chat`, `api_base`) instead of searching `card_slots()` for a matching token.
+Both halves used to be wrong at once: the slot went stale on the first `Back`, so `Close` found no
+message to delete, said "closed" anyway, and left the card on screen with buttons that could do
+nothing — after which `/model` kept editing that dead message instead of drawing a picker. A
+`Close` on a card that has already gone answers "closed" rather than "no longer live", because a
+second press on a button that did what it offered is not a fault, and a card that has been
+*answered* (a model picked) gives up its slot, so the next `/model` sends a fresh message. On the
+model step `⬅ Back` and `✖ Close` share the last row: both leave the step, so they are buttons
+rather than two more models in the list, and the arrow is part of the label (`#1128`). The provider
+step keeps `✖ Close` alone — there is nothing above it to go back to.
+
 **Standing grants (`#1095`).** The gate offers three choices in one row (`keyboard_rows`,
 because a decision reads as one row while a list of names has to stay one per row). The
 second, `Allow for this session`, writes `(session_id, tool)` into `session_grants()` — a
@@ -4041,6 +4055,10 @@ double-answer.
    `tokio::sync::watch` shutdown channel via `tokio::select!`. A hanging listener (accepts TCP,
    never writes a byte) trips the timeout, increments `wedged_polls`, logs a sanitized line, backs
    off exponentially (1 s → 30 s), and retries — and gateway shutdown aborts the poll immediately.
+   An update is acknowledged by the *next* poll's `offset` (`update_id + 1`), never by having been
+   received, so a response that never arrived costs a redelivery rather than the message. The stub
+   in the suite models the same rule (`#1130`): popping a batch as it was served made one wedged
+   poll eat an update, and the two-reply lane test then waited for a reply that could not come.
 3. **No locks or chat slots held while polling.** The poller holds no `AppState` mutex, no
    `SessionStore` lock, and no `chat_slots` permit during `getUpdates`. Only after an update selects
    a lead does the lane dispatch `run_bot_turn` onto the gateway's Tokio runtime (`main_handle.spawn`

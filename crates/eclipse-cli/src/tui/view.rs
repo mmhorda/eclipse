@@ -3044,7 +3044,7 @@ mod tests {
     }
 
     /// `#1124`: the row wears the same face the dashboard and the lane wear, so a reader who
-    /// learned `🖥` in one place reads it in the next — and a tool the map does not know says
+    /// learned `💻` in one place reads it in the next — and a tool the map does not know says
     /// nothing rather than drawing a placeholder in front of its name.
     #[test]
     fn a_tool_row_wears_the_faces_the_other_surfaces_use() {
@@ -3067,7 +3067,7 @@ mod tests {
             rendered(app).remove(0)
         };
         for (name, want) in [
-            ("shell", "🖥"),
+            ("shell", "💻"),
             ("execute_code", "🐍"),
             ("read_file", "📄"),
             ("search_files", "🔍"),
@@ -3082,6 +3082,15 @@ mod tests {
                 "the tick still leads: {line}"
             );
         }
+        // `#1129`: the shell face must be a glyph whose advance everybody agrees on. `🖥` is
+        // East_Asian_Width *Neutral*, so a terminal may advance it one cell while the space after
+        // it disappears. A terminal cannot be asked here, but the glyph's own advance can.
+        assert_eq!(
+            UnicodeWidthStr::width(eclipse_core::tools::icon("shell")),
+            2,
+            "the shell face has to be a wide glyph, or the gap after it goes missing"
+        );
+
         // A tool this build has never heard of keeps its name and wears no placeholder.
         let line = draw(&mut app, "nonesuch_tool");
         assert!(line.contains("nonesuch_tool"), "{line}");
