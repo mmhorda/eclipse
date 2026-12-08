@@ -512,81 +512,24 @@ fn run_lane_thread(
                 // that looks stuck for ever. Nothing draws a button until the two gates do, so
                 // the only press that can arrive today is a stale one.
                 if let Some(query) = update.callback_query {
+                    // `#1143`: the acknowledgement goes first, inside `serve_press`, because
+                    // `press` can spend seconds on the network and the client spins until it is
+                    // answered.
                     let press_state = state.clone();
                     let press_client = client.clone();
                     let press_base = lane.api_base.clone();
                     let press_token = lane.token.clone();
                     let press_label = label.to_string();
                     let press_timeout = timings.send_timeout;
-                    main_handle.spawn(async move {
-                        let Some(data) = query.data.as_deref() else {
-                            let _ = answer_callback_query(
-                                &press_client,
-                                &press_base,
-                                &press_token,
-                                &query.id,
-                                Some("this card is no longer live"),
-                                press_timeout,
-                            )
-                            .await;
-                            return;
-                        };
-                        let transport = Transport {
-                            client: press_client.clone(),
-                            api_base: press_base.clone(),
-                            token: press_token.clone(),
-                            timeout: press_timeout,
-                        };
-                        // `#1127`: a slot is a conversation, so a press has to name the one its
-                        // message is in — a press never carries a chat of its own.
-                        let press_chat = query
-                            .message
-                            .as_ref()
-                            .map(|message| message.chat.id)
-                            .unwrap_or_default();
-                        let pressed =
-                            press(press_state, Some(transport), press_chat, &press_base, data)
-                                .await;
-                        let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
-                        if let Err(err) = answer_callback_query(
-                            &press_client,
-                            &press_base,
-                            &press_token,
-                            &query.id,
-                            toast,
-                            press_timeout,
-                        )
-                        .await
-                        {
-                            let clean = sanitize(&err, &press_token);
-                            eprintln!(
-                                "[telegram] lane ({press_label}): answerCallbackQuery failed: {clean}"
-                            );
-                        }
-                        // The card becomes the answer: what was chosen, or why nothing was.
-                        let Some((text, markup)) = pressed.redraw else {
-                            return;
-                        };
-                        let Some(card) = query.message.as_ref() else {
-                            return;
-                        };
-                        if let Err(err) = edit_message_text(
-                            &press_client,
-                            &press_base,
-                            &press_token,
-                            card.chat.id,
-                            card.message_id,
-                            Reply::redraw(&text, &markup),
-                            press_timeout,
-                        )
-                        .await
-                        {
-                            let clean = sanitize(&err, &press_token);
-                            eprintln!(
-                                "[telegram] lane ({press_label}): editMessageText failed: {clean}"
-                            );
-                        }
-                    });
+                    main_handle.spawn(serve_press(
+                        press_state,
+                        press_client,
+                        press_base,
+                        press_token,
+                        press_timeout,
+                        press_label,
+                        query,
+                    ));
                     continue;
                 }
                 // `#1095`: being added to a chat, or taken out of one, is not a question. The
@@ -1931,6 +1874,84 @@ async fn set_my_commands(
     Ok(rows.len())
 }
 
+/// What one Bot API attempt came back with (`#1143`).
+enum Attempted {
+    /// The call answered, and this is its body (`Value::Null` when the method says little).
+    Ok(serde_json::Value),
+    /// A 429 or a 5xx: the platform asked for the same call again, after `retry_after`.
+    Asked(Duration, String),
+    /// A refusal a retry cannot fix.
+    Failed(String),
+}
+
+/// One POST of one Bot API method, classified (`#1143`).
+///
+/// `send_message` grew a retry policy because a 429 or a transient 5xx used to lose a chunk of
+/// an answer; `answerCallbackQuery`, `editMessageText` and `deleteMessage` never did, so a press
+/// during a busy minute was simply dropped. This is that policy in one place, so the four cannot
+/// drift apart again.
+async fn attempt(
+    client: &reqwest::Client,
+    token: &str,
+    url: &str,
+    payload: &serde_json::Value,
+    timeout: Duration,
+) -> Attempted {
+    let sent = match client.post(url).timeout(timeout).json(payload).send().await {
+        Ok(sent) => sent,
+        Err(e) => return Attempted::Failed(sanitize(&e.without_url().to_string(), token)),
+    };
+    let status = sent.status();
+    if status.is_success() {
+        return match sent.json::<serde_json::Value>().await {
+            Ok(body) => Attempted::Ok(body),
+            Err(_) => Attempted::Ok(serde_json::Value::Null),
+        };
+    }
+    // A ceiling on the server's own instruction: a reply held for an hour is a reply the person
+    // has stopped waiting for, and the card's outcome is in the chat either way.
+    let wait = sent
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1)
+        .clamp(1, 30);
+    let detail = sanitize(&sent.text().await.unwrap_or_default(), token);
+    let said = format!(
+        "HTTP {}: {}",
+        status.as_u16(),
+        detail.trim().chars().take(300).collect::<String>()
+    );
+    if status.as_u16() == 429 || status.is_server_error() {
+        Attempted::Asked(Duration::from_secs(wait), said)
+    } else {
+        Attempted::Failed(said)
+    }
+}
+
+/// A card call with the retries the platform needs (`#1143`): three attempts, honouring
+/// `retry_after` on a 429 or a 5xx.
+async fn call_with_retry(
+    client: &reqwest::Client,
+    token: &str,
+    url: &str,
+    payload: &serde_json::Value,
+    timeout: Duration,
+    what: &str,
+) -> Result<serde_json::Value, String> {
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        match attempt(client, token, url, payload, timeout).await {
+            Attempted::Ok(body) => return Ok(body),
+            Attempted::Asked(wait, _) if tries < 3 => tokio::time::sleep(wait).await,
+            Attempted::Asked(_, said) => return Err(format!("{what} answered {said}")),
+            Attempted::Failed(said) => return Err(format!("{what} answered {said}")),
+        }
+    }
+}
+
 /// Take a message away (`#1095`): how a closed card stops being furniture.
 async fn delete_message(
     client: &reqwest::Client,
@@ -1940,19 +1961,11 @@ async fn delete_message(
     message_id: i64,
     timeout: Duration,
 ) -> Result<(), String> {
-    let sent = client
-        .post(format!("{api_base}/bot{token}/deleteMessage"))
-        .timeout(timeout)
-        .json(&serde_json::json!({ "chat_id": chat_id, "message_id": message_id }))
-        .send()
+    let payload = serde_json::json!({ "chat_id": chat_id, "message_id": message_id });
+    let url = format!("{api_base}/bot{token}/deleteMessage");
+    call_with_retry(client, token, &url, &payload, timeout, "deleteMessage")
         .await
-        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
-    let status = sent.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("deleteMessage answered HTTP {}", status.as_u16()))
-    }
+        .map(|_| ())
 }
 
 /// Acknowledge a button press (`#1095`).
@@ -1968,33 +1981,21 @@ async fn answer_callback_query(
     text: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
-    #[derive(Serialize)]
-    struct Payload<'a> {
-        callback_query_id: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        text: Option<&'a str>,
+    let mut payload = serde_json::json!({ "callback_query_id": query_id });
+    if let Some(text) = text {
+        payload["text"] = serde_json::json!(text);
     }
     let url = format!("{api_base}/bot{token}/answerCallbackQuery");
-    let sent = client
-        .post(&url)
-        .timeout(timeout)
-        .json(&Payload {
-            callback_query_id: query_id,
-            text,
-        })
-        .send()
-        .await
-        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
-    let status = sent.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    let detail = sanitize(&sent.text().await.unwrap_or_default(), token);
-    Err(format!(
-        "answerCallbackQuery answered HTTP {}: {}",
-        status.as_u16(),
-        detail.trim().chars().take(300).collect::<String>()
-    ))
+    call_with_retry(
+        client,
+        token,
+        &url,
+        &payload,
+        timeout,
+        "answerCallbackQuery",
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Rewrite the message a card was drawn on (`#1095`): the card becomes the outcome, and its
@@ -2008,52 +2009,41 @@ async fn edit_message_text(
     reply: Reply<'_>,
     timeout: Duration,
 ) -> Result<(), String> {
-    #[derive(Serialize)]
-    struct Payload<'a> {
-        chat_id: i64,
-        message_id: i64,
-        text: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        parse_mode: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reply_markup: Option<&'a serde_json::Value>,
-    }
     let url = format!("{api_base}/bot{token}/editMessageText");
     let mut parse_mode = reply.parse_mode;
+    // Three retries for a 429 or a 5xx, on the same policy `send_message` follows (`#1143`). A
+    // 400 is a different question: the usual cause is one unbalanced `*`, so the mode is dropped
+    // and the call goes again — the card still says something rather than nothing.
+    let mut tries = 0u32;
     loop {
-        let payload = Payload {
-            chat_id,
-            message_id,
-            text: reply.text,
-            parse_mode,
-            reply_markup: reply.markup,
-        };
-        let sent = client
-            .post(&url)
-            .timeout(timeout)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
-        let status = sent.status();
-        if status.is_success() {
-            return Ok(());
+        let mut payload = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": reply.text,
+        });
+        if let Some(mode) = parse_mode {
+            payload["parse_mode"] = serde_json::json!(mode);
         }
-        let detail = sanitize(&sent.text().await.unwrap_or_default(), token);
-        // A press that rewrites a card into what it already says is not a failure: Telegram
-        // refuses the no-op edit, and the card is right either way.
-        if detail.contains("message is not modified") {
-            return Ok(());
+        if let Some(markup) = reply.markup {
+            payload["reply_markup"] = markup.clone();
         }
-        if status.as_u16() == 400 && parse_mode.is_some() {
-            parse_mode = None;
-            continue;
+        match attempt(client, token, &url, &payload, timeout).await {
+            Attempted::Ok(_) => return Ok(()),
+            Attempted::Asked(wait, _) if tries < 3 => {
+                tries += 1;
+                tokio::time::sleep(wait).await;
+            }
+            // A press that rewrites a card into what it already says is not a failure: Telegram
+            // refuses the no-op edit, and the card is right either way.
+            Attempted::Failed(said) if said.contains("message is not modified") => return Ok(()),
+            Attempted::Failed(said) if said.contains("HTTP 400") && parse_mode.is_some() => {
+                parse_mode = None;
+            }
+            Attempted::Failed(said) => return Err(format!("editMessageText answered {said}")),
+            Attempted::Asked(_, said) => {
+                return Err(format!("editMessageText answered {said}"));
+            }
         }
-        return Err(format!(
-            "editMessageText answered HTTP {}: {}",
-            status.as_u16(),
-            detail.trim().chars().take(300).collect::<String>()
-        ));
     }
 }
 
@@ -2662,6 +2652,109 @@ async fn press(
                     toast: why.clone(),
                     redraw: Some((format!("could not switch: {why}"), no_keyboard())),
                 },
+            }
+        }
+    }
+}
+
+/// Answer one press (`#1095`, `#1143`): acknowledge the client, then do the work.
+///
+/// `answerCallbackQuery` is what stops the client's spinner, and its window is measured in
+/// seconds — while `press` can spend seconds of its own on the network (a model list, a
+/// model switch, a delete). So the acknowledgement goes first and empty, and the outcome
+/// travels in the card the press rewrites; a press with nothing to rewrite (a stale card, a
+/// closed one) says its piece in a second answer, which is the only channel left to it.
+async fn serve_press(
+    state: Shared,
+    client: reqwest::Client,
+    api_base: String,
+    token: String,
+    timeout: Duration,
+    label: String,
+    query: CallbackQuery,
+) {
+    let Some(data) = query.data.as_deref() else {
+        let _ = answer_callback_query(
+            &client,
+            &api_base,
+            &token,
+            &query.id,
+            Some("this card is no longer live"),
+            timeout,
+        )
+        .await;
+        return;
+    };
+    let transport = Transport {
+        client: client.clone(),
+        api_base: api_base.clone(),
+        token: token.clone(),
+        timeout,
+    };
+    // `#1127`: a slot is a conversation, so a press has to name the one its message is in — a
+    // press never carries a chat of its own.
+    let chat = query
+        .message
+        .as_ref()
+        .map(|message| message.chat.id)
+        .unwrap_or_default();
+    // A press that names no live card does no work at all — `press` only has a sentence to hand
+    // back — so its sentence is the answer, and there is still exactly one.
+    let live = data
+        .split_once(':')
+        .map(|(token, _)| {
+            cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(token)
+        })
+        .unwrap_or(false);
+    if !live {
+        let pressed = press(state, Some(transport), chat, &api_base, data).await;
+        if !pressed.toast.is_empty() {
+            let toast = pressed.toast;
+            let _ =
+                answer_callback_query(&client, &api_base, &token, &query.id, Some(&toast), timeout)
+                    .await;
+        }
+        return;
+    }
+    if let Err(err) =
+        answer_callback_query(&client, &api_base, &token, &query.id, None, timeout).await
+    {
+        let clean = sanitize(&err, &token);
+        eprintln!("[telegram] lane ({label}): answerCallbackQuery failed: {clean}");
+    }
+    let pressed = press(state, Some(transport), chat, &api_base, data).await;
+    // The card becomes the answer: what was chosen, or why nothing was.
+    match (pressed.redraw, query.message.as_ref()) {
+        (Some((text, markup)), Some(card)) => {
+            if let Err(err) = edit_message_text(
+                &client,
+                &api_base,
+                &token,
+                card.chat.id,
+                card.message_id,
+                Reply::redraw(&text, &markup),
+                timeout,
+            )
+            .await
+            {
+                let clean = sanitize(&err, &token);
+                eprintln!("[telegram] lane ({label}): editMessageText failed: {clean}");
+            }
+        }
+        _ => {
+            if !pressed.toast.is_empty() {
+                let _ = answer_callback_query(
+                    &client,
+                    &api_base,
+                    &token,
+                    &query.id,
+                    Some(&pressed.toast),
+                    timeout,
+                )
+                .await;
             }
         }
     }
@@ -3370,6 +3463,11 @@ mod tests {
         /// How many times `/file/bot` was asked for bytes (`#1139`): zero proves a file was
         /// refused before it was fetched.
         downloads: Arc<AtomicUsize>,
+        /// A gate a test can hold `deleteMessage` open with (`#1143`): the press cannot finish
+        /// until the test says so.
+        held_delete: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// Methods a test has asked to refuse with a 429 once (`#1143`), by method name.
+        throttle: Arc<Mutex<HashMap<String, usize>>>,
     }
 
     impl FakeTelegram {
@@ -3387,6 +3485,9 @@ mod tests {
             let held_download: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
                 Arc::new(Mutex::new(None));
             let downloads = Arc::new(AtomicUsize::new(0));
+            let held_delete: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
+                Arc::new(Mutex::new(None));
+            let throttle = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
@@ -3400,6 +3501,8 @@ mod tests {
             let srv = Arc::clone(&served);
             let hold_dl = Arc::clone(&held_download);
             let fetched = Arc::clone(&downloads);
+            let hold_del = Arc::clone(&held_delete);
+            let thr = Arc::clone(&throttle);
             // The stub answers on a thread and a runtime of its own (`#1138`). A test that holds
             // one route open and then joins the lane blocks its *own* runtime in the join; a stub
             // served from that runtime could then never finish the held response, and the lane
@@ -3431,15 +3534,43 @@ mod tests {
                     let srv = Arc::clone(&srv);
                     let hold_dl = Arc::clone(&hold_dl);
                     let fetched = Arc::clone(&fetched);
+                    let hold_del = Arc::clone(&hold_del);
+                    let thr = Arc::clone(&thr);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
                         let first_line = req.lines().next().unwrap_or("");
                         let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        // `#1143`: a method the test has asked to refuse answers 429 with
+                        // `retry-after: 1`, so the retry policy is proved rather than assumed.
+                        let method = path
+                            .split('?')
+                            .next()
+                            .unwrap_or("")
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let throttled = {
+                            let mut left = thr.lock().unwrap();
+                            match left.get_mut(&method) {
+                                Some(left) if *left > 0 => {
+                                    *left -= 1;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
                         // A download is bytes; every other answer is JSON. The two cannot share
                         // one `String`, and a JPEG that went through `from_utf8_lossy` is not a
                         // JPEG — which is exactly what `ImagePart` catches.
                         let mut raw: Option<Vec<u8>> = None;
-                        let (status, body) = if path.contains("/getUpdates") {
+                        let (status, body) = if throttled {
+                            (
+                                "429 Too Many Requests",
+                                r#"{"ok":false,"description":"Too Many Requests: retry after 1"}"#
+                                    .to_string(),
+                            )
+                        } else if path.contains("/getUpdates") {
                             let offset = path.split_once('?').and_then(|(_, qs)| {
                                 qs.split('&').find_map(|pair| {
                                     pair.strip_prefix("offset=")
@@ -3510,6 +3641,12 @@ mod tests {
                                 Err(_) => ("200 OK", ok),
                             }
                         } else if path.contains("/deleteMessage") {
+                            // `#1143`: a test can hold the delete open, so "the press was
+                            // acknowledged first" is provable instead of a race.
+                            let held = hold_del.lock().unwrap().clone();
+                            if let Some(sem) = held {
+                                let _ = sem.acquire().await;
+                            }
                             if let Some(id) = req.split("\"message_id\":").nth(1).and_then(|rest| {
                                 let digits: String = rest
                                     .trim_start()
@@ -3601,8 +3738,9 @@ mod tests {
                             None => ("application/json", body.into_bytes()),
                         };
                         let head = format!(
-                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                            payload.len()
+                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n{}connection: close\r\n\r\n",
+                            payload.len(),
+                            if throttled { "retry-after: 1\r\n" } else { "" }
                         );
                         let _ = sock.write_all(head.as_bytes()).await;
                         let _ = sock.write_all(&payload).await;
@@ -3626,7 +3764,24 @@ mod tests {
                 queue,
                 held_download,
                 downloads,
+                held_delete,
+                throttle,
             }
+        }
+
+        /// Make `deleteMessage` wait until the test hands back a permit (`#1143`).
+        fn hold_delete(&self) -> Arc<tokio::sync::Semaphore> {
+            let sem = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.held_delete.lock().unwrap() = Some(Arc::clone(&sem));
+            sem
+        }
+
+        /// Refuse the next `times` calls of one method with a 429 (`#1143`).
+        fn throttle_next(&self, method: &str, times: usize) {
+            self.throttle
+                .lock()
+                .unwrap()
+                .insert(method.to_string(), times);
         }
 
         /// How many downloads the lane asked for (`#1139`).
@@ -4885,6 +5040,112 @@ mod tests {
             }
             other => panic!("expected the chosen label, got {other:?}"),
         }
+    }
+
+    /// `#1143`: the client is acknowledged before the press does its work. `press` can spend
+    /// seconds on the network — a model list, a delete — while `answerCallbackQuery` is what stops
+    /// the spinner, so answering afterwards left the card looking stuck for exactly that long.
+    #[tokio::test]
+    async fn a_press_is_acknowledged_before_the_work_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 700,
+            "callback_query": {
+                "id": "press-1",
+                "from": { "id": 7, "is_bot": false },
+                "data": "tok:x",
+                "message": { "message_id": 99, "chat": { "id": 42, "type": "private" } }
+            }
+        }])])
+        .await;
+        // A live card whose `✖ Close` deletes message 99: the delete is the work that is held.
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key("nox", 42, &tg.base_url),
+                LiveCard {
+                    token: "tok".into(),
+                    message_id: 99,
+                },
+            );
+        remember(
+            "tok",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Routes { rows: Vec::new() },
+            },
+        );
+        let held = tg.hold_delete();
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let answered = || {
+            !tg.answered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut acknowledged = false;
+        while !acknowledged && tokio::time::Instant::now() < deadline {
+            acknowledged = answered();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The delete lands either way before the join, for the reason `#1138`'s test records.
+        held.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        adapters.shutdown();
+        assert!(
+            acknowledged,
+            "the press was acknowledged only after the delete it started"
+        );
+    }
+
+    /// `#1143`: a 429 is the platform asking for the same call again, not a failure. Only
+    /// `sendMessage` ever retried, so one busy minute lost the acknowledgement, the card and the
+    /// delete with it.
+    #[tokio::test]
+    async fn a_card_call_waits_out_a_429_instead_of_dropping_the_press() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let client = reqwest::Client::new();
+        tg.throttle_next("answerCallbackQuery", 1);
+        tg.throttle_next("deleteMessage", 1);
+        tg.throttle_next("editMessageText", 1);
+
+        answer_callback_query(
+            &client,
+            &tg.base_url,
+            "111:test-secret",
+            "press-1",
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a press is acknowledged on the retry");
+        delete_message(
+            &client,
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            99,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a card is deleted on the retry");
+        let markup = no_keyboard();
+        edit_message_text(
+            &client,
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            99,
+            Reply::redraw("done", &markup),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a card is rewritten on the retry");
     }
 
     /// `#1095`: a press is an update of its own kind. It is not a message (it must never become a
