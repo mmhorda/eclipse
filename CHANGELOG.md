@@ -78,6 +78,20 @@ the approval gate, where a wrong answer is a destructive command run with no car
   cleared with the plan and the children, and the panel is repainted on the one-second clock — so a
   fresh session drew the old one's runs above the prompt until the next tick.
 
+### Approvals
+- **A lapsed question is a decline, and both cards count down** (#1223). A dashboard session
+  asked the model's question, the fuse lapsed, and the run stopped in `AwaitingApproval` — with no
+  route on the page that could answer a run that had already paused, so the only way out was
+  `eclipse approve <session> --all` from a terminal the person did not have. An approval that
+  lapses has always been a refusal, and a question now answers the same way: `no answer within
+  120s`, whose sentence already tells the model to proceed on a stated assumption and name it. A
+  deferral stays for the case it was written for — the browser went away, so nobody saw the card.
+  Both cards also carry a live countdown (`expires in 43s`), disable themselves at zero and say
+  what happened, and a frame with `timeout_secs = 0` claims no deadline instead of promising a
+  decline after zero seconds. And `Recorded::ask` forwards to the inner gate, so a replayed
+  question is asked of the person again rather than answered with "nothing in this run can put a
+  question to a person" — the same class of omission as #962.
+
 ### Dashboard
 - **A `×N` row owns every call it swallowed** (#1206). The collapse returned the leader without
   recording the second `call_id`, so its result fell back to "the oldest row with this name and no

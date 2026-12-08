@@ -718,6 +718,10 @@ final, so a destructive call the judge refused would be a decision you never saw
 interface's modal and in the browser's card. A card nobody answers is a refusal by rule, and the
 model is told exactly that: `an approval rule declined to run …`, not that you declined. A prompt in
 a plain terminal (`eclipse run` at a TTY) has no timer: the reader is you, and Ctrl-C is the answer.
+In the browser the card counts the fuse down (`expires in 43s`), disables itself at zero and says
+what happened; a frame with `timeout_secs = 0` shows no clock at all. The model's **question** card
+lapses the same way — `no answer within 120s` is a decline, and the run carries on instead of
+waiting for a person who may not be coming.
 
 Every refusal names who gave it: `the judge declined to run …` for a verdict, `the user declined …`
 for your own answer, `an approval rule declined …` for a card that lapsed. The model reads that
@@ -919,9 +923,10 @@ run could stop — and a sentence saying the run is unattended would send the mo
 round a wall that is really one layer up.
 
 A question whose process is killed is recorded as a waiting call, the way a pending approval is, and
-`eclipse approve <session>` lists it. This build cannot hand it words from there: a question has to
-be asked again by a front that can draw it. The rest of the feature — the three fronts, the refusal
-and the durable refusal — is what this section describes.
+`eclipse approve <session>` lists it. This build cannot hand it words from there: a replay asks the
+question again through whatever gate the resuming front has, so a browser draws a fresh card and a
+terminal — which cannot draw one — declines it. The rest of the feature — the three fronts, the
+refusal and the durable refusal — is what this section describes.
 
 ### Secrets live in `.env`
 
