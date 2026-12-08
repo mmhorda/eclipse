@@ -25,6 +25,7 @@ mod term;
 mod tui;
 mod ui;
 mod upgrade;
+mod verify_cli;
 mod web_cmd;
 // `yolo` moved to the core crate (#285): the dashboard needs the same switch and the same
 // wording, and a message worded twice is a message that says two different things.
@@ -241,6 +242,26 @@ enum Cmd {
     Skills {
         #[command(subcommand)]
         action: SkillsCmd,
+    },
+    /// Does the artifact in this tree actually work? Run the recipe the project declares
+    Verify {
+        /// Project root (default: the current directory)
+        path: Option<String>,
+        /// Print the recipe that would run, and run nothing
+        #[arg(long)]
+        detect_only: bool,
+        /// Write the recipe to .eclipse/environment.json
+        #[arg(long)]
+        save: bool,
+        /// Machine-readable result
+        #[arg(long)]
+        json: bool,
+        /// Run only this phase (repeatable): bootstrap, build, test, start
+        #[arg(long)]
+        phase: Vec<String>,
+        /// Per-phase timeout in seconds
+        #[arg(long)]
+        timeout: Option<u64>,
     },
     /// The files the agent edits, snapped before and restorable after: list, diff, roll back
     Checkpoints {
@@ -3974,6 +3995,31 @@ async fn real_main() -> Result<()> {
             } else {
                 eprintln!("{text}");
             }
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Some(Cmd::Verify {
+            path,
+            detect_only,
+            save,
+            json,
+            phase,
+            timeout,
+        }) => {
+            let cfg = load_config(&cli)?;
+            let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+            let code = verify_cli::run(
+                &style,
+                path.as_deref(),
+                &verify_cli::Args {
+                    detect_only: *detect_only,
+                    save: *save,
+                    json: *json,
+                    phases: phase.clone(),
+                    timeout_secs: *timeout,
+                },
+            )?;
             if code != 0 {
                 std::process::exit(code);
             }

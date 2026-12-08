@@ -5,6 +5,12 @@ All notable changes to Eclipse. The format follows
 versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
+### CLI
+
+- `eclipse verify`: run the recipe a project declares (`bootstrap`, `build`, `test`) and report
+  `pass`, `fail` or `unverified`, each with its own exit code. A tree with no recipe is refused
+  rather than guessed at, and detection only proposes (`--detect-only` / `--save`) (`#1229`).
+
 
 ## [0.24.22] — 2026-12-08
 

@@ -1152,6 +1152,51 @@ The keyword vocabulary is closed and asserted by `check_schema` in `tools.rs`. I
 general validator and does not try to be one; it exists to fail on a typo'd keyword
 (`requried`), which every model server silently ignores, leaving the arguments unconstrained.
 
+## Verification: `eclipse verify` (`#1229`)
+
+`doctor` is a reachability surface: it reaches for each configured thing and says whether it
+answered. It cannot say whether the artifact a run just produced works, and the measurement behind
+`#1229` is why that gap matters — the same build, model and prompt produced one run that wrote a
+48-assertion harness and one that shipped on `node --check` while reporting "verified", one draw
+apart. A gate that depends on a model's care is not a gate, so the check lives in a command instead.
+
+The engine is `crates/eclipse-core/src/verify.rs`; `crates/eclipse-cli/src/verify_cli.rs` is the
+door. Three decisions in the engine are load-bearing:
+
+- **`Verdict` is declared `Pass < Unverified < Fail`**, so ordering *is* the rule and the report's
+  verdict is `max()` over its phases. A red test cannot be averaged away by a green build, and an
+  `Unverified` test cannot be turned into a pass by one either. Two values would have been simpler
+  and would have made "a single-file game with no harness" a pass, which is the sentence the issue
+  was filed about.
+- **`Phase::is_evidence` excludes `start`.** `bootstrap` is setup (it runs, and a failure fails the
+  run, but installing dependencies is not proof), `build` and `test` always count because a recipe
+  declaring neither has checked nothing. An *undeclared* `start` must not count: a library has no
+  server, and counting it made every tree unverified forever — caught by the engine's own tests
+  before this shipped. A *declared* `start` is reported where it runs, and reports `Unverified`
+  while the phase is unimplemented.
+- **Detection proposes and never writes.** `detect` has three arms — a `Cargo.toml`, a
+  `package.json` with a `test` script, a single-file `index.html` — and a tree matching none of them
+  is `None`, which the CLI turns into a refusal with exit `4`. A harness that invents a recipe and
+  then reports green against its own invention has verified nothing. The static-HTML arm is the one
+  this was written for, and it deliberately proposes a syntax `build` with **no** test command: a
+  generic detector cannot invent the assertions a game needs, so the honest report is `unverified`
+  until the project commits a smoke harness of its own.
+
+Two smaller things in `execute` are traps rather than choices. Both pipes are drained by their own
+threads while the child is polled — reading a child's pipe only after it exits deadlocks on any
+answer larger than a pipe buffer, and the symptom is a phase that "timed out" while the command
+returned in milliseconds. And a phase's output is tail-limited to 4 KiB: the failing line is the
+last thing written, and a phase that printed a megabyte must not cost a megabyte of context.
+
+Exit codes live in the CLI, not the engine, because they are a contract with a shell: `0` pass,
+`1` fail, `2` unverified, `4` no recipe.
+
+Not yet written, and deliberately not faked: the `start` phase and its readiness poll. The gate that
+makes any of this unavoidable — `verify` against the workspaces a run wrote into, driven by
+`checkpoints`, behind `[agent] verify_gate = off|warn|block` defaulting to `warn` — is part B of
+`#1229` and does not exist yet. Until it does, `eclipse verify` is a command you can run, not a gate
+a run cannot skip.
+
 ## Resuming: blocks are rebuilt, not re-run
 
 `tui::app::blocks_from` turns stored records into blocks, and it is the only place that knows the
