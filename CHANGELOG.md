@@ -6,6 +6,35 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.21] — 2026-12-08
+
+### Skills
+- **The preamble asks for a skill instead of mentioning one** (#1197). It was a single polite
+  sentence — "When a task matches one, call `skill_view`" — and measured on a live install, three
+  prompts that plainly matched a shipped skill loaded none of them. The paragraph now says the scan
+  is required before replying, counts a partial match, and names the excuse it has to overrule: a
+  skill is this install's standards for that work, so load it even when `shell` and `read_file`
+  alone look sufficient. The same three prompts then loaded the right skill first, every time, on
+  the local route; the cross-route numbers (pc1 two of three, aux none of three) are in the issue.
+  A per-turn candidate hint was considered and left out: it costs prompt on every turn and adds a
+  new way to be wrong, and the wording alone was enough.
+- **Six skills ship with the two that did**: `git-pr-workflow`, `debug-loop`, `code-review`,
+  `web-research`, `skill-authoring`, `secrets-hygiene` (#1198). Each declares the tools it expects
+  in frontmatter and the index prints them, so a reader knows what a skill needs before loading
+  it. `eclipse-orientation` and `prove-it` gained the same line: the new test refused them for
+  carrying none, which was the test finding a real gap rather than being shaped around it.
+- **The repository's own skills are parsed by its own parser** (#1198).
+  `every_shipped_skill_parses_and_says_when_to_use_it` walks `skills/` and fails on a description
+  that does not name its trigger or a missing `requires:` — a shipped skill that does not parse is
+  invisible on the machine that installed it, and nothing there prints the warning.
+
+### Tests
+- **The index-budget fixture derives its number** (#1197). It spent a fixed 225 chars against a
+  preamble that is now 560, so both fixture skills fell out of the index and the test failed for a
+  reason that had nothing to do with what it checks. It now reads the uncapped size off
+  `context show`'s own line and spends all but the smallest entry, so it survives the next wording
+  change.
+
 ## [0.24.20] — 2026-12-08
 
 ### Dashboard
