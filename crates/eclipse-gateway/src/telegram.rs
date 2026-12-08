@@ -6714,10 +6714,17 @@ allowed_chats = []
         adapters.shutdown();
 
         assert_eq!(sent.len(), 2);
-        assert_eq!(sent[0].chat_id, 42);
-        assert_eq!(sent[0].text, "nox: first question");
-        assert_eq!(sent[1].chat_id, 42);
-        assert_eq!(sent[1].text, "nox: second question");
+        assert!(
+            sent.iter().all(|m| m.chat_id == 42),
+            "both answers went to the chat that asked: {sent:?}"
+        );
+        // `#1193`: the answers, in whatever order the turns finished. Each addressed message gets
+        // its own spawned turn (`#868`, `#1138`) so the poll loop keeps reading, which makes the
+        // order two concurrent turns reach their send in the scheduler's business — the lane
+        // promises an answer per message, not the sequence of two tasks.
+        let mut said: Vec<&str> = sent.iter().map(|m| m.text.as_str()).collect();
+        said.sort_unstable();
+        assert_eq!(said, ["nox: first question", "nox: second question"]);
 
         // Offset advanced to update_id + 1 between polls.
         let offsets = tg.offsets.lock().unwrap().clone();
@@ -6745,7 +6752,11 @@ allowed_chats = []
             .filter(|r| r.message.role == eclipse_core::message::Role::User)
             .filter_map(|r| r.message.content.as_deref())
             .collect();
-        assert_eq!(user_texts, vec!["first question", "second question"]);
+        // Both messages reached the one session. Which landed first is the session lock's order,
+        // not an ordering the lane promises (`#1193`).
+        let mut stored = user_texts;
+        stored.sort_unstable();
+        assert_eq!(stored, vec!["first question", "second question"]);
     }
 
     /// `#1070`: Telegram puts the words of a photo or a document in `caption`, not `text`, so a
@@ -6962,9 +6973,20 @@ allowed_chats = []
             3,
             "only the 3 addressed messages get replies: {sent:?}"
         );
-        assert_eq!(sent[0].text, "nox: check build");
-        assert_eq!(sent[1].text, "lux: check deploy");
-        assert_eq!(sent[2].text, "nox: ask @lux about metrics");
+        // `#1193`: *who* answered *what*, not in what order. The three addressed updates are three
+        // spawned turns, so which finishes first is the scheduler's — asserting `sent[0]` was the
+        // first message's answer, and it failed two runs in six on a loaded runner.
+        let mut said: Vec<&str> = sent.iter().map(|m| m.text.as_str()).collect();
+        said.sort_unstable();
+        assert_eq!(
+            said,
+            [
+                "lux: check deploy",
+                "nox: ask @lux about metrics",
+                "nox: check build"
+            ],
+            "each addressed message answered once: {sent:?}"
+        );
         assert_eq!(nox_calls.load(Ordering::SeqCst), 2);
         assert_eq!(lux_calls.load(Ordering::SeqCst), 1);
 
