@@ -2675,8 +2675,8 @@ stop control, in both fronts.
   fixed, not by recency, because a panel that reorders itself is a panel nobody learns to read. The
   flare section sits beside the background one: both are fired work, and "what did I set going" is
   one question.
-- `sections(plan, tasks, queued, children, flares)` returns the sections with content, in `ORDER`,
-  and nothing for an empty one. `sections_whole` is the same stack with the plan whole: the
+- `sections(plan, tasks, queued, children, flares, scope)` returns the sections with content, in
+  `ORDER`, and nothing for an empty one. `sections_whole` is the same stack with the plan whole: the
   terminal's region lists three steps and counts the rest (thirteen rows, five sections), the page's
   section is bounded by CSS and lists them all, and `/activity` promises every row.
 - A `Section` is `{ kind, header, rows, news }`. **The header is the existing words and nothing
@@ -2685,6 +2685,15 @@ stop control, in both fronts.
   (`delegates · 3 · 1 failed`), and the flare ledger's own states (`flares · 2 · 1 running ·
   1 failed`). `news` is what opens a section without a keystroke: a `died` or `failed` task, a
   failed or cancelled flare run, a failed child, a message still waiting.
+- `Scope` (`#1183`) is whose rows a panel may draw and whose failures are news: `Scope::All` for
+  the dashboard's panel, which is the machine's, and `Scope::Session(Option<&str>)` for the
+  terminal's, which is one session's screen. The flare rows are `session::flare_runs_for`, the same
+  rule in SQL (`state = 'running' OR parent = ?`) — `parent` is the session that fired the run,
+  since `flare_runs` has no `session_id` and a run's children are sessions of their own. A run still
+  going is drawn from anywhere (that is `#1166`'s argument, and it is about a run that has not
+  finished); a finished run is drawn only for the session that fired it, and only that session's
+  failure opens the section. A session that does not exist yet owns nothing, which is what makes a
+  new screen clean.
 - A `PanelRow` is **cells, not a formatted line** — `[session, state, age, last]`,
   `[route, session, tokens]`, `[mark, step]`, `[text]`, `[run, state, jobs, routes, tokens]` — plus
   the `session` it opens (`background`, `delegates`), the `run` it can be cancelled (`flares`; a run
@@ -4629,6 +4638,16 @@ the dashboard used to print in full are folds now, and neither touches what is s
   by reading them; the first line of the summary is never JSON. A second identical call arriving
   while the first is still `running` increments that card's `×2` instead of pushing a row, and two
   *finished* identical calls stay two cards — each has its own verdict.
+- **The terminal draws the same vocabulary (`#1179` part C).** `Block::Tool` reads
+  `eclipse_core::present` for its two strings and owns only the drawing: the phrase
+  (`present::call`), the one argument worth a block — a command — as a `│`-gutter run under the
+  line, and the verdict (`present::verdict`) as a count after it, arriving with the result and
+  never while the call is running. `described` is `None` here because the view holds no tool
+  registry; an unfamiliar tool is named, which is exactly `present`'s own fallback. A repeated call
+  is `×N` on one row, and the count is decided in `repeated_calls` before the row is printed —
+  collapsing only while the leader is still on screen (`i >= app.printed`), because a terminal
+  cannot rewrite a row it has already printed and skipping the second copy there would drop a call
+  nobody would see.
 - `tool_call_delta` no longer streams argument bytes into a bubble: the row says it is working a
   call out and is then replaced by the real one.
 - **A written file is a card (`#812`).** `calls::deliverable(name, arguments)` is the one rule

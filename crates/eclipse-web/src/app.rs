@@ -4108,7 +4108,16 @@ fn panel_json(
     flares: &[FlareRunRow],
 ) -> serde_json::Value {
     let counts = eclipse_core::panel::counts(plan, tasks, queued, children, flares);
-    let sections = eclipse_core::panel::sections_whole(plan, tasks, queued, children, flares);
+    // `#1183`: the page's panel is the box's, not one session's — the dashboard has no session
+    // in hand when it draws it — so every failure it lists is one of its own rows.
+    let sections = eclipse_core::panel::sections_whole(
+        plan,
+        tasks,
+        queued,
+        children,
+        flares,
+        eclipse_core::panel::Scope::All,
+    );
     json!({
         "counts": {
             "plan": counts.plan.0,
@@ -4148,7 +4157,16 @@ fn panel_html(
     children: &[eclipse_core::tools_delegate::ChildRun],
     flares: &[FlareRunRow],
 ) -> String {
-    let sections = eclipse_core::panel::sections_whole(plan, tasks, queued, children, flares);
+    // `#1183`: the page's panel is the box's, not one session's — the dashboard has no session
+    // in hand when it draws it — so every failure it lists is one of its own rows.
+    let sections = eclipse_core::panel::sections_whole(
+        plan,
+        tasks,
+        queued,
+        children,
+        flares,
+        eclipse_core::panel::Scope::All,
+    );
     if sections.is_empty() {
         return "<div id=\"panel\" hidden></div>".to_string();
     }
