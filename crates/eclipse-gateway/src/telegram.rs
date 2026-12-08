@@ -512,81 +512,24 @@ fn run_lane_thread(
                 // that looks stuck for ever. Nothing draws a button until the two gates do, so
                 // the only press that can arrive today is a stale one.
                 if let Some(query) = update.callback_query {
+                    // `#1143`: the acknowledgement goes first, inside `serve_press`, because
+                    // `press` can spend seconds on the network and the client spins until it is
+                    // answered.
                     let press_state = state.clone();
                     let press_client = client.clone();
                     let press_base = lane.api_base.clone();
                     let press_token = lane.token.clone();
                     let press_label = label.to_string();
                     let press_timeout = timings.send_timeout;
-                    main_handle.spawn(async move {
-                        let Some(data) = query.data.as_deref() else {
-                            let _ = answer_callback_query(
-                                &press_client,
-                                &press_base,
-                                &press_token,
-                                &query.id,
-                                Some("this card is no longer live"),
-                                press_timeout,
-                            )
-                            .await;
-                            return;
-                        };
-                        let transport = Transport {
-                            client: press_client.clone(),
-                            api_base: press_base.clone(),
-                            token: press_token.clone(),
-                            timeout: press_timeout,
-                        };
-                        // `#1127`: a slot is a conversation, so a press has to name the one its
-                        // message is in — a press never carries a chat of its own.
-                        let press_chat = query
-                            .message
-                            .as_ref()
-                            .map(|message| message.chat.id)
-                            .unwrap_or_default();
-                        let pressed =
-                            press(press_state, Some(transport), press_chat, &press_base, data)
-                                .await;
-                        let toast = (!pressed.toast.is_empty()).then_some(pressed.toast.as_str());
-                        if let Err(err) = answer_callback_query(
-                            &press_client,
-                            &press_base,
-                            &press_token,
-                            &query.id,
-                            toast,
-                            press_timeout,
-                        )
-                        .await
-                        {
-                            let clean = sanitize(&err, &press_token);
-                            eprintln!(
-                                "[telegram] lane ({press_label}): answerCallbackQuery failed: {clean}"
-                            );
-                        }
-                        // The card becomes the answer: what was chosen, or why nothing was.
-                        let Some((text, markup)) = pressed.redraw else {
-                            return;
-                        };
-                        let Some(card) = query.message.as_ref() else {
-                            return;
-                        };
-                        if let Err(err) = edit_message_text(
-                            &press_client,
-                            &press_base,
-                            &press_token,
-                            card.chat.id,
-                            card.message_id,
-                            Reply::redraw(&text, &markup),
-                            press_timeout,
-                        )
-                        .await
-                        {
-                            let clean = sanitize(&err, &press_token);
-                            eprintln!(
-                                "[telegram] lane ({press_label}): editMessageText failed: {clean}"
-                            );
-                        }
-                    });
+                    main_handle.spawn(serve_press(
+                        press_state,
+                        press_client,
+                        press_base,
+                        press_token,
+                        press_timeout,
+                        press_label,
+                        query,
+                    ));
                     continue;
                 }
                 // `#1095`: being added to a chat, or taken out of one, is not a question. The
@@ -676,6 +619,11 @@ fn run_lane_thread(
                 let Some((bot_name, prompt)) = select_lead(&lane.bots, words) else {
                     continue;
                 };
+                // `#1141`: "is this a command?" is a question about the words the person typed,
+                // so the line the table will be asked about is kept before anything is prefixed
+                // to it. `/stop` sent as a reply used to arrive as `[reply to …]\n/stop` and go
+                // to the model — the command table never saw a word of it.
+                let line = prompt.clone();
                 // `#1070`: the words may have come from a photo's caption, and a reply carries the
                 // message it quotes as context — the turn needs to see what it is answering.
                 let prompt = message.with_quote(prompt);
@@ -699,30 +647,18 @@ fn run_lane_thread(
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                // After the allow check, never before: an unlisted chat does not get to make
-                // this box download bytes. Before the turn, because the prompt is what the turn
-                // reads — and a voice note that arrives as a path is a question with no words.
-                let got = ingest(
-                    &state,
-                    &client,
-                    &lane.api_base,
-                    &lane.token,
-                    &message,
-                    timings.send_timeout,
-                )
-                .await;
-                let prompt = if got.notes.is_empty() {
-                    prompt
-                } else {
-                    format!("{}\n\n{prompt}", got.notes.join("\n"))
-                };
-                // `#868`: the turn gets its own task and the poll loop keeps reading. Awaiting the
-                // reply inline froze `getUpdates` for every other chat and every other bot on this
-                // token until the slowest tool run finished, with the offset sitting still and the
-                // updates piling up at Telegram. Two turns in one chat still serialise on the
-                // session lock, which is where that rule already lives.
+                // `#868`, `#1138`: the turn gets its own task and the poll loop keeps reading.
+                // Awaiting the reply inline froze `getUpdates` for every other chat and every
+                // other bot on this token until the slowest tool run finished, with the offset
+                // sitting still and the updates piling up at Telegram. The attachment download
+                // belongs in that task for the same reason: `fetch_file` allows a 300 s transfer,
+                // and a 300 s download awaited here was 300 s of a dead lane for every chat on
+                // the token. Two turns in one chat still serialise on the session lock, which is
+                // where that rule already lives.
+                //
+                // The allow check above still comes first: an unlisted chat does not get to make
+                // this box download bytes, and it is a comparison, not a fetch.
                 let turn_rx = shutdown_rx.clone();
-                let got_images = got.images;
                 let turn_state = state.clone();
                 let turn_bot = bot_name.clone();
                 let turn_status = Arc::clone(&status);
@@ -735,6 +671,22 @@ fn run_lane_thread(
                 let reply_to = message.message_id;
                 let thread = message.message_thread_id;
                 main_handle.spawn(async move {
+                    // `#1138`: the bytes are fetched inside the turn, so the lane has already
+                    // asked Telegram for the next update while this one is still downloading.
+                    let got = ingest(
+                        &turn_state,
+                        &turn_client,
+                        &turn_base,
+                        &turn_token,
+                        &message,
+                        send_timeout,
+                    )
+                    .await;
+                    let prompt = if got.notes.is_empty() {
+                        prompt
+                    } else {
+                        format!("{}\n\n{prompt}", got.notes.join("\n"))
+                    };
                     // `#1095`: a line that names a command is answered by the table, in this
                     // task and before the agent can see it. `/help` used to be a prompt — the
                     // model answered what it thought the word meant — and `/stop` could not stop
@@ -750,19 +702,19 @@ fn run_lane_thread(
                         gate: Duration::from_secs(GATE_SECS),
                     };
                     let outcome =
-                        match lane_command(turn_state.clone(), &turn_bot, chat_id, &prompt).await {
-                        Some(answer) => Ok(answer),
-                        None => run_bot_turn(
-                            turn_state,
-                            turn_bot.clone(),
-                            prompt,
-                            got_images,
-                            turn_lane,
-                            turn_rx,
-                        )
-                        .await
-                        .map(LaneAnswer::Text),
-                    };
+                        match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
+                            Some(answer) => Ok(answer),
+                            None => run_bot_turn(
+                                turn_state,
+                                turn_bot.clone(),
+                                prompt,
+                                got.images,
+                                turn_lane,
+                                turn_rx,
+                            )
+                            .await
+                            .map(LaneAnswer::Text),
+                        };
                     let answer = match outcome {
                         Ok(answer) => answer,
                         // The offset has already moved past this update, so Telegram will not
@@ -1031,6 +983,10 @@ struct SentFile {
     /// part of what the model is being told, and the byte count the download reports is not.
     #[serde(default)]
     duration: Option<u32>,
+    /// What Telegram says the file weighs, before anything is downloaded (`#1139`): a declared
+    /// 2 GB is a "no" this box can say without spending a byte of a RAM-backed `/tmp`.
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1411,6 +1367,16 @@ async fn send_message(
 /// the binding constraint, and a 40 MB scan is a file to open, not an image to look at.
 const MAX_PICTURE_BYTES: u64 = 10 * 1024 * 1024;
 
+/// The most one attachment may cost this box (`#1139`). The public Bot API serves nothing over
+/// 20 MB, a local `--local` server allows far more, and the inbox lives under `temp_dir()` —
+/// a tmpfs on a Linux box, so those bytes are RAM and nothing reclaims them on its own.
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// What one chat's inbox may hold before its oldest files go (`#1139`). Two bounds, because a
+/// thousand screenshots and one video are different ways to fill a disk.
+const INBOX_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const INBOX_MAX_FILES: usize = 32;
+
 /// What a message carried besides words (`#1095`).
 #[derive(Default)]
 struct Ingested {
@@ -1480,15 +1446,25 @@ struct FileRef {
     file_path: Option<String>,
 }
 
+/// A byte count as the megabytes a person reads in a chat (`#1139`).
+fn megabytes(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 /// Fetch a file's bytes through the Bot API (`#1095`): `getFile` names a path and the same
 /// server serves it back at `/file/bot<token>/<path>`. The public API and a local `--local`
 /// server spell it the same way, which is why the lane needs no second base URL.
+///
+/// `ceiling` is a hard bound, not a hint (`#1139`): the body is read a chunk at a time and the
+/// read stops the moment the bytes would pass it, so a server that lies about its
+/// `content-length` cannot buffer a gigabyte into a `Vec<u8>` first.
 async fn fetch_file(
     client: &reqwest::Client,
     api_base: &str,
     token: &str,
     file_id: &str,
     timeout: Duration,
+    ceiling: u64,
 ) -> Result<(String, Vec<u8>), String> {
     let named: ApiResponse<FileRef> = client
         .post(format!("{api_base}/bot{token}/getFile"))
@@ -1511,16 +1487,41 @@ async fn fetch_file(
         .ok_or_else(|| "getFile named no path".to_string())?;
     // A download is not a poll: the poll's ceiling is a liveness bound, and a 50 MB video is a
     // transfer that takes minutes on a phone line.
-    let bytes = client
+    let mut resp = client
         .get(format!("{api_base}/file/bot{token}/{path}"))
         .timeout(Duration::from_secs(300))
         .send()
         .await
-        .map_err(|e| sanitize(&e.without_url().to_string(), token))?
-        .bytes()
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("the download answered HTTP {}", status.as_u16()));
+    }
+    // A `content-length` is a hint, not a promise: refuse early on it, then count the bytes that
+    // actually arrive, because a server that sends none still has to be bounded.
+    if let Some(len) = resp.content_length() {
+        if len > ceiling {
+            return Err(format!(
+                "it is {:.1} MB, past the {} MB this lane will download",
+                megabytes(len),
+                ceiling / (1024 * 1024)
+            ));
+        }
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
         .map_err(|e| format!("the download failed: {e}"))?
-        .to_vec();
+    {
+        if bytes.len() as u64 + chunk.len() as u64 > ceiling {
+            return Err(format!(
+                "it is past the {} MB this lane will download",
+                ceiling / (1024 * 1024)
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.is_empty() {
         return Err("the file arrived empty".to_string());
     }
@@ -1537,6 +1538,43 @@ fn keep_bytes(
     let path = dir.join(name);
     std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Keep one chat's inbox inside its bound (`#1139`): the oldest files go first, leaving room for
+/// the one on its way in.
+///
+/// The directory is under `temp_dir()`, which is a tmpfs on a Linux box — so an unbounded inbox
+/// is unbounded RAM, and nothing else was ever going to prune it. Returns how many files went.
+fn prune_inbox(dir: &std::path::Path, incoming: u64, max_bytes: u64, max_files: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let at = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((at, meta.len(), entry.path()))
+        })
+        .collect();
+    files.sort_by_key(|(at, _, _)| *at);
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    let mut count = files.len();
+    let mut removed = 0;
+    for (_, len, path) in files {
+        if total + incoming <= max_bytes && count < max_files {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            count = count.saturating_sub(1);
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Turn whatever the message carried into prompt lines and pictures (`#1095`).
@@ -1578,29 +1616,44 @@ async fn ingest(
         .as_ref()
         .and_then(|sizes| sizes.iter().max_by_key(|p| p.file_size.unwrap_or(0)))
     {
-        match fetch_file(client, api_base, token, &biggest.file_id, timeout).await {
-            Ok((_, bytes)) if bytes.len() as u64 <= MAX_PICTURE_BYTES => {
-                use base64::Engine as _;
-                let url = format!(
-                    "data:image/jpeg;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(&bytes)
-                );
-                match eclipse_core::message::ImagePart::from_data_url("photo.jpg", &url) {
-                    Ok(part) => got.images.push(part),
-                    Err(why) => got.notes.push(format!(
-                        "(a picture arrived and could not be carried: {why})"
-                    )),
-                }
-            }
-            Ok((_, bytes)) => got.notes.push(format!(
+        // `#1139`: the size Telegram declares is answered before a byte is asked for — the
+        // bytes used to arrive whole and be measured afterwards, which is RAM spent on a file
+        // that was never going to be carried.
+        if biggest.file_size.unwrap_or(0) > MAX_PICTURE_BYTES {
+            got.notes.push(format!(
                 "(a picture arrived but is {:.1} MB, past the {} MB a turn can carry — ask for it \
                  as a file instead)",
-                bytes.len() as f64 / (1024.0 * 1024.0),
+                megabytes(biggest.file_size.unwrap_or(0)),
                 MAX_PICTURE_BYTES / (1024 * 1024)
-            )),
-            Err(why) => got.notes.push(format!(
-                "(a picture arrived and could not be fetched: {why})"
-            )),
+            ));
+        } else {
+            match fetch_file(
+                client,
+                api_base,
+                token,
+                &biggest.file_id,
+                timeout,
+                MAX_PICTURE_BYTES,
+            )
+            .await
+            {
+                Ok((_, bytes)) => {
+                    use base64::Engine as _;
+                    let url = format!(
+                        "data:image/jpeg;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    );
+                    match eclipse_core::message::ImagePart::from_data_url("photo.jpg", &url) {
+                        Ok(part) => got.images.push(part),
+                        Err(why) => got.notes.push(format!(
+                            "(a picture arrived and could not be carried: {why})"
+                        )),
+                    }
+                }
+                Err(why) => got.notes.push(format!(
+                    "(a picture arrived and could not be fetched: {why})"
+                )),
+            }
         }
     }
 
@@ -1618,9 +1671,30 @@ async fn ingest(
         // Two files with the same name in one chat would overwrite each other: the message id is
         // the only thing in an update that is unique per chat.
         let stored = format!("{}-{name}", message.message_id);
-        match fetch_file(client, api_base, token, &file.file_id, timeout).await {
+        // `#1139`: a declared size past the ceiling is a note, not a download. Nothing after this
+        // point runs for such a message, so it leaves here rather than nesting one more block.
+        if file.file_size.unwrap_or(0) > MAX_FILE_BYTES {
+            got.notes.push(format!(
+                "(a {what} arrived but is {:.1} MB, past the {} MB this lane will download — \
+                 send a link instead)",
+                megabytes(file.file_size.unwrap_or(0)),
+                MAX_FILE_BYTES / (1024 * 1024)
+            ));
+            return got;
+        }
+        match fetch_file(
+            client,
+            api_base,
+            token,
+            &file.file_id,
+            timeout,
+            MAX_FILE_BYTES,
+        )
+        .await
+        {
             Ok((_, bytes)) => {
                 let bytes_len = bytes.len();
+                prune_inbox(&dir, bytes.len() as u64, INBOX_MAX_BYTES, INBOX_MAX_FILES);
                 match keep_bytes(&dir, &stored, &bytes) {
                     Ok(path) => {
                         // Speech is transcribed when a route is configured: a voice note is a
@@ -1666,14 +1740,37 @@ async fn ingest(
     got
 }
 
+/// The config this gateway was started with (`#1144`).
+///
+/// Not `Config::load(None)`, which resolves the default path for whatever `HOME` the process
+/// happens to have: a gateway started with `--config`/`ECLIPSE_CONFIG`, or with a profile overlay
+/// that sets `[audio] transcribe`, would have transcribed a voice note on a different route than
+/// the agent it feeds — or not at all. `AppState` holds the two facts that name it.
+///
+/// `None` is said out loud once: the old `.ok()?` dropped a load error with no line anywhere.
+fn lane_config(state: &Shared) -> Option<eclipse_core::config::Config> {
+    match eclipse_core::config::Config::load_with_profile(
+        state.config_path.as_deref(),
+        state.profile.as_deref(),
+        &eclipse_core::config::process_env,
+    ) {
+        Ok(cfg) => Some(cfg),
+        Err(why) => {
+            eprintln!("[telegram] could not read the config for a voice note: {why}");
+            None
+        }
+    }
+}
+
 /// A voice note, as words — when this install has a transcription route (`#1095`).
 ///
 /// `None` is not a failure of the message: an install with no `[audio] transcribe` keeps the
 /// file and says where it is, and the model can still answer about it.
 async fn transcribe(state: &Shared, name: &str, bytes: &[u8]) -> Option<String> {
-    let _ = state;
-    // The lane has no request to inherit a config from: it reads the same file the daemon read.
-    let cfg = eclipse_core::config::Config::load(None).ok()?;
+    let cfg = match lane_config(state) {
+        Some(cfg) => cfg,
+        None => return None,
+    };
     let route = eclipse_core::audio::AudioRoute::transcribe_from(&cfg)?;
     match eclipse_core::audio::transcribe_bytes(
         &route,
@@ -1800,6 +1897,84 @@ async fn set_my_commands(
     Ok(rows.len())
 }
 
+/// What one Bot API attempt came back with (`#1143`).
+enum Attempted {
+    /// The call answered, and this is its body (`Value::Null` when the method says little).
+    Ok(serde_json::Value),
+    /// A 429 or a 5xx: the platform asked for the same call again, after `retry_after`.
+    Asked(Duration, String),
+    /// A refusal a retry cannot fix.
+    Failed(String),
+}
+
+/// One POST of one Bot API method, classified (`#1143`).
+///
+/// `send_message` grew a retry policy because a 429 or a transient 5xx used to lose a chunk of
+/// an answer; `answerCallbackQuery`, `editMessageText` and `deleteMessage` never did, so a press
+/// during a busy minute was simply dropped. This is that policy in one place, so the four cannot
+/// drift apart again.
+async fn attempt(
+    client: &reqwest::Client,
+    token: &str,
+    url: &str,
+    payload: &serde_json::Value,
+    timeout: Duration,
+) -> Attempted {
+    let sent = match client.post(url).timeout(timeout).json(payload).send().await {
+        Ok(sent) => sent,
+        Err(e) => return Attempted::Failed(sanitize(&e.without_url().to_string(), token)),
+    };
+    let status = sent.status();
+    if status.is_success() {
+        return match sent.json::<serde_json::Value>().await {
+            Ok(body) => Attempted::Ok(body),
+            Err(_) => Attempted::Ok(serde_json::Value::Null),
+        };
+    }
+    // A ceiling on the server's own instruction: a reply held for an hour is a reply the person
+    // has stopped waiting for, and the card's outcome is in the chat either way.
+    let wait = sent
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1)
+        .clamp(1, 30);
+    let detail = sanitize(&sent.text().await.unwrap_or_default(), token);
+    let said = format!(
+        "HTTP {}: {}",
+        status.as_u16(),
+        detail.trim().chars().take(300).collect::<String>()
+    );
+    if status.as_u16() == 429 || status.is_server_error() {
+        Attempted::Asked(Duration::from_secs(wait), said)
+    } else {
+        Attempted::Failed(said)
+    }
+}
+
+/// A card call with the retries the platform needs (`#1143`): three attempts, honouring
+/// `retry_after` on a 429 or a 5xx.
+async fn call_with_retry(
+    client: &reqwest::Client,
+    token: &str,
+    url: &str,
+    payload: &serde_json::Value,
+    timeout: Duration,
+    what: &str,
+) -> Result<serde_json::Value, String> {
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        match attempt(client, token, url, payload, timeout).await {
+            Attempted::Ok(body) => return Ok(body),
+            Attempted::Asked(wait, _) if tries < 3 => tokio::time::sleep(wait).await,
+            Attempted::Asked(_, said) => return Err(format!("{what} answered {said}")),
+            Attempted::Failed(said) => return Err(format!("{what} answered {said}")),
+        }
+    }
+}
+
 /// Take a message away (`#1095`): how a closed card stops being furniture.
 async fn delete_message(
     client: &reqwest::Client,
@@ -1809,19 +1984,11 @@ async fn delete_message(
     message_id: i64,
     timeout: Duration,
 ) -> Result<(), String> {
-    let sent = client
-        .post(format!("{api_base}/bot{token}/deleteMessage"))
-        .timeout(timeout)
-        .json(&serde_json::json!({ "chat_id": chat_id, "message_id": message_id }))
-        .send()
+    let payload = serde_json::json!({ "chat_id": chat_id, "message_id": message_id });
+    let url = format!("{api_base}/bot{token}/deleteMessage");
+    call_with_retry(client, token, &url, &payload, timeout, "deleteMessage")
         .await
-        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
-    let status = sent.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("deleteMessage answered HTTP {}", status.as_u16()))
-    }
+        .map(|_| ())
 }
 
 /// Acknowledge a button press (`#1095`).
@@ -1837,33 +2004,21 @@ async fn answer_callback_query(
     text: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
-    #[derive(Serialize)]
-    struct Payload<'a> {
-        callback_query_id: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        text: Option<&'a str>,
+    let mut payload = serde_json::json!({ "callback_query_id": query_id });
+    if let Some(text) = text {
+        payload["text"] = serde_json::json!(text);
     }
     let url = format!("{api_base}/bot{token}/answerCallbackQuery");
-    let sent = client
-        .post(&url)
-        .timeout(timeout)
-        .json(&Payload {
-            callback_query_id: query_id,
-            text,
-        })
-        .send()
-        .await
-        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
-    let status = sent.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    let detail = sanitize(&sent.text().await.unwrap_or_default(), token);
-    Err(format!(
-        "answerCallbackQuery answered HTTP {}: {}",
-        status.as_u16(),
-        detail.trim().chars().take(300).collect::<String>()
-    ))
+    call_with_retry(
+        client,
+        token,
+        &url,
+        &payload,
+        timeout,
+        "answerCallbackQuery",
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Rewrite the message a card was drawn on (`#1095`): the card becomes the outcome, and its
@@ -1877,73 +2032,75 @@ async fn edit_message_text(
     reply: Reply<'_>,
     timeout: Duration,
 ) -> Result<(), String> {
-    #[derive(Serialize)]
-    struct Payload<'a> {
-        chat_id: i64,
-        message_id: i64,
-        text: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        parse_mode: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reply_markup: Option<&'a serde_json::Value>,
-    }
     let url = format!("{api_base}/bot{token}/editMessageText");
     let mut parse_mode = reply.parse_mode;
+    // Three retries for a 429 or a 5xx, on the same policy `send_message` follows (`#1143`). A
+    // 400 is a different question: the usual cause is one unbalanced `*`, so the mode is dropped
+    // and the call goes again — the card still says something rather than nothing.
+    let mut tries = 0u32;
     loop {
-        let payload = Payload {
-            chat_id,
-            message_id,
-            text: reply.text,
-            parse_mode,
-            reply_markup: reply.markup,
-        };
-        let sent = client
-            .post(&url)
-            .timeout(timeout)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
-        let status = sent.status();
-        if status.is_success() {
-            return Ok(());
+        let mut payload = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": reply.text,
+        });
+        if let Some(mode) = parse_mode {
+            payload["parse_mode"] = serde_json::json!(mode);
         }
-        let detail = sanitize(&sent.text().await.unwrap_or_default(), token);
-        // A press that rewrites a card into what it already says is not a failure: Telegram
-        // refuses the no-op edit, and the card is right either way.
-        if detail.contains("message is not modified") {
-            return Ok(());
+        if let Some(markup) = reply.markup {
+            payload["reply_markup"] = markup.clone();
         }
-        if status.as_u16() == 400 && parse_mode.is_some() {
-            parse_mode = None;
-            continue;
+        match attempt(client, token, &url, &payload, timeout).await {
+            Attempted::Ok(_) => return Ok(()),
+            Attempted::Asked(wait, _) if tries < 3 => {
+                tries += 1;
+                tokio::time::sleep(wait).await;
+            }
+            // A press that rewrites a card into what it already says is not a failure: Telegram
+            // refuses the no-op edit, and the card is right either way.
+            Attempted::Failed(said) if said.contains("message is not modified") => return Ok(()),
+            Attempted::Failed(said) if said.contains("HTTP 400") && parse_mode.is_some() => {
+                parse_mode = None;
+            }
+            Attempted::Failed(said) => return Err(format!("editMessageText answered {said}")),
+            Attempted::Asked(_, said) => {
+                return Err(format!("editMessageText answered {said}"));
+            }
         }
-        return Err(format!(
-            "editMessageText answered HTTP {}: {}",
-            status.as_u16(),
-            detail.trim().chars().take(300).collect::<String>()
-        ));
     }
 }
 
-/// Split a reply into Telegram-sized chunks (<= `max_chars` Unicode scalar values), preferring
+/// Split a reply into Telegram-sized chunks (<= `max_units` **UTF-16 code units**), preferring
 /// newline boundaries when available.
-fn split_telegram_chunks(text: &str, max_chars: usize) -> Vec<&str> {
-    if max_chars == 0 || text.chars().count() <= max_chars {
+///
+/// `#1142`: the Bot API's 4096 is counted in UTF-16 code units, not Unicode scalar values, so
+/// every astral-plane character — an emoji, `𝕏`, most of what a chat reply is decorated with —
+/// costs two. Counting `chars()` let a reply of 2049–4096 emoji pass as one chunk of up to 8192
+/// units, `sendMessage` answered 400 `message is too long`, and the retry policy does not make a
+/// 400 go away: the answer was lost after the turn had already run.
+fn split_telegram_chunks(text: &str, max_units: usize) -> Vec<&str> {
+    if max_units == 0 || text.encode_utf16().count() <= max_units {
         return vec![text];
     }
     let mut chunks = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        if rest.chars().count() <= max_chars {
+        if rest.encode_utf16().count() <= max_units {
             chunks.push(rest);
             break;
         }
-        let hard_byte = rest
-            .char_indices()
-            .nth(max_chars)
-            .map(|(i, _)| i)
-            .unwrap_or(rest.len());
+        // The byte offset where the chunk ends: whole characters, counted the way Telegram
+        // counts them.
+        let mut used = 0usize;
+        let mut hard_byte = rest.len();
+        for (i, ch) in rest.char_indices() {
+            let width = ch.len_utf16();
+            if used + width > max_units {
+                hard_byte = i;
+                break;
+            }
+            used += width;
+        }
         let split_at = rest[..hard_byte]
             .rfind('\n')
             .filter(|pos| *pos > 0)
@@ -2195,8 +2352,10 @@ fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
 /// The `/model` card (`#1095`).
 ///
 /// A model name is validated against the endpoint that will serve it, so where to look comes
-/// before what to look at (`#641`) — but only when there is more than one route to choose
-/// between, because with one a provider step is a click that decides nothing.
+/// before what to look at (`#641`) — but only when there is more than one *endpoint* to choose
+/// between, because with one a provider step is a click that decides nothing. Lanes that share
+/// an endpoint are one row under it (`#718`, `#959`), so two routes on one endpoint are still one
+/// row: the step is about which endpoint will answer.
 ///
 /// The agent is the *bot's*, not the dashboard's: `/model` in a chat must change the model the
 /// chat answers on.
@@ -2523,6 +2682,109 @@ async fn press(
     }
 }
 
+/// Answer one press (`#1095`, `#1143`): acknowledge the client, then do the work.
+///
+/// `answerCallbackQuery` is what stops the client's spinner, and its window is measured in
+/// seconds — while `press` can spend seconds of its own on the network (a model list, a
+/// model switch, a delete). So the acknowledgement goes first and empty, and the outcome
+/// travels in the card the press rewrites; a press with nothing to rewrite (a stale card, a
+/// closed one) says its piece in a second answer, which is the only channel left to it.
+async fn serve_press(
+    state: Shared,
+    client: reqwest::Client,
+    api_base: String,
+    token: String,
+    timeout: Duration,
+    label: String,
+    query: CallbackQuery,
+) {
+    let Some(data) = query.data.as_deref() else {
+        let _ = answer_callback_query(
+            &client,
+            &api_base,
+            &token,
+            &query.id,
+            Some("this card is no longer live"),
+            timeout,
+        )
+        .await;
+        return;
+    };
+    let transport = Transport {
+        client: client.clone(),
+        api_base: api_base.clone(),
+        token: token.clone(),
+        timeout,
+    };
+    // `#1127`: a slot is a conversation, so a press has to name the one its message is in — a
+    // press never carries a chat of its own.
+    let chat = query
+        .message
+        .as_ref()
+        .map(|message| message.chat.id)
+        .unwrap_or_default();
+    // A press that names no live card does no work at all — `press` only has a sentence to hand
+    // back — so its sentence is the answer, and there is still exactly one.
+    let live = data
+        .split_once(':')
+        .map(|(token, _)| {
+            cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(token)
+        })
+        .unwrap_or(false);
+    if !live {
+        let pressed = press(state, Some(transport), chat, &api_base, data).await;
+        if !pressed.toast.is_empty() {
+            let toast = pressed.toast;
+            let _ =
+                answer_callback_query(&client, &api_base, &token, &query.id, Some(&toast), timeout)
+                    .await;
+        }
+        return;
+    }
+    if let Err(err) =
+        answer_callback_query(&client, &api_base, &token, &query.id, None, timeout).await
+    {
+        let clean = sanitize(&err, &token);
+        eprintln!("[telegram] lane ({label}): answerCallbackQuery failed: {clean}");
+    }
+    let pressed = press(state, Some(transport), chat, &api_base, data).await;
+    // The card becomes the answer: what was chosen, or why nothing was.
+    match (pressed.redraw, query.message.as_ref()) {
+        (Some((text, markup)), Some(card)) => {
+            if let Err(err) = edit_message_text(
+                &client,
+                &api_base,
+                &token,
+                card.chat.id,
+                card.message_id,
+                Reply::redraw(&text, &markup),
+                timeout,
+            )
+            .await
+            {
+                let clean = sanitize(&err, &token);
+                eprintln!("[telegram] lane ({label}): editMessageText failed: {clean}");
+            }
+        }
+        _ => {
+            if !pressed.toast.is_empty() {
+                let _ = answer_callback_query(
+                    &client,
+                    &api_base,
+                    &token,
+                    &query.id,
+                    Some(&pressed.toast),
+                    timeout,
+                )
+                .await;
+            }
+        }
+    }
+}
+
 /// The answer to a line that names a command, or `None` when the line is prose (`#1095`).
 ///
 /// The table in `eclipse_core::commands` decides what exists and which fronts have it. This
@@ -2580,6 +2842,9 @@ async fn lane_command(
                 // The lane holds no session id to drop — `bot_session` looks one up on every
                 // message — so starting a new conversation means filing the old row. That is
                 // what the Bots tab's clear does, and what `Answer::clear_session` describes.
+                // The conversation's standing grants go with it (`#1145`): "for this session"
+                // cannot outlive the session it was given for.
+                forget_grants(bot_name, chat);
                 if let Some(id) = session.as_deref() {
                     if let Err(why) = state.store.set_archived(id, true) {
                         return Some(LaneAnswer::Text(format!(
@@ -2706,31 +2971,43 @@ async fn run_bot_turn(
 
 /// How long a gate card waits for a press (`#1095`). Long enough to read a refusal on a phone
 /// and answer it; short enough that a card someone walked away from cannot hold a turn all day.
-/// Standing "allow for this session" grants (`#1095`): which tool a person has already said
-/// yes to, per session.
+/// Standing "allow for this session" grants (`#1095`, `#1145`): which tool a person has already
+/// said yes to, in the conversation they said it in.
 ///
-/// In memory, keyed by the session whose transcript the grant belongs to. A restart is a fresh
-/// conversation, and a permission nobody remembers giving should not outlive the process that
-/// showed the card.
-fn session_grants() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), ()>> {
-    static GRANTS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(String, String), ()>>,
-    > = std::sync::OnceLock::new();
+/// In memory, keyed by `(bot, chat, tool)` — the conversation, which is what the button says. It
+/// used to be keyed by the *session id*, and `bot_session` is one row per bot (`origin =
+/// "bot:<name>"`): in a group chat one person pressing `🟢 Allow for this session` therefore
+/// auto-approved that tool for the same bot in every allowed chat, including a DM with someone
+/// else, and the grant never died. A restart is still a fresh conversation, and a permission
+/// nobody remembers giving should not outlive the process that showed the card.
+type Grants = std::sync::Mutex<std::collections::HashMap<(String, i64, String), ()>>;
+
+fn chat_grants() -> &'static Grants {
+    static GRANTS: std::sync::OnceLock<Grants> = std::sync::OnceLock::new();
     GRANTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn grant_for_session(session: &str, tool: &str) {
-    session_grants()
+fn grant_for_chat(bot: &str, chat: i64, tool: &str) {
+    chat_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert((session.to_string(), tool.to_string()), ());
+        .insert((bot.to_string(), chat, tool.to_string()), ());
 }
 
-fn session_granted(session: &str, tool: &str) -> bool {
-    session_grants()
+fn chat_granted(bot: &str, chat: i64, tool: &str) -> bool {
+    chat_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&(session.to_string(), tool.to_string()))
+        .contains_key(&(bot.to_string(), chat, tool.to_string()))
+}
+
+/// Forget every grant made in one conversation (`#1145`): `/new` files the transcript that the
+/// grant belonged to, so the permission goes with it.
+fn forget_grants(bot: &str, chat: i64) {
+    chat_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|key, _| key.0 != bot || key.1 != chat);
 }
 
 const GATE_SECS: u64 = 300;
@@ -2751,6 +3028,61 @@ struct Lane {
     /// How long a gate card waits for a press (`#1095`). A field rather than a constant so a
     /// test can spend a second on the deadline instead of five minutes of wall clock.
     gate: Duration,
+}
+
+/// A gate card a run is waiting on (`#1140`).
+///
+/// The entry is in `CARDS` from before the message is even sent, and it has to leave on every
+/// exit: a press, the deadline, a refused send — and the run being cancelled, which is the one
+/// that was forgotten. `/stop`, Ctrl-C or a gateway shutdown drops the `gate` future while it is
+/// suspended on the receiver, so the entry stayed, the token stayed live, and the buttons stayed
+/// under a message whose call would never run: the next press then rewrote the card to
+/// `✅ allowed — running it` for nothing, and to a person the decision looked recorded.
+///
+/// `Drop` is the only exit every path shares, so it owns both halves — take the entry out, and
+/// (best effort) rewrite the card the same way the deadline does.
+struct PendingGate {
+    token: String,
+    /// The card's message, once it is in the chat; `None` while the send is in flight.
+    message_id: Option<i64>,
+    lane: Lane,
+    /// What the card says when the wait ends without a press.
+    expired: String,
+    /// Set once the wait ended on its own terms — a press, which rewrites the card itself.
+    settled: bool,
+}
+
+impl Drop for PendingGate {
+    fn drop(&mut self) {
+        cards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+        if self.settled {
+            return;
+        }
+        let Some(message_id) = self.message_id else {
+            return;
+        };
+        // A cancelled run may be dropped outside a runtime; the entry is the half that matters.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let lane = self.lane.clone();
+        let expired = self.expired.clone();
+        handle.spawn(async move {
+            let _ = edit_message_text(
+                &lane.client,
+                &lane.api_base,
+                &lane.token,
+                lane.chat_id,
+                message_id,
+                Reply::redraw(&expired, &no_keyboard()),
+                lane.timeout,
+            )
+            .await;
+        });
+    }
 }
 
 impl Lane {
@@ -2776,6 +3108,15 @@ impl Lane {
             .map(|(i, label)| (label.clone(), format!("{token}:{i}")))
             .collect();
         let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
+        // `#1140`: everything from here to the answer is owned by one guard, so a cancelled run
+        // cannot leave a live card behind.
+        let mut card = PendingGate {
+            token: token.clone(),
+            message_id: None,
+            lane: self.clone(),
+            expired: expired.to_string(),
+            settled: false,
+        };
         remember(
             &token,
             PendingCard {
@@ -2805,34 +3146,19 @@ impl Lane {
         )
         .await;
         let message_id = match sent {
+            // A refused send leaves on the guard's way out, with no message to paint.
             Ok(id) => id,
-            Err(_) => {
-                cards()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&token);
-                return None;
-            }
+            Err(_) => return None,
         };
+        card.message_id = Some(message_id);
         match tokio::time::timeout(self.gate, rx).await {
-            Ok(Ok(index)) => Some(index),
-            _ => {
-                cards()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&token);
-                let _ = edit_message_text(
-                    &self.client,
-                    &self.api_base,
-                    &self.token,
-                    self.chat_id,
-                    message_id,
-                    Reply::redraw(expired, &no_keyboard()),
-                    self.timeout,
-                )
-                .await;
-                None
+            Ok(Ok(index)) => {
+                // The press has already taken the entry and is rewriting the card itself.
+                card.settled = true;
+                Some(index)
             }
+            // The deadline, and a cancelled run, land here together: the guard writes the expiry.
+            _ => None,
         }
     }
 }
@@ -2881,8 +3207,8 @@ async fn send_chat_action(lane: &Lane) -> Result<(), String> {
 /// The two gates on a chat lane (`#1095`): a card with buttons, and a wait for the press.
 struct TelegramApprover {
     lane: Lane,
-    /// The session whose transcript this turn extends: the key a standing grant is kept under
-    /// (`#1095`).
+    /// The session whose transcript this turn extends (`#1095`). A standing grant is keyed by the
+    /// conversation, not by this (`#1145`); the id is what the log and `last` name.
     session: String,
     /// Which card a person last answered, as `(session, tool)`. A bare bool could not tell two
     /// cards in one turn apart: one lane's timeout wrote `false` under another lane's yes, and the
@@ -2906,7 +3232,7 @@ impl Approver for TelegramApprover {
         // A standing yes from earlier in this conversation: the person already answered this
         // question, and asking it again on every call of a long task is how a card becomes
         // something to dismiss without reading (`#1095`).
-        if session_granted(&self.session, &call.tool) {
+        if chat_granted(&self.lane.bot, self.lane.chat_id, &call.tool) {
             note(&self.last, &self.session, call);
             return Decision::Allow;
         }
@@ -2948,7 +3274,7 @@ impl Approver for TelegramApprover {
                 Decision::Allow
             }
             Some(1) => {
-                grant_for_session(&self.session, &call.tool);
+                grant_for_chat(&self.lane.bot, self.lane.chat_id, &call.tool);
                 note(&self.last, &self.session, call);
                 Decision::Allow
             }
@@ -3171,12 +3497,21 @@ mod tests {
         /// The batches `getUpdates` still has to hand out, so a test can make an update
         /// arrive after it has read what the first one produced.
         queue: Arc<Mutex<VecDeque<serde_json::Value>>>,
+        /// A gate the test can hold the file download open with (`#1138`), so "the lane got on
+        /// with something else first" is a fact rather than a race.
+        held_download: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// How many times `/file/bot` was asked for bytes (`#1139`): zero proves a file was
+        /// refused before it was fetched.
+        downloads: Arc<AtomicUsize>,
+        /// A gate a test can hold `deleteMessage` open with (`#1143`): the press cannot finish
+        /// until the test says so.
+        held_delete: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// Methods a test has asked to refuse with a 429 once (`#1143`), by method name.
+        throttle: Arc<Mutex<HashMap<String, usize>>>,
     }
 
     impl FakeTelegram {
         async fn start(batches: Vec<serde_json::Value>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
             let queue = Arc::new(Mutex::new(VecDeque::from(batches)));
             let sent = Arc::new(Mutex::new(Vec::<RecordedSend>::new()));
             let offsets = Arc::new(Mutex::new(Vec::<Option<i64>>::new()));
@@ -3187,6 +3522,12 @@ mod tests {
             let uploaded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
             let deleted = Arc::new(Mutex::new(Vec::<i64>::new()));
             let served = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let held_download: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
+                Arc::new(Mutex::new(None));
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let held_delete: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
+                Arc::new(Mutex::new(None));
+            let throttle = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
@@ -3198,7 +3539,28 @@ mod tests {
             let upd = Arc::clone(&uploaded);
             let del = Arc::clone(&deleted);
             let srv = Arc::clone(&served);
-            tokio::spawn(async move {
+            let hold_dl = Arc::clone(&held_download);
+            let fetched = Arc::clone(&downloads);
+            let hold_del = Arc::clone(&held_delete);
+            let thr = Arc::clone(&throttle);
+            // The stub answers on a thread and a runtime of its own (`#1138`). A test that holds
+            // one route open and then joins the lane blocks its *own* runtime in the join; a stub
+            // served from that runtime could then never finish the held response, and the lane
+            // and the test would wait on each other for ever.
+            let (bound, addr) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                let listener = match TcpListener::bind("127.0.0.1:0").await {
+                    Ok(listener) => listener,
+                    Err(_) => return,
+                };
+                let _ = bound.send(listener.local_addr().expect("a bound port"));
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let q = Arc::clone(&q);
                     let s = Arc::clone(&s);
@@ -3210,15 +3572,45 @@ mod tests {
                     let upd = Arc::clone(&upd);
                     let del = Arc::clone(&del);
                     let srv = Arc::clone(&srv);
+                    let hold_dl = Arc::clone(&hold_dl);
+                    let fetched = Arc::clone(&fetched);
+                    let hold_del = Arc::clone(&hold_del);
+                    let thr = Arc::clone(&thr);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
                         let first_line = req.lines().next().unwrap_or("");
                         let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        // `#1143`: a method the test has asked to refuse answers 429 with
+                        // `retry-after: 1`, so the retry policy is proved rather than assumed.
+                        let method = path
+                            .split('?')
+                            .next()
+                            .unwrap_or("")
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                        let throttled = {
+                            let mut left = thr.lock().unwrap();
+                            match left.get_mut(&method) {
+                                Some(left) if *left > 0 => {
+                                    *left -= 1;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
                         // A download is bytes; every other answer is JSON. The two cannot share
                         // one `String`, and a JPEG that went through `from_utf8_lossy` is not a
                         // JPEG — which is exactly what `ImagePart` catches.
                         let mut raw: Option<Vec<u8>> = None;
-                        let (status, body) = if path.contains("/getUpdates") {
+                        let (status, body) = if throttled {
+                            (
+                                "429 Too Many Requests",
+                                r#"{"ok":false,"description":"Too Many Requests: retry after 1"}"#
+                                    .to_string(),
+                            )
+                        } else if path.contains("/getUpdates") {
                             let offset = path.split_once('?').and_then(|(_, qs)| {
                                 qs.split('&').find_map(|pair| {
                                     pair.strip_prefix("offset=")
@@ -3289,6 +3681,12 @@ mod tests {
                                 Err(_) => ("200 OK", ok),
                             }
                         } else if path.contains("/deleteMessage") {
+                            // `#1143`: a test can hold the delete open, so "the press was
+                            // acknowledged first" is provable instead of a race.
+                            let held = hold_del.lock().unwrap().clone();
+                            if let Some(sem) = held {
+                                let _ = sem.acquire().await;
+                            }
                             if let Some(id) = req.split("\"message_id\":").nth(1).and_then(|rest| {
                                 let digits: String = rest
                                     .trim_start()
@@ -3306,6 +3704,13 @@ mod tests {
                                 r#"{"ok":true,"result":{"file_path":"in/b1.jpg"}}"#.to_string(),
                             )
                         } else if path.contains("/file/bot") {
+                            // `#1138`: a test can hold the download open — the bytes are what a
+                            // slow link delays, and the lane must not wait on them.
+                            let held = hold_dl.lock().unwrap().clone();
+                            if let Some(sem) = held {
+                                let _ = sem.acquire().await;
+                            }
+                            fetched.fetch_add(1, Ordering::SeqCst);
                             raw = Some(srv.lock().unwrap().clone());
                             ("200 OK", String::new())
                         } else if path.contains("/sendDocument") || path.contains("/sendPhoto") {
@@ -3346,6 +3751,13 @@ mod tests {
                                 ));
                             }
                             ("200 OK", r#"{"ok":true,"result":{}}"#.to_string())
+                        } else if path.contains("/audio/transcriptions") {
+                            // `#1144`: what the route the config names answers, so a voice note
+                            // proves which config it was read against.
+                            (
+                                "200 OK",
+                                r#"{"text":"transcribed by the lane's own config"}"#.to_string(),
+                            )
                         } else if path.contains("/models") {
                             // The provider endpoint the picker asks, served by the same stub:
                             // an OpenAI-shaped list is all `list_models_for` reads.
@@ -3373,14 +3785,17 @@ mod tests {
                             None => ("application/json", body.into_bytes()),
                         };
                         let head = format!(
-                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                            payload.len()
+                            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n{}connection: close\r\n\r\n",
+                            payload.len(),
+                            if throttled { "retry-after: 1\r\n" } else { "" }
                         );
                         let _ = sock.write_all(head.as_bytes()).await;
                         let _ = sock.write_all(&payload).await;
                     });
                 }
+                });
             });
+            let addr = addr.recv().expect("the stub binds a port");
 
             Self {
                 base_url: format!("http://{addr}"),
@@ -3394,7 +3809,38 @@ mod tests {
                 deleted,
                 served,
                 queue,
+                held_download,
+                downloads,
+                held_delete,
+                throttle,
             }
+        }
+
+        /// Make `deleteMessage` wait until the test hands back a permit (`#1143`).
+        fn hold_delete(&self) -> Arc<tokio::sync::Semaphore> {
+            let sem = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.held_delete.lock().unwrap() = Some(Arc::clone(&sem));
+            sem
+        }
+
+        /// Refuse the next `times` calls of one method with a 429 (`#1143`).
+        fn throttle_next(&self, method: &str, times: usize) {
+            self.throttle
+                .lock()
+                .unwrap()
+                .insert(method.to_string(), times);
+        }
+
+        /// How many downloads the lane asked for (`#1139`).
+        fn downloads(&self) -> usize {
+            self.downloads.load(Ordering::SeqCst)
+        }
+
+        /// Make the file download wait until the test hands back a permit (`#1138`).
+        fn hold_download(&self) -> Arc<tokio::sync::Semaphore> {
+            let sem = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.held_download.lock().unwrap() = Some(Arc::clone(&sem));
+            sem
         }
 
         /// Make the next `sendMessage` that carries `parse_mode` fail the way Telegram fails
@@ -3504,6 +3950,16 @@ mod tests {
         serde_json::json!({ "update_id": id, "message": message })
     }
 
+    /// One stubbed update carrying a photo, as Telegram sends it (`#1138`).
+    fn update_photo(id: i64) -> serde_json::Value {
+        serde_json::json!({ "update_id": id, "message": {
+            "message_id": id,
+            "chat": { "id": 42, "type": "private" },
+            "from": { "id": 7, "is_bot": false },
+            "photo": [{ "file_id": "big", "file_size": 900 }]
+        }})
+    }
+
     /// Spawn one lane against the stub, for the bots named.
     fn spawn_test_lane(st: Shared, tg: &FakeTelegram, bots: &[&str]) -> TelegramAdapters {
         spawn_lanes(
@@ -3583,6 +4039,70 @@ mod tests {
         assert!(
             texts.iter().any(|t| t.contains("full-screen interface")),
             "a command the lane does not have says where it lives: {texts:?}"
+        );
+    }
+
+    /// `#1141`: a command is a command however it was sent. A reply's quote and an attachment's
+    /// note are both prefixed to the prompt, and the command table was consulted on the decorated
+    /// line — so `/stop` sent as a reply, or `/help` as a caption, became prose for the model.
+    #[tokio::test]
+    async fn a_command_sent_as_a_reply_or_with_an_attachment_still_reaches_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+
+        let tg = FakeTelegram::start(vec![serde_json::json!([
+            {
+                "update_id": 320,
+                "message": {
+                    "message_id": 60,
+                    "chat": { "id": 42, "type": "private" },
+                    "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+                    "text": "/stop",
+                    "reply_to_message": {
+                        "message_id": 59,
+                        "chat": { "id": 42, "type": "private" },
+                        "from": { "id": 7, "is_bot": false, "first_name": "Max" },
+                        "text": "deploy the thing"
+                    }
+                }
+            },
+            {
+                "update_id": 321,
+                "message": {
+                    "message_id": 61,
+                    "chat": { "id": 42, "type": "private" },
+                    "from": { "id": 7, "is_bot": false },
+                    "caption": "/help",
+                    "document": {
+                        "file_id": "d2",
+                        "file_name": "notes.txt",
+                        "mime_type": "text/plain",
+                        "file_size": 5
+                    }
+                }
+            }
+        ])])
+        .await;
+        *tg.served.lock().unwrap() = b"notes".to_vec();
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 2).await;
+        adapters.shutdown();
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a command may not spend a turn"
+        );
+        let texts: Vec<&str> = sent.iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            texts.contains(&"nothing is running"),
+            "`/stop` as a reply answers through the table: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("/set <key> <value>")),
+            "`/help` as a caption lists the table: {texts:?}"
         );
     }
 
@@ -4097,6 +4617,180 @@ mod tests {
         assert!(got.notes.is_empty(), "{:?}", got.notes);
     }
 
+    /// `#1138`: the attachment is downloaded *inside* the turn. It used to be ingested in the
+    /// poll loop, so one large photo on a slow link froze `getUpdates` — and every chat on that
+    /// token — for as long as the transfer took, up to `fetch_file`'s 300 s.
+    #[tokio::test]
+    async fn a_slow_attachment_does_not_stall_the_poll_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_photo(400)])]).await;
+        let held = tg.hold_download();
+        tg.push(serde_json::json!([update_text(
+            401,
+            "the next message",
+            None
+        )]));
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        // An offset past the photo is the poll loop asking Telegram for more while the first
+        // message's bytes are still on the wire.
+        let asked_on = || {
+            tg.offsets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&Some(401))
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut asked = false;
+        while !asked && tokio::time::Instant::now() < deadline {
+            asked = asked_on();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // What the lane had asked for *while* the download was outstanding — taken before the
+        // bytes land, because asking past the photo afterwards is the one thing a stuck lane
+        // will eventually do too.
+        let while_downloading = tg.offsets.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // The bytes land either way before the join: a lane still waiting on the download cannot
+        // be joined while this runtime — which serves the stub — is blocked in the join.
+        held.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        adapters.shutdown();
+        assert!(
+            asked,
+            "the poll loop never asked past the photo while it downloaded; offsets {while_downloading:?}"
+        );
+    }
+
+    /// `#1139`: the size Telegram declares is refused before the bytes are asked for. The body
+    /// used to be buffered whole and measured afterwards, which on a tmpfs `temp_dir()` is RAM
+    /// spent on a file that was never going to be carried.
+    #[tokio::test]
+    async fn a_picture_past_the_cap_is_refused_before_its_bytes_are_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![]);
+        let tg = FakeTelegram::start(vec![]).await;
+        *tg.served.lock().unwrap() = b"not really a picture".to_vec();
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 61,
+            "chat": { "id": 42, "type": "private" },
+            "photo": [{ "file_id": "huge", "file_size": 40 * 1024 * 1024 }]
+        }))
+        .expect("a photo message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(got.images.is_empty(), "a 40 MB picture is not carried");
+        assert!(
+            got.notes.iter().any(|note| note.contains("past the 10 MB")),
+            "{:?}",
+            got.notes
+        );
+        assert_eq!(
+            tg.downloads(),
+            0,
+            "the bytes were never asked for: {:?}",
+            got.notes
+        );
+    }
+
+    /// `#1139`: the inbox has a bound, and the oldest file is what goes — a chat that sends a
+    /// screenshot every hour cannot fill a RAM-backed `/tmp` with them.
+    #[test]
+    fn a_full_inbox_drops_its_oldest_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, secs) in [("old.bin", 10u64), ("middle.bin", 20), ("new.bin", 30)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![b'x'; 10]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+
+        // 30 bytes in the directory, 10 more on the way in, room for 25: the two oldest go.
+        let removed = prune_inbox(dir.path(), 10, 25, 10);
+
+        assert_eq!(removed, 2, "the two oldest files are what leaves");
+        assert!(dir.path().join("new.bin").exists());
+        assert!(!dir.path().join("middle.bin").exists());
+        assert!(!dir.path().join("old.bin").exists());
+    }
+
+    /// A state whose config is the file a test wrote (`#1144`): the lane reads the config the
+    /// gateway was started with, not the default path for `HOME`.
+    fn test_state_with_config(dir: &std::path::Path, config: std::path::PathBuf) -> Shared {
+        Arc::new(
+            AppState::new(
+                None,
+                SessionStore::new(dir.join("sessions")),
+                "test-model".into(),
+                None,
+                WEB_TOKEN.into(),
+                Duration::from_secs(3600),
+            )
+            .with_config_path(Some(config), None),
+        )
+    }
+
+    /// `#1144`: a voice note is transcribed on the route the gateway was *started* with. The lane
+    /// re-read the default config path, so a gateway given `--config` or a profile overlay — the
+    /// config that built the agent it feeds — transcribed somewhere else, or nowhere.
+    #[tokio::test]
+    async fn a_voice_note_is_transcribed_on_the_config_the_lane_was_started_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        *tg.served.lock().unwrap() = eclipse_core::audio::silent_wav_one_second();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+                 [[provider.route]]\nname = \"lane-stt\"\nbase_url = \"{}\"\n\
+                 model = \"whisper-from-state\"\n\n\
+                 [audio]\ntranscribe = \"lane-stt\"\n",
+                tg.base_url
+            ),
+        )
+        .unwrap();
+        let st = test_state_with_config(dir.path(), cfg_path);
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 88,
+            "chat": { "id": 42, "type": "private" },
+            "voice": { "file_id": "v1", "file_name": "memo.ogg", "duration": 1 }
+        }))
+        .expect("a voice message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(
+            got.notes
+                .iter()
+                .any(|note| note.contains("transcribed by the lane's own config")),
+            "the voice note is transcribed on the state's route: {:?}",
+            got.notes
+        );
+    }
+
     /// `#1095`: everything that is not a picture lands on disk, and the prompt carries the path —
     /// a model that has a file tool can open it, and the transcript keeps where it was.
     #[tokio::test]
@@ -4236,6 +4930,11 @@ mod tests {
     }
 
     fn gate_in_session(tg: &FakeTelegram, session: &str) -> Arc<TelegramApprover> {
+        gate_in_chat(tg, session, 42)
+    }
+
+    /// A gate on this lane, answering in `chat` (`#1145`: a grant is scoped to the conversation).
+    fn gate_in_chat(tg: &FakeTelegram, session: &str, chat: i64) -> Arc<TelegramApprover> {
         Arc::new(TelegramApprover {
             session: session.to_string(),
             lane: Lane {
@@ -4243,7 +4942,7 @@ mod tests {
                 api_base: tg.base_url.clone(),
                 token: "111:test-secret".into(),
                 bot: "nox".into(),
-                chat_id: 42,
+                chat_id: chat,
                 thread: None,
                 timeout: Duration::from_secs(2),
                 gate: Duration::from_secs(1),
@@ -4332,8 +5031,9 @@ mod tests {
             "the second call drew no card"
         );
 
-        // Another session gets its own card: a grant is about a conversation, not a process.
-        let other = gate_in_session(&tg, "another-session");
+        // Another conversation gets its own card (`#1145`): the grant belongs to the chat the
+        // press was made in, not to the bot — one session id is every chat that bot answers.
+        let other = gate_in_chat(&tg, "s-test", 7);
         let elsewhere = other
             .decide(&Pending::new(
                 "",
@@ -4346,10 +5046,122 @@ mod tests {
             matches!(elsewhere, Decision::Deny(_)),
             "nobody pressed there"
         );
+        assert_eq!(tg.sent.lock().unwrap().len(), 2, "the other chat was asked");
+    }
+
+    /// `#1145`: "allow for this session" is scoped to the conversation it was pressed in. The key
+    /// used to be the bot's *session id*, and `bot_session` is one row per bot — so in a group
+    /// chat one press auto-approved that tool for the same bot in every allowed chat, including a
+    /// DM with a different person, and the label said "this session".
+    #[tokio::test]
+    async fn a_session_grant_covers_only_the_chat_it_was_pressed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![]).await;
+        // Both gates answer for the *same* bot session, which is what the old key was: only the
+        // chat differs.
+        let here = gate_in_chat(&tg, "s-shared", 42);
+        let there = gate_in_chat(&tg, "s-shared", 7);
+
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&here);
+            async move {
+                gate.decide(&Pending::new(
+                    "",
+                    "write_file",
+                    "notes.md".to_string(),
+                    String::new(),
+                ))
+                .await
+            }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let data = button_in(&sent[0], 0, 1).expect("an 'allow for this session' button");
+        let _ = press(st.clone(), None, 42, &tg.base_url, &data).await;
+        assert!(matches!(asked.await.unwrap(), Decision::Allow));
+
+        // The same conversation does not ask again: that is what the button offered.
+        let again = here
+            .decide(&Pending::new(
+                "",
+                "write_file",
+                "other.md".to_string(),
+                String::new(),
+            ))
+            .await;
+        assert!(matches!(again, Decision::Allow));
+
+        // The other chat is a different conversation, even on the same bot session.
+        let elsewhere = there
+            .decide(&Pending::new(
+                "",
+                "write_file",
+                "theirs.md".to_string(),
+                String::new(),
+            ))
+            .await;
+        assert!(
+            matches!(elsewhere, Decision::Deny(_)),
+            "nobody pressed in that chat"
+        );
         assert_eq!(
             tg.sent.lock().unwrap().len(),
             2,
-            "the other session was asked"
+            "the other chat was asked for its own answer"
+        );
+    }
+
+    /// `#1140`: a run that is cancelled takes its card with it. `/stop` dropped the future the
+    /// card was waiting in, so the entry stayed, the token stayed live, and the buttons stayed
+    /// under a call that would never run — and the next press rewrote the card to "allowed".
+    #[tokio::test]
+    async fn a_cancelled_gate_takes_its_card_down_and_says_it_expired() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let pending = Pending::new("", "shell", "rm -rf /tmp/x".to_string(), String::new());
+
+        let waiting = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let token = button_at(&sent[0], 0)
+            .expect("an Allow button")
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&token),
+            "the card is live while the run waits"
+        );
+
+        // The turn is cancelled: the future waiting on the card goes away with it.
+        waiting.abort();
+        let live = || {
+            cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&token)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while live() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the card outlived the run that was waiting on it"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let edits = wait_for_edits(&tg, 1).await;
+        assert!(
+            edits[0].1.contains("expired"),
+            "a cancelled card says it expired: {}",
+            edits[0].1
         );
     }
 
@@ -4403,6 +5215,112 @@ mod tests {
             }
             other => panic!("expected the chosen label, got {other:?}"),
         }
+    }
+
+    /// `#1143`: the client is acknowledged before the press does its work. `press` can spend
+    /// seconds on the network — a model list, a delete — while `answerCallbackQuery` is what stops
+    /// the spinner, so answering afterwards left the card looking stuck for exactly that long.
+    #[tokio::test]
+    async fn a_press_is_acknowledged_before_the_work_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 700,
+            "callback_query": {
+                "id": "press-1",
+                "from": { "id": 7, "is_bot": false },
+                "data": "tok:x",
+                "message": { "message_id": 99, "chat": { "id": 42, "type": "private" } }
+            }
+        }])])
+        .await;
+        // A live card whose `✖ Close` deletes message 99: the delete is the work that is held.
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key("nox", 42, &tg.base_url),
+                LiveCard {
+                    token: "tok".into(),
+                    message_id: 99,
+                },
+            );
+        remember(
+            "tok",
+            PendingCard {
+                bot: "nox".into(),
+                kind: CardKind::Routes { rows: Vec::new() },
+            },
+        );
+        let held = tg.hold_delete();
+
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let answered = || {
+            !tg.answered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut acknowledged = false;
+        while !acknowledged && tokio::time::Instant::now() < deadline {
+            acknowledged = answered();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The delete lands either way before the join, for the reason `#1138`'s test records.
+        held.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        adapters.shutdown();
+        assert!(
+            acknowledged,
+            "the press was acknowledged only after the delete it started"
+        );
+    }
+
+    /// `#1143`: a 429 is the platform asking for the same call again, not a failure. Only
+    /// `sendMessage` ever retried, so one busy minute lost the acknowledgement, the card and the
+    /// delete with it.
+    #[tokio::test]
+    async fn a_card_call_waits_out_a_429_instead_of_dropping_the_press() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let client = reqwest::Client::new();
+        tg.throttle_next("answerCallbackQuery", 1);
+        tg.throttle_next("deleteMessage", 1);
+        tg.throttle_next("editMessageText", 1);
+
+        answer_callback_query(
+            &client,
+            &tg.base_url,
+            "111:test-secret",
+            "press-1",
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a press is acknowledged on the retry");
+        delete_message(
+            &client,
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            99,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a card is deleted on the retry");
+        let markup = no_keyboard();
+        edit_message_text(
+            &client,
+            &tg.base_url,
+            "111:test-secret",
+            42,
+            99,
+            Reply::redraw("done", &markup),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("a card is rewritten on the retry");
     }
 
     /// `#1095`: a press is an update of its own kind. It is not a message (it must never become a
@@ -4829,16 +5747,18 @@ allowed_chats = []
         adapters.shutdown();
 
         let sent = tg.sent.lock().unwrap().clone();
-        // `#1095`: the prompt may now open with what the message carried; the caption is still
-        // the message, and the picture is still a picture.
+        // `#1138`: the two turns are spawned together and fetch their own attachments, so the
+        // order their answers land in is not the order the updates arrived in any more. What is
+        // asserted is what matters: both reached the lane, and the reply carried its quote.
         assert!(
-            sent[0].text.contains("why is this build red?"),
-            "the caption is the message, not a reason to drop it: {}",
-            sent[0].text
+            sent.iter()
+                .any(|s| s.text.ends_with("why is this build red?")),
+            "the caption is the message, not a reason to drop it: {sent:?}"
         );
-        assert_eq!(
-            sent[1].text, "nox: [reply to Max: why is this build red?]\nfix that",
-            "the reply must carry what it points at"
+        assert!(
+            sent.iter()
+                .any(|s| s.text == "nox: [reply to Max: why is this build red?]\nfix that"),
+            "the reply must carry what it points at: {sent:?}"
         );
 
         // And the turn saw them, not just the echo: the same two lines are in the store.
@@ -4855,13 +5775,39 @@ allowed_chats = []
         // is still the message, and the quote still travels.
         assert_eq!(user_texts.len(), 2, "{user_texts:?}");
         assert!(
-            user_texts[0].ends_with("why is this build red?"),
+            user_texts
+                .iter()
+                .any(|t| t.ends_with("why is this build red?")),
             "{user_texts:?}"
         );
-        assert_eq!(
-            user_texts[1],
-            "[reply to Max: why is this build red?]\nfix that"
+        assert!(
+            user_texts.contains(&"[reply to Max: why is this build red?]\nfix that"),
+            "{user_texts:?}"
         );
+    }
+
+    /// `#1142`: the 4096 limit is UTF-16 code units, so a chunk of astral-plane characters has to
+    /// be counted in them. 3000 `𝕏` is 3000 scalar values and 6000 units — one chunk by `chars()`,
+    /// which `sendMessage` refuses with a 400 and the reply is lost.
+    #[test]
+    fn a_reply_of_astral_characters_is_split_by_utf16_code_units() {
+        let wide = "𝕏".repeat(3000);
+        let chunks = split_telegram_chunks(&wide, TELEGRAM_MAX_MESSAGE_CHARS);
+        assert!(chunks.len() > 1, "one chunk of 6000 units is too long");
+        for chunk in &chunks {
+            assert!(
+                chunk.encode_utf16().count() <= TELEGRAM_MAX_MESSAGE_CHARS,
+                "every chunk fits the limit: {} units",
+                chunk.encode_utf16().count()
+            );
+        }
+        assert_eq!(chunks.concat(), wide, "nothing is dropped or reordered");
+
+        // Plain text still splits where it did, and keeps its newline boundary.
+        let narrow = format!("{}\n{}", "a".repeat(3000), "b".repeat(3000));
+        let chunks = split_telegram_chunks(&narrow, TELEGRAM_MAX_MESSAGE_CHARS);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 4096));
     }
 
     /// A quote is one line and a bounded number of characters: a pasted stack trace as a quoted
