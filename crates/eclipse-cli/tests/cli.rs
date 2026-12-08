@@ -2939,15 +2939,30 @@ fn context_show_prints_the_skills_index_with_byte_counts_and_the_drop_notes() {
     );
     assert!(text.contains("# skill `nameless` is broken"), "{text}");
 
+    // The budget covers the preamble, so a fixed number here would break every time the wording
+    // changes — which is exactly what happened when the preamble became an instruction (`#1197`).
+    // Take the uncapped size from the run above and spend all but the smallest entry.
+    let total: usize = text
+        .lines()
+        .find(|line| line.contains("skills index —"))
+        .and_then(|line| line.split('—').nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("the index line names its own size");
+    assert!(total > 0);
     let cfg = home.path().join(".eclipse/config.toml");
     let tight = format!(
-        "{}\n[skills]\nindex_budget_chars = 225\n",
-        std::fs::read_to_string(&cfg).unwrap()
+        "{}\n[skills]\nindex_budget_chars = {}\n",
+        std::fs::read_to_string(&cfg).unwrap(),
+        total - 6
     );
     std::fs::write(&cfg, tight).unwrap();
     let out = run(home.path(), &["context", "show"]);
     let text = stdout(&out);
-    assert!(text.contains("# skills index budget: 225 chars"), "{text}");
+    assert!(
+        text.contains(&format!("# skills index budget: {} chars", total - 6)),
+        "{text}"
+    );
     assert!(text.contains("left out 1 of 2 skills"), "{text}");
     assert!(
         text.contains("- backup:") && !text.contains("- deploy:"),
