@@ -4034,8 +4034,16 @@ fails a turn: a dead download is one line in the prompt. Two bounds make it safe
 body is streamed chunk by chunk against a hard ceiling rather than buffered whole, and the chat's
 inbox is pruned to its oldest-files-out bound before the new file is written. Out:
 `deliver::files`/`deliver::strip` — the same rule the dashboard uses (`#1050`) — decide what
-is sent (`sendPhoto` for a picture under 10 MB, `sendDocument` otherwise, never `sendVideo`,
-which re-encodes on some clients) and what the prose says.
+is sent and what the prose says; `delivery_of` decides *how* (`#1174`), from
+`audio::sniff_media` first and the extension only as the fallback, because a speech route that
+answers WAV to a request for MP3 has already made a name a lie once (`#1071`, `#1154`). A picture
+goes as `sendPhoto` under 10 MB. Speech goes as `sendVoice` — the round player — which the Bot
+API takes only as Ogg/Opus, so anything else is converted by `to_voice_container` on
+`spawn_blocking` through `ffmpeg` (already this tree's tool for pictures) and a box without it, or
+a container that will not convert, still leaves an audio file instead of a download. MP3/M4A goes
+as `sendAudio`, anything else as `sendDocument`; never `sendVideo`, which re-encodes on some
+clients. `duration_field` adds the length `audio::duration_seconds` reads from the container,
+because Telegram draws `0:00` on a clip it has to guess.
 
 **One picker per conversation (`#1095`).** A card that carries a `CardSlot` — the pickers, not the
 gates or the questions — is drawn through `card_slots()`, keyed `(bot, chat, api_base)`: the next
@@ -4077,14 +4085,36 @@ seconds while a turn runs; `edited_message` is subscribed to and answered with o
 than re-run, because an edit is a second message in Telegram's model and re-running it would
 double-answer.
 
-**The block a turn writes (`#1170`).** `run_bot_turn` used to pass `run_cancellable_with` a sink
-that did nothing and send `run.reply` alone, so commentary, calls and results reached the store
-and no chat. The run's events now go into an unbounded channel whose task owns one message:
-`Progress` folds them into lines — the call as `icon(name) name · arguments`, the verdict as
-`   ✔`/`   ✖` plus one clipped line of output, inserted directly under the call it belongs to by
-`call_id` — and the model's text only once a call follows it, because the final answer streams
-down the same `Delta` channel and gets its own message. Text still pending when the run ends is
-therefore the answer, and is dropped. The block is sent on the first change and rewritten at
+**The block a turn writes (`#1170`, `#1174`).** `run_bot_turn` used to pass
+`run_cancellable_with` a sink that did nothing and send `run.reply` alone, so commentary, calls
+and results reached the store and no chat. The run's events now go into an unbounded channel
+whose task owns one message. `Progress` folds them into `Piece`s rather than finished strings —
+`Said` for the model's text, `Call { icon, words, block, header, count }` and
+`Verdict { ok, text }` — because two renderings come out of the same entries: `Flavour::Html` for
+the chat and `Flavour::Plain` for the day a chat refuses the entities. Neither is the other with
+tags left in it, which is why `Reply::progress_html` carries `downgrade: false`: `send_message`'s
+usual retry (drop the parse mode, resend the same words) would show a person `<blockquote>` for
+the rest of the turn, so `draw_progress` tries the plain rendering itself and the block stays
+plain once it has fallen back.
+
+The words come from `eclipse_core::present`: `call(name, arguments, described)` turns the
+arguments into a phrase — a command into `block`, a path or a query into `words` — and
+`verdict(name, output, is_error)` reads the tool's own result string back as a count
+(`40–79 of 312 lines`, `exit 0 · 14 lines`, `12 matches in 3 files`, `1 hunk · +3 −1`,
+`12.1 kB · 0:06`). `described` is `ToolRegistry::describe`, the tool's own
+`describe_call` — which is what covers a plugin or an MCP server this crate has never heard of,
+and why the block is handed `Agent::tools()`; a description that is only the arguments (the trait's
+default, `name {json}`) is rejected by `dumps_arguments` and the tool is named instead. Nothing
+in either table may print the arguments as JSON, and a result the table does not understand says
+what shape it is (`returned 3 fields`) rather than pasting a brace.
+
+Entry order is the chat's: every value is escaped for `&`, `<` and `>`, a call whose arguments
+match the previous line increments that row's `count` (`×2`) instead of pushing a second, a call
+that follows a block of the same tool drops its header (`header: false`) so two commands read as
+two blocks, and the verdict is inserted directly under the call it belongs to by `call_id`. And
+the model's text is shown only once a call follows it, because the final answer streams down the
+same `Delta` channel and gets its own message. Text still pending when the run ends is therefore
+the answer, and is dropped. The block is sent on the first change and rewritten at
 most every `PROGRESS_EDIT_EVERY` (2 s), trimmed by whole lines to `PROGRESS_BUDGET_UNITS`
 (`TELEGRAM_MAX_MESSAGE_CHARS - 512`, in UTF-16 code units — `#1142`); a refused send or edit
 mutes it instead of retrying every tick, and the answer waits for the task

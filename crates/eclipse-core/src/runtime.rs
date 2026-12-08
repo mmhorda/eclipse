@@ -1089,6 +1089,15 @@ impl Agent {
         self.tools.advertised_names()
     }
 
+    /// The registry this agent dispatches through (`#1174`).
+    ///
+    /// Exposed for a front end that has to name a call *as it happens*: the tool that owns the
+    /// arguments is the only thing that knows how to read them, so a surface drawing one line per
+    /// call asks the tool rather than guessing from the raw JSON.
+    pub fn tools(&self) -> &Arc<ToolRegistry> {
+        &self.tools
+    }
+
     /// The context budget this agent trims to (0 = no budget set).
     ///
     /// An explicit `provider.context_budget_tokens` wins, because a person who wrote a number
