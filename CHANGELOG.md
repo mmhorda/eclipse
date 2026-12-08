@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.24.15] — 2026-12-08
+
 ### Dashboard
 - **Flares have a home in the panel above the composer, and a row of fired work can be stopped**
   (#1166). A flare run was the one kind of fired work with no place there: the terminal drew only
