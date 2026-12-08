@@ -1035,6 +1035,10 @@ struct SentFile {
     /// part of what the model is being told, and the byte count the download reports is not.
     #[serde(default)]
     duration: Option<u32>,
+    /// What Telegram says the file weighs, before anything is downloaded (`#1139`): a declared
+    /// 2 GB is a "no" this box can say without spending a byte of a RAM-backed `/tmp`.
+    #[serde(default)]
+    file_size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1415,6 +1419,16 @@ async fn send_message(
 /// the binding constraint, and a 40 MB scan is a file to open, not an image to look at.
 const MAX_PICTURE_BYTES: u64 = 10 * 1024 * 1024;
 
+/// The most one attachment may cost this box (`#1139`). The public Bot API serves nothing over
+/// 20 MB, a local `--local` server allows far more, and the inbox lives under `temp_dir()` —
+/// a tmpfs on a Linux box, so those bytes are RAM and nothing reclaims them on its own.
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// What one chat's inbox may hold before its oldest files go (`#1139`). Two bounds, because a
+/// thousand screenshots and one video are different ways to fill a disk.
+const INBOX_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const INBOX_MAX_FILES: usize = 32;
+
 /// What a message carried besides words (`#1095`).
 #[derive(Default)]
 struct Ingested {
@@ -1484,15 +1498,25 @@ struct FileRef {
     file_path: Option<String>,
 }
 
+/// A byte count as the megabytes a person reads in a chat (`#1139`).
+fn megabytes(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 /// Fetch a file's bytes through the Bot API (`#1095`): `getFile` names a path and the same
 /// server serves it back at `/file/bot<token>/<path>`. The public API and a local `--local`
 /// server spell it the same way, which is why the lane needs no second base URL.
+///
+/// `ceiling` is a hard bound, not a hint (`#1139`): the body is read a chunk at a time and the
+/// read stops the moment the bytes would pass it, so a server that lies about its
+/// `content-length` cannot buffer a gigabyte into a `Vec<u8>` first.
 async fn fetch_file(
     client: &reqwest::Client,
     api_base: &str,
     token: &str,
     file_id: &str,
     timeout: Duration,
+    ceiling: u64,
 ) -> Result<(String, Vec<u8>), String> {
     let named: ApiResponse<FileRef> = client
         .post(format!("{api_base}/bot{token}/getFile"))
@@ -1515,16 +1539,41 @@ async fn fetch_file(
         .ok_or_else(|| "getFile named no path".to_string())?;
     // A download is not a poll: the poll's ceiling is a liveness bound, and a 50 MB video is a
     // transfer that takes minutes on a phone line.
-    let bytes = client
+    let mut resp = client
         .get(format!("{api_base}/file/bot{token}/{path}"))
         .timeout(Duration::from_secs(300))
         .send()
         .await
-        .map_err(|e| sanitize(&e.without_url().to_string(), token))?
-        .bytes()
+        .map_err(|e| sanitize(&e.without_url().to_string(), token))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("the download answered HTTP {}", status.as_u16()));
+    }
+    // A `content-length` is a hint, not a promise: refuse early on it, then count the bytes that
+    // actually arrive, because a server that sends none still has to be bounded.
+    if let Some(len) = resp.content_length() {
+        if len > ceiling {
+            return Err(format!(
+                "it is {:.1} MB, past the {} MB this lane will download",
+                megabytes(len),
+                ceiling / (1024 * 1024)
+            ));
+        }
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
         .map_err(|e| format!("the download failed: {e}"))?
-        .to_vec();
+    {
+        if bytes.len() as u64 + chunk.len() as u64 > ceiling {
+            return Err(format!(
+                "it is past the {} MB this lane will download",
+                ceiling / (1024 * 1024)
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     if bytes.is_empty() {
         return Err("the file arrived empty".to_string());
     }
@@ -1541,6 +1590,43 @@ fn keep_bytes(
     let path = dir.join(name);
     std::fs::write(&path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Keep one chat's inbox inside its bound (`#1139`): the oldest files go first, leaving room for
+/// the one on its way in.
+///
+/// The directory is under `temp_dir()`, which is a tmpfs on a Linux box — so an unbounded inbox
+/// is unbounded RAM, and nothing else was ever going to prune it. Returns how many files went.
+fn prune_inbox(dir: &std::path::Path, incoming: u64, max_bytes: u64, max_files: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let at = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((at, meta.len(), entry.path()))
+        })
+        .collect();
+    files.sort_by_key(|(at, _, _)| *at);
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    let mut count = files.len();
+    let mut removed = 0;
+    for (_, len, path) in files {
+        if total + incoming <= max_bytes && count < max_files {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            count = count.saturating_sub(1);
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Turn whatever the message carried into prompt lines and pictures (`#1095`).
@@ -1582,29 +1668,44 @@ async fn ingest(
         .as_ref()
         .and_then(|sizes| sizes.iter().max_by_key(|p| p.file_size.unwrap_or(0)))
     {
-        match fetch_file(client, api_base, token, &biggest.file_id, timeout).await {
-            Ok((_, bytes)) if bytes.len() as u64 <= MAX_PICTURE_BYTES => {
-                use base64::Engine as _;
-                let url = format!(
-                    "data:image/jpeg;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(&bytes)
-                );
-                match eclipse_core::message::ImagePart::from_data_url("photo.jpg", &url) {
-                    Ok(part) => got.images.push(part),
-                    Err(why) => got.notes.push(format!(
-                        "(a picture arrived and could not be carried: {why})"
-                    )),
-                }
-            }
-            Ok((_, bytes)) => got.notes.push(format!(
+        // `#1139`: the size Telegram declares is answered before a byte is asked for — the
+        // bytes used to arrive whole and be measured afterwards, which is RAM spent on a file
+        // that was never going to be carried.
+        if biggest.file_size.unwrap_or(0) > MAX_PICTURE_BYTES {
+            got.notes.push(format!(
                 "(a picture arrived but is {:.1} MB, past the {} MB a turn can carry — ask for it \
                  as a file instead)",
-                bytes.len() as f64 / (1024.0 * 1024.0),
+                megabytes(biggest.file_size.unwrap_or(0)),
                 MAX_PICTURE_BYTES / (1024 * 1024)
-            )),
-            Err(why) => got.notes.push(format!(
-                "(a picture arrived and could not be fetched: {why})"
-            )),
+            ));
+        } else {
+            match fetch_file(
+                client,
+                api_base,
+                token,
+                &biggest.file_id,
+                timeout,
+                MAX_PICTURE_BYTES,
+            )
+            .await
+            {
+                Ok((_, bytes)) => {
+                    use base64::Engine as _;
+                    let url = format!(
+                        "data:image/jpeg;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    );
+                    match eclipse_core::message::ImagePart::from_data_url("photo.jpg", &url) {
+                        Ok(part) => got.images.push(part),
+                        Err(why) => got.notes.push(format!(
+                            "(a picture arrived and could not be carried: {why})"
+                        )),
+                    }
+                }
+                Err(why) => got.notes.push(format!(
+                    "(a picture arrived and could not be fetched: {why})"
+                )),
+            }
         }
     }
 
@@ -1622,9 +1723,30 @@ async fn ingest(
         // Two files with the same name in one chat would overwrite each other: the message id is
         // the only thing in an update that is unique per chat.
         let stored = format!("{}-{name}", message.message_id);
-        match fetch_file(client, api_base, token, &file.file_id, timeout).await {
+        // `#1139`: a declared size past the ceiling is a note, not a download. Nothing after this
+        // point runs for such a message, so it leaves here rather than nesting one more block.
+        if file.file_size.unwrap_or(0) > MAX_FILE_BYTES {
+            got.notes.push(format!(
+                "(a {what} arrived but is {:.1} MB, past the {} MB this lane will download — \
+                 send a link instead)",
+                megabytes(file.file_size.unwrap_or(0)),
+                MAX_FILE_BYTES / (1024 * 1024)
+            ));
+            return got;
+        }
+        match fetch_file(
+            client,
+            api_base,
+            token,
+            &file.file_id,
+            timeout,
+            MAX_FILE_BYTES,
+        )
+        .await
+        {
             Ok((_, bytes)) => {
                 let bytes_len = bytes.len();
+                prune_inbox(&dir, bytes.len() as u64, INBOX_MAX_BYTES, INBOX_MAX_FILES);
                 match keep_bytes(&dir, &stored, &bytes) {
                     Ok(path) => {
                         // Speech is transcribed when a route is configured: a voice note is a
@@ -3178,6 +3300,9 @@ mod tests {
         /// A gate the test can hold the file download open with (`#1138`), so "the lane got on
         /// with something else first" is a fact rather than a race.
         held_download: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// How many times `/file/bot` was asked for bytes (`#1139`): zero proves a file was
+        /// refused before it was fetched.
+        downloads: Arc<AtomicUsize>,
     }
 
     impl FakeTelegram {
@@ -3194,6 +3319,7 @@ mod tests {
             let served = Arc::new(Mutex::new(Vec::<u8>::new()));
             let held_download: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
                 Arc::new(Mutex::new(None));
+            let downloads = Arc::new(AtomicUsize::new(0));
 
             let q = Arc::clone(&queue);
             let s = Arc::clone(&sent);
@@ -3206,6 +3332,7 @@ mod tests {
             let del = Arc::clone(&deleted);
             let srv = Arc::clone(&served);
             let hold_dl = Arc::clone(&held_download);
+            let fetched = Arc::clone(&downloads);
             // The stub answers on a thread and a runtime of its own (`#1138`). A test that holds
             // one route open and then joins the lane blocks its *own* runtime in the join; a stub
             // served from that runtime could then never finish the held response, and the lane
@@ -3236,6 +3363,7 @@ mod tests {
                     let del = Arc::clone(&del);
                     let srv = Arc::clone(&srv);
                     let hold_dl = Arc::clone(&hold_dl);
+                    let fetched = Arc::clone(&fetched);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
                         let first_line = req.lines().next().unwrap_or("");
@@ -3338,6 +3466,7 @@ mod tests {
                             if let Some(sem) = held {
                                 let _ = sem.acquire().await;
                             }
+                            fetched.fetch_add(1, Ordering::SeqCst);
                             raw = Some(srv.lock().unwrap().clone());
                             ("200 OK", String::new())
                         } else if path.contains("/sendDocument") || path.contains("/sendPhoto") {
@@ -3429,7 +3558,13 @@ mod tests {
                 served,
                 queue,
                 held_download,
+                downloads,
             }
+        }
+
+        /// How many downloads the lane asked for (`#1139`).
+        fn downloads(&self) -> usize {
+            self.downloads.load(Ordering::SeqCst)
         }
 
         /// Make the file download wait until the test hands back a permit (`#1138`).
@@ -4193,6 +4328,71 @@ mod tests {
             asked,
             "the poll loop never asked past the photo while it downloaded; offsets {while_downloading:?}"
         );
+    }
+
+    /// `#1139`: the size Telegram declares is refused before the bytes are asked for. The body
+    /// used to be buffered whole and measured afterwards, which on a tmpfs `temp_dir()` is RAM
+    /// spent on a file that was never going to be carried.
+    #[tokio::test]
+    async fn a_picture_past_the_cap_is_refused_before_its_bytes_are_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_bots(dir.path(), vec![]);
+        let tg = FakeTelegram::start(vec![]).await;
+        *tg.served.lock().unwrap() = b"not really a picture".to_vec();
+        let message: TelegramMessage = serde_json::from_value(serde_json::json!({
+            "message_id": 61,
+            "chat": { "id": 42, "type": "private" },
+            "photo": [{ "file_id": "huge", "file_size": 40 * 1024 * 1024 }]
+        }))
+        .expect("a photo message");
+
+        let got = ingest(
+            &st,
+            &reqwest::Client::new(),
+            &tg.base_url,
+            "111:test-secret",
+            &message,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert!(got.images.is_empty(), "a 40 MB picture is not carried");
+        assert!(
+            got.notes.iter().any(|note| note.contains("past the 10 MB")),
+            "{:?}",
+            got.notes
+        );
+        assert_eq!(
+            tg.downloads(),
+            0,
+            "the bytes were never asked for: {:?}",
+            got.notes
+        );
+    }
+
+    /// `#1139`: the inbox has a bound, and the oldest file is what goes — a chat that sends a
+    /// screenshot every hour cannot fill a RAM-backed `/tmp` with them.
+    #[test]
+    fn a_full_inbox_drops_its_oldest_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, secs) in [("old.bin", 10u64), ("middle.bin", 20), ("new.bin", 30)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![b'x'; 10]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        }
+
+        // 30 bytes in the directory, 10 more on the way in, room for 25: the two oldest go.
+        let removed = prune_inbox(dir.path(), 10, 25, 10);
+
+        assert_eq!(removed, 2, "the two oldest files are what leaves");
+        assert!(dir.path().join("new.bin").exists());
+        assert!(!dir.path().join("middle.bin").exists());
+        assert!(!dir.path().join("old.bin").exists());
     }
 
     /// `#1095`: everything that is not a picture lands on disk, and the prompt carries the path —
