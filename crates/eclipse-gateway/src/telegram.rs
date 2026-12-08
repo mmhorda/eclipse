@@ -2879,6 +2879,61 @@ struct Lane {
     gate: Duration,
 }
 
+/// A gate card a run is waiting on (`#1140`).
+///
+/// The entry is in `CARDS` from before the message is even sent, and it has to leave on every
+/// exit: a press, the deadline, a refused send — and the run being cancelled, which is the one
+/// that was forgotten. `/stop`, Ctrl-C or a gateway shutdown drops the `gate` future while it is
+/// suspended on the receiver, so the entry stayed, the token stayed live, and the buttons stayed
+/// under a message whose call would never run: the next press then rewrote the card to
+/// `✅ allowed — running it` for nothing, and to a person the decision looked recorded.
+///
+/// `Drop` is the only exit every path shares, so it owns both halves — take the entry out, and
+/// (best effort) rewrite the card the same way the deadline does.
+struct PendingGate {
+    token: String,
+    /// The card's message, once it is in the chat; `None` while the send is in flight.
+    message_id: Option<i64>,
+    lane: Lane,
+    /// What the card says when the wait ends without a press.
+    expired: String,
+    /// Set once the wait ended on its own terms — a press, which rewrites the card itself.
+    settled: bool,
+}
+
+impl Drop for PendingGate {
+    fn drop(&mut self) {
+        cards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+        if self.settled {
+            return;
+        }
+        let Some(message_id) = self.message_id else {
+            return;
+        };
+        // A cancelled run may be dropped outside a runtime; the entry is the half that matters.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let lane = self.lane.clone();
+        let expired = self.expired.clone();
+        handle.spawn(async move {
+            let _ = edit_message_text(
+                &lane.client,
+                &lane.api_base,
+                &lane.token,
+                lane.chat_id,
+                message_id,
+                Reply::redraw(&expired, &no_keyboard()),
+                lane.timeout,
+            )
+            .await;
+        });
+    }
+}
+
 impl Lane {
     /// Draw a card whose button `i` means `done[i]`, and wait for the press.
     ///
@@ -2902,6 +2957,15 @@ impl Lane {
             .map(|(i, label)| (label.clone(), format!("{token}:{i}")))
             .collect();
         let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
+        // `#1140`: everything from here to the answer is owned by one guard, so a cancelled run
+        // cannot leave a live card behind.
+        let mut card = PendingGate {
+            token: token.clone(),
+            message_id: None,
+            lane: self.clone(),
+            expired: expired.to_string(),
+            settled: false,
+        };
         remember(
             &token,
             PendingCard {
@@ -2931,34 +2995,19 @@ impl Lane {
         )
         .await;
         let message_id = match sent {
+            // A refused send leaves on the guard's way out, with no message to paint.
             Ok(id) => id,
-            Err(_) => {
-                cards()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&token);
-                return None;
-            }
+            Err(_) => return None,
         };
+        card.message_id = Some(message_id);
         match tokio::time::timeout(self.gate, rx).await {
-            Ok(Ok(index)) => Some(index),
-            _ => {
-                cards()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&token);
-                let _ = edit_message_text(
-                    &self.client,
-                    &self.api_base,
-                    &self.token,
-                    self.chat_id,
-                    message_id,
-                    Reply::redraw(expired, &no_keyboard()),
-                    self.timeout,
-                )
-                .await;
-                None
+            Ok(Ok(index)) => {
+                // The press has already taken the entry and is rewriting the card itself.
+                card.settled = true;
+                Some(index)
             }
+            // The deadline, and a cancelled run, land here together: the guard writes the expiry.
+            _ => None,
         }
     }
 }
@@ -4648,6 +4697,59 @@ mod tests {
             tg.sent.lock().unwrap().len(),
             2,
             "the other session was asked"
+        );
+    }
+
+    /// `#1140`: a run that is cancelled takes its card with it. `/stop` dropped the future the
+    /// card was waiting in, so the entry stayed, the token stayed live, and the buttons stayed
+    /// under a call that would never run — and the next press rewrote the card to "allowed".
+    #[tokio::test]
+    async fn a_cancelled_gate_takes_its_card_down_and_says_it_expired() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let pending = Pending::new("", "shell", "rm -rf /tmp/x".to_string(), String::new());
+
+        let waiting = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        let token = button_at(&sent[0], 0)
+            .expect("an Allow button")
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&token),
+            "the card is live while the run waits"
+        );
+
+        // The turn is cancelled: the future waiting on the card goes away with it.
+        waiting.abort();
+        let live = || {
+            cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&token)
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while live() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the card outlived the run that was waiting on it"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let edits = wait_for_edits(&tg, 1).await;
+        assert!(
+            edits[0].1.contains("expired"),
+            "a cancelled card says it expired: {}",
+            edits[0].1
         );
     }
 
