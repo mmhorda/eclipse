@@ -2387,7 +2387,7 @@ what the run is doing. It has five sections, always in this order:
 |---------|------|------|
 | `plan` | `plan 3/8 · next #550` — the steps finished, and the one being done | the steps still to do, three in the terminal; `/plan` lists them all |
 | `background` | `background · 2 running · 1 died` — the background runs, counted by state | one per run: session, state, age, what it last did |
-| `flares` | `flares · 2 · 1 running · 1 failed` — the flare runs the ledger holds | one per run: id, state, how many children, routes, tokens |
+| `flares` | `flares · 2 · 1 running · 1 failed` — this session's flare runs, plus any run still going | one per run: id, state, how many children, routes, tokens |
 | `queued` | `queued · 2` — the messages you typed while the run works | the words of each one, in order |
 | `delegates` | `delegates · 3 · 1 failed` — the children this run delegated | route, session, tokens; `failed` on the one that failed |
 
@@ -2403,7 +2403,11 @@ at. In the dashboard, click a header; `aria-expanded` says which way it went, an
 your choice until you reload.
 
 A flare run that ends `failed` or `cancelled` opens its own section: that is the answer to "what
-happened to what I fired", and it should not need a command to read.
+happened to what I fired", and it should not need a command to read. Only a run *this session*
+fired opens it, though. The ledger is the whole machine's, so a run another session started is
+history here once it has finished — while a run that is still going is drawn wherever it was
+started, because it is still going. A new session therefore opens with an empty panel, which is
+what a new screen should look like.
 
 **Stopping what you fired.** The fired work — a background run and a flare run — is one gesture away
 in both fronts, on the row itself. In the dashboard every such row carries a `✖` that posts to the
@@ -2440,7 +2444,7 @@ you> ...
 | Command | Effect |
 |---------|--------|
 | `/help` | list the commands |
-| `/new` | start a new session on the next message |
+| `/new` | start a new session on the next message (the transcript clears; nothing already on screen is printed again) |
 | `/retry` | send the last question again — one question, another answer, nothing stored twice |
 | `/stop` | stop the run in flight — the turn ends where it is, the transcript says `[cancelled]`, and anything you queued for it is dropped |
 | `/id` | print the current session id (`(none yet)` before the first message) |
@@ -4944,7 +4948,7 @@ different thing from being offered a list.
 
 | Command | Effect |
 |---|---|
-| `/new` | start a new session |
+| `/new` | start a new session; the screen clears, and what was already printed stays where it is rather than being printed again |
 | `/resume` (also `/sessions`) | open a stored session (↑↓ move, type to filter, enter) |
 | `/model` | pick a model, and the route it comes from (↑↓ move, enter) |
 | `/id` | show the current session id |
