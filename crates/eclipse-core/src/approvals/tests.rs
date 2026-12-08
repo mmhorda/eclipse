@@ -199,6 +199,49 @@ async fn a_row_nobody_answered_defers_instead_of_asking_the_live_gate() {
     assert_eq!(gate.decide(&fresh).await, Decision::Allow);
 }
 
+/// `#1223`: a replayed question reaches the live gate instead of `Approver::ask`'s default.
+///
+/// The default answers "nothing in this run can put a question to a person", so the hint a paused
+/// session prints — `eclipse approve <session> --all` — promised a replay that could not deliver.
+/// The row carries a decision and never words, so the only honest answer is to ask the person
+/// again through the gate the resuming front actually has.
+#[tokio::test]
+async fn a_replayed_question_is_asked_of_the_live_gate() {
+    use crate::tools::Approver as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Asking(std::sync::Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Approver for Asking {
+        async fn decide(&self, _: &Pending) -> Decision {
+            Decision::Allow
+        }
+
+        async fn ask(&self, asked: &crate::question::Asked) -> crate::question::Answer {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            crate::question::Answer::Answered(vec![asked.question.clone()])
+        }
+    }
+
+    let (store, _dir) = store();
+    let asked_count = std::sync::Arc::new(AtomicUsize::new(0));
+    let inner = Asking(asked_count.clone());
+    let gate = Recorded::new(&store, "s1", &inner);
+    let asked = crate::question::Asked::parse(&serde_json::json!({ "question": "which crate?", "options": [{ "label": "core" }, { "label": "web" }] }))
+        .expect("well-formed");
+    assert_eq!(
+        gate.ask(&asked).await,
+        crate::question::Answer::Answered(vec!["which crate?".to_string()]),
+        "the inner gate answered, not the default refusal"
+    );
+    assert_eq!(
+        asked_count.load(Ordering::SeqCst),
+        1,
+        "the person was asked again"
+    );
+}
+
 #[test]
 fn an_index_nobody_answered_is_refused_rather_than_ignored() {
     let (store, _dir) = store();
