@@ -534,6 +534,60 @@ pub fn detect(root: &Path) -> Option<Recipe> {
             ..Recipe::default()
         });
     }
+    // A bare script tree: Python in the root, and no `pyproject.toml` to say how it is run. Without
+    // this arm "write me a small script" produced a tree `verify` refused to recognise, so the honest
+    // answer was also the useless one (#1244).
+    let python_in_root = std::fs::read_dir(root)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                (path.is_dir()
+                    && matches!(
+                        entry.file_name().to_string_lossy().as_ref(),
+                        "tests" | "test"
+                    ))
+                    || path.extension().map(|ext| ext == "py").unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if python_in_root {
+        // A test file beside the code counts as much as a `tests/` directory: both are the project
+        // saying there is something to run.
+        let named_test = std::fs::read_dir(root)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    name.starts_with("test_") && name.ends_with(".py")
+                })
+            })
+            .unwrap_or(false);
+        let pytest = named_test || root.join("tests").is_dir() || root.join("test").is_dir();
+        return Some(Recipe {
+            name: "Python script".into(),
+            kind: "python".into(),
+            build: vec!["python3 -m compileall -q .".into()],
+            test: if pytest {
+                vec!["python3 -m pytest -q".into()]
+            } else {
+                Vec::new()
+            },
+            evidence: vec![
+                "a .py file in the project root, and no pyproject.toml".into(),
+                "The build compiles every module: it catches a syntax error and an import that \
+                 cannot be found, and proves nothing about behaviour"
+                    .into(),
+                if pytest {
+                    "A test file or a tests directory is present, so the test phase runs pytest"
+                        .to_string()
+                } else {
+                    "No test file and no tests directory, so nothing is run and the report stays \
+                     unverified"
+                        .to_string()
+                },
+            ],
+            ..Recipe::default()
+        });
+    }
     if root.join("Makefile").exists() {
         // Recognised, and deliberately given no commands. `cargo test` means one thing; `make`
         // means whatever the author typed into the first target. A detector that runs it could
@@ -632,13 +686,22 @@ pub struct Options {
     /// narrowed run cannot read as a full pass.
     pub only: Option<Vec<Phase>>,
     pub timeout: Duration,
+    /// How long a declared `start` gets to answer before the phase fails. Apart from [`timeout`]
+    /// on purpose: five minutes is a generous build and a very long hang, and a server that is
+    /// still not answering after thirty seconds is not about to.
+    pub ready_timeout: Duration,
 }
+
+/// Long enough for an interpreter to load and bind, short enough that a server that will never
+/// answer is a `fail` rather than a run nobody is watching.
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Default for Options {
     fn default() -> Self {
         Options {
             only: None,
             timeout: DEFAULT_PHASE_TIMEOUT,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
         }
     }
 }
@@ -651,6 +714,9 @@ impl Default for Options {
 /// which is the three-verdict rule doing its job rather than a special case.
 pub fn run(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
     let mut phases = Vec::new();
+    // A `start` that answered stays up for the phases after it, and is torn down once they are all
+    // done: the server exists for the tests, not for the rest of the day (#1231).
+    let mut serving: Option<Server> = None;
     for phase in Phase::all() {
         let commands = recipe.commands(phase);
         let selected = opts.only.as_ref().is_none_or(|o| o.contains(&phase));
@@ -669,23 +735,18 @@ pub fn run(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
                 continue;
             }
             if phase == Phase::Start {
-                phases.push(PhaseOutcome {
-                    phase,
-                    command: Some(command),
-                    verdict: Verdict::Unverified,
-                    exit_code: None,
-                    duration_ms: 0,
-                    output_tail: String::new(),
-                    note: Some(
-                        "start and its readiness poll are not implemented in this build; a \
-                         declared start phase cannot be a pass"
-                            .into(),
-                    ),
-                });
+                let (outcome, server) = serve(root, &command, recipe, opts);
+                phases.push(outcome);
+                serving = server;
                 continue;
             }
             phases.push(execute(root, phase, &command, opts.timeout));
         }
+    }
+    // Every other phase has had its turn: whatever the start left running does not outlive the
+    // report, and the note says which of the two it was.
+    if let Some(server) = serving {
+        teardown(server, &mut phases);
     }
     let verdict = Report::conclude(&phases);
     Report {
@@ -706,6 +767,270 @@ pub fn run_detected(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
     let mut report = run(root, recipe, opts);
     report.source = Source::Detected;
     report
+}
+
+/// A declared `start` that answered, kept alive so the phases after it can talk to it.
+struct Server {
+    child: std::process::Child,
+    /// Where the server's output went. A pipe would fill and wedge a server that outlives one
+    /// phase, so it writes to a file this process can tail when something goes wrong.
+    log: PathBuf,
+    port: u16,
+    ready_ms: u64,
+}
+
+/// Start the server a recipe declares, and wait until it answers.
+///
+/// Readiness is a TCP connect, plus an HTTP request when the recipe names a `readiness_path`. Any
+/// status counts, including 404: the claim is "the process is listening and speaking HTTP", not
+/// "the route exists", and the second thing is what a test is for.
+fn serve(
+    root: &Path,
+    command: &str,
+    recipe: &Recipe,
+    opts: &Options,
+) -> (PhaseOutcome, Option<Server>) {
+    let started = Instant::now();
+    let outcome = |verdict: Verdict, exit: Option<i32>, tail: String, note: String| PhaseOutcome {
+        phase: Phase::Start,
+        command: Some(command.to_string()),
+        verdict,
+        exit_code: exit,
+        duration_ms: started.elapsed().as_millis() as u64,
+        output_tail: tail,
+        note: Some(note),
+    };
+
+    // A start with nowhere to poll is not a check. Saying so beats starting a server nobody asked
+    // anything of and calling the phase whatever it did next.
+    let Some(port) = recipe.port else {
+        return (
+            outcome(
+                Verdict::Unverified,
+                None,
+                String::new(),
+                "the recipe declares a start command but no `port`, so there is nothing to poll: \
+                 a server that has only been launched is not a server that answers"
+                    .into(),
+            ),
+            None,
+        );
+    };
+
+    let log = std::env::temp_dir().join(format!(
+        "eclipse-verify-start-{}-{}.log",
+        std::process::id(),
+        port
+    ));
+    let sink = match std::fs::File::create(&log) {
+        Ok(file) => file,
+        Err(e) => {
+            return (
+                outcome(
+                    Verdict::Unverified,
+                    None,
+                    String::new(),
+                    format!("could not open a log for the start phase: {e}"),
+                ),
+                None,
+            )
+        }
+    };
+    let errors = sink.try_clone().ok();
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(sink));
+    if let Some(errors) = errors {
+        cmd.stderr(Stdio::from(errors));
+    }
+    // Its own process group, so teardown reaches the server a shell started and did not wait for.
+    // Killing the shell alone leaves a listening orphan behind.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return (
+                outcome(
+                    Verdict::Unverified,
+                    None,
+                    String::new(),
+                    format!("could not start a shell: {e}"),
+                ),
+                None,
+            )
+        }
+    };
+
+    let deadline = Instant::now() + opts.ready_timeout;
+    loop {
+        if answering(port, recipe.readiness_path.as_deref()) {
+            let ready_ms = started.elapsed().as_millis() as u64;
+            return (
+                PhaseOutcome {
+                    phase: Phase::Start,
+                    command: Some(command.to_string()),
+                    verdict: Verdict::Pass,
+                    exit_code: None,
+                    duration_ms: ready_ms,
+                    output_tail: String::new(),
+                    note: Some(format!(
+                        "answered on 127.0.0.1:{port} after {ready_ms}ms; it is stopped when the \
+                         run finishes"
+                    )),
+                },
+                Some(Server {
+                    child,
+                    log,
+                    port,
+                    ready_ms,
+                }),
+            );
+        }
+        // A server that died has nothing left to poll. Its output is the whole diagnosis.
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = tail_of(&log);
+            return (
+                outcome(
+                    Verdict::Fail,
+                    status.code(),
+                    tail,
+                    format!(
+                        "the start command exited (code {}) before it answered on 127.0.0.1:{port}",
+                        status
+                            .code()
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "none".into())
+                    ),
+                ),
+                None,
+            );
+        }
+        if Instant::now() >= deadline {
+            end_group(&mut child);
+            let tail = tail_of(&log);
+            return (
+                outcome(
+                    Verdict::Fail,
+                    None,
+                    tail,
+                    format!(
+                        "nothing answered on 127.0.0.1:{port} within {}s; the process group was \
+                         stopped",
+                        opts.ready_timeout.as_secs()
+                    ),
+                ),
+                None,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether something is listening on `port`, and — when the recipe names a path — speaking HTTP.
+fn answering(port: u16, path: Option<&str>) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250))
+    else {
+        return false;
+    };
+    let Some(path) = path else {
+        return true;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let request = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if std::io::Write::write_all(&mut stream, request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut head = [0u8; 32];
+    match std::io::Read::read(&mut stream, &mut head) {
+        Ok(n) => n >= 5 && head.starts_with(b"HTTP/"),
+        Err(_) => false,
+    }
+}
+
+/// The last [`TAIL_BYTES`] of a file, which is where a server's own explanation lives.
+fn tail_of(path: &Path) -> String {
+    std::fs::read(path)
+        .map(|bytes| {
+            let from = bytes.len().saturating_sub(TAIL_BYTES);
+            String::from_utf8_lossy(&bytes[from..]).to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// Stop the process group and say which way it went, on the start phase's own row.
+fn teardown(server: Server, phases: &mut [PhaseOutcome]) {
+    let Server {
+        mut child,
+        log,
+        port,
+        ready_ms,
+    } = server;
+    // A server that died while the phases ran explains itself better than a status code does, and
+    // its last line is the part a person reads.
+    let note = match child.try_wait() {
+        Ok(Some(status)) => {
+            let tail = tail_of(&log);
+            let last = tail.lines().rev().find(|line| !line.trim().is_empty());
+            format!(
+                "the server had already exited (code {}) by the time the run finished{}",
+                status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "none".into()),
+                last.map(|line| format!(": {}", line.trim()))
+                    .unwrap_or_default()
+            )
+        }
+        _ => {
+            end_group(&mut child);
+            "stopped after the run".to_string()
+        }
+    };
+    if let Some(row) = phases.iter_mut().rev().find(|p| p.phase == Phase::Start) {
+        let entry = row.note.get_or_insert_with(String::new);
+        if !entry.is_empty() {
+            entry.push_str("; ");
+        }
+        entry.push_str(&format!(
+            "{note} (answered after {ready_ms}ms on port {port})"
+        ));
+    }
+}
+
+#[cfg(unix)]
+fn end_group(child: &mut std::process::Child) {
+    let group = child.id() as i32;
+    // Negative pid means the group: `process_group(0)` made the shell its leader, so a server it
+    // started and walked away from is in it too.
+    unsafe {
+        libc::kill(-group, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    unsafe {
+        libc::kill(-group, libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn end_group(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Run one command in the project root, draining both pipes while it runs.
@@ -973,6 +1298,7 @@ mod tests {
         let opts = Options {
             only: Some(vec![Phase::Test]),
             timeout: Duration::from_millis(150),
+            ..Options::default()
         };
         let report = run(&root, &recipe(&[], &["sleep 30"]), &opts);
         let test = report
@@ -995,6 +1321,185 @@ mod tests {
             !root.join(RECIPE_FILE).exists(),
             "detection must never create the file it proposes"
         );
+    }
+
+    /// A port nothing is listening on, taken by binding and letting go.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn listening(port: u16) -> bool {
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(200),
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn a_declared_start_that_answers_is_a_pass_and_does_not_outlive_the_run() {
+        // #1231: the phase used to report `unverified` because it did nothing. It now starts the
+        // server, waits for it to answer, and stops it when the run is over.
+        let root = scratch("start-answers");
+        std::fs::write(root.join("index.html"), "<h1>hi</h1>").unwrap();
+        let port = free_port();
+        let mut recipe = Recipe {
+            name: "served".into(),
+            start: Some(format!("python3 -m http.server {port} --bind 127.0.0.1")),
+            port: Some(port),
+            readiness_path: Some("/".into()),
+            ..Recipe::default()
+        };
+        recipe.test = vec!["test -f index.html".into()];
+
+        let opts = Options {
+            ready_timeout: Duration::from_secs(15),
+            ..Options::default()
+        };
+        let report = run(&root, &recipe, &opts);
+        let start = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Start)
+            .expect("the phase is reported");
+        assert_eq!(
+            start.verdict,
+            Verdict::Pass,
+            "it answered, so it started: {start:?}"
+        );
+        assert!(
+            start
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("stopped after the run"),
+            "the record says it was stopped: {:?}",
+            start.note
+        );
+        assert!(!listening(port), "the server must not outlive the report");
+    }
+
+    #[test]
+    fn a_start_that_never_answers_is_a_fail_with_its_output_not_a_hang() {
+        let root = scratch("start-silent");
+        std::fs::write(root.join("index.html"), "x").unwrap();
+        let port = free_port();
+        let recipe = Recipe {
+            name: "silent".into(),
+            start: Some("echo nope from the start command && sleep 30".into()),
+            port: Some(port),
+            ..Recipe::default()
+        };
+        let opts = Options {
+            ready_timeout: Duration::from_millis(700),
+            ..Options::default()
+        };
+        let started = Instant::now();
+        let report = run(&root, &recipe, &opts);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a server that will never answer must not hold the run"
+        );
+        let start = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Start)
+            .expect("the phase is reported");
+        assert_eq!(start.verdict, Verdict::Fail, "{start:?}");
+        assert!(
+            start.output_tail.contains("nope from the start command"),
+            "its own output is the diagnosis: {:?}",
+            start.output_tail
+        );
+        assert!(
+            start
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("nothing answered"),
+            "{:?}",
+            start.note
+        );
+    }
+
+    #[test]
+    fn a_start_with_no_port_is_said_rather_than_guessed() {
+        let root = scratch("start-no-port");
+        std::fs::write(root.join("index.html"), "x").unwrap();
+        let recipe = Recipe {
+            name: "unpollable".into(),
+            start: Some("true".into()),
+            ..Recipe::default()
+        };
+        let report = run(&root, &recipe, &Options::default());
+        let start = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Start)
+            .expect("the phase is reported");
+        assert_eq!(start.verdict, Verdict::Unverified);
+        assert!(
+            start
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no `port`"),
+            "says why it cannot be more than unverified: {:?}",
+            start.note
+        );
+    }
+
+    #[test]
+    fn a_bare_python_script_is_recognised() {
+        // The case that made `verify` useless for "write me a small script": a .py in the root and
+        // no pyproject.toml used to be "no recognizable project" (#1244).
+        let root = scratch("bare-python");
+        std::fs::write(root.join("add.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        let proposed = detect(&root).expect("a .py in the root is a tree this build recognises");
+        assert_eq!(proposed.kind, "python");
+        assert_eq!(
+            proposed.build,
+            vec!["python3 -m compileall -q .".to_string()]
+        );
+        assert!(
+            proposed.test.is_empty(),
+            "nothing to run and no test file: the report must stay unverified, not claim a test"
+        );
+    }
+
+    #[test]
+    fn a_bare_python_script_with_a_test_file_runs_pytest() {
+        let root = scratch("bare-python-tested");
+        std::fs::write(root.join("add.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        std::fs::write(
+            root.join("test_add.py"),
+            "import add\n\ndef test_add():\n    assert add.add(2, 3) == 5\n",
+        )
+        .unwrap();
+        let proposed = detect(&root).expect("a test file beside the code is still that tree");
+        assert_eq!(proposed.test, vec!["python3 -m pytest -q".to_string()]);
+        assert!(
+            proposed.evidence.iter().any(|e| e.contains("runs pytest")),
+            "the report has to say why a test is run: {:?}",
+            proposed.evidence
+        );
+    }
+
+    #[test]
+    fn a_tests_directory_alone_is_enough_to_call_it_python() {
+        let root = scratch("bare-python-tests-dir");
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("tests/test_it.py"),
+            "def test_x():\n    assert True\n",
+        )
+        .unwrap();
+        let proposed = detect(&root).expect("a tests directory is a Python tree");
+        assert_eq!(proposed.test, vec!["python3 -m pytest -q".to_string()]);
     }
 
     #[test]

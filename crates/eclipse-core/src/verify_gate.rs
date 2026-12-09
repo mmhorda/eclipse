@@ -140,7 +140,26 @@ pub fn gate(
         // Nothing declared anywhere up to the workspace: said once, because a project nobody
         // declared a way to check is the reason this gate exists. Silence here was the whole
         // failure - a 33 KB game, no recipe, and nothing said.
-        Ok(None) => Decision::Notify(no_recipe_sentence(&root, workspace)),
+        //
+        // In `block` that sentence is a request rather than a verdict: the model is handed one turn
+        // to declare the project, bounded by the same budget a failing recipe gets. A model that
+        // does not comply still ends the run with the sentence said, so the two modes differ in who
+        // is asked, never in whether the reader is told.
+        Ok(None) => {
+            let sentence = no_recipe_sentence(&root, workspace);
+            if mode == Gate::Block && *attempts < MAX_ATTEMPTS {
+                *attempts += 1;
+                Decision::Retry(format!(
+                    "{sentence}\n\nBefore you finish: declare how this project is checked. Run \
+                     `eclipse verify --save` in {} - it proposes only what it can prove, and refuses \
+                     to invent a test - or write {} by hand, then say what the verdict was.",
+                    root.display(),
+                    root.join(verify::RECIPE_FILE).display()
+                ))
+            } else {
+                Decision::Notify(sentence)
+            }
+        }
     }
 }
 
@@ -373,6 +392,58 @@ mod tests {
     }
 
     #[test]
+    fn no_recipe_in_block_hands_the_model_one_turn() {
+        // The whole point of `block`: the model is asked to declare the project, not merely told
+        // afterwards that nobody did (#1244).
+        let root = scratch("block-no-recipe");
+        let wrote = vec![root.join("game/index.html")];
+        std::fs::create_dir_all(root.join("game")).unwrap();
+        std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
+        let mut attempts = 0;
+        let decision = gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts);
+        match decision {
+            Decision::Retry(note) => {
+                assert!(
+                    note.contains("declares no way"),
+                    "names the finding: {note}"
+                );
+                assert!(note.contains("verify --save"), "says what to do: {note}");
+                assert!(note.contains("environment.json"), "and where: {note}");
+            }
+            other => panic!("block should ask the model, not decide for it: {other:?}"),
+        }
+        assert_eq!(attempts, 1, "the retry spends one attempt");
+    }
+
+    #[test]
+    fn no_recipe_in_warn_is_still_said() {
+        let root = scratch("warn-no-recipe");
+        std::fs::create_dir_all(root.join("game")).unwrap();
+        std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
+        let wrote = vec![root.join("game/index.html")];
+        let mut attempts = 0;
+        match gate(Gate::Warn, &wrote, &root, SystemTime::now(), &mut attempts) {
+            Decision::Notify(sentence) => assert!(sentence.contains("declares no way")),
+            other => panic!("warn says it and stops: {other:?}"),
+        }
+        assert_eq!(attempts, 0, "warn never asks");
+    }
+
+    #[test]
+    fn block_stops_asking_once_the_budget_is_spent() {
+        let root = scratch("block-budget");
+        std::fs::create_dir_all(root.join("game")).unwrap();
+        std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
+        let wrote = vec![root.join("game/index.html")];
+        let mut attempts = MAX_ATTEMPTS;
+        match gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts) {
+            Decision::Notify(sentence) => assert!(sentence.contains("declares no way")),
+            other => panic!("a spent budget must not loop: {other:?}"),
+        }
+        assert_eq!(attempts, MAX_ATTEMPTS, "and must not spend another");
+    }
+
+    #[test]
     fn off_says_nothing_even_when_the_recipe_fails() {
         let (root, report) = report_for("off", Some("echo broken && exit 1"));
         let mut attempts = 0;
@@ -421,7 +492,7 @@ mod tests {
         // project that declares no way to be checked is the thing this gate exists to say, and the
         // 0.25.0 run that wrote 33 KB of game and heard nothing is why.
         let Decision::Notify(sentence) =
-            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts)
+            gate(Gate::Warn, &wrote, &root, SystemTime::now(), &mut attempts)
         else {
             panic!("a missing recipe is said once, not failed and not ignored");
         };
@@ -589,7 +660,7 @@ mod tests {
         let mut attempts = 0;
         // No declared recipe: the gate does not run a guess, so a python tree with a syntax error
         // is not run at all. It says there is no way to check the project, and names the fix.
-        let decision = gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts);
+        let decision = gate(Gate::Warn, &wrote, &root, SystemTime::now(), &mut attempts);
         let Decision::Notify(sentence) = decision else {
             panic!("nothing declared is said, never run: {decision:?}");
         };
@@ -630,7 +701,7 @@ mod tests {
         // A write at the workspace root is a different project with no recipe, so it speaks.
         std::fs::write(workspace.join("notes.md"), "x").unwrap();
         let decision = gate(
-            Gate::Block,
+            Gate::Warn,
             &[workspace.join("notes.md")],
             &workspace,
             SystemTime::now(),

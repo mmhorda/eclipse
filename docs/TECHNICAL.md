@@ -1332,6 +1332,41 @@ the *next* run, and a promise it made is honoured by a run with nothing to gain 
 `[agent] verify_gate` still decides whether any of this is said or acted on at all; `off` skips the
 whole path.
 
+### The `start` phase: a group, a log, and a poll (`#1231`)
+
+`start` is not `test`. It leaves a process behind on purpose, so three things the rest of `run` does
+not need are load-bearing here.
+
+**The group.** The command spawns through `/bin/sh -c` with `process_group(0)`, so the shell leads its
+own group, and teardown sends `SIGTERM` to `-pid`, waits up to two seconds, then `SIGKILL`s the group.
+Killing the shell alone is what leaves a listening orphan: it is exactly the shape `uvicorn --reload`
+or `next dev` produces, where the parent exits and the child keeps the port.
+
+**The log.** stdout and stderr go to a file in the temp directory, not a pipe. A pipe nobody drains
+fills and wedges the server — `execute` avoids that with drain threads because its command ends, but a
+server outlives the phase, so a file is the only shape that works. The same file is what makes a
+failure useful: a start that never answers is a `fail` whose `output_tail` is the server's own last
+words.
+
+**The poll.** Readiness is a TCP connect to `127.0.0.1:<port>` every 100ms, and, when the recipe names a
+`readiness_path`, an HTTP request whose answer must begin with `HTTP/`. Any status counts, 404
+included: "the server is speaking" is the claim, and "the route exists" is a test's job.
+`--ready-timeout` (default 30s) bounds it, separately from `--timeout`, because five minutes is a
+generous build and a very long hang.
+
+A `start` with no `port` has nothing to poll and reports `unverified` with that reason. The phase never
+pretends: a server that has only been launched has not answered anything.
+
+### A project with no recipe: said, and under `block`, asked (`#1244`)
+
+`gate` returns `Notify` naming the nearest directory with no recipe — the finding the gate exists for,
+after a 33 KB game came back reported as done with nothing checked. Under `block` the same finding is
+a `Retry`: the note tells the model to run `eclipse verify --save` there and says what the command
+will and will not invent, and the loop hands it one turn. The bound is `MAX_ATTEMPTS`, the same budget
+a failing phase gets, so a model that will not declare cannot loop; when it is spent the sentence goes
+back to `Notify` and the run ends with it. `warn` never asks.
+
+
 ## Resuming: blocks are rebuilt, not re-run
 
 `tui::app::blocks_from` turns stored records into blocks, and it is the only place that knows the
