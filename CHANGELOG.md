@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.2] — 2026-12-09
+
+### Dashboard
+
+- The gateway's health is a dot beside the session toggle, and the detail is a card behind it: green
+  when every lane is attached, amber when one is retrying or has gone quiet, red when one has failed,
+  with the address, uptime, restart count, one row per lane and its last answer, and the error in full
+  underneath (`#1332`). The one-line sentence it replaces sat in the composer's row, competed with the
+  readout, was ellipsised exactly where the interesting half lived, and said "polling 4s ago" and
+  "retrying, getUpdates timed out" in the same grey.
+
 ## [0.28.1] — 2026-12-09
 
 ### Agent

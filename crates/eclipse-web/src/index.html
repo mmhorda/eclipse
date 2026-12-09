@@ -727,13 +727,44 @@
   #openname { font-weight:600; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
   #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  /* `#1324`: the gateway's own line under it — one row, quietly, in the same monospace as the
-     numbers above. `warn` is a lane that is retrying or has not answered for minutes, and `bad`
-     is left for a lane that never started at all. */
-  #gateway { font:11px/1.4 ui-monospace, monospace; color:var(--dim); padding:2px 20px 0;
-    text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #gateway.warn { color:var(--warn); }
-  #gateway.bad { color:var(--bad); }
+  /* `#1332`: the gateway's health as a dot, beside the rail toggle. `#gateway` — the line that used
+     to sit over the composer — is gone: it could not wrap, it fought the readout for the row, and
+     grey-on-grey it could not say "dead lane" faster than the eye could read the sentence. */
+  #gwbtn { flex:none; display:inline-flex; align-items:center; gap:6px; background:transparent;
+    border:1px solid var(--line); border-radius:5px; color:var(--dim); cursor:pointer;
+    padding:1px 7px; font:11px/1.6 ui-monospace, monospace; }
+  #gwbtn:hover { color:var(--fg); border-color:var(--faint); }
+  #gwbtn .dot { width:7px; height:7px; border-radius:50%; background:var(--faint); flex:none; }
+  #gwbtn.ok .dot { background:var(--ok); }
+  #gwbtn.warn .dot { background:var(--warn); }
+  #gwbtn.bad .dot { background:var(--bad); }
+  /* The card. Same material as `#models` — panel, line, one radius, one shadow — because two
+     popovers that look like two different programs is how a dashboard starts to feel assembled. */
+  #gwpanel { position:absolute; left:20px; top:calc(100% + 6px); z-index:20; min-width:300px;
+    max-width:min(420px, 90vw); background:var(--panel); border:1px solid var(--line);
+    border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); padding:12px 14px; }
+  #gwpanel[hidden] { display:none; }
+  #gwpanel h2 { margin:0 0 10px; font:600 13px/1.4 system-ui, sans-serif; color:var(--fg);
+    display:flex; align-items:center; justify-content:space-between; gap:12px; }
+  #gwclose { background:transparent; border:0; color:var(--faint); cursor:pointer; padding:0 2px;
+    font:13px/1 ui-monospace, monospace; }
+  #gwclose:hover { color:var(--fg); }
+  #gwrows { display:grid; grid-template-columns:auto minmax(0, 1fr); gap:6px 16px; margin:0;
+    font:12px/1.5 ui-monospace, monospace; }
+  #gwrows dt { color:var(--dim); }
+  #gwrows dd { margin:0; text-align:right; color:var(--fg); white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; }
+  #gwrows dd .ok { color:var(--ok); }
+  #gwrows dd .warn { color:var(--warn); }
+  #gwrows dd .bad { color:var(--bad); }
+  /* The reason, once, on its own line: a lane's error is a sentence and a sentence does not fit in
+     a right-hand column. */
+  #gwerr { margin:9px 0 0; color:var(--bad); font:11px/1.45 ui-monospace, monospace; white-space:pre-wrap;
+    overflow-wrap:anywhere; }
+  #gwerr:empty { display:none; }
+  #gwfoot { margin:10px 0 0; padding-top:8px; border-top:1px solid var(--line); color:var(--faint);
+    font:11px/1.4 ui-monospace, monospace; }
+  #gwfoot:empty { display:none; }
   /* The read-out's tripwire, in the two colours the terminal gives it: `│` is the column where
      compaction begins and `▓` is a fill that has already reached it. Both characters come from
      `eclipse_core::contextbar`; the page's whole share is this colour (#264). */
@@ -1160,12 +1191,24 @@
          have. The shortcut is in the title for the same reason `files` carries its own. -->
     <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
             title="the session list (Ctrl+B)">&#9776;</button>
+    <!-- `#1332`: this gateway's health, as a dot on the same kind of drawn box as the other
+         toggles. It replaced a sentence over the composer that competed with the readout, could
+         not wrap, and carried no colour — so "polling 4s ago" and "retrying, getUpdates timed out"
+         were the same grey line. The dot is filled before anybody clicks (one silent read at
+         load), and the card behind it is the detail. -->
+    <button id="gwbtn" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="gwpanel"
+            title="the gateway behind this page — uptime, restarts, which lanes are attached">
+      <span class="dot" aria-hidden="true"></span><span id="gwlabel">gateway</span>
+    </button>
     <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
-    <!-- `#1324`: the gateway's own life, on one line: how long it has been up, how many times it has
-         been restarted, and which lanes are attached with how long ago each last answered. Filled
-         from `/api/status`; hidden until that answers, so a page with no gateway behind it says
-         nothing rather than inventing an uptime. -->
-    <div id="gateway" hidden></div>
+    <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
+         same answer the old line read; this is a presentation change and adds no endpoint. -->
+    <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
+      <h2>This gateway<button id="gwclose" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
+      <dl id="gwrows"></dl>
+      <p id="gwerr"></p>
+      <p id="gwfoot"></p>
+    </section>
     <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
          a session can be running a level nobody chose in the file, and that was invisible here.
          The title carries the sentence `/reasoning` prints — the long form does not fit a row. -->
@@ -7535,10 +7578,15 @@
     if (stale) add('notice', 'That session is gone — here is the newest.');
   }
 
-  // `#1324`: what this gateway is. Uptime, restarts and whether the Telegram lanes are still
-  // answering lived in `journalctl` and nowhere on screen, so a wedged lane and a lane that had
-  // replied a second ago drew the same Bots row. The server answers from what it already knows —
-  // this is one fetch, not a probe, and it never polls Telegram itself.
+  // `#1324`, `#1332`: what this gateway is — uptime, restarts, and which lanes are still attached —
+  // behind a dot in the stats row instead of a sentence over the composer. The sentence could not
+  // be scanned and could not be read at 80 columns: it was ellipsised exactly where the interesting
+  // half lives, and "polling 4s ago" and "retrying, getUpdates timed out" were the same grey words.
+  // The colour does the scanning; every dot is beside the word that says the same thing, so nothing
+  // depends on telling green from amber.
+  const gwbtn = document.getElementById('gwbtn');
+  const gwpanel = document.getElementById('gwpanel');
+
   function span(secs) {
     if (secs == null) return '--';
     if (secs < 90) return Math.round(secs) + 's';
@@ -7550,55 +7598,115 @@
   // A lane's own word, plus how long ago it was true. "polling 40m ago" is the line that catches a
   // thread which died while still claiming to be alive — the word cannot be trusted alone.
   function laneLine(lane, now) {
-    if (lane.state === 'failed') return lane.lane + ' failed' + (lane.error ? ': ' + lane.error : '');
-    if (lane.state === 'backoff') return lane.lane + ' retrying' + (lane.error ? ': ' + lane.error : '');
-    if (lane.state === 'stopped') return lane.lane + ' not polling yet';
-    return lane.lane + ' polling' +
-      (lane.last_poll_ms ? ' ' + agoWords(lane.last_poll_ms) : '');
+    if (lane.state === 'failed') return 'failed' + (lane.error ? ': ' + lane.error : '');
+    if (lane.state === 'backoff') return 'retrying' + (lane.error ? ': ' + lane.error : '');
+    if (lane.state === 'stopped') return 'not polling yet';
+    return 'polling' + (lane.last_poll_ms ? ' ' + agoWords(lane.last_poll_ms) : '');
   }
 
-  async function refreshGateway() {
-    const el = document.getElementById('gateway');
-    if (!el) return;
+  // `ok`, `warn` or `bad` — the word the row is drawn in, decided in one place so the button's dot
+  // and the widest row cannot disagree about the same lane.
+  function laneHealth(lane, now) {
+    if (lane.state === 'failed') return 'bad';
+    if (lane.state === 'backoff') return 'warn';
+    if (lane.state === 'stopped') return 'warn';
+    if (lane.last_poll_ms && now - lane.last_poll_ms > 5 * 60 * 1000) return 'warn';
+    return 'ok';
+  }
+
+  function gwHead(worst) {
+    gwbtn.className = worst;
+    gwbtn.setAttribute('title', {
+      ok: 'this gateway is up and every lane is attached',
+      warn: 'this gateway is up; a lane is retrying or has gone quiet',
+      bad: 'a lane has failed — open for the reason'
+    }[worst]);
+  }
+
+  function gwPaint(s) {
+    const rows = document.getElementById('gwrows');
+    const err = document.getElementById('gwerr');
+    while (rows.firstChild) rows.removeChild(rows.firstChild);
+    const now = Date.now();
+    const add = (label, value, cls) => {
+      const dt = document.createElement('dt');
+      dt.textContent = label;
+      const dd = document.createElement('dd');
+      const span = document.createElement('span');
+      if (cls) span.className = cls;
+      span.textContent = value;
+      dd.appendChild(span);
+      rows.append(dt, dd);
+      return span;
+    };
+    const endpoints = Array.isArray(s.endpoints) ? s.endpoints : [];
+    const lanes = Array.isArray(s.lanes) ? s.lanes : [];
+    const dash = endpoints.find(e => e.kind === 'dashboard');
+    add('Address', dash ? dash.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : 'not reported');
+    add('Up', span(s.uptime_secs));
+    add('Restarts', s.restarts && s.restarts.count != null ? String(s.restarts.count) : 'unknown');
+    let worst = 'ok';
+    const raise = h => { if (h === 'bad' || (h === 'warn' && worst === 'ok')) worst = h; };
+    for (const lane of lanes) {
+      const health = laneHealth(lane, now);
+      raise(health);
+      add(lane.lane, '\u25cf ' + laneLine(lane, now), health);
+    }
+    if (!lanes.length) add('Lanes', 'none attached', 'warn');
+    for (const e of endpoints) {
+      add(e.kind === 'dashboard' ? 'Dashboard' : e.kind === 'api' ? 'API' : e.kind,
+        '\u25cf ' + (e.live ? 'live' : 'down'), e.live ? 'ok' : 'bad');
+      if (!e.live) raise('bad');
+    }
+    // The reasons, once, under the rows: a lane's error is a sentence and a sentence does not fit
+    // in a right-hand column.
+    err.textContent = lanes.filter(l => l.error).map(l => l.lane + ': ' + l.error).join('\n');
+    document.getElementById('gwfoot').textContent = 'pid ' + s.pid + ' \u00b7 ' + s.version;
+    gwHead(worst);
+    return worst;
+  }
+
+  // The anonymous answer is one word and nothing else: that is a page whose cookie expired, not a
+  // gateway with no uptime, and drawing a dot from it would claim to know something it does not.
+  async function gwRefresh() {
     let r;
     try { r = await fetch('/api/status'); }
-    catch (e) { return; }
-    if (r.status === 401) return;
-    if (!r.ok) { el.hidden = true; return; }
-    const s = await r.json().catch(() => ({}));
-    // The anonymous answer is one word and nothing else: that is a page whose cookie expired, not
-    // a gateway with no uptime, and inventing a row from it would be worse than no row.
-    if (typeof s.uptime_secs !== 'number') { el.hidden = true; return; }
-    const now = Date.now();
-    const lanes = Array.isArray(s.lanes) ? s.lanes : [];
-    const parts = ['gateway up ' + span(s.uptime_secs)];
-    if (s.restarts && s.restarts.count != null) {
-      parts.push(s.restarts.count === 1 ? '1 restart' : s.restarts.count + ' restarts');
-    } else {
-      parts.push('restarts unknown');
-    }
-    for (const lane of lanes) parts.push(laneLine(lane, now));
-    if (!lanes.length) parts.push('no lanes attached');
-    el.textContent = parts.join(' \u00b7 ');
-    // Warn on a lane that says so, and on one that has said "polling" for too long: a lane's own
-    // word is written by its thread, and a thread that is gone cannot write a new one.
-    const stale = lanes.some(l => l.state === 'backoff' || l.state === 'failed' ||
-      (l.state === 'polling' && l.last_poll_ms && now - l.last_poll_ms > 5 * 60 * 1000));
-    el.className = stale ? 'warn' : '';
-    el.title = 'pid ' + s.pid + ' \u00b7 v' + s.version +
-      ' \u00b7 ' + (s.endpoints || []).map(e => e.kind + ' ' + e.url).join(' \u00b7 ') +
-      (stale ? '\n' + lanes.map(l => laneLine(l, now) + (l.error ? ' \u2014 ' + l.error : '')).join('\n') : '');
-    el.hidden = false;
+    catch (e) { return null; }
+    if (!r.ok) return null;
+    const s = await r.json().catch(() => null);
+    if (!s || typeof s.uptime_secs !== 'number') return null;
+    gwPaint(s);
+    return s;
+  }
+
+  function gwOpen(open) {
+    gwpanel.hidden = !open;
+    gwbtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) gwRefresh();
+  }
+
+  if (gwbtn && gwpanel) {
+    gwbtn.addEventListener('click', e => { e.stopPropagation(); gwOpen(gwpanel.hidden); });
+    document.getElementById('gwclose').addEventListener('click', () => { gwOpen(false); gwbtn.focus(); });
+    // A click anywhere else closes it, and so does Escape — the two ways a popover is dismissed
+    // without hunting for the ✕.
+    document.addEventListener('click', e => {
+      if (!gwpanel.hidden && !gwpanel.contains(e.target)) gwOpen(false);
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !gwpanel.hidden) { gwOpen(false); gwbtn.focus(); }
+    });
+    // One silent read at load, so the dot carries the health before anybody clicks; then only while
+    // the card is open. A closed card that refreshes is a request per tab per ten seconds for a
+    // number nobody is looking at.
+    gwRefresh();
+    setInterval(() => { if (!gwpanel.hidden) gwRefresh(); }, 5000);
   }
 
   // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
   // read back once on load and from then on it is the API's.
   bootSession();
   refreshSessions();
-  // `#1324`: once on load, then every ten seconds. A lane's age is the part that matters and it
-  // changes without anybody clicking.
-  refreshGateway();
-  setInterval(refreshGateway, 10000);
   // `#505`: the count on the sidebar button, so a broken skill is visible without opening the
   // pane. Quiet: it must not put an error line on a dashboard that opened fine.
   loadProblems(true);
