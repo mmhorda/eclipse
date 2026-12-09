@@ -2150,6 +2150,12 @@ Schedules, in **local** time:
 | `weekly mon 09:00` | every week on that weekday (three-letter name) at that time |
 | `once 2026-12-09T07:30` | a single moment; the job runs once and writes itself disabled (`#1189`) |
 
+**A job can be a command instead of a prompt.** `script = ["/usr/bin/df", "-h"]` runs that argv —
+no shell, so there is no quoting to get wrong — and its stdout is the answer. No model is called and
+no session is opened, so it costs nothing and it works on a machine with no endpoint configured;
+`cron add --script /usr/bin/df --script -h --schedule "every 6h" --name disk` writes one. A job is
+one or the other: a block with both a `prompt` and a `script` is refused.
+
 **A `once` job is late, not forgotten.** A moment that passed while the machine was off runs at the
 next tick, and the retirement is written whatever the outcome — a failed run has still spent its
 moment, and repeating it every minute is the opposite of what "once" means.

@@ -1624,6 +1624,44 @@ fn profile_in_the_repl_names_the_file_the_home_and_the_store() {
 /// `#1189`: a moment fires once and the tick writes the retirement, so the next tick has nothing
 /// to do and the file says what happened. The model call cannot connect on purpose — a failed run
 /// still spent the moment, which is exactly the case a crash-then-repeat would get wrong.
+/// `#1189`: a `script` job starts no agent. The endpoint here cannot be reached on purpose, so a
+/// model call would fail the run — and the run has to pass.
+#[cfg(unix)]
+#[test]
+fn a_script_job_runs_with_no_agent_and_no_session() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nmax_retries = 0\n",
+    );
+    let root = home.path().join(".eclipse");
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    std::fs::write(
+        root.join("cron/jobs.toml"),
+        "[[job]]\nname = \"disk\"\nschedule = \"every 1h\"\n\
+         script = [\"/bin/sh\", \"-c\", \"echo forty-two\"]\n",
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["cron", "run", "--force", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["ran"], 1, "{doc}");
+    assert_eq!(doc["jobs"][0]["ok"], true, "{doc}");
+    let log = doc["jobs"][0]["log"].as_str().unwrap();
+    let body = std::fs::read_to_string(log).unwrap();
+    assert!(body.contains("forty-two"), "{body}");
+
+    // No conversation was opened: a script job has no session.
+    let store = std::fs::read_dir(root.join("state"))
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains("sessions"))
+        })
+        .unwrap_or(false);
+    assert!(!store, "a script job created a session store");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_once_job_fires_once_and_retires_itself() {
