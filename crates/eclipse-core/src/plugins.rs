@@ -958,12 +958,23 @@ impl Plugins {
         // their sum. The results are collected in declaration order and registered only after
         // every start has settled, because a name collision has to resolve the same way on every
         // run.
+        // `#1269`: a server this process has already started is served from `self.servers`, so a
+        // second registry neither starts it nor should say it did. `fresh` is read before any
+        // thread fills a slot, and the settle line uses the same answer: a block of names and tool
+        // counts printed for a cache hit reads exactly like a genuine second start.
+        let fresh: Vec<bool> = ready
+            .iter()
+            .map(|server| !self.is_started(&server.base, &server.spec.name))
+            .collect();
         let starts: Vec<StartedServer> = std::thread::scope(|scope| {
             let handles: Vec<_> = ready
                 .iter()
-                .map(|server| {
-                    self.progress
-                        .say(&format!("starting mcp `{}`", server.spec.name));
+                .zip(&fresh)
+                .map(|(server, fresh)| {
+                    if *fresh {
+                        self.progress
+                            .say(&format!("starting mcp `{}`", server.spec.name));
+                    }
                     let spec = server.spec.clone();
                     let base = server.base.clone();
                     scope.spawn(move || self.start(&spec, &base, workspace))
@@ -978,7 +989,7 @@ impl Plugins {
                 })
                 .collect()
         });
-        for (server, started) in ready.iter().zip(starts) {
+        for ((server, started), fresh) in ready.iter().zip(starts).zip(&fresh) {
             let (session, tools) = match started {
                 Ok(started) => started,
                 Err(why) => {
@@ -987,11 +998,13 @@ impl Plugins {
                     continue;
                 }
             };
-            self.progress.say(&format!(
-                "mcp `{}`: {} tools",
-                server.spec.name,
-                tools.len()
-            ));
+            if *fresh {
+                self.progress.say(&format!(
+                    "mcp `{}`: {} tools",
+                    server.spec.name,
+                    tools.len()
+                ));
+            }
             for remote in tools {
                 let tool = crate::mcp::McpTool::new(Arc::clone(&session), &remote);
                 let name = tool.name().to_string();
@@ -1060,6 +1073,18 @@ impl Plugins {
                 });
             }
         }
+    }
+
+    /// Whether this process has already started this server, under the same `plugin/base:name`
+    /// key [`Self::start`] caches with.
+    ///
+    /// `#1269`: the progress block is announced from this answer rather than before it. `tools()`
+    /// runs once per registry and a process builds more than one (the run's, and the copy
+    /// `delegate` hands its children), so a cache hit printed a block that started nothing.
+    fn is_started(&self, base: &Path, name: &str) -> bool {
+        let key = format!("{}:{}", base.display(), name);
+        let cache = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get(&key).is_some_and(|slot| slot.get().is_some())
     }
 
     /// Start one server, or hand back why it would not start. Cached per process: `tools()` is
@@ -2442,6 +2467,68 @@ policy = "allow"
         let lines = said.lock().unwrap().join("\n");
         assert!(lines.contains("starting mcp `files`"), "{lines}");
         assert!(lines.contains("mcp `files`: 2 tools"), "{lines}");
+    }
+
+    /// `#1269`: `tools()` runs once per registry, and a process builds more than one. The second
+    /// answers every server from the cache and starts nothing, so it must say nothing: a full
+    /// block of "starting mcp" lines for servers that never restarted reads as a second start,
+    /// which is exactly what a real one looks like.
+    #[test]
+    fn a_registry_built_from_the_cache_does_not_announce_servers_it_did_not_start() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = mcp_plugin(tmp.path(), "");
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&said);
+        let loaded = load(std::slice::from_ref(&dir), &["fs".into()]).with_progress(Progress::to(
+            Arc::new(move |line: &str| {
+                if let Ok(mut lines) = sink.lock() {
+                    lines.push(line.to_string());
+                }
+            }),
+        ));
+        let (first, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(first.len(), 2);
+        let (second, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(second.len(), 2, "the cache hands the same tools back");
+        let lines = said.lock().unwrap().join("\n");
+        assert_eq!(
+            lines.matches("starting mcp `files`").count(),
+            1,
+            "the cache hit announced a start: {lines}"
+        );
+        assert_eq!(
+            lines.matches("mcp `files`: 2 tools").count(),
+            1,
+            "the cache hit counted the tools again: {lines}"
+        );
+
+        // A genuine second `plugins::load` owns its own cache, so its block is real and stays.
+        let again = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&again);
+        let fresh = load(&[dir], &["fs".into()]).with_progress(Progress::to(Arc::new(
+            move |line: &str| {
+                if let Ok(mut lines) = sink.lock() {
+                    lines.push(line.to_string());
+                }
+            },
+        )));
+        let (_tools, problems) = fresh.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let lines = again.lock().unwrap().join("\n");
+        assert!(
+            lines.contains("starting mcp `files`"),
+            "a real second start must stay visible: {lines}"
+        );
     }
 
     /// A server that will not say hello until another one has started (`#1251`). `ROLE` and `GATE`

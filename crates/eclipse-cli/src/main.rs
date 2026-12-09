@@ -5833,9 +5833,12 @@ async fn real_main() -> Result<()> {
                 let mut status = build_status(&agent, &cfg, budget);
                 status.session = cli.session.clone();
                 let handle = tokio::runtime::Handle::current();
-                // Built here, where the registry is in hand, so the opening pane lists exactly
-                // the tools `eclipse tools list` lists.
-                let (registry, _problems) = build_registry(&cfg);
+                // `#1268`: the agent already holds this registry. Building a second one here
+                // ran `plugins::load` again, and a fresh `Plugins` owns a fresh server cache, so
+                // every `[[mcp]]` entry was started a second time and kept running beside the
+                // first for the whole session. Both registries come from `registry_for` with this
+                // config, so the pane lists exactly what `eclipse tools list` lists.
+                let registry = agent.tools();
                 let mut by_source: std::collections::BTreeMap<String, Vec<String>> =
                     std::collections::BTreeMap::new();
                 for d in registry.descriptors().into_iter().filter(|d| d.advertised) {
