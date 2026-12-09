@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.25.2] — 2026-12-09
+### Agent
+
+- The gate's sentence reaches the reader. It is not part of what the model wrote, so it cannot ride
+  on the answer alone: a streaming surface prints the deltas and drops the settled `Message`. It now
+  goes out as a delta when the answer streamed, and into the store either way, so the run that said
+  it and the record that keeps it agree (`#1229`).
+  - Known limit, stated rather than guessed: a run that edits a file through `shell` is not gated,
+    because the write cannot be seen from the tool call. Two of three probes took that route.
+
 ## [0.25.1] — 2026-12-09
 ### Agent
 

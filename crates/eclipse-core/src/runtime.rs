@@ -4281,8 +4281,18 @@ Rules, and an answer that breaks them is thrown away whole:
                 ) {
                     crate::verify_gate::Decision::Silent => {}
                     crate::verify_gate::Decision::Notify(sentence) => {
+                        // Not part of what the model wrote, so it cannot ride on the answer alone:
+                        // a streaming surface prints the deltas and drops the settled `Message`
+                        // (`ui.rs`), which is how the gate ran, said something, and showed
+                        // nothing. It goes out as a delta when the answer streamed, into the text
+                        // when it did not, and into the store either way so the record has it.
+                        if text_streamed.load(std::sync::atomic::Ordering::Relaxed) {
+                            on_event(AgentEvent::Delta(format!("\n\n{sentence}")));
+                        }
                         text.push_str("\n\n");
                         text.push_str(&sentence);
+                        self.store
+                            .append(session_id, &Message::assistant(sentence.clone()))?;
                     }
                     crate::verify_gate::Decision::Retry(note) => {
                         let note = Message::user(note);
