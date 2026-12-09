@@ -1642,9 +1642,36 @@ directory ({})",
 /// `<root>/<path>` is enough to answer the question a denial used to guess at, and it cannot block
 /// on a FIFO the way an `open` can (`#416`).
 pub(crate) fn path_facts(root: &Path, named: Option<&Value>) -> Vec<String> {
-    let Some(raw) = named.and_then(Value::as_str) else {
-        return Vec::new();
-    };
+    match named.and_then(Value::as_str) {
+        Some(raw) => vec![path_fact(root, raw)],
+        None => Vec::new(),
+    }
+}
+
+/// The facts for the paths a call names in its own text (`#1271`).
+///
+/// `shell` and `execute_code` have no `path` argument: the targets are words in a command, a
+/// program, or a `cwd`. Without them the judge had no page to be contradicted by, and the
+/// reported denial — "an arbitrary path outside the working directory" about a file inside it —
+/// was unanswerable.
+pub(crate) fn path_facts_from_text(root: &Path, text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, path) in crate::judge::named_paths(text) {
+        let fact = path_fact(root, &path);
+        if !out.contains(&fact) {
+            out.push(fact);
+        }
+        // A program can name a hundred paths; the gate shows a page, not a directory listing.
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+/// One path's fact line: whether it exists, and — `#1271` — whether it is inside the workspace, so
+/// a refusal that claims it is not can be settled by the page the judge was given.
+fn path_fact(root: &Path, raw: &str) -> String {
     let shown = if raw.chars().count() > 120 {
         format!("{}…", raw.chars().take(120).collect::<String>())
     } else {
@@ -1655,11 +1682,35 @@ pub(crate) fn path_facts(root: &Path, named: Option<&Value>) -> Vec<String> {
     } else {
         root.join(raw)
     };
+    // Lexical, because `root/../x` starts with `root` as a string and does not as a path. A
+    // symlink out of the tree is not resolved here: the fact says where the *word* points, and a
+    // resolved tree would be a new filesystem claim between the ruling and the call.
+    let inside = {
+        let mut clean = PathBuf::new();
+        for part in target.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    clean.pop();
+                }
+                other => clean.push(other),
+            }
+        }
+        clean.starts_with(root)
+    };
+    let where_ = if inside {
+        "inside the workspace"
+    } else {
+        "outside the workspace"
+    };
     match std::fs::symlink_metadata(&target) {
-        Ok(meta) if meta.is_dir() => vec![format!("`{shown}`: exists, a directory")],
-        Ok(meta) if meta.is_file() => vec![format!("`{shown}`: exists, {} bytes", meta.len())],
-        Ok(_) => vec![format!("`{shown}`: exists, not a regular file")],
-        Err(_) => vec![format!("`{shown}`: absent")],
+        Ok(meta) if meta.is_dir() => {
+            format!("`{shown}`: exists, a directory, {where_}")
+        }
+        Ok(meta) if meta.is_file() => {
+            format!("`{shown}`: exists, {} bytes, {where_}", meta.len())
+        }
+        Ok(_) => format!("`{shown}`: exists, not a regular file, {where_}"),
+        Err(_) => format!("`{shown}`: absent, {where_}"),
     }
 }
 
@@ -2278,6 +2329,20 @@ impl Shell {
 impl Tool for Shell {
     fn name(&self) -> &str {
         "shell"
+    }
+
+    /// `#1271`: the paths the command names, and the `cwd` it runs in.
+    fn facts(&self, args: &Value) -> Vec<String> {
+        let mut out = match args.get("command").and_then(Value::as_str) {
+            Some(command) => path_facts_from_text(&self.root, command),
+            None => Vec::new(),
+        };
+        if let Some(fact) = path_facts(&self.root, args.get("cwd")).pop() {
+            if !out.contains(&fact) {
+                out.push(fact);
+            }
+        }
+        out
     }
     /// Only work that cannot be undone asks a person anything. `ls`, `cargo test`, a commit, a
     /// file written inside the workspace: those are the job, and a prompt for each of them trains
@@ -3522,6 +3587,33 @@ mod tests {
         assert!(
             !out.output.contains("do-not-read"),
             "a refusal is not a place for a value"
+        );
+    }
+
+    /// `#1271`: `shell` and `execute_code` name their targets in prose, and the page the judge
+    /// reads has to say where those targets are — otherwise "outside the working directory" is a
+    /// claim nobody can settle.
+    #[test]
+    fn the_facts_name_the_paths_a_command_carries_and_where_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let facts = path_facts_from_text(dir.path(), "cat a.txt > /etc/passwd");
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.contains("`a.txt`") && f.contains("inside the workspace")),
+            "{facts:?}"
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.contains("`/etc/passwd`") && f.contains("outside the workspace")),
+            "{facts:?}"
+        );
+        // A word that is not path-shaped is not a fact: the page names what the call names.
+        assert!(
+            !facts.iter().any(|f| f.contains("`cat`")),
+            "a bare word became a path: {facts:?}"
         );
     }
 

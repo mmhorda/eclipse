@@ -330,6 +330,15 @@ impl Tool for ExecuteCode {
         "execute_code"
     }
 
+    /// `#1271`: the paths the program names. A heredoc that writes a file is a write, and the
+    /// judge has to be able to see where it lands.
+    fn facts(&self, args: &Value) -> Vec<String> {
+        match args.get("code").and_then(Value::as_str) {
+            Some(code) => crate::tools::path_facts_from_text(&self.workspace, code),
+            None => Vec::new(),
+        }
+    }
+
     fn description(&self) -> &str {
         "Run a short program you write here, in a temporary file that is deleted afterwards. For \
          work a loop does better than many tool calls: read forty files look for those that \
