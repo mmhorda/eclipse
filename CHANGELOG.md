@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.1] — 2026-12-09
+
 ### Agent
 
 - A bot's agent no longer builds a second plugin registry: `Agent::for_bot_on` takes the registry
