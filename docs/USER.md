@@ -3940,6 +3940,11 @@ fresh one, and the bot keeps its identity — its memory file and instructions a
 startup the way the human's is read. A file that does not exist yet is an empty memory, not an
 error.
 
+**One set of MCP servers, however many bots.** A bot is an identity on the process's own agent, not
+a second process: every bot reaches the same `[[mcp]]` servers your own agent started, so adding a
+bot costs no extra child process, no second initialize and no second copy of a server's schema in
+memory. A gateway with four servers configured runs four, whether it has no bots or five.
+
 **A bot may lead a flare run.** `delegate` is still the same tool: the bot's turn starts the run, the
 run's result lands in the bot's conversation, and each child's transcript stays in its own
 `subagent:` session — nothing about a bot changes what a worker is.
