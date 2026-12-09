@@ -3223,6 +3223,7 @@ for line in sys.stdin:
                 "read_file",
                 &json!({}),
                 ToolOutcome {
+                    images: Vec::new(),
                     output: "the secret is here".into(),
                     is_error: false,
                     malformed: false,
@@ -3248,6 +3249,7 @@ for line in sys.stdin:
                 "read_file",
                 &json!({}),
                 ToolOutcome {
+                    images: Vec::new(),
                     output: "unchanged".into(),
                     is_error: true,
                     malformed: false,
@@ -3319,6 +3321,7 @@ for line in sys.stdin:
                 "read_file",
                 &json!({}),
                 ToolOutcome {
+                    images: Vec::new(),
                     output: "the secret is here".into(),
                     is_error: false,
                     malformed: false,
@@ -3359,6 +3362,7 @@ for line in sys.stdin:
                 "read_file",
                 &json!({}),
                 ToolOutcome {
+                    images: Vec::new(),
                     output: "the secret is here".into(),
                     is_error: false,
                     malformed: false,
@@ -3431,6 +3435,7 @@ for line in sys.stdin:
         let loaded = load(&[dir], &["echo-payload".into()]);
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         let outcome = || ToolOutcome {
+            images: Vec::new(),
             output: "x".into(),
             is_error: false,
             malformed: false,

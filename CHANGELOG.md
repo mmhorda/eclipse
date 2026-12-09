@@ -7,6 +7,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 ### Agent
 
+- A tool result can carry pictures: `ToolOutput` wraps the text, the dispatcher carries the parts
+  onto `ToolOutcome`, and the request body sends them in order. Every existing tool compiles
+  unchanged through `From<String>` (`#1190`).
+- `view_image` reads a PNG, JPEG, WebP or GIF inside the workspace and hands it back with the
+  result, so the agent can look at a screenshot or a render it just made (`#1190`).
+
 - MCP servers start concurrently, so a registry with four of them waits for the slowest instead of
   the sum. Tool registration keeps declaration order, and the per-process cache waits on a shared
   start instead of holding the map lock through it (`#1251`).

@@ -571,7 +571,7 @@ fn works(bin: &Path, args: &[&str]) -> bool {
 
 /// The extension for a picture, and a refusal for anything else — the same four types the wire
 /// carries, checked against the bytes rather than the header's word for them.
-fn kind(mime: &str, bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
+pub(crate) fn kind(mime: &str, bytes: &[u8]) -> Result<(&'static str, &'static str), String> {
     let found = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         ("image/png", "png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -593,7 +593,7 @@ fn kind(mime: &str, bytes: &[u8]) -> Result<(&'static str, &'static str), String
 ///
 /// This is deliberately a header read and not a decode: it costs nothing, it cannot fail on a valid
 /// file the helpers can still open, and the number is only used to tell the model what it has.
-pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() > 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
         let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
         let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
