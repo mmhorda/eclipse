@@ -5,6 +5,8 @@ All notable changes to Eclipse. The format follows
 versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
+
+## [0.26.0] — 2026-12-09
 ### Workers
 
 - `[[worker]]` declares a program that is not Eclipse — `command`, `protocol = "jsonl" | "acp"`,
