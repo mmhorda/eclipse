@@ -213,6 +213,54 @@ impl Ledger {
     }
 }
 
+/// An advisory lock on a file beside the ledger, held across the read-modify-write (`#1297`).
+///
+/// The ledger write is atomic, but `load` → `record` → `save` is not: two installs that both read
+/// the old ledger and both write it back drop one of the two entries and leave that directory
+/// unmanaged. `flock` is the lock this crate already uses elsewhere — the kernel drops it when the
+/// handle closes, so a process killed mid-install does not leave the ledger locked.
+struct LedgerLock {
+    _guard: std::fs::File,
+}
+
+impl LedgerLock {
+    fn take(ledger: &Path) -> Result<Self, Error> {
+        if let Some(dir) = ledger.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
+        }
+        let mut name = ledger.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let path = ledger.with_file_name(name);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            // Never truncated: the file holds no state, the `flock` on it does.
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| Error::io_write(&path, e))?;
+        lock_exclusive(&file).map_err(|e| Error::io_write(&path, e))?;
+        Ok(Self { _guard: file })
+    }
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // Blocking, not try-lock: the critical section is one JSON write, so the second install waits
+    // for it instead of failing and losing its entry to a race it cannot retry out of.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
+    // Without `flock` the atomic write is all there is, as it was before `#1297`.
+    Ok(())
+}
+
 /// What one install did, for the receipt the command prints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Done {
@@ -550,6 +598,9 @@ pub fn install(
         return Err(Error::Install("the set names nothing".to_string()));
     }
 
+    // `#1297`: the ledger is read, modified and written back under one lock, so two installs in
+    // flight add two entries instead of one evicting the other.
+    let _lock = LedgerLock::take(ledger_path)?;
     let mut ledger = Ledger::load(ledger_path)?;
     let mut placed: Vec<Installed> = Vec::new();
     for from in picks {
@@ -661,12 +712,43 @@ fn origin_of(entry: &Installed) -> Result<Origin, Error> {
     }
 }
 
+/// Move `stage` into `target`, keeping the old `target` at `backup` until the swap has worked.
+///
+/// `#1297`: these were two renames and no way back, so a failure on the second left the installed
+/// skill nowhere — the directory was `.previous` and nothing named it, while the ledger still said
+/// the skill was installed.
+fn swap_in(target: &Path, stage: &Path, backup: &Path) -> Result<(), Error> {
+    std::fs::rename(target, backup).map_err(|e| Error::io_write(target, e))?;
+    if let Err(e) = std::fs::rename(stage, target) {
+        // Put the installed copy back before returning: an update that failed leaves the skill it
+        // was updating exactly as it was.
+        let restored = std::fs::rename(backup, target);
+        let _ = std::fs::remove_dir_all(stage);
+        return Err(Error::Install(format!(
+            "`{}` could not be replaced ({e}); {}",
+            target.display(),
+            if restored.is_ok() {
+                "the installed copy is unchanged".to_string()
+            } else {
+                format!(
+                    "the installed copy is at {} — move it back by hand",
+                    backup.display()
+                )
+            }
+        )));
+    }
+    Ok(())
+}
+
 /// Re-fetch `name` at the ref it was installed at.
 ///
 /// A dirty target is a refusal: the edit is the one thing here that cannot be reconstructed, so it
 /// is named rather than overwritten. `kind` is part of the lookup (`#1286`) — a skill and a plugin
 /// of one name are two entries, and `update` must not pick the other one's directory.
 pub fn update(kind: Kind, name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Error> {
+    // `#1297`: an update reads the ledger, rewrites a directory and writes the ledger back. Two of
+    // them at once would interleave both, so the whole of it is one critical section.
+    let _lock = LedgerLock::take(ledger_path)?;
     let mut ledger = Ledger::load(ledger_path)?;
     let entry = ledger.find(kind, name).cloned().ok_or_else(|| {
         Error::Install(format!(
@@ -764,16 +846,28 @@ pub fn update(kind: Kind, name: &str, dest: &Path, ledger_path: &Path) -> Result
     }
     let backup = dest.join(format!(".{name}.previous"));
     let _ = std::fs::remove_dir_all(&backup);
-    std::fs::rename(&target, &backup).map_err(|e| Error::io_write(&target, e))?;
-    std::fs::rename(&stage, &target).map_err(|e| Error::io_write(&target, e))?;
-    let _ = std::fs::remove_dir_all(&backup);
+    swap_in(&target, &stage, &backup)?;
 
     let mut entry = entry;
     entry.digest = digest_dir(&target)?;
     entry.commit = checkout.commit.clone();
     entry.installed_ms = now_ms();
     ledger.record(entry);
-    ledger.save(ledger_path)?;
+    if let Err(e) = ledger.save(ledger_path) {
+        // The new copy is on disk and the ledger still holds the old digest, which the dirty check
+        // would then report as a local edit forever (`#1297`): put the installed copy back.
+        let _ = std::fs::remove_dir_all(&target);
+        let restored = std::fs::rename(&backup, &target);
+        return Err(if restored.is_ok() {
+            e
+        } else {
+            Error::Install(format!(
+                "the ledger could not be saved ({e}) and the previous copy is at {}",
+                backup.display()
+            ))
+        });
+    }
+    let _ = std::fs::remove_dir_all(&backup);
     Ok(Changed::Replaced {
         added,
         changed,
@@ -1340,6 +1434,74 @@ mod tests {
             err.to_string().contains("not installed as a skill"),
             "{err}"
         );
+    }
+
+    /// `#1297`: the second rename fails and the installed copy is put back. Proven directly on the
+    /// swap, because the failure a person hits — a stage that vanished, a full disk — is not
+    /// something a test can arrange through a public entry point.
+    #[test]
+    fn a_second_rename_that_fails_puts_the_installed_copy_back() {
+        let root = temp();
+        let dest = root.0.join("skills");
+        let target = dest.join("my-skill");
+        skill(&target, "my-skill");
+        let stage = dest.join(".my-skill.updating");
+        let backup = dest.join(".my-skill.previous");
+        // No stage on disk: the rename into place fails with ENOENT.
+        let err = swap_in(&target, &stage, &backup).unwrap_err();
+        assert!(err.to_string().contains("unchanged"), "{err}");
+        assert!(
+            target.join("SKILL.md").is_file(),
+            "the installed copy is back where it was"
+        );
+        assert!(!backup.exists(), "and nothing is left in `.previous`");
+    }
+
+    /// `#1297`: the ledger's read-modify-write is exclusive, so two installs that overlap both
+    /// survive in it instead of the second reading a ledger the first has not written yet.
+    #[test]
+    fn the_ledger_is_locked_across_the_read_modify_write() {
+        let root = temp();
+        let ledger = root.0.join("state/installed.json");
+        let held = LedgerLock::take(&ledger).unwrap();
+        assert!(
+            ledger.with_file_name("installed.json.lock").exists(),
+            "the lock lives beside the ledger"
+        );
+
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (added, added_rx) = std::sync::mpsc::channel();
+        let path = ledger.clone();
+        let skills = root.0.join("skills");
+        let source = root.0.join("src/late");
+        skill(&source, "late");
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let done = install(
+                &Origin::Path(source),
+                Pick::Root,
+                Kind::Skill,
+                &skills,
+                &path,
+            );
+            added.send(()).unwrap();
+            done
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            added_rx
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "the install must wait for the ledger, not write past it"
+        );
+        drop(held);
+        added_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(Ledger::load(&ledger).unwrap().installed.len(), 1);
     }
 
     /// `#1199`: the spelling a person types round-trips, including a URL that carries a user.
