@@ -7,6 +7,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 ### Agent
 
+- A plugin's MCP answer can carry a picture: `image` content items become `ImagePart`s and ride in
+  the transcript under `[provider] tool_images`, and `tool_call` no longer flattens them back into
+  text. `examples/plugins/desktop` (screenshot/move/click/type/key, behind approval) is the first
+  user of it (`#1261`).
 - `eclipse skills install <path|git:url@ref>` copies a skill (or a whole `skills.json` set),
   verifies every `SKILL.md` before moving it into place, and records source, ref and resolved
   commit in `state/installed.json`; `skills update` re-fetches a recorded ref and refuses a

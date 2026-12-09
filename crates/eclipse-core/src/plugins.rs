@@ -3282,7 +3282,13 @@ for line in sys.stdin:
         );
         let (tools, problems) = loaded.tools(&root, 4096, &[]);
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(tools.len(), 3, "git_status, git_diff, git_log");
+        // Three command tools from `git-tools`, five from the `desktop` MCP server (`#1261`).
+        assert_eq!(
+            tools.len(),
+            8,
+            "git_status, git_diff, git_log and the five desktop_* tools: {:?}",
+            tools.iter().map(|t| t.tool.name()).collect::<Vec<_>>()
+        );
         assert_eq!(loaded.provider_profiles().len(), 1);
         assert_eq!(loaded.hooks().len(), 1);
         assert!(!loaded.prompts().is_empty());

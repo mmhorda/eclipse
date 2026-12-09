@@ -1856,6 +1856,13 @@ refuses a target you have edited, naming the file — your edit is the one thing
 reconstruct. A plugin installs the same way and is **not** trusted by it: its tools still ask until
 `plugins.trust` names it.
 
+**A plugin's tool can show the agent a picture.** An MCP server may answer with an `image` content
+item, and the agent looks at it: the picture rides in the transcript exactly as a built-in tool's
+does, under `[provider] tool_images`. That is what makes `examples/plugins/desktop` worth shipping —
+`desktop_screenshot` returns the screen itself, so the model describes what is there before it
+clicks. A picture over 2 MiB, or in a type the wire cannot carry, is named in the text with the
+reason rather than dropped.
+
 **What the agent can do with skills.** Two tools:
 
 - `skill_view` (`allow`) loads a skill's instructions and lists the files it links, or reads
