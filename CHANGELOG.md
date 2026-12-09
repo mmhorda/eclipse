@@ -5,6 +5,8 @@ All notable changes to Eclipse. The format follows
 versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
+
+## [0.25.1] — 2026-12-09
 ### Agent
 
 - The verify gate judges the **project** a run wrote into — the deepest common directory of the files
