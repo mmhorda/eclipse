@@ -1999,6 +1999,14 @@ An MCP server is a plugin whose tools are described at runtime instead of in a m
 reuses everything the plugin model already promises: a process, a policy per tool, the same
 registry. `mcp.rs` is the client — `initialize`, `tools/list`, `tools/call`, and nothing else.
 
+**The registry does not pay the sum of the starts** (`#1251`). Every enabled server is started on
+its own scoped thread and the registry waits for the slowest of them, so a `docker exec` server and
+an `npx -y` server no longer add their startup times together. Registration still happens in
+declaration order — a name collision has to resolve the same way on every run — and the slot in the
+per-process cache is a `OnceLock`, so a second caller waits for the first start rather than
+beginning another one. `mcp list` is unchanged: it *asks* each server in turn, and its table is a
+report, not the registry.
+
 **Why one entry per server.** The manifest has `[[tool]]`, one tool per block, and `[[mcp]]`, one
 *server* per block, because a filesystem server lists fourteen tools and nobody wants fourteen
 blocks that each have to agree on one command line. `kind = "mcp"` on a `[[tool]]` is refused with a
