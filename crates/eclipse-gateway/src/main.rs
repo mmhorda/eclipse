@@ -76,6 +76,14 @@ async fn main() -> anyhow::Result<()> {
     let prepared = startup::prepare(&opts).await?;
     let state = prepared.state.clone();
     let addr = prepared.addr;
+    // `#1324`: what systemd knows that this process cannot — how many times it has been started
+    // before now. Asked once, here, because a page load must not fork `systemctl`, and `None` when
+    // there is no unit is "nobody could tell me", never "nothing restarted".
+    state
+        .life()
+        .set_restarts(eclipse_web::status::restarts_from_systemd(
+            "eclipse-gateway",
+        ));
     schedule::spawn_model_probe(state.clone(), prepared.cfg.clone());
     // The plain state directory, not a profile's: the install marker and the update cache belong
     // to the machine user, and the dashboard reads the same two files.

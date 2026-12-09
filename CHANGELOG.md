@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Dashboard
+
+- The page says what the gateway is, in one quiet line above the composer: `gateway up 37m ·
+  3 restarts · telegram polling 4s ago · dashboard live`. `GET /api/status` answers from what the
+  process already knows — its own clock, what systemd said about restarts at startup, the lanes it
+  started — and a lane writes its own row from the thread that polls, so a wedged Telegram poller is
+  a word on screen instead of a line in the journal. Anonymous callers get `/healthz`'s one word;
+  a missing unit reads `restarts unknown`, never `0` (`#1324`).
+
 ## [0.28.0] — 2026-12-09
 
 ### Context

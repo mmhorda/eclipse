@@ -807,6 +807,13 @@ pub struct AppState {
     /// `#813`: the terminal the header's `>_` button opens, and the lock that says only one tab
     /// may hold it.
     pub terminal: TerminalSlot,
+    /// `#1324`: what this process is — pid, start, uptime, what systemd said about restarts — and
+    /// the address it bound. Filled by `startup::prepare`; a test builds the default and never
+    /// reads it, which is a gateway that says nothing rather than a gateway that lies.
+    pub life: crate::status::Shared,
+    /// `#1324`: the lanes this process started, each recording its own health where it runs. Empty
+    /// on a dashboard with no adapter, which the page draws as "no lanes" rather than as silence.
+    pub lanes: Arc<crate::status::Lanes>,
 }
 
 impl AppState {
@@ -858,7 +865,23 @@ impl AppState {
             ticking: Mutex::default(),
             update: None,
             terminal: TerminalSlot::disabled(),
+            // `#1324`: `new()` is the process's own birth certificate; `prepare` fills the address
+            // and the restart count once it has them, and a unit test's default is a dashboard that
+            // reports uptime and nothing else — which is true of a test.
+            life: Arc::new(crate::status::Life::now()),
+            lanes: Arc::new(crate::status::Lanes::default()),
         }
+    }
+
+    /// `#1324`: what this process is, for `/api/status`.
+    pub fn life(&self) -> crate::status::Shared {
+        Arc::clone(&self.life)
+    }
+
+    /// `#1324`: the lanes this process started. The gateway registers each one as it spawns it,
+    /// and the page reads the same map — no probe, no second copy of the truth.
+    pub fn lanes(&self) -> Arc<crate::status::Lanes> {
+        Arc::clone(&self.lanes)
     }
 
     /// `#509`: the bots the config declared, with one agent each built from their declaration.
@@ -1155,6 +1178,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/healthz", get(health))
+        // `#1324`: what this gateway is and which lanes are attached — behind the same cookie as
+        // the rest of the page, because a lane's name and last error describe what this machine is
+        // doing (`#425`'s rule). Anonymous callers keep `/healthz`'s one word.
+        .route("/api/status", get(gateway_status))
         .route("/api/update", get(update_state))
         .route("/api/sessions", get(list_sessions))
         // `#643`: what the dashboard opens on boot — a URL id, the newest row, or a blank one.
@@ -1374,7 +1401,7 @@ fn login_html(mode: &str, error: &str, hint: &str) -> Html<String> {
 fn public_path(path: &str) -> bool {
     matches!(
         path,
-        "/healthz" | "/login" | "/logout" | "/logo.svg" | "/favicon.ico"
+        "/healthz" | "/api/status" | "/login" | "/logout" | "/logo.svg" | "/favicon.ico"
     ) || TERMINAL_ASSETS.contains(&path)
         // The terminal socket reads the cookie itself, in its first gate, and refuses with a
         // close code and a sentence the pane can draw (`4401`). A 401 during the handshake
@@ -2379,6 +2406,58 @@ async fn xterm_css() -> impl IntoResponse {
 /// pane. Without it the terminal is 80x24 whatever shape the drawer is.
 async fn addon_fit_js() -> impl IntoResponse {
     asset("text/javascript; charset=utf-8", ADDON_FIT_JS)
+}
+
+/// `GET /api/status` — what this gateway is, and what is attached to it (`#1324`).
+///
+/// Signed-in only, for the reason `#425` gave `/healthz`: the lane names and the sentences they
+/// carry describe what this machine is doing. An anonymous caller gets the one word a probe needs,
+/// which is what `/healthz` already answers.
+///
+/// Every number here is something the process already knows. Uptime is its own clock; `restarts`
+/// is what systemd said at startup (`status::restarts_from_systemd`), `null` when there was no unit
+/// to ask; a lane is its thread's own last word. Nothing is probed per request.
+async fn gateway_status(
+    State(st): State<Shared>,
+    headers: axum::http::HeaderMap,
+) -> Json<serde_json::Value> {
+    if !is_logged_in(&st, &headers) {
+        return Json(json!({"status": "ok"}));
+    }
+    let life = st.life();
+    let url = life.url();
+    let endpoints = if url.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            json!({"kind": "dashboard", "url": url, "live": true}),
+            json!({"kind": "api", "url": format!("{}v1/chat/completions", url), "live": true}),
+        ]
+    };
+    let lanes: Vec<serde_json::Value> = st
+        .lanes()
+        .get()
+        .into_iter()
+        .map(|lane| {
+            json!({
+                "lane": lane.lane,
+                "bots": lane.bots,
+                "state": lane.state,
+                "last_poll_ms": lane.last_poll_ms,
+                "error": lane.error,
+            })
+        })
+        .collect();
+    Json(json!({
+        "pid": life.pid,
+        "version": env!("CARGO_PKG_VERSION"),
+        "started_at_ms": life.started_ms(),
+        "uptime_secs": life.uptime_secs(),
+        // `null` and `0` are different answers: nobody could tell me, versus nothing restarted.
+        "restarts": {"count": life.restarts(), "from": if life.restarts().is_some() { "systemd" } else { "unknown" }},
+        "endpoints": endpoints,
+        "lanes": lanes,
+    }))
 }
 
 /// `GET /healthz` — up, or a full report to the person who is signed in.
@@ -10882,6 +10961,67 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
         assert_eq!(v["status"], "ok");
         assert_eq!(v["configured"], true);
+    }
+
+    /// `#1324`: the page is served by the gateway and said nothing about it. `/api/status` is the
+    /// one answer — uptime, what systemd said about restarts, the endpoints this process serves and
+    /// the lanes attached — and it is behind the cookie, because a lane's name and its last error
+    /// describe what this machine is doing (`#425`).
+    #[tokio::test]
+    async fn the_page_can_read_what_the_gateway_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        st.life().set_url("http://127.0.0.1:8787/");
+        st.life().set_restarts(Some(3));
+        st.lanes().upsert(crate::status::LaneReport {
+            lane: "telegram".into(),
+            bots: vec!["telegram".into()],
+            state: "backoff",
+            last_poll_ms: Some(1_700_000_000_000),
+            error: Some("getUpdates timed out".into()),
+        });
+
+        // Anonymous: the same one word `/healthz` answers. A lane's name is not a probe's business.
+        let anon = router(st.clone())
+            .oneshot(anon("GET", "/api/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&text(anon).await).unwrap();
+        assert_eq!(body, json!({"status": "ok"}));
+
+        let resp = router(st)
+            .oneshot(get_req("/api/status", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(v["pid"], std::process::id());
+        assert!(v["uptime_secs"].as_f64().is_some(), "{v}");
+        assert_eq!(v["restarts"]["count"], 3);
+        assert_eq!(v["restarts"]["from"], "systemd");
+        assert_eq!(v["endpoints"][0]["kind"], "dashboard");
+        assert_eq!(
+            v["endpoints"][1]["url"],
+            "http://127.0.0.1:8787/v1/chat/completions"
+        );
+        assert_eq!(v["lanes"][0]["lane"], "telegram");
+        assert_eq!(v["lanes"][0]["state"], "backoff");
+        assert_eq!(v["lanes"][0]["error"], "getUpdates timed out");
+    }
+
+    /// `#1324`: no unit to read is `null`, never `0` — "nobody could tell me" and "nothing has
+    /// restarted" are different answers, and a dashboard that prints the second when the first is
+    /// true is lying about a process it cannot see.
+    #[tokio::test]
+    async fn a_gateway_with_no_unit_says_it_does_not_know_its_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = router(state(dir.path(), true))
+            .oneshot(get_req("/api/status", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert!(v["restarts"]["count"].is_null(), "{v}");
+        assert_eq!(v["restarts"]["from"], "unknown");
     }
 
     #[tokio::test]
