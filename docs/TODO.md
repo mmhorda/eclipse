@@ -2770,8 +2770,14 @@ is a request rather than a plan: kept so it is not lost in a chat log.
     (at `compact_at`) and **manual** (`/compress`, alias `/compact`). 22d's `compare` therefore
     has no A/B reference left: it measures wall clock, size and fact retention against the
     transcript, which is the honest baseline.
-13. **Compaction defaults stay at 0.85 / 20 turns / 6000 chars** until 22d has numbers on Eclipse's
-    own sessions. Max, 2026-11-29: no pre-emptive tightening to 0.75.
+13. **Compaction defaults are 0.85 / 6 turns / 6000 chars.** The 20-turn tail was Max's 2026-11-29
+    decision, held open until 22d had numbers from Eclipse's own sessions. It has them (2026-12-09):
+    session `1796819126949-1689556-0` reached 286K of a 328K window at 87% with nothing compacted,
+    and after a manual `/compress` — 12 turns and 222 messages replaced by a 5 933-char handoff —
+    it was still 234K, because the twenty newest turns were 175 519 estimated tokens on their own
+    (turn 27 alone: 74 552, from twelve tool calls). That session's last six turns are 34 558. The
+    rail and `handoff_chars` stay: 0.85 is where a person notices, and 6 000 chars of handoff
+    compiles to ~1.5K tokens against a 34K tail.
 14. **The Session Log outranks the ledgers, and gets 40% of the budget.** Decided 2026-11-29 on
     precedent plus a number, not taste. In the old order the log was the first thing the budget
     ate (378 dropped messages → 3 rows at the 6 000 default) while `## Blocked` kept 1.5 K chars.

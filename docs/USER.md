@@ -4634,9 +4634,14 @@ Models have finite context windows. Compaction is **on** unless you turn it off,
 a rough *characters ÷ 4* heuristic plus a few tokens per message, so it is only approximate).
 Then a request that would not fit is sent in three
 windows instead of whole: the **head** (the system prompt and the opening turns), a verbatim
-**tail** of the last `[context] protect_last_n` turns (20), and — replacing everything between
+**tail** of the last `[context] protect_last_n` turns (6), and — replacing everything between
 them — a **compiled handoff**. The transcript on disk is never changed, and the model is told, in
 its system prompt, that earlier conversation is only in the handoff.
+
+That tail is kept **verbatim**, so it is the floor under any compaction: a compaction can drop
+every turn between the first one and the tail, and nothing else. Raise `protect_last_n` for more
+live state; lower it when `/compress` leaves you near the rail, because a turn that ran a dozen
+tools can be most of the window on its own.
 
 The handoff is deterministic, local, no provider request: the user's own asks, the assistant lines
 that carried decision language, files and commands touched, and a log of `[#N]` rows pointing back

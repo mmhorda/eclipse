@@ -87,9 +87,16 @@ pub fn compiled_tail(t: Trimmed) -> String {
     )
 }
 
-/// How many turns stay verbatim at the tail when a request has to be shortened. A turn is
-/// a user message and everything the agent did in answer, so twenty is a lot of live state.
-pub const DEFAULT_PROTECT_LAST_N: usize = 20;
+/// How many turns stay verbatim at the tail when a request has to be shortened. A turn is a user
+/// message and everything the agent did in answer — and one turn can be a tool marathon — so this
+/// is a ceiling on live state, not a guess at its size.
+///
+/// Twenty was too many to ship as a default: on a session that filled the rail on 2026-12-09 the
+/// newest twenty turns measured 175 519 estimated tokens of a 278 528 rail, so a `/compress` that
+/// promised to shrink the context left it at 87% and had nothing left it was allowed to drop. Six
+/// is the recency window a person holds in their head, and it leaves the rest of the rail to the
+/// handoff and to the turn that has not been written yet.
+pub const DEFAULT_PROTECT_LAST_N: usize = 6;
 
 /// Which parts of the history a request keeps once it no longer fits: the first turn
 /// (the ask, verbatim — it is the goal, and a summary of it is a guess), the last
