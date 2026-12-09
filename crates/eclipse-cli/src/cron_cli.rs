@@ -376,14 +376,26 @@ pub async fn run(
         // written is a failed run, and recording "ok" here would show a clean `cron list`
         // and an `"ok": true` for a job that broke its delivery.
         let failed = failed || !problems.is_empty();
+        // `#1189`: a moment is not an interval. A `once` job writes itself disabled after it has
+        // run — once, whatever the outcome — so a later tick cannot repeat it and the file says
+        // what happened instead of promising a next time that will never come.
+        let once = matches!(job.schedule, eclipse_core::cron::Schedule::Once { .. });
+        if once {
+            let mut retired = job.clone();
+            retired.enabled = false;
+            cron::replace_job(root, &retired)?;
+        }
         let finished = now_ms() as i64;
         {
             let entry = state.jobs.entry(job.name.clone()).or_default();
             entry.last_finished_ms = Some(finished);
-            entry.last_outcome = Some(if failed {
-                "failed".to_string()
-            } else {
-                "ok".to_string()
+            // `#1189`: a `once` job says it fired, because "ok" beside a disabled row reads as a
+            // job somebody paused rather than one whose moment has been spent.
+            entry.last_outcome = Some(match (failed, once) {
+                (true, true) => "fired, failed".to_string(),
+                (false, true) => "fired".to_string(),
+                (true, false) => "failed".to_string(),
+                (false, false) => "ok".to_string(),
             });
         }
         // Same shape as the start: this job's entry whole, on top of whatever the file says now.

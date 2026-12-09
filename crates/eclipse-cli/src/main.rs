@@ -596,7 +596,7 @@ enum CronCmd {
     Add {
         #[arg(long)]
         name: String,
-        /// `every 30m`, `hourly`, `daily 07:30` or `weekly mon 09:00` (local time)
+        /// `every 30m`, `hourly`, `daily 07:30`, `weekly mon 09:00` or `once 2026-12-09T07:30`
         #[arg(long)]
         schedule: String,
         #[arg(long)]

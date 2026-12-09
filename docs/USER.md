@@ -2148,6 +2148,11 @@ Schedules, in **local** time:
 | `hourly` | the same as `every 1h` |
 | `daily 07:30` | every day at that wall-clock time, across DST |
 | `weekly mon 09:00` | every week on that weekday (three-letter name) at that time |
+| `once 2026-12-09T07:30` | a single moment; the job runs once and writes itself disabled (`#1189`) |
+
+**A `once` job is late, not forgotten.** A moment that passed while the machine was off runs at the
+next tick, and the retirement is written whatever the outcome — a failed run has still spent its
+moment, and repeating it every minute is the opposite of what "once" means.
 
 **A job that has never run starts immediately if it is an interval, and at its next named
 moment if it is not.** Installing the timer at noon does not fire a 07:30 briefing on the spot;
