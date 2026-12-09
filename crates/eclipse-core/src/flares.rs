@@ -93,6 +93,8 @@ pub const MAX_FLARES_PER_RUN: usize = 16;
 pub struct FlareJob {
     pub prompt: String,
     pub route: Option<String>,
+    /// `#1188`: an outside agent runs this job instead of a child agent on `route`.
+    pub worker: Option<String>,
     pub max_iterations: Option<usize>,
     pub system: Option<String>,
 }
@@ -549,6 +551,10 @@ impl Tool for FlareTool {
                                 "type": "string",
                                 "description": "Which route this agent runs on. Unset: the delegate route, else this run's."
                             },
+                            "worker": {
+                                "type": "string",
+                                "description": "An outside agent (`[[worker]]`) to run this job instead of a child agent. Unset: an agent on `route`."
+                            },
                             "max_iterations": {
                                 "type": "integer",
                                 "minimum": 1,
@@ -643,41 +649,7 @@ impl Tool for FlareTool {
             Some(_) => return Err(ToolError::InvalidArgs("`write` is not a boolean".into())),
         };
 
-        let mut jobs = Vec::with_capacity(raw.len());
-        for job in raw {
-            let prompt = job
-                .get("prompt")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
-            if prompt.is_empty() {
-                return Err(ToolError::InvalidArgs("every job needs a `prompt`".into()));
-            }
-            let route = match job.get("route") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(self.resolve_route(Some(s))?),
-                Some(_) => return Err(ToolError::InvalidArgs("`route` is not a string".into())),
-            };
-            let max_iterations = match job.get("max_iterations") {
-                None | Some(Value::Null) => None,
-                Some(Value::Number(n)) => n.as_u64().map(|n| n.max(1) as usize),
-                Some(_) => {
-                    return Err(ToolError::InvalidArgs(
-                        "`max_iterations` is not a number".into(),
-                    ))
-                }
-            };
-            jobs.push(FlareJob {
-                prompt: prompt.to_string(),
-                route: Some(route.unwrap_or_else(|| self.default_route())),
-                max_iterations,
-                system: job
-                    .get("system")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            });
-        }
-
+        let jobs = self.parse_jobs(raw)?;
         let run = self.store.new_id();
         // `#171` slice 3: write-capable flares require isolated git worktrees before anything runs.
         // If worktrees cannot be created, refuse immediately with the named error — no model calls
@@ -923,6 +895,52 @@ that belong to your job, because disjoint branches are merged back together once
 colliding writes to the same file are refused.";
 
 impl FlareTool {
+    /// The jobs a call names, checked before anything runs — including `worker` (`#1188`).
+    fn parse_jobs(&self, raw: &[Value]) -> Result<Vec<FlareJob>, ToolError> {
+        let mut jobs = Vec::with_capacity(raw.len());
+        for job in raw {
+            let prompt = job
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if prompt.is_empty() {
+                return Err(ToolError::InvalidArgs("every job needs a `prompt`".into()));
+            }
+            let route = match job.get("route") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(self.resolve_route(Some(s))?),
+                Some(_) => return Err(ToolError::InvalidArgs("`route` is not a string".into())),
+            };
+            let max_iterations = match job.get("max_iterations") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => n.as_u64().map(|n| n.max(1) as usize),
+                Some(_) => {
+                    return Err(ToolError::InvalidArgs(
+                        "`max_iterations` is not a number".into(),
+                    ))
+                }
+            };
+            let worker = match job.get("worker") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) => Some(name.clone()),
+                Some(_) => return Err(ToolError::InvalidArgs("`worker` is not a string".into())),
+            };
+            jobs.push(FlareJob {
+                prompt: prompt.to_string(),
+                route: Some(route.unwrap_or_else(|| self.default_route())),
+                worker,
+                max_iterations,
+                system: job
+                    .get("system")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+
+        Ok(jobs)
+    }
+
     /// Start every job, in the lead's order, under the run's caps.
     ///
     /// One future per lane, `join_all`ed: a lane is a serial queue on one server, so concurrent
@@ -1074,6 +1092,10 @@ impl FlareTool {
                                 prompt: &job.prompt,
                                 system: child_system.as_deref(),
                                 route: &route,
+                                worker: job.worker.as_deref(),
+                                workspace: worktrees
+                                    .and_then(|wt| wt.get(n))
+                                    .map(|wt| wt.workspace.as_path()),
                                 budget: take,
                                 origin: ChildOrigin::Flare { run, n },
                             },
@@ -1400,6 +1422,7 @@ mod tests {
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
+            Arc::new(crate::worker::Set::default()),
         ));
         let slots = vec![RouteSlot {
             name: "local".to_string(),
@@ -1891,6 +1914,7 @@ mod tests {
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
+            Arc::new(crate::worker::Set::default()),
         ));
         let slots = vec![RouteSlot {
             name: "local".to_string(),
@@ -1956,6 +1980,59 @@ mod tests {
         );
     }
 
+    /// `#1188`: a job may name a worker beside a route, and naming one does not demand a model.
+    #[test]
+    fn a_flare_job_can_name_a_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let provider: Arc<dyn ChatProvider> = Scripted::new(&["unused"]);
+        let routes = Routes {
+            routes: vec![("local".to_string(), Arc::clone(&provider))],
+            default: "local".to_string(),
+        };
+        let delegate = Arc::new(DelegateTool::new(
+            Arc::new(routes),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 8000,
+                max_malformed_calls: 3,
+                tool_concurrency: 1,
+                lock_wait: std::time::Duration::from_secs(5),
+            },
+            Arc::new(crate::worker::Set::default()),
+        ));
+        let slots = vec![RouteSlot {
+            name: "local".into(),
+            parallel: 1,
+            group: None,
+        }];
+        let tool = FlareTool::new(
+            delegate,
+            store,
+            crate::config::FlaresConfig::default(),
+            slots,
+        );
+        let jobs = tool
+            .parse_jobs(&[
+                json!({"prompt": "one", "worker": "pi"}),
+                json!({"prompt": "two"}),
+            ])
+            .expect("both jobs parse");
+        assert_eq!(jobs[0].worker.as_deref(), Some("pi"));
+        assert_eq!(
+            jobs[0].route.as_deref(),
+            Some("local"),
+            "the lane still exists"
+        );
+        assert_eq!(jobs[1].worker, None);
+        assert!(
+            tool.parse_jobs(&[json!({"prompt": "x", "worker": 7})])
+                .is_err(),
+            "a worker name that is not a string is refused"
+        );
+    }
+
     /// The unnamed default follows the pool: the delegate route when the pool holds it, else the
     /// pool's first entry — and a job naming a lane outside the pool is refused, with the pool in
     /// the sentence (`#800`).
@@ -1981,6 +2058,7 @@ mod tests {
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
+            Arc::new(crate::worker::Set::default()),
         ));
         let both = vec![
             RouteSlot {

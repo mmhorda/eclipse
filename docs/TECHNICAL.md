@@ -1039,6 +1039,62 @@ child was built with none, which would have made delegation a way round the filt
 The route's `/model` override is shared through one `Arc<Mutex<Option<String>>>` cell, but only
 for a child on the *selected* route.
 
+## Workers: a program that is not this one (`#1188`)
+
+`worker.rs` is the second way to start work. A subagent is this binary on another route; a worker is
+a different program, driven over a protocol. Everything protocol-shaped lives behind one trait:
+
+```rust
+pub trait Adapter: Send {
+    fn opening(&mut self) -> Vec<String>;
+    fn prompt(&mut self, text: &str) -> Vec<String>;
+    fn read(&mut self, line: &str) -> Result<Vec<Out>, String>;
+    fn answer(&mut self, id: &str, decision: &Decision) -> Option<String>;
+    fn cancel(&mut self) -> Option<String>;
+}
+```
+
+`read` returns [`Out::Event`](crate) for something to report and `Out::Write` for a line to send
+back, which is what lets `acp` answer `session/new` with `session/prompt` without the driver
+knowing that a handshake happened. Two implementations ship: `Jsonl` (one JSON object per line,
+both ways — `prompt`, `call`, `result`, `text`, `permission`, `done`, `error` in; `decision` and
+`stop` out) and `Acp` (JSON-RPC 2.0 over stdio: `initialize` → `session/new` → `session/prompt`,
+`session/update` notifications, `session/request_permission`, and the `stopReason` that ends the
+turn).
+
+**ACP is proven against a fake.** The shapes come from the published v1 schema
+(`agentclientprotocol.com/protocol/v1/schema`) and are exercised by a fake agent in `worker.rs`'s
+tests, because no ACP-speaking binary exists on the machine this was built on. No claim beyond
+that is made anywhere; the first real agent is the real test. Two details the schema decides and a
+guess would have got wrong: a JSON-RPC reply must echo the id with its original type, and
+`session/new` wants an absolute `cwd`.
+
+**One place owns the process.** `Worker` holds the `Child`, `stop()` writes the protocol's goodbye,
+closes stdin (EOF is what ends a `for line in stdin` worker) and then takes the whole process group
+down through `tools::pgroup::kill_now`; `Drop` is the same path. A run that is abandoned — a
+cancelled turn, a panic, a future dropped — therefore leaves no orphan, which is the lesson
+`mcp::Pipe::drop` learned in `#418`. The worker gets the scrubbed child baseline plus the names its
+`env` lists, never this process's provider keys (`#842`).
+
+**The verdict is one function.** `verdict()` decides, in this order: a non-zero exit is a failure
+and the sentence names the code and keeps the stderr tail; then an `error` event; then the text the
+worker said was its answer; then "exited without saying it had finished". The exit status
+outranking the last event is the whole point — the Hermes `pi_worker` emitted `agent_end` on a
+provider failure, so its wrapper reported success for a run that never answered.
+
+**The rows are the existing rows.** Each `Event::Call`/`Event::Result` becomes an
+`AgentEvent::ToolCall`/`ToolResult`, and `DelegateTool::run_worker` writes the pair into the child's
+session as `Message::assistant_tool_calls` and `Message::tool_result`. Nothing in `calls.rs` or
+`present.rs` had to learn about workers: a worker's `read` is `read_file` with a path, so the
+phrase table draws "Reading src/main.rs". ACP names the *kind* of work rather than the tool, so the
+adapter maps `read`/`edit`/`execute`/`search`/`fetch` onto the builtin whose line already exists and
+fills the path from `locations` when `rawInput` has none.
+
+**Reach.** `delegate` takes `worker` next to `route`, and `run_child` branches to `run_worker`
+before it resolves a provider, so a worker job needs no route. `flares` carries `worker` on each job
+and passes it to the same `run_child`; the job's route still names its lane, because the lane is
+about concurrency, not about who runs the work.
+
 ## Flares and worktree isolation (`#171`)
 
 `flares.rs` and `worktree.rs` implement flare runs over `DelegateTool::run_child` — the same child

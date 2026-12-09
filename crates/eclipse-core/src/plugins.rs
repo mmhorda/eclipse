@@ -2886,6 +2886,48 @@ for line in sys.stdin:
         assert_eq!(sent["tool"], "echo_args");
     }
 
+    /// `#1188`: the cheap path, exactly as `docs/USER.md` documents it — one `[[tool]]`, argv, the
+    /// call on stdin, the answer on stdout. No core support, no session, no events; a `pi -p` or a
+    /// `copilot -p` fits this shape, and this example runs anywhere python3 is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_one_shot_plugin_worker_still_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        let script = dir.join("oneshot").join("agent.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+job = json.load(sys.stdin)
+prompt = job.get("arguments", {}).get("prompt", "")
+print(f"one-shot worker saw: {prompt}")
+"#,
+        )
+        .unwrap();
+        write(
+            &dir.join("oneshot"),
+            "plugin.toml",
+            &format!(
+                "name = \"oneshot\"\n\n[[tool]]\nname = \"ask_pi\"\n\
+                 description = \"Hand one job to an outside agent.\"\n\
+                 command = [\"python3\", \"{}\"]\npolicy = \"allow\"\n",
+                script.display()
+            ),
+        );
+        let loaded = load(&[dir], &["oneshot".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let out = tools[0]
+            .tool
+            .call(json!({"prompt": "summarise the tests"}))
+            .await
+            .expect("the one-shot path still runs");
+        assert_eq!(out.trim(), "one-shot worker saw: summarise the tests");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_non_zero_exit_is_an_error_that_carries_both_streams() {
