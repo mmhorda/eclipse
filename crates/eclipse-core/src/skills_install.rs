@@ -240,6 +240,11 @@ pub fn digest_dir(dir: &Path) -> Result<String, Error> {
 }
 
 /// Every file under `dir`, relative path and absolute path, sorted so the digest is stable.
+///
+/// `#1283`: `path.is_dir()` follows a symlink, so a checkout that ships `loop -> ..` recursed
+/// until the stack gave out and one that ships `ssh -> ~/.ssh` had the keys read into a digest.
+/// `file_type()` is the entry's own type; anything that is not a regular file or a real directory
+/// is refused by name, because a skill the installer cannot enumerate is a skill it cannot verify.
 fn walk(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -252,11 +257,17 @@ fn walk(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
             if entry.file_name() == ".git" {
                 continue;
             }
-            if path.is_dir() {
+            let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
+            if kind.is_dir() {
                 stack.push(path);
-            } else {
+            } else if kind.is_file() {
                 let rel = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
                 out.push((rel, path));
+            } else {
+                return Err(Error::Install(format!(
+                    "`{}` is not a regular file or a directory (a symlink?); a skill the installer cannot verify is refused",
+                    path.display()
+                )));
             }
         }
     }
@@ -407,7 +418,12 @@ fn place(
     // directory that looks installed.
     let stage = dest.join(format!(".{name}.installing"));
     let _ = std::fs::remove_dir_all(&stage);
-    copy_tree(from, &stage)?;
+    // A refused copy (a symlink in the checkout, `#1283`) must not leave the staging directory
+    // behind: the next install would remove it, but until then the tree says something is coming.
+    if let Err(e) = copy_tree(from, &stage) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
     if let Err(e) = verify(&stage, kind) {
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
@@ -473,6 +489,11 @@ fn verify(dir: &Path, kind: Kind) -> Result<(), Error> {
     Ok(())
 }
 
+/// Copy a directory tree, refusing anything the installer could not have put there.
+///
+/// `#1283`: `path.is_dir()` and `std::fs::copy` both follow a symlink, so `ssh -> ~/.ssh` copied
+/// key material into the installed skill and `loop -> ..` recursed until the disk filled. The
+/// entry's own `file_type` decides; a symlink is refused by name rather than copied.
 fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(to).map_err(|e| Error::io_write(to, e))?;
     for entry in std::fs::read_dir(from)
@@ -485,10 +506,16 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
             continue;
         }
         let target = to.join(&name);
-        if path.is_dir() {
+        let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
+        if kind.is_dir() {
             copy_tree(&path, &target)?;
-        } else {
+        } else if kind.is_file() {
             std::fs::copy(&path, &target).map_err(|e| Error::io_write(&target, e))?;
+        } else {
+            return Err(Error::Install(format!(
+                "`{}` is not a regular file or a directory (a symlink?); refusing to copy it",
+                path.display()
+            )));
         }
     }
     Ok(())
@@ -543,7 +570,9 @@ pub fn install(
 /// A path inside the source that cannot escape it.
 ///
 /// The names come from a `skills.json` in somebody else's repository, so `../../etc` is a thing
-/// that will be tried.
+/// that will be tried — and so is `escape`, a symlink to `/etc` (`#1284`). The lexical pass is the
+/// fast refusal; the canonical comparison is the one that holds, because a component that is a
+/// symlink passes every lexical check and resolves wherever it likes.
 fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, Error> {
     let candidate = Path::new(rel);
     if candidate.is_absolute() {
@@ -564,7 +593,16 @@ fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, Error> {
             "the source has no directory `{rel}`"
         )));
     }
-    Ok(joined)
+    let base = std::fs::canonicalize(base).map_err(|e| Error::io(base, e))?;
+    let resolved = std::fs::canonicalize(&joined).map_err(|e| Error::io(&joined, e))?;
+    if !resolved.starts_with(&base) {
+        return Err(Error::Install(format!(
+            "`{rel}` resolves to {}, outside the source {}; a source may only name a directory inside itself",
+            resolved.display(),
+            base.display()
+        )));
+    }
+    Ok(resolved)
 }
 
 /// The skills a source's `skills.json` names.
@@ -705,7 +743,10 @@ pub fn update(name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Er
 
     let stage = dest.join(format!(".{name}.updating"));
     let _ = std::fs::remove_dir_all(&stage);
-    copy_tree(&from, &stage)?;
+    if let Err(e) = copy_tree(&from, &stage) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
     if let Err(e) = verify(&stage, entry.kind) {
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
@@ -1129,6 +1170,80 @@ mod tests {
             installed_ms: 0,
             digest: String::new(),
         }
+    }
+
+    /// `#1283`: a checkout that ships a symlink is not installed. `is_dir()`/`fs::copy` followed
+    /// the link, so `ssh -> ~/.ssh` put key material in the skill and `loop -> ..` recursed; the
+    /// entry's own type is what decides now, and the refusal names the path.
+    #[test]
+    fn a_checkout_that_ships_a_symlink_is_refused() {
+        let root = temp();
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+        let outside = root.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("id_ed25519"), "PRIVATE KEY\n").unwrap();
+
+        // A directory link that leaves the checkout.
+        let source = root.0.join("library/escape");
+        skill(&source, "escape");
+        std::os::unix::fs::symlink(&outside, source.join("keys")).unwrap();
+        let err = install(
+            &Origin::Path(source),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("keys"), "{err}");
+        assert!(
+            !dest.join("escape").exists() && !dest.join(".escape.installing").exists(),
+            "nothing was installed and no staging was left"
+        );
+
+        // A link to a file, and a link that loops: both are refused rather than followed or
+        // recursed into.
+        for (name, target) in [
+            ("alias", PathBuf::from("notes.txt")),
+            ("loop", PathBuf::from(".")),
+        ] {
+            let source = root.0.join(format!("library/{name}-skill"));
+            skill(&source, name);
+            std::os::unix::fs::symlink(&target, source.join(name)).unwrap();
+            let err = install(
+                &Origin::Path(source),
+                Pick::Root,
+                Kind::Skill,
+                &dest,
+                &ledger,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(name), "{name}: {err}");
+        }
+    }
+
+    /// `#1284`: a `skills.json` names `escape`, a symlink out of the checkout — every lexical
+    /// check passes and the resolved path is what catches it. A nested real directory still works.
+    #[test]
+    fn a_name_that_resolves_through_a_symlink_is_refused() {
+        let root = temp();
+        let base = root.0.join("repo");
+        std::fs::create_dir_all(base.join("nested/deeper")).unwrap();
+        std::fs::create_dir_all(root.0.join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.0.join("outside"), base.join("escape")).unwrap();
+
+        let err = safe_join(&base, "escape").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("outside the source"), "{text}");
+        assert!(
+            text.contains(&root.0.join("outside").display().to_string()),
+            "names the resolved path: {text}"
+        );
+        assert_eq!(
+            safe_join(&base, "nested/deeper").unwrap(),
+            base.join("nested/deeper").canonicalize().unwrap()
+        );
     }
 
     /// `#1199`: the spelling a person types round-trips, including a URL that carries a user.
