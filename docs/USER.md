@@ -844,12 +844,21 @@ this check says nothing about them.
 approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux route first
 # approval_timeout_secs = 120   # how long a card waits for you before it is a refusal; 0 waits forever
 history_size = 1000   # arrow-up entries the REPL keeps
+# reasoning_display = "folded"  # "full" draws every reasoning block; "hidden" draws none
+# mcp_startup = "lines"         # "summary" is one line when MCP settles; "off" is failures only
 
 [web]
 # session_ttl_hours = 12   # how long a browser stays signed in; 0 means the default
 # default_profile = "work" # which profile the dashboard serves when none is named
 # terminal = true          # draw the terminal pane: your own shell, in the workspace
 ```
+
+`mcp_startup` is what the interface prints while it starts your `[[mcp]]` servers. `lines` is the
+default and is what every release before the key printed: one line as each server starts, one when
+it settles. `summary` replaces the block with `mcp: 4 servers, 92 tools in 2.1 s`, and `off` prints
+nothing at a start that worked. Neither quiet word can hide a server that **failed**: the sentence
+that says why is printed in every mode, because a flag that makes a broken server look like a fast
+one is worse than the noise it removes. The list is always one command away — `eclipse mcp`.
 
 `approval = "auto"` is the `--yes` flag written down, so it is worth being deliberate about:
 it means a tool whose policy is `ask` runs without showing you what it is about to do. With
@@ -3249,6 +3258,16 @@ when I asked" is the question a background run makes people ask, so the answer c
 that waits for you to poke it. With no tasks at all the line is not drawn — an install that has
 never used `/bg` gains nothing above its prompt.
 
+**What the page tells you about the gateway.** One quiet line above the composer, under the numbers
+the turn cost: `gateway up 37m · 3 restarts · telegram polling 4s ago · dashboard live`. It comes from
+`GET /api/status`, which answers what the process already knows — its own uptime, the restart count
+systemd reported when it started, the address it serves, and one row per adapter lane with the age of
+its last successful poll. A lane that is retrying or has not answered for minutes is amber and names
+its error, so a wedged Telegram poller is visible without a terminal. A gateway started by hand has no
+unit to ask, and then the line says `restarts unknown` rather than `0`. There is no `cli` lane: the CLI
+runs its own agent and talks to the model server directly — it only ever asks the gateway to
+`install`, report `status` or `restart`.
+
 **In the browser.** The dashboard has the same list as a section in the sidebar, under
 `background`, with the count of live runs and the state, age, prompt and last line of each. It is
 absent while there is nothing to show, and it keeps itself current on the event stream the page
@@ -3939,6 +3958,11 @@ fresh one, and the bot keeps its identity — its memory file and instructions a
 **Memory.** A bot writes to its own `MEMORY.md`, never to the human's, and reads its own file at
 startup the way the human's is read. A file that does not exist yet is an empty memory, not an
 error.
+
+**One set of MCP servers, however many bots.** A bot is an identity on the process's own agent, not
+a second process: every bot reaches the same `[[mcp]]` servers your own agent started, so adding a
+bot costs no extra child process, no second initialize and no second copy of a server's schema in
+memory. A gateway with four servers configured runs four, whether it has no bots or five.
 
 **A bot may lead a flare run.** `delegate` is still the same tool: the bot's turn starts the run, the
 run's result lands in the bot's conversation, and each child's transcript stays in its own
@@ -6011,6 +6035,11 @@ add form ready and its preset picker focused). Everything in the view is backed 
   store keeps, read off the row the list already drew, so a rename and a name that lands a few
   seconds after the first turn both appear without a reload. The list gets one more read five
   seconds after a turn ends for exactly that reason: the naming call runs beside the turn.
+- **A session's name is one line.** A title is a sentence and the rail is a list: a long name was
+  allowed to wrap, so one row could be three lines tall while its neighbours were one and the `⋮`
+  drifted away from the name it belonged to. The tail is now hidden behind an ellipsis, and the
+  whole title is on the row as a `title` — hover it, or open `rename`, to read the rest. The find box
+  still matches the whole title, not just what is drawn.
 - **The ⋮ menu on a session.** Each row carries one `⋮` instead of four buttons — at ten sessions
   that was forty controls on screen, with the irreversible one at the same weight as the rest.
   It opens `pin`/`unpin`, `archive`/`unarchive`, `rename`, `copy id` and `delete`, with `delete`

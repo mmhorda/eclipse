@@ -4475,6 +4475,39 @@ The Telegram adapter runs inside `eclipse-gateway` alongside the dashboard and `
 session store: every matched message runs on the bot's existing `Arc<Agent>` from `AppState::bots`
 and reuses `SessionStore::bot_session(<name>)` (`origin = "bot:<name>"`).
 
+**One registry per process, N+1 agents (`#1325`).** A bot agent is a second `Agent`, and the ordinary
+constructor builds a plugin registry — so `Agent::for_bot` used to start every `[[mcp]]` server a
+second time, one fleet per declared bot, each with its own initialize, its own schema in memory and
+its own `docker exec` into whatever container it fronts. A registry belongs to the **process**:
+`Plugins::clone` shares the map of started servers, so `Agent::for_bot_on` hands the bot the
+registry the human's agent already built, `Bots::build` takes it as `Some(&Plugins)`, and
+`with_bots`/`reload_runtime` pass `agent.plugins()`. `None` is the old behaviour, kept for a caller
+with no registry to lend. The consequence to hold on to: one `reload_runtime` restarts one fleet,
+however many bots the config declares.
+
+**What is connected, and what is not (`#1324`).** The dashboard is served by the gateway, so the two
+endpoints it can honestly report are itself: the page (`http://<addr>/`) and `POST /v1/chat/completions`
+behind the bearer token. The **CLI is not an endpoint**: `eclipse` builds its own agent in-process and
+talks to the provider directly, and the only thing it ever asks the gateway is
+`gateway install|status|restart`. A surface that listed `cli` as a lane would be describing an
+architecture this program does not have.
+
+`GET /api/status` answers with the process's own birth certificate — `pid`, `started_at_ms`,
+`uptime_secs`, `endpoints`, `lanes` — behind the page's cookie, because a lane's name and its last
+error describe what this machine is doing (`#425`'s rule); an anonymous caller gets `/healthz`'s one
+word. Every number is something the process already knows: uptime is its own clock, and **`restarts`
+is `NRestarts` read once at startup** (`status::restarts_from_systemd`), because a process cannot know
+how many times it has been replaced and forking `systemctl` per page load would be one fork per tab.
+No unit to read is `null`/`unknown`, never `0` — "nobody could tell me" and "nothing restarted" are
+different answers.
+
+**A lane writes its own row.** `status::Lanes` is a map the poller thread updates (`polling` after a
+`getUpdates` came back, `retrying` on the wedged/error path, `failed` when it could not build its
+client), and the page reads the same map. The page does not probe Telegram — a second poller is an
+HTTP 409 — and it does not read the journal. The **age** is part of the row for a reason: a word is
+written by a thread that can die, so `polling 40m ago` is the line that catches a lane which stopped
+answering while still claiming to be well.
+
 **Secrets stay in `.env`.** `Config::validate_bots` rejects a literal `token` key in `config.toml`
 and requires `token_env` to match `[A-Za-z_][A-Za-z0-9_]*`, never echoing the rejected value.
 `Config::bot_token` resolves `token_env` from the process environment first and `cfg.dotenv` second

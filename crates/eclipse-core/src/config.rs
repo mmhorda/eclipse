@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 16;
+pub const CONFIG_VERSION: u32 = 17;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1359,6 +1359,10 @@ pub struct CliConfig {
     /// stays in the session. `/reasoning` still overrides it for the process, and never writes
     /// back to the file.
     pub reasoning_display: ReasoningDisplay,
+    /// How the MCP startup block is drawn: `lines` (default), `summary` or `off` (`#1322`). Nothing
+    /// about what starts changes — only what is said while it starts. `off` never quiets a server
+    /// that failed: a quiet flag must not make a broken server look like a fast one.
+    pub mcp_startup: McpStartup,
     /// `#825`: how long a card waits for a person before the answer is a refusal by rule. `0`
     /// waits forever. One number for every surface that shows a card — the interface's modal, the
     /// browser's, and the plain terminal prompt — because "how long until nobody answers" is a
@@ -1391,6 +1395,8 @@ impl Default for CliConfig {
             history_size: 1000,
             clear_on_exit: ClearOnExit::Screen,
             reasoning_display: ReasoningDisplay::default(),
+            // `#1322`: drawn exactly as every release before the key did until the file asks for less.
+            mcp_startup: McpStartup::default(),
             approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
         }
     }
@@ -1422,6 +1428,36 @@ impl ReasoningDisplay {
             ReasoningDisplay::Folded => "folded",
             ReasoningDisplay::Full => "full",
             ReasoningDisplay::Hidden => "hidden",
+        }
+    }
+}
+
+/// How the MCP startup block is drawn: `[cli] mcp_startup`.
+///
+/// A display choice, not behaviour — the same kind of key as `reasoning_display`. Every version
+/// before it drew `starting mcp servers…`, one line per server as it started and one when it
+/// settled; that is what `lines` still draws, so a file that sets nothing reads as it did. `off`
+/// quiets the routine lines and keeps a server that failed to start: silence about a broken server
+/// is the one thing this block must never do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpStartup {
+    /// One line as each server starts, one as it settles — what every earlier release drew.
+    #[default]
+    Lines,
+    /// Nothing while they start; one line naming how many servers and tools arrived.
+    Summary,
+    /// Nothing at all for a start that worked. A failure is still named.
+    Off,
+}
+
+impl McpStartup {
+    /// The word this mode is called in the file, for `config check` and `config docs`.
+    pub fn word(self) -> &'static str {
+        match self {
+            McpStartup::Lines => "lines",
+            McpStartup::Summary => "summary",
+            McpStartup::Off => "off",
         }
     }
 }
@@ -6632,6 +6668,24 @@ timeout_secs = 900
         // not prompting someone who asked to be. Refuse instead.
         let err = Config::from_toml_str("[cli]\napproval = \"sometimes\"\n").unwrap_err();
         assert!(err.contains("approval"), "{err}");
+    }
+
+    /// `#1322`: how the MCP startup block is drawn. `lines` is the default and is what every earlier
+    /// release printed, so a file that says nothing cannot change by being old; an unknown word is
+    /// refused rather than silently read as the default.
+    #[test]
+    fn mcp_startup_parses_the_three_words_and_refuses_the_fourth() {
+        let c = Config::from_toml_str("[cli]\nmcp_startup = \"off\"\n").unwrap();
+        assert_eq!(c.cli.mcp_startup, McpStartup::Off);
+        let c = Config::from_toml_str("[cli]\nmcp_startup = \"summary\"\n").unwrap();
+        assert_eq!(c.cli.mcp_startup, McpStartup::Summary);
+
+        let d = Config::from_toml_str("").unwrap();
+        assert_eq!(d.cli.mcp_startup, McpStartup::Lines);
+        assert_eq!(d.cli.mcp_startup.word(), "lines");
+
+        let err = Config::from_toml_str("[cli]\nmcp_startup = \"quiet\"\n").unwrap_err();
+        assert!(err.contains("mcp_startup"), "{err}");
     }
 
     /// `[cli] reasoning_display` and `[web] reasoning_display`: the file's own default for

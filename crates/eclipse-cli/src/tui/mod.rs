@@ -227,7 +227,12 @@ pub fn boot_banner(cfg: &eclipse_core::config::Config, env: eclipse_core::config
     if let Some(profile) = &cfg.profile {
         let _ = writeln!(out, "  profile {profile}");
     }
-    let _ = writeln!(out, "  starting mcp servers…");
+    // `#1322`: `summary` and `off` draw no promise they will not keep — the block that follows is
+    // the one they are asking not to read, and `starting mcp servers…` over an empty screen is
+    // worse than the noise it replaced.
+    if cfg.cli.mcp_startup == eclipse_core::config::McpStartup::Lines {
+        let _ = writeln!(out, "  starting mcp servers…");
+    }
     let _ = out.flush();
 }
 

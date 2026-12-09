@@ -6,6 +6,38 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.1] — 2026-12-09
+
+### Agent
+
+- A bot's agent no longer builds a second plugin registry: `Agent::for_bot_on` takes the registry
+  the process already has, so a gateway with one declared bot stops running two full sets of every
+  `[[mcp]]` server — two initializes, two copies of each schema, two `docker exec` sessions into
+  whatever container a server fronts — and a settings write restarts one fleet instead of N+1
+  (`#1325`).
+
+### Dashboard
+
+- A session's row in the rail is one line, whatever its title costs: the name is ellipsised and the
+  whole title travels in `title=`, in the markup the server prints and in the row the page rebuilds
+  (`#1323`). A long name used to wrap to three rows, which made the list unscannable and left the
+  `⋮` sitting beside a paragraph instead of a name.
+- The page says what the gateway is, in one quiet line above the composer: `gateway up 37m ·
+  3 restarts · telegram polling 4s ago · dashboard live`. `GET /api/status` answers from what the
+  process already knows — its own clock, what systemd said about restarts at startup, the lanes it
+  started — and a lane writes its own row from the thread that polls, so a wedged Telegram poller is
+  a word on screen instead of a line in the journal. Anonymous callers get `/healthz`'s one word;
+  a missing unit reads `restarts unknown`, never `0` (`#1324`).
+
+### Terminal
+
+- `[cli] mcp_startup` decides what the interface prints while it starts your `[[mcp]]` servers:
+  `lines` (the default, and exactly what every earlier release drew), `summary` (one line,
+  `mcp: 4 servers, 92 tools in 2.1 s`) or `off`. A server that failed is named in all three, so a
+  quiet boot can never make a broken server look like a fast one (`#1322`; `CONFIG_VERSION` 17).
+  The sink now carries a structured note instead of a finished sentence, which is what lets a front
+  end say less without parsing its own text.
+
 ## [0.28.0] — 2026-12-09
 
 ### Context

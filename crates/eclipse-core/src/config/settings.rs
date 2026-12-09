@@ -594,6 +594,7 @@ pub fn about(path: &str) -> &'static str {
         ("cli.color", "Colour on a terminal; unset means decide from the stream, and from `NO_COLOR`"),
         ("cli.history_size", "How many commands the REPL remembers for arrow-up"),
         ("cli.markdown", "Markdown in replies; unset means on when colour is on"),
+        ("cli.mcp_startup", "What `eclipse` prints while MCP servers start: `lines`, `summary` or `off`; a failure is always named"),
         ("cli.reasoning_display", "How reasoning is drawn in the terminal: `folded` (default), `full` or `hidden`; `/reasoning` still overrides it for the process"),
         // [context]
         ("context.compact_at", "0–1 share of the window (`context.window_tokens`, else server-advertised) that triggers compaction; 0 = off; `provider.context_budget_tokens` overrides"),
@@ -952,6 +953,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "agent.verify_gate" => &["off", "warn", "block"],
         "cli.approval" => &["ask", "auto", "smart"],
         "cli.clear_on_exit" => &["screen", "all", "off"],
+        "cli.mcp_startup" => &["lines", "summary", "off"],
         "cli.reasoning_display" => &["folded", "full", "hidden"],
         "web.reasoning_display" => &["folded", "full", "hidden"],
         "tools.fetch_html" => &["text", "raw"],
