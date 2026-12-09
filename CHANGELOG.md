@@ -20,6 +20,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   number, and Max has not asked for another). It is a share, not a fixed value, so it follows
   `window_tokens` and the endpoint's advertised window instead of assuming a size.
 
+### Approvals
+
+- A judge that answers `escalate` for everything is now visible instead of silently costing a card
+  per call. `eclipse doctor` gains a `judge` row that reads the judge's rulings in the newest
+  sessions' approval log — at least three, none of them an `allow` — and names the count and the
+  sessions; it stays quiet the moment one call was allowed. A turn in which every gated call was
+  escalated, three or more of them, ends with one sentence on the answer's channel naming the count
+  and the judge's first reason. The failure counter is unchanged: quieting a judge that answers
+  correctly but too cautiously would replace a card with a silent refusal (`#1310`).
+
+
 ## [0.27.0] — 2026-12-09
 
 The first release that carries the audit batch merged into `develop` after 0.26.0 was tagged

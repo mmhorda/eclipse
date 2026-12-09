@@ -49,6 +49,85 @@ const ARGS_BUDGET: usize = 4_000;
 /// A named alias because the closure type is otherwise three lines of noise in every signature.
 pub type RulingLog = std::sync::Arc<dyn Fn(&Pending, &Decision, Option<&str>) + Send + Sync>;
 
+/// How many gated calls a turn needs before "every one of them escalated" is worth a sentence
+/// (`#1310`). One card is a card; three is a route answering by default.
+pub const ESCALATIONS_BEFORE_A_SENTENCE: usize = 3;
+
+/// What the judge did in one run, for the sentence a turn owes when it escalated every call
+/// (`#1310`).
+///
+/// The durable record is `approval_log` and `doctor` reads it. This is the in-process half,
+/// because a turn that cost a card per call has to say so *in the turn*: by the time a person runs
+/// `doctor`, they have already answered the cards.
+#[derive(Debug, Default)]
+pub struct Tally {
+    asked: AtomicUsize,
+    escalated: AtomicUsize,
+    allowed: AtomicUsize,
+    /// The judge's first `escalate` reason, which is what the sentence quotes.
+    first_reason: std::sync::Mutex<Option<String>>,
+}
+
+impl Tally {
+    /// How many calls the judge was consulted for in this run.
+    pub fn asked(&self) -> usize {
+        self.asked.load(Ordering::Relaxed)
+    }
+
+    /// How many of them it sent to the person.
+    pub fn escalated(&self) -> usize {
+        self.escalated.load(Ordering::Relaxed)
+    }
+
+    /// How many it allowed, which is what makes a careful judge not a defect.
+    pub fn allowed(&self) -> usize {
+        self.allowed.load(Ordering::Relaxed)
+    }
+
+    /// One ruling, counted where it happened.
+    fn ruled(&self, ruling: &Ruling) {
+        match ruling {
+            Ruling::Allow => {
+                self.allowed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ruling::Deny(_) => {}
+            Ruling::Escalate(why) => {
+                self.escalated.fetch_add(1, Ordering::Relaxed);
+                let mut first = self.first_reason.lock().unwrap_or_else(|e| e.into_inner());
+                if first.is_none() {
+                    *first = Some(why.clone());
+                }
+            }
+        }
+    }
+
+    /// The one sentence a turn owes when the judge escalated **every** gated call and there were at
+    /// least [`ESCALATIONS_BEFORE_A_SENTENCE`] of them.
+    ///
+    /// `None` when it allowed anything — a working judge asked to be careful is not a defect — and
+    /// `None` for a turn with one card, which is what care looks like. This deliberately does not
+    /// touch [`FAILURES_BEFORE_QUIET`]: quieting a correct-but-timid judge would replace a card
+    /// with a silent refusal, the failure mode `#1271` exists to stop.
+    pub fn sentence(&self) -> Option<String> {
+        let escalated = self.escalated();
+        if escalated < ESCALATIONS_BEFORE_A_SENTENCE || self.allowed() > 0 {
+            return None;
+        }
+        let reason = self
+            .first_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "no reason was given".to_string());
+        let reason: String = reason.chars().take(200).collect();
+        Some(format!(
+            "the judge escalated all {escalated} gated calls in this turn and allowed none — a \
+             route that answers `escalate` for everything is a card per call. Its first reason \
+             was: {reason}"
+        ))
+    }
+}
+
 const SYSTEM: &str = "\
 You decide whether an autonomous coding agent may run one tool call, on behalf of a person who is \
 asleep or busy. You are given the person's current ask and the single call the agent wants to make.
@@ -369,6 +448,8 @@ pub struct Judge<'a> {
     /// seconds later, and it ran. The refusal follows the **effect**: the same path, or the same
     /// bytes in another shape.
     refused: std::sync::Mutex<Vec<Refused>>,
+    /// `#1310`: what this run's rulings came to, so the turn can say it escalated everything.
+    tally: std::sync::Arc<Tally>,
 }
 
 /// One refusal, remembered for the rest of the turn (`#1271`).
@@ -400,12 +481,20 @@ impl<'a> Judge<'a> {
             failures: AtomicUsize::new(0),
             log: None,
             refused: std::sync::Mutex::new(Vec::new()),
+            tally: std::sync::Arc::new(Tally::default()),
         }
     }
 
     /// Record each ruling where a later reader can find it.
     pub fn with_log(mut self, log: RulingLog) -> Self {
         self.log = Some(log);
+        self
+    }
+
+    /// Share this run's counters with whoever built the judge (`#1310`), so the run can say that
+    /// every gated call in it went to a person.
+    pub fn with_tally(mut self, tally: std::sync::Arc<Tally>) -> Self {
+        self.tally = tally;
         self
     }
 
@@ -592,6 +681,8 @@ impl Approver for Judge<'_> {
             return self.inner.answer(&noted).await;
         }
         let ruling = self.consult(call).await;
+        self.tally.asked.fetch_add(1, Ordering::Relaxed);
+        self.tally.ruled(&ruling);
         let decision = match ruling {
             Ruling::Allow => Decision::Allow,
             Ruling::Deny(reason) => Decision::Deny(reason),
