@@ -1245,8 +1245,13 @@ door. Three decisions in the engine are load-bearing:
   run, but installing dependencies is not proof), `build` and `test` always count because a recipe
   declaring neither has checked nothing. An *undeclared* `start` must not count: a library has no
   server, and counting it made every tree unverified forever — caught by the engine's own tests
-  before this shipped. A *declared* `start` is reported where it runs, and reports `Unverified`
-  while the phase is unimplemented.
+  before this shipped. A *declared* `start` is implemented (`serve`): it is launched in its own
+  process group, polled on the recipe's `port` — plus one HTTP request when it names
+  `readiness_path`, any status counting — until it answers or `ready_timeout` runs out, kept alive
+  for the phases after it, and torn down with its group when the run ends. It is `Pass` when it
+  answered, `Fail` with the log's tail when it exited or never answered, and `Unverified` when the
+  recipe declares no `port`, because a server that was only launched is not a server that
+  answers.
 - **Detection proposes and never writes.** `detect` has three arms — a `Cargo.toml`, a
   `package.json` with a `test` script, a single-file `index.html` — and a tree matching none of them
   is `None`, which the CLI turns into a refusal with exit `4`. A harness that invents a recipe and
@@ -1255,25 +1260,45 @@ door. Three decisions in the engine are load-bearing:
   generic detector cannot invent the assertions a game needs, so the honest report is `unverified`
   until the project commits a smoke harness of its own.
 
-Two smaller things in `execute` are traps rather than choices. Both pipes are drained by their own
+Three things in `execute` are traps rather than choices. Both pipes are drained by their own
 threads while the child is polled — reading a child's pipe only after it exits deadlocks on any
 answer larger than a pipe buffer, and the symptom is a phase that "timed out" while the command
-returned in milliseconds. And a phase's output is tail-limited to 4 KiB: the failing line is the
-last thing written, and a phase that printed a megabyte must not cost a megabyte of context.
+returned in milliseconds. The phase runs in its own process group, and a timeout tears the group
+down with the same `end_group` helper the `start` phase uses: killing the shell alone leaves the
+`cargo` or `npm` it spawned running, holding the inherited pipe, and the gate hangs instead of
+failing. And the output is bounded *while it runs* — each drain keeps a ring of 4 KiB, the start log
+is read from a seek to its end, and the report is the last 4 KiB: the failing line is the last thing
+written, and a phase that printed a gigabyte must not cost a gigabyte of memory to say so.
 
 Exit codes live in the CLI, not the engine, because they are a contract with a shell: `0` pass,
-`1` fail, `2` unverified, `4` no recipe.
+`1` fail, `2` unverified, `4` no recipe. `--save` and `--detect-only` answer `2` as well: they write
+or print a recipe and run nothing, so they are not a pass. `--json` is the same contract in another
+dialect — every path, including a tree with no recipe and a recipe that will not parse, prints one
+JSON object with a `verdict` and an `error`.
 
 ### The gate (`#1229` part B)
 
-A command nobody has to run changes nothing, so the runtime runs it. In `run_cancellable_with`, a
-turn that ends in an answer is checked before it is handed back: if this run wrote a file into the
-workspace with `write_file` or `patch`, and the workspace declares a recipe, the recipe is run.
+A command nobody has to run changes nothing, so the runtime runs it — but only what it may. In
+`run_cancellable_with`, a turn that ends in an answer is checked before it is handed back: if this
+run wrote a file into the workspace with `write_file` or `patch`, and the workspace declares a
+recipe, the recipe is considered.
 
-The split is deliberate. `crates/eclipse-core/src/verify_gate.rs` holds the policy — a [`Gate`] mode
-plus a [`Report`] becomes a `Decision` — and it runs no process and touches no state, so the whole
-table is tested without a model or a filesystem. The runtime's part is four lines: record the paths,
-ask, and act.
+Two rules decide whether it is *run*, and both are in `verify_gate::gate`:
+
+- **a recipe this run wrote is never executed.** The run that writes the exam does not sit it, and
+  it does not sit it later in the same run either: the report says the recipe is new and the next
+  run in that directory is held to it. The check runs *before* the command is spawned — as a
+  verdict it was a report about a hole rather than a gate on one.
+- **nothing runs without the permission a typed command needs.** `Consent` is what the registry's
+  `shell` policy says: `allow` runs the recipe unattended, `ask` puts its commands on the run's own
+  approval card (one card, naming every phase), and `deny` — or no shell tool at all — leaves the
+  recipe for a person and reports `unverified`. A new execution path is wired into the rule that
+  already exists, not beside it.
+
+The split is deliberate. `crates/eclipse-core/src/verify_gate.rs` holds the policy — a `Gate` mode
+plus a `Report` becomes a `Decision` — so the whole table is tested without a model or a
+filesystem. The runtime's part is four things: record the paths the tools reported writing, read the
+policy, ask, and act.
 
 - `Pass`, or no recipe, or a run that wrote nothing outside the workspace → `Silent`.
 - `Unverified` → **stated, never blocking**, in every mode. It is the report that nothing was proven;
@@ -1290,9 +1315,12 @@ ask, and act.
 trap for the next caller, and the tests check the table, not the wiring.
 
 Which files count is a stated limit, not a guess: only `write_file` and `patch`, because they name
-the file they write. A `shell` heredoc can write anything and cannot be seen from the runtime, so a
-run that only used shell is not gated. The same limit is why the gate keys on the *workspace* rather
-than on a discovered subdirectory: one tree, one recipe, one report.
+the file they write — and the path is read from the tool's own answer, after it succeeded, so a call
+a policy refused and a write that failed do not count, and a `..` is already resolved when it gets
+here. A `shell` heredoc can write anything and cannot be seen from the runtime, so a run that only
+used shell is not gated; that is why the freshness check keeps a second signal, the recipe file's
+mtime. The gate then judges the deepest directory the writes share, clamped to the workspace:
+`workspace/game/` is a project and `workspace/` is only the directory it sits in.
 
 Nothing about the gate depends on the model's good behaviour: the mode is config, the trigger is a
 tool call that already happened, and the report comes from a process the runtime started.
