@@ -454,11 +454,23 @@ impl Acp {
             .map(|id| id.to_string().trim_matches('"').to_string())
             .unwrap_or_default();
         let call = params.get("toolCall").cloned().unwrap_or(Value::Null);
+        let allow = select_option(params, "allow");
+        if allow.is_none() {
+            // `#1296`: the agent offered no way to say yes, so a card could only be answered
+            // `cancelled` whatever the person pressed. Refuse here, in the protocol's own words,
+            // and never put the question to anybody.
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": value.get("id").cloned().unwrap_or(Value::Null),
+                "result": {"outcome": {"outcome": "cancelled"}},
+            });
+            return vec![Out::Write(reply.to_string())];
+        }
         self.options.insert(
             id.clone(),
             Permission {
                 reply_to: value.get("id").cloned().unwrap_or(Value::Null),
-                allow: select_option(params, "allow"),
+                allow,
             },
         );
         vec![Out::Event(Event::Permission {
@@ -620,18 +632,35 @@ impl Adapter for Acp {
 }
 
 /// The option id an allow should select, if the agent offered one.
+///
+/// `#1296`: `allow_once` wins over `allow_always`. An approval a person gave once must not become a
+/// standing one because the agent happened to list its standing option first — the order of the
+/// agent's list is not a statement about what the person agreed to. Any other `allow*` comes next,
+/// in the agent's own order.
 fn select_option(params: &Value, family: &str) -> Option<String> {
-    params
-        .get("options")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|option| {
-            option
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.starts_with(family))
-        })
-        .and_then(|option| option.get("optionId"))
+    let options = params.get("options").and_then(Value::as_array)?;
+    let mut best: Option<(u8, &Value)> = None;
+    for option in options {
+        let Some(kind) = option.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        if !kind.starts_with(family) {
+            continue;
+        }
+        let rank = match kind {
+            "allow_once" => 0,
+            "allow_always" => 2,
+            _ => 1,
+        };
+        let better = match best {
+            Some((kept, _)) => rank < kept,
+            None => true,
+        };
+        if better {
+            best = Some((rank, option));
+        }
+    }
+    best.and_then(|(_, option)| option.get("optionId"))
         .and_then(Value::as_str)
         .map(str::to_string)
 }
@@ -1148,6 +1177,11 @@ impl Worker {
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
+                // `#1296`: the child is gone, but a worker that backgrounded a daemon left it in
+                // the group this worker owned, and the group outlives its leader. This is the one
+                // call that ends it — returning here left the daemon running with the pipe.
+                #[cfg(unix)]
+                crate::tools::pgroup::kill_now(self.child.id());
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1856,6 +1890,231 @@ with open(counter, "a") as f:
             !written.contains("END"),
             "the worker wrote all eight megabytes while nobody was reading, so the queue grew \
              with it: {written:?}"
+        );
+    }
+
+    /// `#1296`: an approval the person gave once must not become a standing one because the agent
+    /// listed `allow_always` first, and a request with no way to say yes must not put a card in
+    /// front of somebody only to answer `cancelled` whatever they press.
+    const ACP_ALLOW_ALWAYS_FIRST: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+session = None
+prompt_id = None
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sess-1"}})
+    elif method == "session/prompt":
+        session, prompt_id = msg["params"]["sessionId"], msg["id"]
+        send({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission",
+              "params": {"sessionId": session,
+                         "toolCall": {"toolCallId": "t1", "title": "Run the tests",
+                                      "kind": "execute", "status": "pending"},
+                         "options": OPTIONS}})
+    elif msg.get("id") == 77:
+        with open(sys.argv[1], "w") as f:
+            f.write(json.dumps(msg))
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "ran the tests"}}}})
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+
+    fn acp_with_options(options: &str) -> String {
+        ACP_ALLOW_ALWAYS_FIRST.replace("OPTIONS", options)
+    }
+
+    #[tokio::test]
+    async fn an_allow_once_is_preferred_over_a_standing_allow() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let body = acp_with_options(
+            r#"[{"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+                {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"}]"#,
+        );
+        let reply_file = tmp.path().join("reply.json");
+        let mut spec = fake(tmp.path(), "acp-always", &body, Protocol::Acp);
+        spec.command.push(reply_file.display().to_string());
+        let gate = Recorder::new(Decision::Allow);
+        let outcome = run(&spec, "run them", tmp.path(), &gate, &Cancel::new(), None).await;
+        assert_eq!(
+            outcome.answer.as_deref(),
+            Ok("ran the tests"),
+            "{outcome:?}"
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["optionId"], "once",
+            "one approval is `allow_once`, whatever order the agent listed its options in: \
+             {reply:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_way_to_allow_is_refused_without_a_card() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let body =
+            acp_with_options(r#"[{"optionId": "no", "name": "Reject", "kind": "reject_once"}]"#);
+        let reply_file = tmp.path().join("reply.json");
+        let mut spec = fake(tmp.path(), "acp-noallow", &body, Protocol::Acp);
+        spec.command.push(reply_file.display().to_string());
+        let gate = Recorder::new(Decision::Allow);
+        let outcome = run(&spec, "run them", tmp.path(), &gate, &Cancel::new(), None).await;
+        assert!(
+            gate.asked().is_empty(),
+            "there was nothing a person could approve, so nobody was asked: {:#?}",
+            gate.asked()
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["outcome"], "cancelled",
+            "{reply:#?}"
+        );
+        assert_eq!(outcome.answer.as_deref(), Ok("ran the tests"));
+    }
+
+    /// `#1296`: a worker that backgrounds something and exits inside the grace still leaves the
+    /// process group behind when `stop` takes the fast path.
+    const BACKGROUNDS_A_SLEEPER: &str = r#"#!/usr/bin/env python3
+import json, subprocess, sys
+
+sleeper = subprocess.Popen(["sleep", "293.7"])
+with open(sys.argv[1], "w") as f:
+    f.write(str(sleeper.pid))
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "prompt":
+        continue
+    sys.stdout.write(json.dumps({"type": "done", "text": "started it"}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+"#;
+
+    #[tokio::test]
+    async fn a_worker_that_backgrounds_a_daemon_and_exits_leaves_nothing() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("sleeper");
+        let mut spec = fake(
+            tmp.path(),
+            "backgrounds",
+            BACKGROUNDS_A_SLEEPER,
+            Protocol::Jsonl,
+        );
+        spec.command.push(pid_file.display().to_string());
+        let outcome = run(
+            &spec,
+            "do the job",
+            tmp.path(),
+            &Recorder::new(Decision::Allow),
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.answer.as_deref(), Ok("started it"), "{outcome:?}");
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        assert!(!pid.is_empty(), "the fake never started its daemon");
+        let pid: i32 = pid.parse().unwrap();
+        let mut gone = false;
+        for _ in 0..100 {
+            // SAFETY: signal 0 only asks whether the pid exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !gone {
+            // Do not leave a sleeper behind if this is the run that proved the bug.
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .status();
+        }
+        assert!(
+            gone,
+            "pid {pid} outlived the group the worker that owned it left behind"
+        );
+    }
+
+    /// A worker that asks for permission and then waits for the answer.
+    const ASKS_PERMISSION: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def say(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "prompt":
+        say({"type": "permission", "id": "p1", "tool": "patch",
+             "summary": "Edit src/main.rs", "arguments": {"path": "src/main.rs"}})
+    elif msg.get("type") == "decision":
+        say({"type": "done", "text": "answered"})
+"#;
+
+    /// A person who takes their time: the shape of a card nobody has looked at yet.
+    struct Slow(u64);
+
+    #[async_trait]
+    impl Approver for Slow {
+        async fn decide(&self, _call: &Pending) -> Decision {
+            tokio::time::sleep(Duration::from_millis(self.0)).await;
+            Decision::Allow
+        }
+    }
+
+    /// `#1296`: `/stop` and the deadline have to reach a question nobody has answered yet.
+    #[tokio::test]
+    async fn a_cancel_reaches_a_pending_approval() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fake(tmp.path(), "asks", ASKS_PERMISSION, Protocol::Jsonl);
+        let cancel = Cancel::new();
+        let fire = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            fire.cancel();
+        });
+        let started = Instant::now();
+        let outcome = run(&spec, "do the job", tmp.path(), &Slow(5_000), &cancel, None).await;
+        let took = started.elapsed();
+        assert!(
+            outcome.answer.is_err(),
+            "a cancelled run cannot report the answer the worker would have given: {outcome:?}"
+        );
+        assert!(
+            took < Duration::from_millis(2_500),
+            "the cancel waited out the approval instead of reaching it: {took:?}"
         );
     }
 
