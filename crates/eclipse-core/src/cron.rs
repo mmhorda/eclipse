@@ -490,6 +490,13 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
             r.name
         )));
     }
+    if matches!(&r.monitor, Some(Monitor::Script(argv)) if argv.is_empty()) {
+        return Err(Error::Config(format!(
+            "`{}` has an empty `monitor`; a gate that never reads anything would fail on every \
+             tick",
+            r.name
+        )));
+    }
     // A chain that names nothing is a chain that silently hands over no context, and the run looks
     // exactly like a run whose source was empty (`#1189`). Cheap to catch here, and the message
     // says which job is missing.
@@ -1557,6 +1564,17 @@ impl Draft {
             return Err(Error::Config(
                 "a job needs a prompt or a `script`".to_string(),
             ));
+        }
+        // `#1299`: `monitor = []` used to be accepted and became `Monitor::Script(vec![])`, a gate
+        // that can only fail; the tick then reported "an empty monitor command" every minute,
+        // which reads as a broken scheduler rather than a job that was written wrong.
+        if let Some(Monitor::Script(argv)) = &self.monitor {
+            if argv.is_empty() {
+                return Err(Error::Config(
+                    "a `monitor` needs a URL or a command; an empty one would fail on every tick"
+                        .to_string(),
+                ));
+            }
         }
         let schedule = Schedule::parse(&self.schedule)?;
         if let Some(dir) = &self.workdir {
@@ -2721,5 +2739,29 @@ mod tests {
         assert!(set_enabled(&root, "nothing", false).unwrap().is_none());
         assert!(set_enabled(&root, "brief", true).unwrap().unwrap().enabled);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// `#1299`: `monitor = []` used to load as a gate that could only fail, so every tick said
+    /// "an empty monitor command" and read as a broken scheduler rather than a job written wrong.
+    #[test]
+    fn a_monitor_that_names_nothing_is_refused_at_load_and_at_add() {
+        let text = "[[job]]\nname = \"m\"\nschedule = \"every 1h\"\nprompt = \"p\"\nmonitor = []\n";
+        let file: RawFile = toml::from_str(text).unwrap();
+        let err = build_job(file.jobs.into_iter().next().unwrap(), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("empty `monitor`"), "{err}");
+
+        let draft = Draft {
+            name: "m".into(),
+            schedule: "every 1h".into(),
+            prompt: "p".into(),
+            monitor: Some(Monitor::Script(Vec::new())),
+            ..Default::default()
+        };
+        let err = draft.to_job().unwrap_err().to_string();
+        assert!(
+            err.contains("a `monitor` needs a URL or a command"),
+            "{err}"
+        );
     }
 }
