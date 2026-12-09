@@ -1,0 +1,1023 @@
+//! Getting a skill or a plugin onto this machine, and remembering where it came from (`#1199`).
+//!
+//! A skill is a directory with a `SKILL.md`; a plugin is a directory with a `plugin.toml`. Putting
+//! one here is a copy — what this module adds is the three things a copy cannot do: it can say
+//! *where* the copy came from, it can pin that to a commit, and it can refuse to overwrite an edit
+//! the user made after installing.
+//!
+//! There is no registry here and none is needed: a git URL is the host, and an explicit ref is the
+//! contract. A `skills.json` in a source repository is the whole of what a catalog is.
+
+use crate::error::Error;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// What a directory is, which decides what is verified before it is allowed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Skill,
+    Plugin,
+}
+
+impl Kind {
+    fn manifest(self) -> &'static str {
+        match self {
+            Kind::Skill => "SKILL.md",
+            Kind::Plugin => "plugin.toml",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Kind::Skill => "skill",
+            Kind::Plugin => "plugin",
+        }
+    }
+}
+
+/// Where a directory came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// A directory on this machine. Recorded as its canonical path.
+    Path(PathBuf),
+    /// A git repository, optionally at a ref. `github.com/u/r` is expanded to https.
+    Git {
+        url: String,
+        reference: Option<String>,
+    },
+}
+
+impl Origin {
+    /// The one-line spelling this install records and `list` shows back.
+    pub fn describe(&self) -> String {
+        match self {
+            Origin::Path(path) => path.display().to_string(),
+            Origin::Git { url, reference } => match reference {
+                Some(reference) => format!("git:{url}@{reference}"),
+                None => format!("git:{url}"),
+            },
+        }
+    }
+}
+
+/// Parse `git:<url>[@<ref>]` or a path.
+///
+/// The ref is split on the **last** `@`, and only when nothing after it looks like a path, so an
+/// `https://user@host/repo` keeps its user and `git@github.com:u/r` has no ref at all.
+pub fn parse_origin(text: &str) -> Result<Origin, Error> {
+    let Some(rest) = text.strip_prefix("git:") else {
+        let path = PathBuf::from(text);
+        if !path.exists() {
+            return Err(Error::Install(format!(
+                "`{text}` is neither a path that exists nor a `git:` URL"
+            )));
+        }
+        return Ok(Origin::Path(path));
+    };
+    let (url, reference) = match rest.rsplit_once('@') {
+        Some((head, tail)) if !head.is_empty() && !tail.contains('/') && !tail.contains(':') => {
+            (head.to_string(), Some(tail.to_string()))
+        }
+        _ => (rest.to_string(), None),
+    };
+    if url.trim().is_empty() {
+        return Err(Error::Install(format!("`{text}` names no repository")));
+    }
+    Ok(Origin::Git {
+        url: expand(&url),
+        reference,
+    })
+}
+
+/// `github.com/u/r` is not a URL git can clone; `https://` is the default every host understands.
+fn expand(url: &str) -> String {
+    if url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("git://")
+        || url.starts_with("git@")
+        || url.starts_with('/')
+    {
+        url.to_string()
+    } else {
+        format!("https://{url}")
+    }
+}
+
+/// One installed directory, as the ledger keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Installed {
+    pub kind: Kind,
+    pub name: String,
+    /// Where the directory on disk lives, so `list` can match it against a discovered skill.
+    pub dir: String,
+    /// `git:url@ref`, or the path it was copied from.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The commit the ref resolved to. Recorded because a tag can move and a branch always does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub installed_ms: i64,
+    /// A digest of everything installed. An edit after install changes it, which is how `update`
+    /// knows the user's copy is no longer the copy it recorded.
+    pub digest: String,
+}
+
+/// `state/installed.json`: what was put here, by this command, and when.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ledger {
+    #[serde(default)]
+    pub installed: Vec<Installed>,
+}
+
+impl Ledger {
+    pub fn load(path: &Path) -> Result<Self, Error> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| Error::Parse {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(Error::io(path, e)),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), Error> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
+        }
+        let text = serde_json::to_string_pretty(self).expect("a ledger of strings serialises");
+        crate::atomic::write_file_atomically(path, &text).map_err(|e| Error::io_write(path, e))?;
+        Ok(())
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Installed> {
+        self.installed.iter().find(|i| i.name == name)
+    }
+
+    /// The entry whose directory is `dir`, for a `list` that wants to name a skill's origin.
+    pub fn for_dir(&self, dir: &Path) -> Option<&Installed> {
+        self.installed.iter().find(|i| Path::new(&i.dir) == dir)
+    }
+
+    fn record(&mut self, entry: Installed) {
+        self.installed.retain(|i| i.name != entry.name);
+        self.installed.push(entry);
+    }
+}
+
+/// What one install did, for the receipt the command prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    pub entry: Installed,
+    /// Files written, relative to the installed directory.
+    pub files: Vec<(String, u64)>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A directory's content, as one number: paths and bytes, in sorted order.
+///
+/// FNV-1a and not a cryptographic hash — nothing here defends against a forged digest, it detects
+/// an edit, and a digest that two processes disagreed about would make every update a refusal.
+pub fn digest_dir(dir: &Path) -> Result<String, Error> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (rel, path) in walk(dir)? {
+        let mut bytes = rel.to_string_lossy().into_owned().into_bytes();
+        bytes.push(0);
+        bytes.extend(std::fs::read(&path).unwrap_or_default());
+        bytes.push(0xff);
+        for byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// Every file under `dir`, relative path and absolute path, sorted so the digest is stable.
+fn walk(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = std::fs::read_dir(&current).map_err(|e| Error::io(&current, e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // `.git` is not part of what was installed; a source checkout would otherwise make
+            // every digest depend on its own metadata.
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
+                out.push((rel, path));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The files of `dir`, with their sizes: what a receipt and a person both read.
+fn files_of(dir: &Path) -> Result<Vec<(String, u64)>, Error> {
+    Ok(walk(dir)?
+        .into_iter()
+        .map(|(rel, path)| {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            (rel.to_string_lossy().into_owned(), size)
+        })
+        .collect())
+}
+
+/// A temporary directory this process owns, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Result<Self, Error> {
+        // A counter as well as the clock: two tests in one process ask in the same millisecond, and
+        // a shared directory is one test deleting another's root while it works.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "eclipse-{tag}-{}-{}-{n}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&path).map_err(|e| Error::io_write(&path, e))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn git(args: &[&str], cwd: &Path) -> Result<String, Error> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| Error::Install(format!("git is not runnable: {e}")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(Error::Install(format!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            err.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A source, fetched into a temporary directory that lives as long as this value.
+struct Checkout {
+    _guard: Option<TempDir>,
+    dir: PathBuf,
+    commit: Option<String>,
+}
+
+fn fetch(origin: &Origin) -> Result<Checkout, Error> {
+    match origin {
+        Origin::Path(path) => Ok(Checkout {
+            dir: std::fs::canonicalize(path).map_err(|e| Error::io(path, e))?,
+            _guard: None,
+            commit: None,
+        }),
+        Origin::Git { url, reference } => {
+            let guard = TempDir::new("fetch")?;
+            git(&["init", "--quiet"], &guard.0)?;
+            git(&["remote", "add", "origin", url], &guard.0)?;
+            // Fetched by name: `--depth 1` on a branch or a tag is one commit, and a full SHA is
+            // fetched directly. Without one, the default branch.
+            let refspec = reference.clone().unwrap_or_else(|| "HEAD".to_string());
+            git(
+                &["fetch", "--quiet", "--depth", "1", "origin", &refspec],
+                &guard.0,
+            )?;
+            git(&["checkout", "--quiet", "FETCH_HEAD"], &guard.0)?;
+            let commit = Some(git(&["rev-parse", "HEAD"], &guard.0)?);
+            Ok(Checkout {
+                dir: guard.0.clone(),
+                _guard: Some(guard),
+                commit,
+            })
+        }
+    }
+}
+
+/// Which directory inside a source is the thing to install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    /// The source is the directory itself.
+    Root,
+    /// A named subdirectory of the source.
+    Named(String),
+    /// Whatever the source's `skills.json` names.
+    Set,
+}
+
+/// Copy `from` into `dest`, verify it, and hand back the entry.
+fn place(
+    from: &Path,
+    dest: &Path,
+    kind: Kind,
+    origin: &Origin,
+    commit: Option<String>,
+) -> Result<Installed, Error> {
+    if !from.is_dir() {
+        return Err(Error::Install(format!(
+            "`{}` is not a directory",
+            from.display()
+        )));
+    }
+    let name = from
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if crate::cron::validate_job_name(&name).is_err() {
+        return Err(Error::Install(format!(
+            "`{name}` is not usable as a name: letters, digits, `-` and `_`"
+        )));
+    }
+    let target = dest.join(&name);
+    if target.exists() {
+        return Err(Error::Install(format!(
+            "`{name}` is already installed at {}; run `update {name}` (or remove the directory first)",
+            target.display()
+        )));
+    }
+    std::fs::create_dir_all(dest).map_err(|e| Error::io_write(dest, e))?;
+    // Staged next to the target and renamed in: a copy that fails halfway must not leave a
+    // directory that looks installed.
+    let stage = dest.join(format!(".{name}.installing"));
+    let _ = std::fs::remove_dir_all(&stage);
+    copy_tree(from, &stage)?;
+    if let Err(e) = verify(&stage, kind) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+    std::fs::rename(&stage, &target).map_err(|e| Error::io_write(&target, e))?;
+    Ok(Installed {
+        kind,
+        name,
+        dir: target.display().to_string(),
+        source: origin.describe(),
+        reference: match origin {
+            Origin::Git { reference, .. } => reference.clone(),
+            Origin::Path(_) => None,
+        },
+        commit,
+        installed_ms: now_ms(),
+        digest: digest_dir(&target)?,
+    })
+}
+
+/// Every `SKILL.md` (or `plugin.toml`) in a staged directory has to parse.
+///
+/// This is the difference between installing a skill and installing a typo: a `SKILL.md` with no
+/// frontmatter is a directory that silently never appears in the agent's list. Finding that out now
+/// is a message; finding it out in a week is a mystery.
+fn verify(dir: &Path, kind: Kind) -> Result<(), Error> {
+    let manifest = kind.manifest();
+    let mut found = 0usize;
+    for (rel, path) in walk(dir)? {
+        if path.file_name().map(|n| n == manifest) != Some(true) {
+            continue;
+        }
+        found += 1;
+        let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+        match kind {
+            Kind::Skill => {
+                crate::skills::parse(&text)
+                    .map_err(|e| Error::Install(format!("{}: {e}", rel.display())))?;
+            }
+            Kind::Plugin => {
+                // The same check the loader makes, so a plugin that would be skipped at startup
+                // fails here instead of never appearing.
+                let value: toml::Value = toml::from_str(&text)
+                    .map_err(|e| Error::Install(format!("{}: {e}", rel.display())))?;
+                if value
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(Error::Install(format!("{} has no `name`", rel.display())));
+                }
+            }
+        }
+    }
+    if found == 0 {
+        return Err(Error::Install(format!(
+            "there is no `{manifest}` in it, so it is not a {}",
+            kind.noun()
+        )));
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(to).map_err(|e| Error::io_write(to, e))?;
+    for entry in std::fs::read_dir(from)
+        .map_err(|e| Error::io(from, e))?
+        .flatten()
+    {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let target = to.join(&name);
+        if path.is_dir() {
+            copy_tree(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target).map_err(|e| Error::io_write(&target, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Install from `origin`.
+pub fn install(
+    origin: &Origin,
+    pick: Pick,
+    kind: Kind,
+    dest: &Path,
+    ledger_path: &Path,
+) -> Result<Vec<Done>, Error> {
+    let checkout = fetch(origin)?;
+    let picks: Vec<PathBuf> = match &pick {
+        Pick::Root => vec![checkout.dir.clone()],
+        Pick::Named(name) => vec![safe_join(&checkout.dir, name)?],
+        Pick::Set => read_set(&checkout.dir)?
+            .iter()
+            .map(|name| safe_join(&checkout.dir, name))
+            .collect::<Result<_, _>>()?,
+    };
+    if picks.is_empty() {
+        return Err(Error::Install("the set names nothing".to_string()));
+    }
+
+    let mut ledger = Ledger::load(ledger_path)?;
+    let mut placed: Vec<Installed> = Vec::new();
+    for from in picks {
+        match place(&from, dest, kind, origin, checkout.commit.clone()) {
+            Ok(entry) => placed.push(entry),
+            Err(e) => {
+                // A set is one install: a third skill that fails must not leave the first two
+                // behind, because the receipt the person reads never happened.
+                for entry in &placed {
+                    let _ = std::fs::remove_dir_all(&entry.dir);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let mut done = Vec::new();
+    for entry in placed {
+        let files = files_of(Path::new(&entry.dir))?;
+        ledger.record(entry.clone());
+        done.push(Done { entry, files });
+    }
+    ledger.save(ledger_path)?;
+    Ok(done)
+}
+
+/// A path inside the source that cannot escape it.
+///
+/// The names come from a `skills.json` in somebody else's repository, so `../../etc` is a thing
+/// that will be tried.
+fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, Error> {
+    let candidate = Path::new(rel);
+    if candidate.is_absolute() {
+        return Err(Error::Install(format!(
+            "`{rel}` is absolute; a source may only name a directory inside itself"
+        )));
+    }
+    for part in candidate.components() {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Err(Error::Install(format!(
+                "`{rel}` reaches outside the source; a source may only name a directory inside itself"
+            )));
+        }
+    }
+    let joined = base.join(candidate);
+    if !joined.is_dir() {
+        return Err(Error::Install(format!(
+            "the source has no directory `{rel}`"
+        )));
+    }
+    Ok(joined)
+}
+
+/// The skills a source's `skills.json` names.
+#[derive(Debug, Deserialize)]
+struct SetFile {
+    #[serde(default)]
+    skills: Vec<String>,
+}
+
+/// Read `skills.json` from a source, for `--set`.
+pub fn read_set(base: &Path) -> Result<Vec<String>, Error> {
+    let path = base.join("skills.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+    let file: SetFile = serde_json::from_str(&text).map_err(|e| Error::Parse {
+        path: path.clone(),
+        message: e.to_string(),
+    })?;
+    Ok(file.skills)
+}
+
+/// What an update did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    /// The source says the same thing as the installed copy: nothing was written.
+    Same,
+    /// Replaced, with what moved.
+    Replaced {
+        added: Vec<String>,
+        changed: Vec<String>,
+        removed: Vec<String>,
+    },
+}
+
+/// Re-fetch `name` at the ref it was installed at.
+///
+/// A dirty target is a refusal: the edit is the one thing here that cannot be reconstructed, so it
+/// is named rather than overwritten.
+pub fn update(name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Error> {
+    let mut ledger = Ledger::load(ledger_path)?;
+    let entry = ledger
+        .find(name)
+        .cloned()
+        .ok_or_else(|| Error::Install(format!("`{name}` was not installed by this command")))?;
+    let target = PathBuf::from(&entry.dir);
+    if !target.is_dir() {
+        return Err(Error::Install(format!(
+            "`{name}` is not on disk any more ({}); install it again",
+            target.display()
+        )));
+    }
+
+    let origin = match entry.source.strip_prefix("git:") {
+        Some(rest) => Origin::Git {
+            url: expand(rest.split('@').next().unwrap_or(rest)),
+            reference: entry.reference.clone(),
+        },
+        None => Origin::Path(PathBuf::from(&entry.source)),
+    };
+    let checkout = fetch(&origin)?;
+    // The same name has to be found again in the source: a directory named for the skill, else the
+    // source root (a `Pick::Root` install).
+    let from = if checkout.dir.join(name).is_dir() {
+        checkout.dir.join(name)
+    } else {
+        checkout.dir.clone()
+    };
+
+    let upstream = files_of(&from)?;
+    let on_disk = files_of(&target)?;
+    // Dirty is decided against the source, not against the sizes it has now: an edit that keeps a
+    // file's length is still an edit.
+    let differs = |a: &[(String, u64)], b: &[(String, u64)]| {
+        a.len() != b.len()
+            || a.iter()
+                .zip(b.iter())
+                .any(|((ra, sa), (rb, sb))| ra != rb || sa != sb)
+    };
+    let dirty = digest_dir(&target)? != entry.digest;
+    if dirty {
+        // Name what moved, by comparing the copy on disk with the source it claims to be.
+        let mut names: Vec<String> = Vec::new();
+        for (rel, _) in &on_disk {
+            let here = std::fs::read(target.join(rel)).ok();
+            let there = std::fs::read(from.join(rel)).ok();
+            if here != there {
+                names.push(rel.clone());
+            }
+        }
+        for (rel, _) in &upstream {
+            if !on_disk.iter().any(|(r, _)| r == rel) {
+                names.push(format!("{rel} (missing)"));
+            }
+        }
+        return Err(Error::Install(format!(
+            "`{name}` was edited after it was installed ({}); nothing was written — remove it and install again if that is what you want",
+            if names.is_empty() {
+                "contents differ".to_string()
+            } else {
+                names.join(", ")
+            }
+        )));
+    }
+    if digest_dir(&from)? == entry.digest && !differs(&upstream, &on_disk) {
+        return Ok(Changed::Same);
+    }
+
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    for (rel, size) in &upstream {
+        match on_disk.iter().find(|(r, _)| r == rel) {
+            None => added.push(rel.clone()),
+            Some((_, old)) if old != size => changed.push(rel.clone()),
+            Some(_) => {
+                // Same length, different bytes: the digest says so, and a receipt that called this
+                // "unchanged" would be lying about a file it did write.
+                if std::fs::read(target.join(rel)).ok() != std::fs::read(from.join(rel)).ok() {
+                    changed.push(rel.clone());
+                }
+            }
+        }
+    }
+    let removed: Vec<String> = on_disk
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .filter(|rel| !upstream.iter().any(|(r, _)| r == rel))
+        .collect();
+
+    let stage = dest.join(format!(".{name}.updating"));
+    let _ = std::fs::remove_dir_all(&stage);
+    copy_tree(&from, &stage)?;
+    if let Err(e) = verify(&stage, entry.kind) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+    let backup = dest.join(format!(".{name}.previous"));
+    let _ = std::fs::remove_dir_all(&backup);
+    std::fs::rename(&target, &backup).map_err(|e| Error::io_write(&target, e))?;
+    std::fs::rename(&stage, &target).map_err(|e| Error::io_write(&target, e))?;
+    let _ = std::fs::remove_dir_all(&backup);
+
+    let mut entry = entry;
+    entry.digest = digest_dir(&target)?;
+    entry.commit = checkout.commit.clone();
+    entry.installed_ms = now_ms();
+    ledger.record(entry);
+    ledger.save(ledger_path)?;
+    Ok(Changed::Replaced {
+        added,
+        changed,
+        removed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp() -> TempDir {
+        TempDir::new("test").unwrap()
+    }
+
+    /// A skill directory with one file the frontmatter parser accepts.
+    fn skill(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: a test skill\n---\n\nbody\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("notes.txt"), "one\n").unwrap();
+    }
+
+    fn commit(repo: &Path, message: &str) {
+        git(&["add", "-A"], repo).unwrap();
+        git(
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "--quiet",
+                "-m",
+                message,
+            ],
+            repo,
+        )
+        .unwrap();
+    }
+
+    /// `#1199`: a copy records where it came from, and the files it wrote.
+    #[test]
+    fn installing_from_a_path_records_where_it_came_from() {
+        let root = temp();
+        let source = root.0.join("library/my-skill");
+        skill(&source, "my-skill");
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+
+        let done = install(
+            &Origin::Path(source.clone()),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].entry.name, "my-skill");
+        assert_eq!(done[0].entry.kind, Kind::Skill);
+        assert!(
+            done[0].files.iter().any(|(rel, _)| rel == "SKILL.md"),
+            "{:?}",
+            done[0].files
+        );
+        assert!(dest.join("my-skill/SKILL.md").is_file());
+
+        let saved = Ledger::load(&ledger).unwrap();
+        let entry = saved.find("my-skill").expect("recorded");
+        assert_eq!(entry.digest, digest_dir(&dest.join("my-skill")).unwrap());
+        assert_eq!(
+            entry.source,
+            source.canonicalize().unwrap().display().to_string()
+        );
+    }
+
+    /// `#1199`: a ref is pinned to the commit it resolved to, and a moved branch does not change
+    /// what an already-installed copy says it got.
+    #[test]
+    fn a_git_ref_is_pinned_and_the_commit_is_recorded() {
+        let root = temp();
+        let repo = root.0.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&["init", "--quiet"], &repo).unwrap();
+        skill(&repo.join("my-skill"), "my-skill");
+        commit(&repo, "one");
+        git(&["tag", "v1"], &repo).unwrap();
+        let pinned = git(&["rev-parse", "HEAD"], &repo).unwrap();
+
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+        let origin = Origin::Git {
+            url: repo.display().to_string(),
+            reference: Some("v1".to_string()),
+        };
+        let done = install(
+            &origin,
+            Pick::Named("my-skill".into()),
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(done[0].entry.commit.as_deref(), Some(pinned.as_str()));
+        assert_eq!(done[0].entry.reference.as_deref(), Some("v1"));
+        assert_eq!(done[0].entry.source, format!("git:{}@v1", repo.display()));
+
+        // The branch moves; the installed copy still names the commit it was taken at.
+        std::fs::write(repo.join("my-skill/notes.txt"), "two\n").unwrap();
+        commit(&repo, "two");
+        let saved = Ledger::load(&ledger).unwrap();
+        assert_eq!(
+            saved.find("my-skill").unwrap().commit.as_deref(),
+            Some(pinned.as_str())
+        );
+        // The tag still names the commit it named, so an update at `v1` finds nothing to do: that
+        // is the pinning property, and it is why the commit is recorded rather than the tag alone.
+        let changed = update("my-skill", &dest, &ledger).unwrap();
+        assert!(matches!(changed, Changed::Same), "{changed:?}");
+    }
+
+    /// `#1199`: an edited install is a refusal that names the file, and the edit survives it.
+    #[test]
+    fn a_dirty_target_is_a_refusal() {
+        let root = temp();
+        let source = root.0.join("src/my-skill");
+        skill(&source, "my-skill");
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+        install(
+            &Origin::Path(source.clone()),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap();
+
+        std::fs::write(dest.join("my-skill/notes.txt"), "edited\n").unwrap();
+        let err = update("my-skill", &dest, &ledger).unwrap_err();
+        assert!(err.to_string().contains("was edited"), "{err}");
+        assert!(
+            err.to_string().contains("notes.txt"),
+            "names the file: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("my-skill/notes.txt")).unwrap(),
+            "edited\n"
+        );
+    }
+
+    /// `#1199`: a clean target at the same source is `Same`; one whose source moved is replaced
+    /// with a report of what moved.
+    #[test]
+    fn a_clean_update_reports_what_changed() {
+        let root = temp();
+        let source = root.0.join("src/my-skill");
+        skill(&source, "my-skill");
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+        install(
+            &Origin::Path(source.clone()),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(update("my-skill", &dest, &ledger).unwrap(), Changed::Same);
+
+        std::fs::write(source.join("notes.txt"), "two\n").unwrap();
+        std::fs::write(source.join("extra.md"), "new\n").unwrap();
+        match update("my-skill", &dest, &ledger).unwrap() {
+            Changed::Replaced {
+                added,
+                changed,
+                removed,
+            } => {
+                assert_eq!(added, vec!["extra.md".to_string()]);
+                assert_eq!(changed, vec!["notes.txt".to_string()]);
+                assert!(removed.is_empty());
+            }
+            other => panic!("expected a replacement, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(dest.join("my-skill/notes.txt")).unwrap(),
+            "two\n"
+        );
+    }
+
+    /// `#1199`: a directory with no `SKILL.md`, or one that does not parse, fails the install and
+    /// leaves nothing behind — a half-written skill directory is the bug this avoids.
+    #[test]
+    fn a_bad_skill_fails_the_install_and_leaves_nothing() {
+        let root = temp();
+        let source = root.0.join("src/broken");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "no frontmatter here\n").unwrap();
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+        let err = install(
+            &Origin::Path(source),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SKILL.md"), "{err}");
+        assert!(!dest.join("broken").exists(), "nothing was installed");
+        assert!(!dest.join(".broken.installing").exists(), "no staging left");
+        assert!(Ledger::load(&ledger).unwrap().installed.is_empty());
+    }
+
+    /// `#1199`: a set is one install — what `skills.json` names is copied, and a member that does
+    /// not parse takes the whole set with it rather than leaving half a library behind.
+    #[test]
+    fn a_set_installs_what_it_names_and_rolls_back_a_failure() {
+        let root = temp();
+        let source = root.0.join("library");
+        skill(&source.join("one"), "one");
+        skill(&source.join("two"), "two");
+        std::fs::write(
+            source.join("skills.json"),
+            "{\"skills\": [\"one\", \"two\"]}\n",
+        )
+        .unwrap();
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+
+        let done = install(
+            &Origin::Path(source.clone()),
+            Pick::Set,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(
+            done.iter()
+                .map(|d| d.entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+        assert_eq!(Ledger::load(&ledger).unwrap().installed.len(), 2);
+
+        // The same set with a broken second member: the first is removed again.
+        let broken = root.0.join("library2");
+        skill(&broken.join("one"), "one");
+        std::fs::create_dir_all(broken.join("two")).unwrap();
+        std::fs::write(broken.join("two/SKILL.md"), "no frontmatter\n").unwrap();
+        std::fs::write(
+            broken.join("skills.json"),
+            "{\"skills\": [\"one\", \"two\"]}\n",
+        )
+        .unwrap();
+        let dest2 = root.0.join("skills2");
+        let ledger2 = root.0.join("state/installed2.json");
+        let err = install(
+            &Origin::Path(broken),
+            Pick::Set,
+            Kind::Skill,
+            &dest2,
+            &ledger2,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SKILL.md"), "{err}");
+        assert!(
+            !dest2.join("one").exists(),
+            "the first member was rolled back"
+        );
+        assert!(Ledger::load(&ledger2).unwrap().installed.is_empty());
+    }
+
+    /// `#1199`: a plugin is verified by the manifest the loader would read, so a directory that
+    /// would be skipped at startup fails the install instead.
+    #[test]
+    fn a_plugin_is_verified_by_its_manifest() {
+        let root = temp();
+        let dest = root.0.join("plugins");
+        let ledger = root.0.join("state/installed.json");
+
+        let nameless = root.0.join("src/nameless");
+        std::fs::create_dir_all(&nameless).unwrap();
+        std::fs::write(nameless.join("plugin.toml"), "version = \"0.1.0\"\n").unwrap();
+        let err = install(
+            &Origin::Path(nameless),
+            Pick::Root,
+            Kind::Plugin,
+            &dest,
+            &ledger,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no `name`"), "{err}");
+
+        let good = root.0.join("src/good");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(
+            good.join("plugin.toml"),
+            "name = \"good\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let done = install(
+            &Origin::Path(good),
+            Pick::Root,
+            Kind::Plugin,
+            &dest,
+            &ledger,
+        )
+        .unwrap();
+        assert_eq!(done[0].entry.kind, Kind::Plugin);
+        assert!(dest.join("good/plugin.toml").is_file());
+    }
+
+    /// `#1199`: a name that reaches outside the source is refused before anything is read from it.
+    #[test]
+    fn an_absolute_path_in_the_source_is_refused() {
+        let root = temp();
+        let base = root.0.join("repo");
+        std::fs::create_dir_all(&base).unwrap();
+        for bad in ["../../etc", "/etc", "a/../../b"] {
+            let err = safe_join(&base, bad).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("outside the source") || text.contains("is absolute"),
+                "{bad}: {text}"
+            );
+        }
+    }
+
+    /// `#1199`: the spelling a person types round-trips, including a URL that carries a user.
+    #[test]
+    fn a_git_origin_parses_and_expands() {
+        match parse_origin("git:github.com/mmhorda/skills@v1").unwrap() {
+            Origin::Git { url, reference } => {
+                assert_eq!(url, "https://github.com/mmhorda/skills");
+                assert_eq!(reference.as_deref(), Some("v1"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_origin("git:https://git@example.com/x.git").unwrap() {
+            Origin::Git { url, reference } => {
+                assert_eq!(url, "https://git@example.com/x.git");
+                assert_eq!(reference, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_origin("git:").is_err());
+        assert!(parse_origin("/nonexistent/path/here").is_err());
+    }
+}

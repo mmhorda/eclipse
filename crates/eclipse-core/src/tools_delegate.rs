@@ -21,6 +21,7 @@ use crate::session::SessionStore;
 use crate::tools::{truncate, Approver, CallScope, Tool, ToolError, ToolRegistry};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -454,6 +455,8 @@ pub struct DelegateTool {
     /// The loop hooks every child runs with: the parent's, so a child's tool output is
     /// redacted the same way, and into the child's own stored transcript.
     hooks: LoopHooks,
+    /// `#1188`: the programs a job may name with `worker = "…"`.
+    workers: Arc<crate::worker::Set>,
     description: String,
 }
 
@@ -463,6 +466,7 @@ impl DelegateTool {
         tools: Arc<ToolRegistry>,
         store: SessionStore,
         settings: DelegateSettings,
+        workers: Arc<crate::worker::Set>,
     ) -> Self {
         let routes = providers.routes();
         let listed: Vec<String> = routes
@@ -485,11 +489,21 @@ impl DelegateTool {
             },
             providers.default_route(),
         );
+        // `#1188`: an outside agent is offered beside the routes, so "who does this job" is not
+        // only a model choice.
+        let description = match workers.described().is_empty() {
+            true => description,
+            false => format!(
+                "{description} `worker` names an outside agent instead of a route: {}.",
+                workers.described().join(", ")
+            ),
+        };
         Self {
             providers,
             tools,
             store,
             settings,
+            workers,
             hooks: LoopHooks::default(),
             description,
         }
@@ -589,6 +603,10 @@ pub(crate) struct ChildJob<'a> {
     pub prompt: &'a str,
     pub system: Option<&'a str>,
     pub route: &'a str,
+    /// `#1188`: a program that is not this one runs the job, instead of a child agent on `route`.
+    pub worker: Option<&'a str>,
+    /// Where a worker runs. `None` is this process's working directory.
+    pub workspace: Option<&'a Path>,
     pub budget: usize,
     pub origin: ChildOrigin<'a>,
     /// Made by the caller, not here: a flare run's ledger names the child's session before the
@@ -603,16 +621,28 @@ pub(crate) struct ChildJob<'a> {
 /// tried.
 pub struct ChildOutcome {
     pub route: String,
+    /// `#1188`: the worker that ran it, when one did.
+    pub worker: Option<String>,
     pub session_id: String,
     pub answer: std::result::Result<String, String>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub iterations: usize,
+    /// `#1188`: how many calls a worker announced.
+    pub calls: usize,
 }
 
 impl ChildOutcome {
     pub fn failed(&self) -> bool {
         self.answer.is_err()
+    }
+
+    /// What ran, for a sentence a model reads: a worker by its name, a subagent by its route.
+    pub fn what(&self) -> String {
+        match &self.worker {
+            Some(name) => format!("the worker `{name}`"),
+            None => format!("the subagent on route `{}`", self.route),
+        }
     }
 }
 
@@ -638,6 +668,17 @@ impl Tool for DelegateTool {
                     "type": "string",
                     "description": "Which route (model) the subagent runs on. Unset: the \
                                     configured delegate route, else the route this run is on."
+                },
+                "worker": {
+                    "type": "string",
+                    "description": format!(
+                        "An outside agent to run this job instead of a subagent. {}",
+                        if self.workers.described().is_empty() {
+                            "None is configured (`[[worker]]`).".to_string()
+                        } else {
+                            format!("Configured: {}.", self.workers.described().join(", "))
+                        }
+                    )
                 },
                 "system": {
                     "type": "string",
@@ -679,6 +720,9 @@ impl Tool for DelegateTool {
             1 => " (+1 more line)".to_string(),
             n => format!(" (+{n} more lines)"),
         };
+        if let Some(worker) = args.get("worker").and_then(Value::as_str) {
+            return format!("delegate to worker `{worker}`: \"{line}\"{more}");
+        }
         format!(
             "delegate to a subagent on route `{route}`: \"{line}\"{more} \
              (up to {budget} iterations{custom})"
@@ -698,7 +742,22 @@ impl Tool for DelegateTool {
         }
         let system = optional_string(&args, "system")?;
         let budget = budget_arg(&args)?;
-        let route_name = self.resolve_route(&args)?;
+        // `#1188`: a named worker answers instead of a route, so a route is neither resolved nor
+        // required — resolving one first would refuse a job that never needed a model.
+        let worker = match args.get("worker") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => {
+                if self.workers.get(name).is_none() {
+                    return Err(ToolError::InvalidArgs(self.unknown_worker(name)));
+                }
+                Some(name.clone())
+            }
+            Some(_) => return Err(ToolError::InvalidArgs("`worker` is not a string".into())),
+        };
+        let route_name = match &worker {
+            Some(_) => String::new(),
+            None => self.resolve_route(&args)?,
+        };
 
         if scope.run.children.reserve().is_none() {
             return Err(ToolError::Failed(format!(
@@ -719,6 +778,8 @@ impl Tool for DelegateTool {
                     prompt,
                     system,
                     route: &route_name,
+                    worker: worker.as_deref(),
+                    workspace: None,
                     budget,
                     origin: ChildOrigin::Subagent {
                         parent: &scope.run.session,
@@ -750,6 +811,8 @@ impl Tool for DelegateTool {
             outcome.completion_tokens,
             outcome.iterations,
         );
+        // Named before the answer is moved out of it.
+        let what = outcome.what();
         match outcome.answer {
             Ok(reply) => {
                 // The answer is cut to leave room for the footer, which must survive.
@@ -761,8 +824,7 @@ impl Tool for DelegateTool {
                 Ok(format!("{}\n\n{footer}", truncate(reply, room)))
             }
             Err(reason) => Err(ToolError::Failed(format!(
-                "the subagent on route `{}` failed: {reason}\n\n{footer}",
-                outcome.route
+                "{what} failed: {reason}\n\n{footer}"
             ))),
         }
     }
@@ -858,6 +920,88 @@ impl DelegateTool {
         self.store.new_id()
     }
 
+    /// What to say about a worker name that is not configured.
+    fn unknown_worker(&self, name: &str) -> String {
+        let known = self.workers.described();
+        if known.is_empty() {
+            format!("there is no worker `{name}`; no `[[worker]]` is configured")
+        } else {
+            format!(
+                "there is no worker `{name}`; configured: {}",
+                known.join(", ")
+            )
+        }
+    }
+
+    /// One job given to a program that is not this one (`#1188`).
+    ///
+    /// The worker's calls are written into its own session as the assistant-tool-call and
+    /// tool-result rows a builtin's are, so `calls.rs` and the phrase table draw them with the same
+    /// words — a worker's "edit src/main.rs" reads like `patch`'s. Its answer is the answer; a
+    /// worker that exits non-zero is an error, which [`crate::worker::run`] is the only place
+    /// deciding.
+    async fn run_worker(
+        &self,
+        name: &str,
+        job: &ChildJob<'_>,
+        session_id: String,
+        mut outcome: ChildOutcome,
+        approver: &dyn Approver,
+        cancel: &crate::cancel::Cancel,
+    ) -> ChildOutcome {
+        let Some(spec) = self.workers.get(name) else {
+            outcome.answer = Err(self.unknown_worker(name));
+            return outcome;
+        };
+        outcome.route = format!("worker:{name}");
+        let begun = match job.origin {
+            ChildOrigin::Subagent { parent, .. } => {
+                self.store
+                    .begin_subagent(&session_id, parent, &outcome.route)
+            }
+            ChildOrigin::Flare { run, n } => self.store.begin_flare(&session_id, run, n),
+        };
+        if let Err(e) = begun {
+            outcome.answer = Err(format!("the worker could not start: {e}"));
+            return outcome;
+        }
+        let store = self.store.clone();
+        let rows_in = session_id.clone();
+        let sink: crate::worker::Sink = std::sync::Arc::new(move |event| {
+            let row = match event {
+                AgentEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                } => crate::message::Message::assistant_tool_calls(
+                    None,
+                    vec![crate::message::ToolCall {
+                        id: call_id,
+                        kind: "function".to_string(),
+                        function: crate::message::FunctionCall { name, arguments },
+                    }],
+                ),
+                AgentEvent::ToolResult {
+                    call_id, output, ..
+                } => crate::message::Message::tool_result(call_id, output),
+                _ => return,
+            };
+            let _ = store.append(&rows_in, &row);
+        });
+        let workspace = job
+            .workspace
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let run =
+            crate::worker::run(spec, job.prompt, &workspace, approver, cancel, Some(&sink)).await;
+        outcome.calls = run.calls;
+        // The worker's own sentence already names its exit status and says what was wrong; what
+        // `what()` adds is *who* it was, in the sentence the caller writes about a failure.
+        outcome.answer = run.answer;
+        outcome
+    }
+
     /// Run one child to its final answer, on `tools` rather than necessarily this tool's own
     /// registry (`#171`): a flare gets a registry with the write tools taken out.
     ///
@@ -875,12 +1019,19 @@ impl DelegateTool {
         let session_id = job.session_id.to_string();
         let mut outcome = ChildOutcome {
             route: job.route.to_string(),
+            worker: job.worker.map(str::to_string),
             session_id: session_id.clone(),
             answer: Err("the subagent could not start".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
             iterations: 0,
+            calls: 0,
         };
+        if let Some(name) = job.worker {
+            return self
+                .run_worker(name, &job, session_id, outcome, approver, cancel)
+                .await;
+        }
         let route = match self.providers.provider(job.route) {
             Ok(route) => route,
             Err(reason) => {
@@ -1039,6 +1190,153 @@ mod tests {
         }
     }
 
+    /// The protocol the documented one-shot example speaks, and the same one a
+    /// `protocol = "jsonl"` worker does: one prompt in, calls and an answer out (`#1188`).
+    const ONE_SHOT_JSONL: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "prompt":
+        continue
+    sys.stdout.write(json.dumps({"type": "call", "id": "c1", "name": "read_file",
+                                 "arguments": {"path": "Cargo.toml"}}) + "\n")
+    sys.stdout.write(json.dumps({"type": "result", "id": "c1", "ok": True,
+                                 "output": "[package]"}) + "\n")
+    sys.stdout.write(json.dumps({"type": "done", "text": "one call, then done"}) + "\n")
+    sys.stdout.flush()
+"#;
+
+    /// `#1188`: a job that names a worker runs that program instead of a child agent, and the rows
+    /// it produced are in the child's session — the same assistant-tool-call and tool-result rows a
+    /// builtin's call leaves, which is what lets every surface draw them with one table.
+    #[tokio::test]
+    async fn a_delegate_job_runs_on_a_worker_when_one_is_named() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("worker.py");
+        std::fs::write(&script, ONE_SHOT_JSONL).unwrap();
+        let workers = Arc::new(crate::worker::Set::from_config(&[crate::worker::Spec {
+            name: "fake".to_string(),
+            command: vec!["python3".to_string(), script.display().to_string()],
+            protocol: crate::worker::Protocol::Jsonl,
+            env: vec!["PATH".to_string()],
+            timeout_secs: Some(10),
+            policy: Policy::Allow,
+            disabled: false,
+        }]));
+        let providers = Fixed {
+            routes: Vec::new(),
+            default: "local".to_string(),
+        };
+        let tools = Arc::new(ToolRegistry::from_config(
+            &ToolsConfig::default(),
+            tmp.path().to_path_buf(),
+        ));
+        let store = SessionStore::new(tmp.path().join("sessions"));
+        store.append("parent", &Message::user("go")).unwrap();
+        let tool = DelegateTool::new(
+            Arc::new(providers),
+            Arc::clone(&tools),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 4096,
+                max_malformed_calls: 3,
+                tool_concurrency: 1,
+                lock_wait: Duration::from_secs(1),
+            },
+            workers,
+        );
+        let outcome = tool
+            .run_child(
+                Arc::clone(&tools),
+                ChildJob {
+                    session_id: "child-1",
+                    prompt: "read the manifest",
+                    system: None,
+                    route: "",
+                    worker: Some("fake"),
+                    workspace: Some(tmp.path()),
+                    budget: 2,
+                    origin: ChildOrigin::Subagent {
+                        parent: "parent",
+                        route: "fake",
+                    },
+                },
+                &AllowAll,
+                &crate::cancel::Cancel::new(),
+            )
+            .await;
+        assert_eq!(
+            outcome.answer.as_deref(),
+            Ok("one call, then done"),
+            "{:?}",
+            outcome.answer
+        );
+        assert_eq!(outcome.worker.as_deref(), Some("fake"));
+        assert_eq!(outcome.calls, 1, "one call was announced");
+
+        let rows = store.load_records("child-1").unwrap();
+        let calls: Vec<&crate::message::Message> = rows
+            .iter()
+            .map(|r| &r.message)
+            .filter(|m| !m.tool_calls.is_empty())
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "the worker's call is a stored row: {rows:#?}"
+        );
+        assert_eq!(calls[0].tool_calls[0].function.name, "read_file");
+        assert_eq!(
+            calls[0].tool_calls[0].function.arguments,
+            "{\"path\":\"Cargo.toml\"}"
+        );
+        let results = rows
+            .iter()
+            .filter(|r| r.message.role == crate::message::Role::Tool)
+            .count();
+        assert_eq!(results, 1, "and its result is the row beside it: {rows:#?}");
+    }
+
+    /// `#1188`: a worker name that is not configured is a refusal that says what is, before any
+    /// route is looked up — a job handed to a program that does not exist must not be reported as a
+    /// model that does not exist.
+    #[tokio::test]
+    async fn an_unknown_worker_is_refused_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = tool_with(
+            vec![("local", Recording::new(Vec::new(), None))],
+            "local",
+            tmp.path(),
+        );
+        let run = crate::tools::RunScope::new("s1");
+        let err = call(
+            &tool,
+            &run,
+            &AllowAll,
+            json!({"prompt": "hi", "worker": "nope"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no worker `nope`"), "{err}");
+        assert!(err.contains("[[worker]]"), "{err}");
+        assert!(
+            tool.parameters()["properties"]["worker"].is_object(),
+            "the parameter is offered to the model"
+        );
+    }
+
     struct Fixed {
         routes: Vec<(String, Arc<dyn ChatProvider>)>,
         default: String,
@@ -1108,6 +1406,7 @@ mod tests {
                 tool_concurrency: 1,
                 lock_wait: Duration::from_secs(1),
             },
+            Arc::new(crate::worker::Set::default()),
         )
     }
 
@@ -1845,6 +2144,7 @@ mod tests {
                 tool_concurrency: 1,
                 lock_wait: Duration::from_secs(1),
             },
+            Arc::new(crate::worker::Set::default()),
         )
     }
 

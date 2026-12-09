@@ -70,7 +70,11 @@ pub fn table(root: &Path, style: &Style) -> Result<(String, Vec<String>)> {
         out.push_str(&format!(
             "\n{:<name_w$}  {:<18}  {:<20}  {}",
             job.name,
-            job.schedule.describe(),
+            if job.script.is_empty() {
+                job.schedule.describe()
+            } else {
+                format!("{} · script", job.schedule.describe())
+            },
             next,
             last,
             name_w = name_w
@@ -265,6 +269,7 @@ pub async fn run(
     }
 
     let mut failures = 0usize;
+    let mut skipped = 0usize;
     let mut records: Vec<serde_json::Value> = Vec::new();
     for job in &selected {
         // Proof of life between jobs: a tick that legitimately runs longer than the stale mark is
@@ -279,6 +284,69 @@ pub async fn run(
             // the process says so — an exit 0 here told a timer the minute was handled.
             failures += 1;
             break;
+        }
+        // `#1189`: a monitor is the cheap half of a job, checked before anything expensive. An
+        // unchanged reading means the agent is never started — no turn, no tokens, no delivered
+        // message. The first reading always runs: "unchanged" against nothing would swallow the
+        // change that was there before the job learned to look. A monitor that cannot answer is a
+        // run, not a skip, because silence from a broken check reads exactly like silence from a
+        // quiet one.
+        let mut note: Option<String> = None;
+        if let Some(monitor) = &job.monitor {
+            let previous = state.jobs.get(&job.name).cloned().unwrap_or_default();
+            let cwd = job_config(cfg, job)?.workspace_root(&process_env);
+            match cron::monitor_text(monitor, &cwd).await {
+                Ok(text) => {
+                    let hash = cron::fingerprint(&text);
+                    let seen = cron::crop(&text, 8 * 1024);
+                    if !force && previous.monitor_hash.as_deref() == Some(hash.as_str()) {
+                        let at = now_ms() as i64;
+                        {
+                            let entry = state.jobs.entry(job.name.clone()).or_default();
+                            // It did work — it looked — so the schedule stays anchored and the
+                            // listing says why nothing arrived.
+                            entry.last_started_ms = Some(at);
+                            entry.last_finished_ms = Some(at);
+                            entry.last_outcome = Some("skipped, unchanged".to_string());
+                            entry.monitor_text = Some(seen);
+                        }
+                        cron::put_job_state(
+                            root,
+                            &job.name,
+                            &state.jobs.get(&job.name).cloned().unwrap_or_default(),
+                        )?;
+                        skipped += 1;
+                        if !json {
+                            println!(
+                                "{} {} {}",
+                                style.dim("skipped"),
+                                job.name,
+                                style.dim("monitor unchanged")
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(before) = previous.monitor_text.as_deref() {
+                        note = Some(format!(
+                            "The monitor for this job changed since the last run.\n\nBefore:\n{}\n\nNow:\n{}",
+                            before.trim(),
+                            seen.trim()
+                        ));
+                    }
+                    // Written before the run: a run that fails still saw this body, and turning a
+                    // broken agent into a job that re-runs every minute is not a gate.
+                    {
+                        let entry = state.jobs.entry(job.name.clone()).or_default();
+                        entry.monitor_hash = Some(hash);
+                        entry.monitor_text = Some(seen);
+                    }
+                }
+                Err(e) => {
+                    note = Some(format!(
+                        "The monitor for this job could not be read: {e}. Answer from what you can see, and say in your reply that the check failed."
+                    ));
+                }
+            }
         }
         let started = now_ms() as i64;
         {
@@ -296,7 +364,7 @@ pub async fn run(
             &state.jobs.get(&job.name).cloned().unwrap_or_default(),
         )?;
 
-        let outcome = run_one(cfg, job).await;
+        let outcome = run_one(root, cfg, job, note.as_deref()).await;
         let (body, failed) = match outcome {
             Ok((text, hops)) => {
                 let mut body = format!(
@@ -376,14 +444,26 @@ pub async fn run(
         // written is a failed run, and recording "ok" here would show a clean `cron list`
         // and an `"ok": true` for a job that broke its delivery.
         let failed = failed || !problems.is_empty();
+        // `#1189`: a moment is not an interval. A `once` job writes itself disabled after it has
+        // run — once, whatever the outcome — so a later tick cannot repeat it and the file says
+        // what happened instead of promising a next time that will never come.
+        let once = matches!(job.schedule, eclipse_core::cron::Schedule::Once { .. });
+        if once {
+            let mut retired = job.clone();
+            retired.enabled = false;
+            cron::replace_job(root, &retired)?;
+        }
         let finished = now_ms() as i64;
         {
             let entry = state.jobs.entry(job.name.clone()).or_default();
             entry.last_finished_ms = Some(finished);
-            entry.last_outcome = Some(if failed {
-                "failed".to_string()
-            } else {
-                "ok".to_string()
+            // `#1189`: a `once` job says it fired, because "ok" beside a disabled row reads as a
+            // job somebody paused rather than one whose moment has been spent.
+            entry.last_outcome = Some(match (failed, once) {
+                (true, true) => "fired, failed".to_string(),
+                (false, true) => "fired".to_string(),
+                (true, false) => "failed".to_string(),
+                (false, false) => "ok".to_string(),
             });
         }
         // Same shape as the start: this job's entry whole, on top of whatever the file says now.
@@ -423,6 +503,7 @@ pub async fn run(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ran": records.len(),
+                "skipped": skipped,
                 "failed": failures,
                 "jobs": records,
             }))?
@@ -448,9 +529,61 @@ fn job_config(cfg: &Config, job: &Job) -> Result<Config> {
     Ok(job_cfg)
 }
 
+/// The prompt a run actually sends: the job's own words, then what the gate saw (`#1189`).
+///
+/// The agent is told what moved rather than asked to go and look again — the monitor has already
+/// paid for the look. A job whose prompt is empty (a `script`) gets nothing appended, because there
+/// is no agent to tell.
+fn prompt_with(job: &Job, context: &[(String, String)], note: Option<&str>) -> String {
+    let mut text = job.prompt.trim_end().to_string();
+    if text.is_empty() {
+        // A `script` job has no agent to tell.
+        return text;
+    }
+    for (name, body) in context {
+        text.push_str(&format!(
+            "\n\n---\n\n## The most recent run of `{name}`\n\n{}",
+            body.trim()
+        ));
+    }
+    if let Some(note) = note {
+        text.push_str(&format!("\n\n---\n\n{note}"));
+    }
+    text
+}
+
 /// Run one job and return its reply. The hop line is what the run said about fallback, if any.
-async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
+async fn run_one(
+    root: &Path,
+    cfg: &Config,
+    job: &Job,
+    note: Option<&str>,
+) -> Result<(String, Option<String>)> {
     let job_cfg = job_config(cfg, job)?;
+    // `#1189`: a job that is a command is not a prompt with a different cost. No agent, no
+    // session, no provider request — which is what makes a "check the disk at 03:00" job free and
+    // what lets it run on a machine with no endpoint configured at all.
+    if !job.script.is_empty() {
+        return run_script(&job_cfg, job).await;
+    }
+    // `#1189`: a chain is two logs, not a session kept warm. The tick has already written what the
+    // other job last said, so this is a read and nothing else.
+    let mut context: Vec<(String, String)> = Vec::new();
+    for from in &job.context_from {
+        let body = cron::last_run_text(root, from, 8 * 1024)
+            .unwrap_or_else(|| format!("`{from}` has not run yet."));
+        context.push((from.clone(), body));
+    }
+    if job.continuity {
+        if let Some(body) = cron::last_run_text(root, &job.name, 8 * 1024) {
+            context.push((job.name.clone(), body));
+        }
+    }
+    let job = {
+        let mut with = job.clone();
+        with.prompt = prompt_with(job, &context, note);
+        with
+    };
     let agent = Agent::from_config(&job_cfg)?;
 
     // A job may demand a shape, exactly as `run --schema` does: its own field wins, then the
@@ -510,13 +643,68 @@ async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
     Ok((text, hops))
 }
 
+/// Run a `script` job: argv, no shell, its working directory the job's workspace.
+///
+/// The cap is the same one the agent's `shell` tool answers with, so a job that prints a megabyte
+/// does not turn into a megabyte in the state directory and in every `cron list --json`.
+async fn run_script(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
+    let (program, args) = job
+        .script
+        .split_first()
+        .expect("a script job has a program; `to_job` refuses an empty one");
+    let cwd = cfg.workspace_root(&process_env);
+    let out = tokio::process::Command::new(program)
+        .args(args)
+        .current_dir(&cwd)
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("`{program}`: {e}"))?;
+    let mut text = String::new();
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    if !out.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    let cap = cfg.tools.max_output_bytes;
+    if text.len() > cap {
+        let mut cut = cap;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n[output truncated]");
+    }
+    if !out.status.success() {
+        // The output is part of the failure: a script that says why it failed on stderr has said
+        // it in the only place a scheduled job can say anything.
+        return Err(anyhow::anyhow!(
+            "`{program}` exited {}{}",
+            out.status
+                .code()
+                .map_or("by a signal".to_string(), |c| format!("{c}")),
+            if text.trim().is_empty() {
+                String::new()
+            } else {
+                format!(":\n{}", text.trim_end())
+            }
+        ));
+    }
+    Ok((text, None))
+}
+
 /// `eclipse cron add …` — one `[[job]]` block, appended.
 #[allow(clippy::too_many_arguments)]
 pub fn add(
     root: &Path,
     name: &str,
     schedule: &str,
-    prompt: &str,
+    prompt: Option<&str>,
+    script: Vec<String>,
+    monitor: Option<cron::Monitor>,
+    context_from: Vec<String>,
+    continuity: bool,
     deliver: Option<&str>,
     route: Option<&str>,
     workdir: Option<&str>,
@@ -524,6 +712,8 @@ pub fn add(
     schema: Option<&str>,
     style: &Style,
 ) -> Result<()> {
+    // The prompt-side refusals belong to an agent job; a script job has no prompt to refuse.
+    let prompt = prompt.unwrap_or_default();
     // Two checks the page does not make, because they are about this surface: `!command` is a
     // composer gesture, and `--schema` here is a path or an inline document that has to resolve
     // now rather than at 07:30 into a log nobody reads. Everything else is `Draft`'s rule, shared
@@ -551,6 +741,10 @@ pub fn add(
         name: name.to_string(),
         schedule: schedule.to_string(),
         prompt: prompt.to_string(),
+        script,
+        monitor,
+        context_from,
+        continuity,
         deliver: deliver.map(|s| s.to_string()),
         route: route.map(|s| s.to_string()),
         workdir: workdir.map(|s| s.to_string()),
@@ -1139,6 +1333,10 @@ mod tests {
             name: "brief".into(),
             schedule: Schedule::parse("every 1h").unwrap(),
             prompt: "summarise".into(),
+            script: Vec::new(),
+            monitor: None,
+            context_from: Vec::new(),
+            continuity: false,
             enabled: true,
             route: None,
             workdir: workdir.map(|s| s.to_string()),
@@ -1146,6 +1344,32 @@ mod tests {
             deliver: None,
             schema: None,
         }
+    }
+
+    /// `#1189`: what the gate saw travels with the prompt, under one rule rather than a `format!`
+    /// buried in the run.
+    #[test]
+    fn a_note_is_appended_to_the_prompt_and_never_to_a_script_job() {
+        let mut job = job(None);
+        assert_eq!(prompt_with(&job, &[], None), "summarise");
+        let told = prompt_with(&job, &[], Some("Before: a\n\nNow: b"));
+        assert_eq!(told, "summarise\n\n---\n\nBefore: a\n\nNow: b");
+
+        // `#1189`: the chain comes first and the gate's reading last, so the newest fact is the
+        // thing the model reads immediately before its instructions end.
+        let context = vec![(
+            "digest".to_string(),
+            "# digest — ok\n\nthree things".to_string(),
+        )];
+        let with = prompt_with(&job, &context, None);
+        assert!(
+            with.starts_with("summarise\n\n---\n\n## The most recent run of `digest`"),
+            "{with}"
+        );
+        assert!(with.ends_with("three things"), "{with}");
+
+        job.prompt = String::new();
+        assert_eq!(prompt_with(&job, &context, Some("anything")), "");
     }
 
     /// The flag was stored and never read, so a job scoped to a directory wrote into the default

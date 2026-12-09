@@ -1621,6 +1621,143 @@ fn profile_in_the_repl_names_the_file_the_home_and_the_store() {
 ///
 /// The unit is a scratch one and `systemctl` is a stand-in on `PATH`: the live unit on a real box
 /// must never be the thing a test reads.
+/// `#1189`: a moment fires once and the tick writes the retirement, so the next tick has nothing
+/// to do and the file says what happened. The model call cannot connect on purpose — a failed run
+/// still spent the moment, which is exactly the case a crash-then-repeat would get wrong.
+/// `#1189`: the gate. The endpoint is dead on purpose — the first run fails, and that is fine: what
+/// this proves is that a second tick with the same reading does not start anything at all, and a
+/// changed reading does. `--force` is the way past the gate, so the anchor is rewound by hand
+/// instead of forcing.
+#[cfg(unix)]
+#[test]
+fn a_monitor_that_has_not_moved_skips_the_run() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nmax_retries = 0\n",
+    );
+    let root = home.path().join(".eclipse");
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    let watch = home.path().join("watch.txt");
+    std::fs::write(&watch, "a").unwrap();
+    std::fs::write(
+        root.join("cron/jobs.toml"),
+        format!(
+            "[[job]]\nname = \"watch\"\nschedule = \"every 1h\"\nprompt = \"say it\"\n\
+             monitor = [\"/bin/cat\", \"{}\"]\n",
+            watch.display()
+        ),
+    )
+    .unwrap();
+
+    // The first reading always runs: "unchanged" against nothing would swallow a change that was
+    // already there.
+    let first = run(home.path(), &["cron", "run", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(doc["ran"], 1, "{doc}");
+
+    // Rewind the anchor: an hour passed, so the job is due again — and the reading has not moved.
+    let state = root.join("state/cron.json");
+    let rewind = || {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        doc["jobs"]["watch"]["last_started_ms"] = serde_json::json!(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                - 7_200_000
+        );
+        std::fs::write(&state, serde_json::to_string(&doc).unwrap()).unwrap();
+    };
+
+    rewind();
+    let second = run(home.path(), &["cron", "run", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(doc["skipped"], 1, "{doc}");
+    assert_eq!(doc["ran"], 0, "{doc}");
+
+    // The body moves: the next tick runs, and the prompt carries what moved.
+    std::fs::write(&watch, "b").unwrap();
+    rewind();
+    let third = run(home.path(), &["cron", "run", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&third)).unwrap();
+    // The run starts again; its log is the failure, because the endpoint is dead. That the prompt
+    // carried the reading is `prompt_with_note`'s unit test, one layer in.
+    assert_eq!(doc["ran"], 1, "{doc}");
+    assert_eq!(doc["skipped"], 0, "{doc}");
+}
+
+/// `#1189`: a `script` job starts no agent. The endpoint here cannot be reached on purpose, so a
+/// model call would fail the run — and the run has to pass.
+#[cfg(unix)]
+#[test]
+fn a_script_job_runs_with_no_agent_and_no_session() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nmax_retries = 0\n",
+    );
+    let root = home.path().join(".eclipse");
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    std::fs::write(
+        root.join("cron/jobs.toml"),
+        "[[job]]\nname = \"disk\"\nschedule = \"every 1h\"\n\
+         script = [\"/bin/sh\", \"-c\", \"echo forty-two\"]\n",
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["cron", "run", "--force", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["ran"], 1, "{doc}");
+    assert_eq!(doc["jobs"][0]["ok"], true, "{doc}");
+    let log = doc["jobs"][0]["log"].as_str().unwrap();
+    let body = std::fs::read_to_string(log).unwrap();
+    assert!(body.contains("forty-two"), "{body}");
+
+    // No conversation was opened: a script job has no session.
+    let store = std::fs::read_dir(root.join("state"))
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains("sessions"))
+        })
+        .unwrap_or(false);
+    assert!(!store, "a script job created a session store");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_once_job_fires_once_and_retires_itself() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nmax_retries = 0\n",
+    );
+    let root = home.path().join(".eclipse");
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    std::fs::write(
+        root.join("cron/jobs.toml"),
+        "[[job]]\nname = \"one\"\nschedule = \"once 2026-01-01T07:30\"\nprompt = \"say it\"\n",
+    )
+    .unwrap();
+
+    let _ = run(home.path(), &["cron", "run", "--json"]);
+
+    let out = run(home.path(), &["cron", "list", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let job = &doc["jobs"][0];
+    assert_eq!(job["enabled"], false, "{doc}");
+    let outcome = job["last_outcome"].as_str().unwrap_or_default();
+    assert!(outcome.starts_with("fired"), "{doc}");
+
+    // The moment is spent: the next tick has nothing to run.
+    let again = run(home.path(), &["cron", "run", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&again)).unwrap();
+    assert_eq!(doc["ran"], 0, "{doc}");
+}
+
 #[cfg(unix)]
 #[test]
 fn gateway_in_the_repl_reports_the_unit_the_port_and_the_jobs() {
@@ -3262,6 +3399,7 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     };
     for row in [
         "read_file allow builtin yes",
+        "view_image allow builtin yes",
         "write_file allow builtin yes",
         "patch allow builtin yes",
         "execute_code ask builtin yes",
@@ -3287,10 +3425,10 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     );
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
-    // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan` and `#714` added
-    // `question`, so every count here moved by one each time. `shell` is disabled in this config
-    // and so is not in the offered set.
-    assert!(listed.contains("18 offered to the model"), "{listed}");
+    // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan`, `#714` added
+    // `question` and `#1190` added `view_image`, so every count here moved by one each time.
+    // `shell` is disabled in this config and so is not in the offered set.
+    assert!(listed.contains("19 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);
@@ -3348,9 +3486,9 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         flat(&listed).contains("shell ask builtin deferred Run a command"),
         "{listed}"
     );
-    // Eighteen built-ins, of which one is deferred, plus the three that reach it.
+    // Nineteen built-ins, of which one is deferred, plus the three that reach it.
     assert!(
-        listed.contains("21 tools, 20 offered to the model"),
+        listed.contains("22 tools, 21 offered to the model"),
         "{listed}"
     );
     assert!(listed.contains("tool_search"), "{listed}");
@@ -3365,10 +3503,10 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     );
     let listed = stdout(&run(plain.path(), &["tools", "list"]));
     assert!(!listed.contains("tool_search"), "{listed}");
-    // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan` and `#714` added
-    // `question`; every count here moved by one each time, and with nothing deferred there is no
-    // bridge to add three more.
-    assert!(listed.contains("18 offered to the model"), "{listed}");
+    // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan`, `#714` added
+    // `question` and `#1190` added `view_image`; every count here moved by one each time, and with
+    // nothing deferred there is no bridge to add three more.
+    assert!(listed.contains("19 offered to the model"), "{listed}");
 
     // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:
     // the document says what may be called and still describes what may not.
@@ -8865,4 +9003,138 @@ fn a_route_pin_that_does_not_resolve_is_refused_under_a_profile_too() {
             "{args:?} wrote the overlay anyway"
         );
     }
+}
+
+/// A server that accepts the connection and then never answers `initialize` (`#1251`).
+const DEAF_MCP: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    if json.loads(line).get("method") == "initialize":
+        time.sleep(600)
+"#;
+
+/// The two ends of a fresh pty (`#1251`). The terminal attributes and the window size are left to
+/// whatever this process inherits, which is all a test needs.
+#[cfg(unix)]
+fn pty() -> (std::os::unix::io::RawFd, std::os::unix::io::RawFd) {
+    let mut master = -1;
+    let mut slave = -1;
+    // SAFETY: `openpty` writes the two descriptors and reads nothing this process owns.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "could not open a pty: {}",
+        std::io::Error::last_os_error()
+    );
+    (master, slave)
+}
+
+/// `#1251`: opening the terminal must not be a blank wait while the MCP servers start.
+///
+/// The one server here never answers, so the registry cannot settle for thirty seconds. The screen
+/// is read through a pty — the only way the binary takes its interactive path — and it has to show,
+/// well inside that window, both that servers are starting and which one is in flight. A first frame
+/// that waited for the registry would show nothing at all until the window expired.
+#[cfg(unix)]
+#[test]
+fn the_first_frame_does_not_wait_for_mcp() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join(".eclipse/plugins/deaf/server.py");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, DEAF_MCP).unwrap();
+    write_plugin(
+        home.path(),
+        "deaf",
+        &format!(
+            "name = \"deaf\"\n\n[[mcp]]\nname = \"slow\"\ncommand = \"python3\"\nargs = [\"{}\"]\ntimeout_secs = 30\n",
+            script.display()
+        ),
+    );
+    write_config(home.path(), "[plugins]\nenabled = [\"deaf\"]\n");
+
+    let (master, slave) = pty();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        // A route that answers nothing: the registry is built before the first request, so this
+        // test never reaches a model.
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if let Ok(mut text) = screen.lock() {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) };
+        });
+    }
+
+    let began = std::time::Instant::now();
+    let mut text = String::new();
+    while began.elapsed() < Duration::from_secs(5) {
+        text = screen.lock().unwrap().clone();
+        if text.contains("starting mcp servers") && text.contains("starting mcp `slow`") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let took = began.elapsed();
+    let alive = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        text.contains("starting mcp servers"),
+        "the pane said nothing while the registry was building: {text:?}"
+    );
+    assert!(
+        text.contains("starting mcp `slow`"),
+        "the screen did not name the server in flight: {text:?}"
+    );
+    assert!(
+        took < Duration::from_secs(5),
+        "the first content took {took:?}, against a server whose own window is thirty seconds"
+    );
+    assert!(alive, "the process exited instead of waiting: {text:?}");
+    assert!(
+        !text.contains("mcp `slow`:"),
+        "the server never answered, so it cannot have settled: {text:?}"
+    );
 }

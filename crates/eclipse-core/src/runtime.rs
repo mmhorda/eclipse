@@ -325,6 +325,9 @@ pub struct Agent {
     /// `[vision]`: what happens to a picture on a turn (`#346`). Defaulted, so an agent built by
     /// hand keeps its old behaviour exactly — pictures pass through untouched.
     vision: crate::config::VisionConfig,
+    /// `[provider] tool_images` (`#1190`): where a tool's picture goes on the wire. The retry after
+    /// a refused `native` shape turns this into `Followup` for the second attempt.
+    tool_images: crate::config::ToolImages,
     /// The route that describes pictures, when `[vision] route` names one. Built once, here, so a
     /// turn never constructs a provider mid-run and a misconfigured route is a startup error
     /// rather than something found by attaching a screenshot.
@@ -661,6 +664,7 @@ fn registry_sharing_model(
                     tool_concurrency: cfg.tools.concurrency,
                     lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
                 },
+                std::sync::Arc::new(crate::worker::Set::from_config(&cfg.worker)),
             )
             .with_hooks(hooks),
         );
@@ -732,6 +736,9 @@ fn base_registry(
     // is a build with no search, not a tool whose every call fails. A URL that does not parse is a
     // problem for `doctor` and the problems pane, and costs this run only the tool.
     crate::tools_web_search::register(&mut registry, cfg, problems);
+    // `#1190`: a picture the run produced or fetched is something the agent can look at. It reads
+    // a file, confined like `read_file`, and asks wherever reading asks.
+    crate::tools_image::register(&mut registry, workspace, cfg.tools.read_file);
     // `transcribe` and `speak` exist only where `[audio] transcribe` / `[audio] speak` name a
     // route (`#648`).
     crate::tools_audio::register(&mut registry, cfg, workspace, problems);
@@ -934,6 +941,7 @@ impl Agent {
             judge_aux: None,
             judge_name: None,
             vision: crate::config::VisionConfig::default(),
+            tool_images: crate::config::ToolImages::default(),
             sight: None,
             sight_describe: None,
             sight_refused: std::sync::atomic::AtomicBool::new(false),
@@ -1613,6 +1621,12 @@ impl Agent {
     ///
     /// The route arrives with the [`crate::vision::Describe`] the planner reads, so "is it on this
     /// machine" is answered by whoever resolved the route and never re-guessed here (`#356`).
+    /// Where a tool's picture goes on the wire (`#1190`).
+    pub fn with_tool_images(mut self, mode: crate::config::ToolImages) -> Self {
+        self.tool_images = mode;
+        self
+    }
+
     pub fn with_sight(
         mut self,
         vision: crate::config::VisionConfig,
@@ -2104,7 +2118,25 @@ impl Agent {
         env: EnvFn,
         reporting: crate::hooks::Reporting,
     ) -> Result<Self> {
-        Self::from_config_for(cfg, env, reporting, None)
+        Self::from_config_for(
+            cfg,
+            env,
+            reporting,
+            None,
+            crate::plugins::Progress::default(),
+        )
+    }
+
+    /// `#1251`: the same agent, with somewhere to say which MCP server is being started. A front
+    /// end that can draw a line while it waits passes a sink; every other caller uses
+    /// [`Self::from_config_reporting`] and is told nothing.
+    pub fn from_config_progress(
+        cfg: &Config,
+        env: EnvFn,
+        reporting: crate::hooks::Reporting,
+        progress: crate::plugins::Progress,
+    ) -> Result<Self> {
+        Self::from_config_for(cfg, env, reporting, None, progress)
     }
 
     /// `#509`: the agent one bot's conversation runs on.
@@ -2152,6 +2184,7 @@ impl Agent {
             env,
             crate::hooks::Reporting::default(),
             bot.skills.clone(),
+            crate::plugins::Progress::default(),
         )?;
         if let Some(text) = instructions {
             let text = text.trim_end();
@@ -2170,6 +2203,7 @@ impl Agent {
         env: EnvFn,
         reporting: crate::hooks::Reporting,
         skills: Option<Vec<String>>,
+        progress: crate::plugins::Progress,
     ) -> Result<Self> {
         let chain = cfg.chain()?;
         // `#830`: one session, one dial per route. The session carries the two levels that are not
@@ -2182,7 +2216,8 @@ impl Agent {
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env))
             .with_mcp(plugins::McpSettings::from_config(cfg))
-            .with_config_mcp_env(cfg, env);
+            .with_config_mcp_env(cfg, env)
+            .with_progress(progress);
         let mut routes = Vec::with_capacity(chain.routes.len());
         let mut route_dials: Vec<crate::reasoning::Shared> = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {
@@ -2408,7 +2443,8 @@ impl Agent {
             cfg.memory.bank_retain,
             cfg.state_dir(env).ok(),
         )
-        .with_sight(cfg.vision.clone(), sight);
+        .with_sight(cfg.vision.clone(), sight)
+        .with_tool_images(cfg.provider.tool_images);
         // `#1001`: the child tools read the cell the agent writes, so a `/route` set at runtime
         // reaches every subagent and flare — and a pin bounds them the way `--route` does.
         let agent = agent.with_route_override(Arc::clone(&route_cell));
@@ -2695,7 +2731,7 @@ impl Agent {
                 output: output.clone(),
                 is_error: outcome.is_error,
             });
-            let msg = Message::tool_result(&call.id, output);
+            let msg = Message::tool_result_with(&call.id, output, outcome.images);
             self.store.append(id, &msg)?;
             self.store
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
@@ -4126,6 +4162,25 @@ Rules, and an answer that breaks them is thrown away whole:
                 // uploads?") answers a 400 that names `image`, `image_url` or `multimodal`. The
                 // retry then re-sent the identical request, because `sight` finds no picture to
                 // describe, and the user saw the retry's error instead of the real one.
+                // `#1190`: `native` puts a tool's picture inside the `tool` message. A backend
+                // that refuses that shape is not necessarily blind — the same picture in a `user`
+                // message often works — so the retry moves the picture instead of paying for a
+                // description. One attempt, like the description fallback below.
+                let place = patch.tool_images.unwrap_or(self.tool_images);
+                let misplaced = place == crate::config::ToolImages::Native
+                    && messages
+                        .iter()
+                        .any(|m| m.role == crate::message::Role::Tool && !m.images.is_empty())
+                    && reply
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.provider_failure())
+                        .map(crate::vision::refuses_images)
+                        .unwrap_or(false);
+                if misplaced && attempt == 1 {
+                    patch.tool_images = Some(crate::config::ToolImages::Followup);
+                    continue;
+                }
                 let refusable = self.vision.mode == crate::config::VisionMode::Auto
                     && self.sight_describe.is_some()
                     && self.turn_sees(provider)
@@ -4549,7 +4604,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     output: output.clone(),
                     is_error: outcome.is_error,
                 });
-                let msg = Message::tool_result(&call.id, output);
+                let msg = Message::tool_result_with(&call.id, output, outcome.images);
                 self.store.append(session_id, &msg)?;
                 // `#447`: the verdict goes beside the message. A `tool` message is the model's wire
                 // shape and carries no `is_error`, so a replayed row used to read the mark off the
@@ -6910,6 +6965,186 @@ mod tests {
         );
 
         first.await.unwrap().unwrap();
+    }
+
+    /// `#1190`: `native` puts a tool's picture inside the `tool` message. A 400 that names
+    /// `image_url` says the backend will not read that shape — not that it cannot see — so the turn
+    /// is retried once with the picture moved into a message of its own after the call. Asserted on
+    /// the bodies the server received: "the retry happened" is a fact about a request.
+    #[tokio::test]
+    async fn a_route_that_refuses_tool_images_gets_the_followup() {
+        use crate::config::Policy;
+        use crate::config::ToolImages;
+        use crate::tools::ToolOutput;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Shot;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for Shot {
+            fn name(&self) -> &str {
+                "shot"
+            }
+            fn description(&self) -> &str {
+                "take a picture"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                // Never reached: a picture cannot ride in a `String`, so `call_output` is the door.
+                Ok(String::new())
+            }
+            async fn call_output(
+                &self,
+                _args: serde_json::Value,
+                _scope: &crate::tools::CallScope<'_>,
+            ) -> std::result::Result<ToolOutput, crate::tools::ToolError> {
+                Ok(ToolOutput {
+                    text: "a shot".into(),
+                    images: vec![crate::message::ImagePart::new(
+                        "shot.png",
+                        "image/png",
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+                    )],
+                })
+            }
+        }
+
+        const ASK: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"shot","arguments":"{}"}}]}}]}"#;
+        const ANSWERED: &str =
+            r#"{"choices":[{"message":{"role":"assistant","content":"answered"}}]}"#;
+        // The shape a backend sends when it will not take a part inside a `tool` message. The text
+        // names `image_url`, which is what `vision::refuses_images` matches on.
+        const REFUSAL: &str = r#"{"error":{"message":"Invalid value for 'content': unknown variant `image_url`, expected `text`","type":"invalid_request_error"}}"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let request = loop {
+                    let mut chunk = [0u8; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(idx) = text.find("\r\n\r\n") else {
+                        if read == 0 {
+                            return;
+                        }
+                        continue;
+                    };
+                    let len = text[..idx]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if buf.len() >= idx + 4 + len {
+                        break text[idx + 4..].to_string();
+                    }
+                };
+                seen.lock().unwrap().push(request);
+                let (status, body) = match n {
+                    0 => (200, ASK),
+                    1 => (400, REFUSAL),
+                    _ => (200, ANSWERED),
+                };
+                n += 1;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let cfg = crate::config::Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"stub\"\napi_key = \"none\"\ntool_images = \"native\"\nvision = true\n"
+        ))
+        .unwrap();
+
+        let mut reg = ToolRegistry::from_config(&cfg.tools, home.join("ws"));
+        reg.register(Arc::new(Shot), Policy::Allow);
+
+        let a = Agent::new(
+            Arc::new(crate::provider::OpenAiProvider::new(&cfg.provider).unwrap()),
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            6,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_tool_images(ToolImages::Native);
+
+        let id = a.store().new_id();
+        let run = a
+            .run_with(
+                Some(&id),
+                "take a picture",
+                &AllowAll,
+                &|_| {},
+                &Default::default(),
+            )
+            .await
+            .expect("the turn completes after the retry");
+        assert!(run.reply.contains("answered"), "{}", run.reply);
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3, "ask, refusal, retry: {bodies:#?}");
+
+        // The second request is the shape that was refused: the picture is inside the `tool` role.
+        let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        let roles: Vec<&str> = second["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or(""))
+            .collect();
+        let tool_at = roles
+            .iter()
+            .position(|r| *r == "tool")
+            .expect("a tool result");
+        assert!(
+            second["messages"][tool_at]
+                .to_string()
+                .contains("image_url"),
+            "the refused request carried the picture in the tool message: {}",
+            second["messages"][tool_at]
+        );
+
+        // The retry keeps the picture but moves it out of the tool message, where a backend that
+        // only reads words still reads it as a picture.
+        let third: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        let messages = third["messages"].as_array().unwrap();
+        let tool_at = messages
+            .iter()
+            .position(|m| m["role"] == "tool")
+            .expect("the tool result survives the retry");
+        assert!(
+            !messages[tool_at].to_string().contains("image_url"),
+            "the retried tool message still carried the picture: {}",
+            messages[tool_at]
+        );
+        assert!(
+            messages
+                .iter()
+                .skip(tool_at)
+                .any(|m| m.to_string().contains("image_url")),
+            "the picture was dropped instead of moved: {third}"
+        );
     }
 
     /// `#979`: the settled retain awaited the bank with no cancel token, so a person who pressed

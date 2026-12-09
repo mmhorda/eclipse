@@ -71,6 +71,9 @@ pub struct RequestPatch {
     /// The agent's own system prompt is preserved; the history the loop would have sent is not.
     /// Last writer wins, like `preamble`.
     pub history: Option<Vec<Message>>,
+    /// Where a tool's picture goes for this turn (`#1190`). `None` follows
+    /// `[provider] tool_images`; the retry after a refused `native` shape sets `Followup`.
+    pub tool_images: Option<crate::config::ToolImages>,
 }
 
 impl RequestPatch {
@@ -83,6 +86,7 @@ impl RequestPatch {
             && self.extra_params.is_empty()
             && self.documents.is_empty()
             && self.history.is_none()
+            && self.tool_images.is_none()
     }
 
     /// Names of the fields this patch sets, for an error or a log line.

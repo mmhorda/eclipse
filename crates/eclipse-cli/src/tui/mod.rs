@@ -208,6 +208,29 @@ impl Approver for UiApprover {
     }
 }
 
+/// The pane's first lines, printed *before* the registry is built (`#1251`).
+///
+/// It costs nothing and needs no terminal mode of its own: it is written while the process is
+/// still an ordinary program, which is why the servers behind it can be started afterwards without
+/// the frame being held back. Each start then names itself through `Plugins::with_progress`, so the
+/// wait reads as work rather than as a hang.
+pub fn boot_banner(cfg: &eclipse_core::config::Config, env: eclipse_core::config::EnvFn) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout();
+    let workspace = cfg.workspace_root(env);
+    let _ = writeln!(
+        out,
+        "\n  eclipse {}  {}",
+        env!("CARGO_PKG_VERSION"),
+        workspace.display()
+    );
+    if let Some(profile) = &cfg.profile {
+        let _ = writeln!(out, "  profile {profile}");
+    }
+    let _ = writeln!(out, "  starting mcp servers…");
+    let _ = out.flush();
+}
+
 /// Restores the terminal however this function is left, panics included.
 struct Terminal;
 
@@ -221,15 +244,19 @@ struct Terminal;
 pub const LIVE_HEIGHT: u16 = 13;
 
 impl Terminal {
-    fn enter() -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
+    /// `clear` is false when the caller has already printed the boot banner (`#1251`): that text
+    /// stays in the scrollback, and the pane is drawn under it.
+    fn enter(clear: bool) -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
         // A clean slate before the first line: `2J` clears the screen, `H` puts the cursor at the
         // top of it, and `3J` clears the scrollback the shell left behind. Without the third one the
         // banner starts under whatever the last command printed, and the two read as one document.
         // It is also the anchor the inline viewport wants: after a clear-home the cursor is at a
         // known row, so nothing has to be guessed from what was already on screen.
         let mut out = std::io::stdout();
-        let _ = write!(out, "\x1b[2J\x1b[H\x1b[3J");
-        let _ = out.flush();
+        if clear {
+            let _ = write!(out, "\x1b[2J\x1b[H\x1b[3J");
+            let _ = out.flush();
+        }
 
         // No alternate screen, and no mouse reporting, which is what makes the wheel, the text
         // selection, the right-click menu and the clipboard the terminal's own — the same bargain
@@ -297,6 +324,9 @@ pub struct Setup {
     pub update: Option<eclipse_core::update::Watch>,
     /// What the exit does to the screen: `[cli] clear_on_exit`.
     pub clear_on_exit: eclipse_core::config::ClearOnExit,
+    /// Whether the caller has already printed [`boot_banner`] (`#1251`). When it has, the pane is
+    /// drawn under those lines instead of wiping them.
+    pub booted: bool,
     /// Where `[hooks]` hooks put their one-line reports. The full-screen UI owns the terminal,
     /// so a line on stderr would garble the screen or be lost; these are shown as notes when
     /// the run that produced them is done.
@@ -380,6 +410,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         place,
         update,
         clear_on_exit,
+        booted,
         hook_notes,
         sandbox,
         spawner,
@@ -458,7 +489,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         spawner,
     };
 
-    let (guard, mut terminal) = Terminal::enter()?;
+    let (guard, mut terminal) = Terminal::enter(!booted)?;
 
     // What the interface holds about the run in flight: the flag `esc` sets, and the queue Enter
     // fills while the model is working (`#646`). One struct, because a cancel with no queue next

@@ -1039,6 +1039,62 @@ child was built with none, which would have made delegation a way round the filt
 The route's `/model` override is shared through one `Arc<Mutex<Option<String>>>` cell, but only
 for a child on the *selected* route.
 
+## Workers: a program that is not this one (`#1188`)
+
+`worker.rs` is the second way to start work. A subagent is this binary on another route; a worker is
+a different program, driven over a protocol. Everything protocol-shaped lives behind one trait:
+
+```rust
+pub trait Adapter: Send {
+    fn opening(&mut self) -> Vec<String>;
+    fn prompt(&mut self, text: &str) -> Vec<String>;
+    fn read(&mut self, line: &str) -> Result<Vec<Out>, String>;
+    fn answer(&mut self, id: &str, decision: &Decision) -> Option<String>;
+    fn cancel(&mut self) -> Option<String>;
+}
+```
+
+`read` returns [`Out::Event`](crate) for something to report and `Out::Write` for a line to send
+back, which is what lets `acp` answer `session/new` with `session/prompt` without the driver
+knowing that a handshake happened. Two implementations ship: `Jsonl` (one JSON object per line,
+both ways — `prompt`, `call`, `result`, `text`, `permission`, `done`, `error` in; `decision` and
+`stop` out) and `Acp` (JSON-RPC 2.0 over stdio: `initialize` → `session/new` → `session/prompt`,
+`session/update` notifications, `session/request_permission`, and the `stopReason` that ends the
+turn).
+
+**ACP is proven against a fake.** The shapes come from the published v1 schema
+(`agentclientprotocol.com/protocol/v1/schema`) and are exercised by a fake agent in `worker.rs`'s
+tests, because no ACP-speaking binary exists on the machine this was built on. No claim beyond
+that is made anywhere; the first real agent is the real test. Two details the schema decides and a
+guess would have got wrong: a JSON-RPC reply must echo the id with its original type, and
+`session/new` wants an absolute `cwd`.
+
+**One place owns the process.** `Worker` holds the `Child`, `stop()` writes the protocol's goodbye,
+closes stdin (EOF is what ends a `for line in stdin` worker) and then takes the whole process group
+down through `tools::pgroup::kill_now`; `Drop` is the same path. A run that is abandoned — a
+cancelled turn, a panic, a future dropped — therefore leaves no orphan, which is the lesson
+`mcp::Pipe::drop` learned in `#418`. The worker gets the scrubbed child baseline plus the names its
+`env` lists, never this process's provider keys (`#842`).
+
+**The verdict is one function.** `verdict()` decides, in this order: a non-zero exit is a failure
+and the sentence names the code and keeps the stderr tail; then an `error` event; then the text the
+worker said was its answer; then "exited without saying it had finished". The exit status
+outranking the last event is the whole point — the Hermes `pi_worker` emitted `agent_end` on a
+provider failure, so its wrapper reported success for a run that never answered.
+
+**The rows are the existing rows.** Each `Event::Call`/`Event::Result` becomes an
+`AgentEvent::ToolCall`/`ToolResult`, and `DelegateTool::run_worker` writes the pair into the child's
+session as `Message::assistant_tool_calls` and `Message::tool_result`. Nothing in `calls.rs` or
+`present.rs` had to learn about workers: a worker's `read` is `read_file` with a path, so the
+phrase table draws "Reading src/main.rs". ACP names the *kind* of work rather than the tool, so the
+adapter maps `read`/`edit`/`execute`/`search`/`fetch` onto the builtin whose line already exists and
+fills the path from `locations` when `rawInput` has none.
+
+**Reach.** `delegate` takes `worker` next to `route`, and `run_child` branches to `run_worker`
+before it resolves a provider, so a worker job needs no route. `flares` carries `worker` on each job
+and passes it to the same `run_child`; the job's route still names its lane, because the lane is
+about concurrency, not about who runs the work.
+
 ## Flares and worktree isolation (`#171`)
 
 `flares.rs` and `worktree.rs` implement flare runs over `DelegateTool::run_child` — the same child
@@ -1113,6 +1169,23 @@ flares that finished in `State::Done` (failed or dropped flares are discarded):
   `git worktree remove --force`, `git branch -D`, `git worktree prune`, and removes the temporary
   staging directory, so completed, failed, panicked or cancelled (`tokio::select!`-dropped) runs
   leave no worktrees or `eclipse/flare/*` branches behind.
+
+## A tool result is Text, and now also pictures
+
+`Tool::call` answers with a `String`, and that is still true of every built-in: `ToolOutput` wraps
+it, and `From<String>` is what keeps eighteen implementations and every plugin unchanged (`#1190`).
+A tool that produces a picture overrides `call_output` instead — `view_image` is the first — and the
+dispatcher carries the parts onto `ToolOutcome`, into `Message::tool_result_with`, and finally into
+`wire_content`, which already knew how to write an array of parts and writes a plain string when
+there are none. So a text-only result is byte-for-byte what it was, which matters because every
+request rebuilds the session history.
+
+Three rules hold this together. A picture a tool produces goes through `ImagePart::from_bytes`,
+which validates with the same function the attach path uses — a tool must not hand the model
+something `eclipse run --image` would have refused. `view_image` is confined to the workspace and
+follows `read_file`'s policy; it judges a file by its bytes, never its extension, and refuses one
+over the wire limit rather than re-encoding it. And the text half still goes through the hooks and
+the output cap, so a redactor sees what the model sees of the words.
 
 ## One description per tool
 
@@ -1998,6 +2071,22 @@ next section is what it turned into.
 An MCP server is a plugin whose tools are described at runtime instead of in a manifest, so it
 reuses everything the plugin model already promises: a process, a policy per tool, the same
 registry. `mcp.rs` is the client — `initialize`, `tools/list`, `tools/call`, and nothing else.
+
+**The registry does not pay the sum of the starts** (`#1251`). Every enabled server is started on
+its own scoped thread and the registry waits for the slowest of them, so a `docker exec` server and
+an `npx -y` server no longer add their startup times together. Registration still happens in
+declaration order — a name collision has to resolve the same way on every run — and the slot in the
+per-process cache is a `OnceLock`, so a second caller waits for the first start rather than
+beginning another one. `mcp list` is unchanged: it *asks* each server in turn, and its table is a
+report, not the registry.
+
+**The pane is painted before the registry exists** (`#1251`). `tui::boot_banner` writes the version,
+the workspace and `starting mcp servers…` while the process is still an ordinary program, so a
+terminal shows its first lines in milliseconds. The registry is built behind them, and
+`Plugins::with_progress` names each server as it starts and each result as it settles — the same
+sentence the Telegram lane already prints for a tool call. `Terminal::enter` then takes a `clear`
+flag: with a banner already on screen it leaves the scrollback alone and draws the live region under
+those lines.
 
 **Why one entry per server.** The manifest has `[[tool]]`, one tool per block, and `[[mcp]]`, one
 *server* per block, because a filesystem server lists fourteen tools and nobody wants fourteen

@@ -6,6 +6,57 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.26.0] — 2026-12-09
+### Workers
+
+- `[[worker]]` declares a program that is not Eclipse — `command`, `protocol = "jsonl" | "acp"`,
+  `env`, `timeout_secs`, `policy` — and `delegate` / `flares` name it with `worker = "…"` beside
+  `route`. One adapter boundary owns each protocol; the process is owned in one place and its group
+  killed on drop; its calls are stored as the tool-call rows every surface already draws. A worker
+  that exits non-zero, or emits an error event, fails the call by name (`#1188`).
+- The `acp` adapter follows the published v1 schema and is proven against a fake agent only: no
+  ACP-speaking binary is installed here, and the release notes say so rather than implying more
+  (`#1188`).
+### Agent
+
+- A plugin's MCP answer can carry a picture: `image` content items become `ImagePart`s and ride in
+  the transcript under `[provider] tool_images`, and `tool_call` no longer flattens them back into
+  text. `examples/plugins/desktop` (screenshot/move/click/type/key, behind approval) is the first
+  user of it (`#1261`).
+- `eclipse skills install <path|git:url@ref>` copies a skill (or a whole `skills.json` set),
+  verifies every `SKILL.md` before moving it into place, and records source, ref and resolved
+  commit in `state/installed.json`; `skills update` re-fetches a recorded ref and refuses a
+  locally edited target, naming the file. `plugins install`/`update` are the same two commands, and
+  installing a plugin does not trust it (`#1199`).
+
+- Cron jobs chain: `context_from = ["digest"]` hands a job another job's most recent run, and
+  `continuity = true` hands it its own previous one. A name that is not a job above it — including
+  its own — is refused at load (`#1189`).
+
+- A cron job can be gated by a `monitor`: a URL or an argv read every tick, hashed (FNV-1a, stable
+  across processes); an unchanged reading skips the run entirely and says `skipped, unchanged` in
+  the state, a changed one carries the before/after into the prompt, and a monitor that fails is a
+  run rather than silence (`#1189`).
+
+- A cron job can be a command: `script = ["prog", "arg"]` (or `cron add --script …`) runs argv with
+  no shell, no model and no session, and delivers its stdout. A block with both a prompt and a
+  script is refused (`#1189`).
+
+- A tool result can carry pictures: `ToolOutput` wraps the text, the dispatcher carries the parts
+  onto `ToolOutcome`, and the request body sends them in order. Every existing tool compiles
+  unchanged through `From<String>` (`#1190`).
+- `view_image` reads a PNG, JPEG, WebP or GIF inside the workspace and hands it back with the
+  result, so the agent can look at a screenshot or a render it just made (`#1190`).
+- `[provider] tool_images` says where a tool's picture goes on the wire: `followup` (the default)
+  keeps the `tool` message text-only and puts the picture in a `user` message after it, which every
+  OpenAI-compatible endpoint accepts; `native` puts it inside the `tool` message (`#1190`).
+
+- MCP servers start concurrently, so a registry with four of them waits for the slowest instead of
+  the sum. Tool registration keeps declaration order, and the per-process cache waits on a shared
+  start instead of holding the map lock through it (`#1251`).
+- The terminal pane is printed before the registry is built, and each MCP server is named as it
+  starts and settles, so the startup wait reads as work instead of a blank screen (`#1251`).
+
 ## [0.25.4] — 2026-12-09
 ### Agent
 

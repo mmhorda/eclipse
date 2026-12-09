@@ -35,8 +35,8 @@ repository; where something is approximate or missing, it says so.
 - a client for **any OpenAI-compatible `/chat/completions` endpoint that you
   configure**: a local server or a hosted one. Nothing is baked in: there is no default
   endpoint, model or key;
-- an agent loop with fourteen built-in tools, thirteen of them with a policy you set (`deny`,
-  `ask` or `allow`): `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`,
+- an agent loop with fifteen built-in tools, thirteen of them with a policy you set (`deny`,
+  `ask` or `allow`): `read_file`, `view_image`, `write_file`, `patch`, `shell`, `fetch`, `script`,
   `execute_code`, `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`,
   `cronjob_manage` (the last four appear only when there is something for them to do — `skills`
   when skills exist, the cron tool when `[cron]` is on) — and `plan`, the steps of the job in
@@ -1547,6 +1547,96 @@ The child's own session is a row in the store, marked as a child, and
 `--continue` never picks a child session, and the child counts toward `eclipse sessions prune` like
 any other.
 
+### Outside agents: `[[worker]]`
+
+`delegate` and `flares` can hand a job to a program that is not Eclipse — Pi, Copilot,
+Antigravity, anything that speaks the Agent Client Protocol. Declare it once in `config.toml`:
+
+```toml
+[[worker]]
+name = "pi"
+command = ["pi", "--mode", "rpc"]
+protocol = "acp"           # or "jsonl" for a line-protocol CLI
+env = ["PATH", "HOME"]     # names of variables to copy, never values
+timeout_secs = 900
+policy = "ask"
+```
+
+and name it beside the route, so "who does this job" stops being only a model choice:
+
+```text
+delegate to worker `pi`: "Find where Foo is defined." (+1 more line)
+```
+
+The tool takes `worker = "…"` next to `route`; a job that names a worker needs no route at all, and
+one that names neither goes to the delegate route. In `flares` it is a field of each job:
+
+```json
+{"jobs": [{"prompt": "port the parser", "worker": "pi"},
+          {"prompt": "review the tests", "route": "big"}]}
+```
+
+**What a worker costs and what it keeps.** It is one process per call: started when the job starts,
+ended when it answers. Its calls are written into its own session as the rows a builtin's calls
+are, so `eclipse sessions show <id>` and the dashboard draw "Reading src/main.rs" and
+"Running `cargo test`" with the same words they use for `read_file` and `shell` — a worker's edit
+reads like an edit, not like an opaque blob. Its answer is the tool result, followed by the same
+usage line a subagent gets.
+
+**A worker that dies is a failure.** A worker that exits non-zero fails the call and the sentence
+names the status and its stderr; an `error` event fails it even on a clean exit. A worker that says
+it finished and then crashes is *not* a success, which is the mistake that made a wrapper report
+success for a run that never answered.
+
+**Permissions.** A worker's own permission request becomes an ordinary Eclipse approval prompt —
+the same card, the same `y/s/N`, the same pending row if nobody is there. A denial is sent back to
+the worker in its protocol's own words, so it stops rather than guessing.
+
+**Which protocols this build speaks.** `jsonl` is documented in `docs/TECHNICAL.md` and is what the
+tests drive end to end. `acp` is implemented against the published v1 schema and is **proven
+against a fake worker, not against a real agent** — none was installed on the machine this was
+built on. Treat the first real ACP CLI as the first real test.
+
+**A worker picks its own model**, inside its own configuration. Eclipse does not choose it, one
+worker session belongs to one Eclipse turn, and the command is local: there are no remote workers
+over SSH.
+
+### The cheaper path: a one-shot plugin
+
+If all you need is one prompt in and one string out, do not declare a worker — a `[[tool]]` already
+runs an outside binary. One file, `~/.eclipse/plugins/oneshot/plugin.toml`:
+
+```toml
+name = "oneshot"
+
+[[tool]]
+name = "ask_pi"
+description = "Hand one job to an outside agent."
+command = ["python3", "agent.py"]
+policy = "allow"
+```
+
+and `agent.py` beside it, which is the whole protocol: the call arrives as JSON on stdin, the
+answer is what you print.
+
+```python
+#!/usr/bin/env python3
+import json, sys
+
+job = json.load(sys.stdin)
+prompt = job.get("arguments", {}).get("prompt", "")
+print(f"one-shot worker saw: {prompt}")
+```
+
+`eclipse tools list` now shows `ask_pi`, and the model can call it. This example runs anywhere
+python3 does; for a coding CLI the pair becomes `command = ["pi", "-p"]` or
+`command = ["copilot", "-p"]`, which read the prompt from stdin.
+
+What this path does **not** give you: streamed events (a call is one row that appears when it
+finishes), a session, steering or stopping it mid-run, a permission prompt, and a way to tell a
+worker that died mid-run from one that finished — a plugin's non-zero exit is an error, but its
+last line is still the only output there is. Those are what `[[worker]]` is for.
+
 ### Provider failures
 
 What you are told, and what gets retried:
@@ -1835,6 +1925,33 @@ eclipse skills validate        # exit 1, naming each broken skill, if any is bro
 
 `list` prints where it looked when it finds nothing. `view` refuses a broken skill with the
 reason and an unknown name with the names that exist.
+
+**Installing one.** A skill is a directory; getting one onto this machine is a copy, and the copy
+remembers where it came from:
+
+```sh
+eclipse skills install ./my-skills/git-pr-workflow            # from a path
+eclipse skills install git:github.com/mmhorda/skills@v1 --name git-pr-workflow
+eclipse skills install git:github.com/mmhorda/skills@v1 --set  # whatever its skills.json names
+eclipse skills update git-pr-workflow                          # re-fetch at the ref it recorded
+eclipse skills update --all
+eclipse plugins install git:github.com/mmhorda/eclipse-plugins@v1 --name desktop
+```
+
+The ref is the contract: an install records the source, the ref and the **commit** it resolved to,
+in `state/installed.json`, and `list` shows it as `SOURCE` instead of the bare `shared` the copy
+landed in. Every `SKILL.md` is parsed before the directory is moved into place, so a broken skill
+fails the install instead of silently never appearing. `update` re-fetches the recorded ref and
+refuses a target you have edited, naming the file — your edit is the one thing it cannot
+reconstruct. A plugin installs the same way and is **not** trusted by it: its tools still ask until
+`plugins.trust` names it.
+
+**A plugin's tool can show the agent a picture.** An MCP server may answer with an `image` content
+item, and the agent looks at it: the picture rides in the transcript exactly as a built-in tool's
+does, under `[provider] tool_images`. That is what makes `examples/plugins/desktop` worth shipping —
+`desktop_screenshot` returns the screen itself, so the model describes what is there before it
+clicks. A picture over 2 MiB, or in a type the wire cannot carry, is named in the text with the
+reason rather than dropped.
 
 **What the agent can do with skills.** Two tools:
 
@@ -2148,6 +2265,32 @@ Schedules, in **local** time:
 | `hourly` | the same as `every 1h` |
 | `daily 07:30` | every day at that wall-clock time, across DST |
 | `weekly mon 09:00` | every week on that weekday (three-letter name) at that time |
+| `once 2026-12-09T07:30` | a single moment; the job runs once and writes itself disabled (`#1189`) |
+
+**A job can read another job's last run.** `context_from = ["digest"]` (or
+`cron add --context-from digest`) puts the most recent run of `digest` into this job's prompt, under
+a heading, so a "write the weekly" job does not have to redo the daily one. The named job must appear
+above it in the file — a chain names its source, and a typo is refused rather than silently handing
+over nothing. `continuity = true` does the same for the job's own previous run, which is how a
+digest says what changed since yesterday.
+
+**A job can wait for something to change.** `monitor = "https://example.com/feed"` (or
+`monitor = ["/bin/cat", "watch.txt"]` — argv, no shell) is read every tick and costs nothing; the
+agent is only started when the reading differs from the last one, and its prompt says what moved.
+The first tick always runs, because "unchanged" against nothing would swallow a change that was
+already there. A monitor that cannot answer is a run, not a silence — a broken check and a quiet one
+look identical otherwise. `cron add --monitor-url …` / `--monitor-script …` writes one, and
+`--force` runs past the gate.
+
+**A job can be a command instead of a prompt.** `script = ["/usr/bin/df", "-h"]` runs that argv —
+no shell, so there is no quoting to get wrong — and its stdout is the answer. No model is called and
+no session is opened, so it costs nothing and it works on a machine with no endpoint configured;
+`cron add --script /usr/bin/df --script -h --schedule "every 6h" --name disk` writes one. A job is
+one or the other: a block with both a `prompt` and a `script` is refused.
+
+**A `once` job is late, not forgotten.** A moment that passed while the machine was off runs at the
+next tick, and the retirement is written whatever the outcome — a failed run has still spent its
+moment, and repeating it every minute is the opposite of what "once" means.
 
 **A job that has never run starts immediately if it is an interval, and at its next named
 moment if it is not.** Installing the timer at noon does not fire a 07:30 briefing on the spot;

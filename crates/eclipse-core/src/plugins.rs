@@ -474,6 +474,39 @@ fn describe_command(spec: &mcp::Spec) -> String {
 /// manifest is reported once rather than retried behind every command.
 type StartedServer = Result<(Arc<crate::mcp::Server>, Vec<crate::mcp::RemoteTool>), String>;
 
+/// Where a server start is named while it is in flight (`#1251`).
+///
+/// A front end that can draw a line passes one; a one-shot run, cron and the gateway pass nothing
+/// and are told nothing. It is a newtype only because the struct it lives on derives `Debug`, which
+/// a boxed closure does not.
+#[derive(Clone, Default)]
+pub struct Progress(Option<Sink>);
+
+/// The boxed sink [`Progress`] holds: one line, from any thread that is starting a server.
+pub type Sink = Arc<dyn Fn(&str) + Send + Sync>;
+
+impl Progress {
+    pub fn to(sink: Sink) -> Self {
+        Self(Some(sink))
+    }
+
+    fn say(&self, line: &str) {
+        if let Some(sink) = &self.0 {
+            sink(line);
+        }
+    }
+}
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Progress(sink)"
+        } else {
+            "Progress(none)"
+        })
+    }
+}
+
 /// Everything that loaded, and everything that did not (with the reason).
 #[derive(Debug, Clone, Default)]
 pub struct Plugins {
@@ -502,7 +535,14 @@ pub struct Plugins {
     /// MCP servers already started, by `plugin/server`. `tools()` is called more than once in a
     /// process (the startup warnings ask, then the registry asks), and starting a second copy of a
     /// server would double its processes and its memory for nothing.
-    servers: Arc<Mutex<BTreeMap<String, StartedServer>>>,
+    ///
+    /// `#1251`: the map lock is held only long enough to reserve a slot, never across the start
+    /// itself — holding it there serialised every caller, so a concurrent registry build would
+    /// have queued on this mutex and cost the same sum of wall clock. The `OnceLock` in the slot is
+    /// what makes a second caller wait for the first start instead of beginning another one.
+    servers: Arc<Mutex<BTreeMap<String, Arc<std::sync::OnceLock<StartedServer>>>>>,
+    /// Where a start in progress is named (`#1251`), or nothing when the caller cannot draw one.
+    progress: Progress,
 }
 
 impl Plugins {
@@ -510,6 +550,12 @@ impl Plugins {
     /// [`load`], before [`Self::tools`] and [`Self::hooks`] copy it into what they build.
     pub fn with_scripts_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.scripts_dir = dir;
+        self
+    }
+
+    /// Where to name a server while it starts (`#1251`). Set before [`Self::tools`].
+    pub fn with_progress(mut self, progress: Progress) -> Self {
+        self.progress = progress;
         self
     }
 
@@ -889,12 +935,15 @@ impl Plugins {
         }
         let (servers, shadowed) = self.servers(workspace);
         problems.extend(shadowed);
+        // `#502`: the entry is checked once, here, for the transport it names *and* for the fields
+        // that belong to the other one. One place, so a manifest cannot be half-checked — and it
+        // runs before anything starts, so a bad declaration cannot leave the rest half-started
+        // while the problems still follow the file's order.
+        let mut ready: Vec<ServerRef<'_>> = Vec::new();
         for server in servers {
             if server.spec.disabled {
                 continue;
             }
-            // `#502`: the entry is checked once, here, for the transport it names *and* for the
-            // fields that belong to the other one. One place, so a manifest cannot be half-checked.
             if let Err(why) = server.spec.validate_from(server.from_manifest) {
                 problems.push(format!(
                     "{}: mcp `{}`: {why}",
@@ -902,13 +951,47 @@ impl Plugins {
                 ));
                 continue;
             }
-            let (session, tools) = match self.start(server.spec, &server.base, workspace) {
+            ready.push(server);
+        }
+        // `#1251`: servers are independent processes, and `start` blocks on the child's pipe, so
+        // they start on scoped threads and the registry waits for the slowest of them instead of
+        // their sum. The results are collected in declaration order and registered only after
+        // every start has settled, because a name collision has to resolve the same way on every
+        // run.
+        let starts: Vec<StartedServer> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ready
+                .iter()
+                .map(|server| {
+                    self.progress
+                        .say(&format!("starting mcp `{}`", server.spec.name));
+                    let spec = server.spec.clone();
+                    let base = server.base.clone();
+                    scope.spawn(move || self.start(&spec, &base, workspace))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err("mcp: a server panicked while starting".to_string())
+                    })
+                })
+                .collect()
+        });
+        for (server, started) in ready.iter().zip(starts) {
+            let (session, tools) = match started {
                 Ok(started) => started,
                 Err(why) => {
+                    self.progress.say(&why);
                     problems.push(why);
                     continue;
                 }
             };
+            self.progress.say(&format!(
+                "mcp `{}`: {} tools",
+                server.spec.name,
+                tools.len()
+            ));
             for remote in tools {
                 let tool = crate::mcp::McpTool::new(Arc::clone(&session), &remote);
                 let name = tool.name().to_string();
@@ -987,21 +1070,22 @@ impl Plugins {
             return Err("MCP is off for this process (`--no-mcp`)".to_string());
         };
         let key = format!("{}:{}", base.display(), spec.name);
-        let mut cache = self.servers.lock().unwrap_or_else(|e| e.into_inner());
-        cache
-            .entry(key)
-            .or_insert_with(|| {
-                crate::mcp::Server::start(
-                    spec,
-                    base,
-                    workspace,
-                    default_timeout,
-                    &self.secrets,
-                    self.token_dir.as_deref(),
-                )
-                .map_err(|e| format!("mcp `{}`: {e}", spec.name))
-            })
-            .clone()
+        let slot = {
+            let mut cache = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(cache.entry(key).or_default())
+        };
+        slot.get_or_init(|| {
+            crate::mcp::Server::start(
+                spec,
+                base,
+                workspace,
+                default_timeout,
+                &self.secrets,
+                self.token_dir.as_deref(),
+            )
+            .map_err(|e| format!("mcp `{}`: {e}", spec.name))
+        })
+        .clone()
     }
 
     /// Hooks in load order: every plugin's `before_tool` hooks run before any tool.
@@ -2329,6 +2413,208 @@ policy = "allow"
         );
     }
 
+    /// `#1251`: the pane has to be able to say what it is waiting for — every start names itself,
+    /// and every settled start says what it produced.
+    #[test]
+    fn a_start_in_progress_is_named_to_the_sink() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = mcp_plugin(tmp.path(), "");
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&said);
+        let loaded = load(&[dir], &["fs".into()]).with_progress(Progress::to(Arc::new(
+            move |line: &str| {
+                if let Ok(mut lines) = sink.lock() {
+                    lines.push(line.to_string());
+                }
+            },
+        )));
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(tools.len(), 2);
+        let lines = said.lock().unwrap().join("\n");
+        assert!(lines.contains("starting mcp `files`"), "{lines}");
+        assert!(lines.contains("mcp `files`: 2 tools"), "{lines}");
+    }
+
+    /// A server that will not say hello until another one has started (`#1251`). `ROLE` and `GATE`
+    /// are substituted below: the opener touches the gate on `initialize`, the waiter polls for it
+    /// and gives up after ten seconds.
+    ///
+    /// A handshake that depends on a *sibling* is the one shape that proves concurrency without
+    /// reading a clock: started one after another, the waiter can never see its gate, so the
+    /// property fails loudly instead of drifting across a threshold when the runner is loaded.
+    const GATE_FIXTURE: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time, traceback
+
+mode, gate, label = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def log(line):
+    with open(gate + ".log", "a") as f:
+        f.write("%s %s\n" % (label, line))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+log("start pid=%d argv=%r cwd=%r" % (os.getpid(), sys.argv, os.getcwd()))
+
+def wait_for_gate():
+    if mode == "opener":
+        with open(gate, "w") as f:
+            f.write("open")
+        return True
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if os.path.exists(gate):
+            return True
+        time.sleep(0.02)
+    return False
+
+try:
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        msg = json.loads(line)
+        mid, method = msg.get("id"), msg.get("method")
+        log("read %s" % method)
+        if method == "initialize":
+            if not wait_for_gate():
+                log("gave up waiting for the gateway file")
+                sys.exit(1)
+            log("answered initialize")
+            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": label, "version": "0"}}})
+        elif method == "notifications/initialized":
+            pass
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+                {"name": label, "description": "Fixture tool",
+                 "inputSchema": {"type": "object", "properties": {}}}]}})
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+    log("stdin closed")
+except Exception:
+    log("traceback: " + traceback.format_exc().replace("\n", " | "))
+    raise
+"#;
+
+    /// One gate server: `plugin` names the directory and the tool, `mode` is `opener` or `waiter`.
+    fn gate_server(tmp: &Path, plugin: &str, mode: &str, gate: &Path) -> PathBuf {
+        let dir = tmp.join("plugins");
+        let script = dir.join(plugin).join("server.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, GATE_FIXTURE).unwrap();
+        write(
+            &dir.join(plugin),
+            "plugin.toml",
+            &format!(
+                "name = \"{plugin}\"\n\n[[mcp]]\nname = \"{plugin}\"\ncommand = \"python3\"\n\
+                 args = [\"{}\", \"{mode}\", \"{}\", \"{plugin}\"]\ncwd = \"plugin\"\n\
+                 timeout_secs = 12\n",
+                script.display(),
+                gate.display()
+            ),
+        );
+        dir
+    }
+
+    /// `#1251`: two servers, where the first one asked cannot say hello until the second has
+    /// started. Serial starts deadlock the pair until the waiter's ten-second deadline expires and
+    /// leaves a problem; concurrent starts finish in a moment and register both tools in
+    /// declaration order.
+    #[test]
+    fn a_server_that_waits_for_its_sibling_is_not_started_after_it() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = tmp.path().join("gate");
+        let dir = gate_server(tmp.path(), "aaa-waits", "waiter", &gate);
+        gate_server(tmp.path(), "zzz-opens", "opener", &gate);
+        let loaded = load(&[dir], &["aaa-waits".into(), "zzz-opens".into()]);
+        let began = std::time::Instant::now();
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        let took = began.elapsed();
+        let log = std::fs::read_to_string(gate.with_extension("log")).unwrap_or_default();
+        assert!(
+            problems.is_empty(),
+            "the waiter never saw its sibling start: {problems:?}\nlog:\n{log}"
+        );
+        let order: Vec<String> = tools.iter().map(|t| t.tool.name().to_string()).collect();
+        assert_eq!(order.len(), 2, "{order:?}");
+        assert!(
+            order[0].contains("aaa-waits") && order[1].contains("zzz-opens"),
+            "tools follow declaration order, not finish order: {order:?}"
+        );
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// A server that accepts the connection and then never answers (`#1251`): `initialize` is read
+    /// and dropped, so the client can only wait out its own window.
+    const DEAF_FIXTURE: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    if json.loads(line).get("method") == "initialize":
+        time.sleep(600)
+"#;
+
+    /// `#1251`: a server that accepts the connection and says nothing costs *one* timeout window for
+    /// the whole set, not one window per declared server.
+    ///
+    /// The bound is loose on purpose. Four servers at `timeout_secs = 2` settle together in about two
+    /// seconds; started one after another they cannot settle in under eight. Five seconds sits
+    /// between the two, so a loaded runner may lose a second to process spawns and still not make a
+    /// serial registry pass.
+    #[test]
+    fn a_server_that_never_answers_costs_one_window_not_one_per_server() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        let script = dir.join("deaf").join("server.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, DEAF_FIXTURE).unwrap();
+        let mut manifest = String::from("name = \"deaf\"\n\n");
+        for name in ["one", "two", "three", "four"] {
+            let at = script.display();
+            manifest.push_str(&format!(
+                "[[mcp]]\nname = \"{name}\"\ncommand = \"python3\"\nargs = [\"{at}\"]\ncwd = \"plugin\"\ntimeout_secs = 2\n\n"
+            ));
+        }
+        write(&dir.join("deaf"), "plugin.toml", &manifest);
+        let loaded = load(&[dir], &["deaf".into()]);
+        let began = std::time::Instant::now();
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        let took = began.elapsed();
+        assert!(tools.is_empty(), "a server that never answered gave tools");
+        assert_eq!(problems.len(), 4, "every server says why: {problems:?}");
+        assert!(
+            took < Duration::from_secs(5),
+            "four servers with one two-second window each took {took:?}: they were started one after another, so the first frame waits for their sum"
+        );
+    }
+
     /// A server that offers two tools and answers one of them, so a manifest can be tested end to
     /// end: what `tools()` returns, what `source` says, and what each tool may do without asking.
     const MCP_FIXTURE: &str = r#"#!/usr/bin/env python3
@@ -2598,6 +2884,48 @@ for line in sys.stdin:
         let sent: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(sent["arguments"]["path"], "a.txt");
         assert_eq!(sent["tool"], "echo_args");
+    }
+
+    /// `#1188`: the cheap path, exactly as `docs/USER.md` documents it — one `[[tool]]`, argv, the
+    /// call on stdin, the answer on stdout. No core support, no session, no events; a `pi -p` or a
+    /// `copilot -p` fits this shape, and this example runs anywhere python3 is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_one_shot_plugin_worker_still_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        let script = dir.join("oneshot").join("agent.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+job = json.load(sys.stdin)
+prompt = job.get("arguments", {}).get("prompt", "")
+print(f"one-shot worker saw: {prompt}")
+"#,
+        )
+        .unwrap();
+        write(
+            &dir.join("oneshot"),
+            "plugin.toml",
+            &format!(
+                "name = \"oneshot\"\n\n[[tool]]\nname = \"ask_pi\"\n\
+                 description = \"Hand one job to an outside agent.\"\n\
+                 command = [\"python3\", \"{}\"]\npolicy = \"allow\"\n",
+                script.display()
+            ),
+        );
+        let loaded = load(&[dir], &["oneshot".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let out = tools[0]
+            .tool
+            .call(json!({"prompt": "summarise the tests"}))
+            .await
+            .expect("the one-shot path still runs");
+        assert_eq!(out.trim(), "one-shot worker saw: summarise the tests");
     }
 
     #[cfg(unix)]
@@ -2991,6 +3319,7 @@ for line in sys.stdin:
                 "read_file",
                 &json!({}),
                 ToolOutcome {
+                    images: Vec::new(),
                     output: "the secret is here".into(),
                     is_error: false,
                     malformed: false,
@@ -3016,6 +3345,7 @@ for line in sys.stdin:
                 "read_file",
                 &json!({}),
                 ToolOutcome {
+                    images: Vec::new(),
                     output: "unchanged".into(),
                     is_error: true,
                     malformed: false,
@@ -3048,7 +3378,13 @@ for line in sys.stdin:
         );
         let (tools, problems) = loaded.tools(&root, 4096, &[]);
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(tools.len(), 3, "git_status, git_diff, git_log");
+        // Three command tools from `git-tools`, five from the `desktop` MCP server (`#1261`).
+        assert_eq!(
+            tools.len(),
+            8,
+            "git_status, git_diff, git_log and the five desktop_* tools: {:?}",
+            tools.iter().map(|t| t.tool.name()).collect::<Vec<_>>()
+        );
         assert_eq!(loaded.provider_profiles().len(), 1);
         assert_eq!(loaded.hooks().len(), 1);
         assert!(!loaded.prompts().is_empty());
@@ -3087,6 +3423,7 @@ for line in sys.stdin:
                 "read_file",
                 &json!({}),
                 ToolOutcome {
+                    images: Vec::new(),
                     output: "the secret is here".into(),
                     is_error: false,
                     malformed: false,
@@ -3127,6 +3464,7 @@ for line in sys.stdin:
                 "read_file",
                 &json!({}),
                 ToolOutcome {
+                    images: Vec::new(),
                     output: "the secret is here".into(),
                     is_error: false,
                     malformed: false,
@@ -3199,6 +3537,7 @@ for line in sys.stdin:
         let loaded = load(&[dir], &["echo-payload".into()]);
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         let outcome = || ToolOutcome {
+            images: Vec::new(),
             output: "x".into(),
             is_error: false,
             malformed: false,

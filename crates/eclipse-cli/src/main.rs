@@ -10,6 +10,7 @@ mod gateway_cli;
 mod gateway_view;
 mod loops_cli;
 mod markdown;
+mod plugins_cli;
 mod profiles_cli;
 mod provider_report;
 mod reasoning_cli;
@@ -389,6 +390,31 @@ enum SkillsCmd {
     View { name: String },
     /// Exit non-zero if any skill is broken, naming each one
     Validate,
+    /// Copy a skill in from a directory or a git ref, and record where it came from
+    Install {
+        /// `git:github.com/user/repo@v1`, or a path to a skill directory
+        source: String,
+        /// Which directory inside the source is the skill. Defaults to the source itself
+        #[arg(long)]
+        name: Option<String>,
+        /// Install whatever the source's `skills.json` names
+        #[arg(long)]
+        set: bool,
+        /// Machine-readable: one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-fetch an installed skill at the ref it was installed at
+    Update {
+        /// The skill to update; omit with `--all`
+        name: Option<String>,
+        /// Every skill this command installed
+        #[arg(long)]
+        all: bool,
+        /// Machine-readable: one JSON object
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `eclipse checkpoints …`: the shadow-git store the runtime snapshots into (`#897`).
@@ -495,6 +521,24 @@ enum PluginsCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Copy a plugin in from a directory or a git ref. Its tools still ask before they run
+    Install {
+        /// `git:github.com/user/repo@v1`, or a path to the plugin directory
+        source: String,
+        /// Which directory inside the source is the plugin. Defaults to the source itself
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-fetch an installed plugin at the ref it was installed at
+    Update {
+        name: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 // `Add` carries eleven optional flags and the rest carry a name; that is a subcommand enum doing its
@@ -574,6 +618,10 @@ enum ProfilesCmd {
 }
 
 #[derive(Subcommand)]
+/// A clap parse tree, built once and dropped. Its largest variant carries `Add`'s many flags, and
+/// the difference between variants is a few dozen bytes in a value that lives for one dispatch —
+/// boxing it would put every argument behind a pointer for no reader's benefit.
+#[allow(clippy::large_enum_variant)]
 enum CronCmd {
     /// What is scheduled, what ran, and when it fires next
     List {
@@ -596,11 +644,31 @@ enum CronCmd {
     Add {
         #[arg(long)]
         name: String,
-        /// `every 30m`, `hourly`, `daily 07:30` or `weekly mon 09:00` (local time)
+        /// `every 30m`, `hourly`, `daily 07:30`, `weekly mon 09:00` or `once 2026-12-09T07:30`
         #[arg(long)]
         schedule: String,
+        /// What the job says. Omit it when the job is a `--script`.
         #[arg(long)]
-        prompt: String,
+        prompt: Option<String>,
+        /// A command this job runs instead of a prompt: argv, no shell, no model, no session.
+        /// Its stdout is the answer. The first argument is the program.
+        #[arg(long = "script", value_name = "ARGV", num_args = 1.., allow_hyphen_values = true)]
+        script: Vec<String>,
+        /// Only run when this URL's body has changed since the last run. Read every tick for
+        /// nothing; the first tick after the job gains a monitor always runs.
+        #[arg(long = "monitor-url", value_name = "URL")]
+        monitor_url: Option<String>,
+        /// Only run when this command's output has changed: argv, no shell. Its stdout is compared,
+        /// not delivered.
+        #[arg(long = "monitor-script", value_name = "ARGV", num_args = 1.., allow_hyphen_values = true)]
+        monitor_script: Vec<String>,
+        /// Give this job the most recent output of another job. Repeat for several; the job has to
+        /// appear above this one in the file.
+        #[arg(long = "context-from", value_name = "JOB")]
+        context_from: Vec<String>,
+        /// Give this job its own previous output.
+        #[arg(long)]
+        continuity: bool,
         /// Also write the reply to this file (`~/notes/brief.md`)
         #[arg(long)]
         deliver: Option<String>,
@@ -3740,6 +3808,19 @@ async fn real_main() -> Result<()> {
                 let style = Style::for_stdout().with_color_pref(cfg.cli.color);
                 print_plugins(&cfg, &style, *json);
             }
+            // `#1199`: the same two commands, because a plugin is a directory too. Installing one
+            // is not trusting it: `plugins.trust` is what decides that, and a copy does not write
+            // there.
+            PluginsCmd::Install { source, name, json } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                plugins_cli::install(&cfg, &style, source.clone(), name.as_deref(), *json)?;
+            }
+            PluginsCmd::Update { name, all, json } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                plugins_cli::update(&cfg, &style, name.as_deref(), *all, *json)?;
+            }
         },
         Some(Cmd::Mcp { action }) => {
             let cfg = load_config(&cli)?;
@@ -3941,6 +4022,17 @@ async fn real_main() -> Result<()> {
                 SkillsCmd::List { json } => skills_cli::list(&cfg, &style, *json)?,
                 SkillsCmd::View { name } => skills_cli::view(&cfg, &style, name)?,
                 SkillsCmd::Validate => skills_cli::validate(&cfg, &style)?,
+                SkillsCmd::Install {
+                    source,
+                    name,
+                    set,
+                    json,
+                } => {
+                    skills_cli::install(&cfg, &style, source.clone(), name.as_deref(), *set, *json)?
+                }
+                SkillsCmd::Update { name, all, json } => {
+                    skills_cli::update(&cfg, &style, name.as_deref(), *all, *json)?
+                }
             }
         }
         Some(Cmd::Checkpoints { action }) => {
@@ -4060,6 +4152,11 @@ async fn real_main() -> Result<()> {
                     name,
                     schedule,
                     prompt,
+                    script,
+                    monitor_url,
+                    monitor_script,
+                    context_from,
+                    continuity,
                     deliver,
                     route,
                     workdir,
@@ -4069,7 +4166,20 @@ async fn real_main() -> Result<()> {
                     &root,
                     name,
                     schedule,
-                    prompt,
+                    prompt.as_deref(),
+                    script.clone(),
+                    match (monitor_url, monitor_script.is_empty()) {
+                        (Some(url), true) => Some(eclipse_core::cron::Monitor::Url(url.clone())),
+                        (None, false) => Some(eclipse_core::cron::Monitor::Script(monitor_script.clone())),
+                        (None, true) => None,
+                        (Some(_), false) => {
+                            return Err(anyhow::anyhow!(
+                                "a job has one monitor: `--monitor-url` or `--monitor-script`, not both"
+                            ))
+                        }
+                    },
+                    context_from.clone(),
+                    *continuity,
                     deliver.as_deref(),
                     route.as_deref(),
                     workdir.as_deref(),
@@ -5651,9 +5761,19 @@ async fn real_main() -> Result<()> {
             let tui_ok =
                 !cli.plain && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let hook_notes: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            // `#1251`: the pane is printed before the registry is built, and every MCP server names
+            // itself as it starts. The servers still start concurrently — this is what makes the
+            // wait visible instead of a blank terminal.
+            if tui_ok {
+                tui::boot_banner(&cfg, &process_env);
+            }
             let agent = if tui_ok {
                 let sink = std::sync::Arc::clone(&hook_notes);
-                Agent::from_config_reporting(
+                let progress =
+                    eclipse_core::plugins::Progress::to(std::sync::Arc::new(|line: &str| {
+                        println!("  {line}")
+                    }));
+                Agent::from_config_progress(
                     &cfg,
                     &process_env,
                     eclipse_core::hooks::Reporting::to(std::sync::Arc::new(move |line: &str| {
@@ -5661,6 +5781,7 @@ async fn real_main() -> Result<()> {
                             notes.push(line.to_string());
                         }
                     })),
+                    progress,
                 )?
             } else {
                 Agent::from_config(&cfg)?
@@ -5736,6 +5857,7 @@ async fn real_main() -> Result<()> {
                 let read_from = config_target(&cli).ok();
                 let setup = tui::Setup {
                     status,
+                    booted: true,
                     // `/reasoning`: the dial the agent's providers read, and what the route offers
                     // as data — this interface never sees the agent, on purpose. The fifth entry is
                     // the display the file names, so a `/reasoning` that never touched the display

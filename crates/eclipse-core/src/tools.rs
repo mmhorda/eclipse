@@ -85,6 +85,19 @@ pub trait Tool: Send + Sync {
     async fn call_scoped(&self, args: Value, _scope: &CallScope<'_>) -> Result<String, ToolError> {
         self.call(args).await
     }
+
+    /// [`call_scoped`](Self::call_scoped) for a tool whose answer is more than text (`#1190`).
+    ///
+    /// A picture cannot ride in a `String`, so a tool that has one overrides this; every other
+    /// tool keeps `call`/`call_scoped` and gets the text-only shape for free. The dispatcher is the
+    /// only caller — nothing downstream should branch on which of the two a tool implemented.
+    async fn call_output(
+        &self,
+        args: Value,
+        scope: &CallScope<'_>,
+    ) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::text(self.call_scoped(args, scope).await?))
+    }
 }
 
 /// What one run is, as far as a tool that starts children needs to know.
@@ -407,6 +420,36 @@ pub struct ToolDescriptor {
 /// The `$id` of the document `eclipse tools schema` prints.
 pub const TOOL_SCHEMA_ID: &str = "urn:eclipse:tools";
 
+/// What a tool answers with (`#1190`).
+///
+/// A tool result travels to the model as a message, and a message can carry pictures — but a
+/// `String` cannot, which is why a tool that produced a screenshot or a render was blind to it.
+/// `From<String>` is what keeps every existing tool compiling unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolOutput {
+    pub text: String,
+    /// Pictures the answer is about, in the order they should be read.
+    pub images: Vec<crate::message::ImagePart>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl ToolOutput {
+    fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutcome {
     pub output: String,
@@ -419,15 +462,19 @@ pub struct ToolOutcome {
     /// it had. The loop stops the turn and keeps the call as pending; a caller that ignores this
     /// would show the model a result for work that never happened.
     pub deferred: bool,
+    /// Pictures the answer carries (`#1190`). Empty for every text-only tool, which is all of them
+    /// until one has something to show.
+    pub images: Vec<crate::message::ImagePart>,
 }
 
 impl ToolOutcome {
-    fn ok(output: String) -> Self {
+    fn ok_with(output: String, images: Vec<crate::message::ImagePart>) -> Self {
         Self {
             output,
             is_error: false,
             malformed: false,
             deferred: false,
+            images,
         }
     }
     fn err(output: impl Into<String>) -> Self {
@@ -436,6 +483,7 @@ impl ToolOutcome {
             is_error: true,
             malformed: false,
             deferred: false,
+            images: Vec::new(),
         }
     }
     /// A call that could not be attempted at all, as opposed to one that ran and failed.
@@ -445,6 +493,7 @@ impl ToolOutcome {
             is_error: true,
             malformed: true,
             deferred: false,
+            images: Vec::new(),
         }
     }
     /// A call the gate has not answered: recorded, not run, not answered in the transcript.
@@ -454,6 +503,7 @@ impl ToolOutcome {
             is_error: true,
             malformed: false,
             deferred: true,
+            images: Vec::new(),
         }
     }
 }
@@ -1128,8 +1178,8 @@ impl ToolRegistry {
             registry: self,
             call_id,
         };
-        let outcome = match entry.tool.call_scoped(args.clone(), &scope).await {
-            Ok(out) => ToolOutcome::ok(out),
+        let outcome = match entry.tool.call_output(args.clone(), &scope).await {
+            Ok(out) => ToolOutcome::ok_with(out.text, out.images),
             // `#369`: a call made through `tool_call` met a deferral and handed it back. The gate
             // has not answered, so this is not a result for the model to read — it goes up as the
             // same "waiting" outcome a top-level call produces, and the turn stops on it.
@@ -2721,6 +2771,9 @@ pub fn icon(name: &str) -> &'static str {
         "shell" | "script" => "💻",
         "execute_code" => "🐍",
         "read_file" => "📄",
+        // `#1190`: the first tool whose answer is a picture. `📷` is U+1F4F7, *Wide* — the same
+        // rule as `💻` above; `🖼` (U+1F5BC) is Neutral and would sit flush against the name.
+        "view_image" => "📷",
         "write_file" => "📝",
         "patch" => "🩹",
         "search_files" => "🔍",
@@ -3289,7 +3342,7 @@ mod tests {
         let out = registry(Policy::Allow)
             .dispatch("echo", r#"{"text":"hi"}"#, &DenyAll)
             .await;
-        assert_eq!(out, ToolOutcome::ok("hi".into()));
+        assert_eq!(out, ToolOutcome::ok_with("hi".into(), Vec::new()));
     }
 
     #[tokio::test]

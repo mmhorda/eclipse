@@ -78,6 +78,34 @@ fn picture_name(raw: &str) -> String {
     one.chars().take(MAX_NAME_CHARS).collect()
 }
 
+/// Bytes to base64 — the counterpart of [`decode_base64`], for a picture a tool produced rather
+/// than one a person attached (`#1190`).
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Base64 to bytes, or `None` for anything that is not base64.
 ///
 /// Hand-rolled because this crate carries no decoder, and the check is worth more than the
@@ -182,6 +210,19 @@ pub const MAX_PICTURE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 impl ImagePart {
+    /// A picture a tool produced (`#1190`): the bytes the run just wrote or fetched, typed by the
+    /// tool that owns them.
+    ///
+    /// The checks are [`from_data_url`](Self::from_data_url)'s, deliberately: a tool must not be
+    /// able to hand the model something the attach path would have refused, and two validators
+    /// would drift into two answers for one file.
+    pub fn from_bytes(name: &str, mime: &str, bytes: &[u8]) -> Result<Self, String> {
+        Self::from_data_url(
+            name,
+            &format!("data:{mime};base64,{}", encode_base64(bytes)),
+        )
+    }
+
     /// A picture from a `data:` URL — the wire's own spelling, and the only one that *is* a
     /// picture. A path is a reference the agent resolves with `read_file` (a tool call the user
     /// sees, and a confinement question), and a link is `fetch`; neither is bytes.
@@ -369,6 +410,18 @@ impl Message {
             images: Vec::new(),
             seq: None,
         }
+    }
+
+    /// A tool result that carries pictures (`#1190`): the text is the answer, the pictures are
+    /// what it is about, and [`wire_content`](Self::wire_content) puts them in that order.
+    pub fn tool_result_with(
+        call_id: impl Into<String>,
+        text: impl Into<String>,
+        images: Vec<ImagePart>,
+    ) -> Self {
+        let mut msg = Self::tool_result(call_id, text);
+        msg.images = images;
+        msg
     }
 
     pub fn tool_result(call_id: impl Into<String>, text: impl Into<String>) -> Self {

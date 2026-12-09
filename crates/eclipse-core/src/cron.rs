@@ -44,7 +44,19 @@ pub fn state_path(root: &Path) -> PathBuf {
 pub struct Job {
     pub name: String,
     pub schedule: Schedule,
+    /// The instructions, for a job that runs an agent. Empty exactly when `script` is not.
     pub prompt: String,
+    /// argv run without a shell, for a job that is only a command (`#1189`): no model, no session,
+    /// and its stdout is the answer. Exactly one of this and `prompt` is non-empty.
+    pub script: Vec<String>,
+    /// What decides whether this job runs at all (`#1189`). Read every tick, for nothing; the job
+    /// only starts when the reading moves.
+    pub monitor: Option<Monitor>,
+    /// Jobs whose most recent run this job is given, by name (`#1189`). A chain is two logs, not a
+    /// session that has to be kept warm.
+    pub context_from: Vec<String>,
+    /// Whether this job is given its own previous run (`#1189`).
+    pub continuity: bool,
     pub enabled: bool,
     /// Run this route and no other. `None` follows the config's chain.
     pub route: Option<String>,
@@ -80,6 +92,11 @@ pub enum Schedule {
         hour: u32,
         minute: u32,
     },
+    /// One moment, in local time, and then the job is done (`#1189`). Not a relative `in 40m`:
+    /// the schedule file should say a moment, because that is the thing a reader can check.
+    Once {
+        at_ms: i64,
+    },
 }
 
 /// A minute is the floor: anything finer is a busy loop wearing a schedule's clothes, and the
@@ -104,6 +121,12 @@ impl Schedule {
                 "weekly {} {hour:02}:{minute:02}",
                 WEEKDAYS[(*weekday as usize).min(6)]
             ),
+            // The one shape that keeps its date: `describe` is what `parse` accepts back, and a
+            // moment that lost its day would be a different job on the next edit.
+            Schedule::Once { at_ms } => {
+                let (y, mo, d, h, mi) = local_parts(*at_ms);
+                format!("once {y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}")
+            }
         }
     }
 
@@ -119,6 +142,12 @@ impl Schedule {
         if let Some(rest) = lower.strip_prefix("daily ") {
             let (hour, minute) = parse_clock(rest.trim(), text)?;
             return Ok(Schedule::Daily { hour, minute });
+        }
+        // The original, not the lowercased copy: `T` is part of the moment's shape, and folding
+        // the whole string first turned the separator into `t` and made every timestamp
+        // unparseable.
+        if lower.starts_with("once ") {
+            return parse_once(t[5..].trim(), text);
         }
         if let Some(rest) = lower.strip_prefix("weekly ") {
             let mut parts = rest.split_whitespace();
@@ -158,15 +187,47 @@ impl Schedule {
                 hour,
                 minute,
             } => next_matching(after_ms, Some(weekday), hour, minute),
+            // A moment does not move. `due` is what decides it has been and gone; answering the
+            // moment again is what makes a missed tick late rather than never.
+            Schedule::Once { at_ms } => at_ms,
         }
     }
 }
 
 fn bad_schedule(text: &str) -> Error {
     Error::Config(format!(
-        "unrecognised schedule {text:?}. Write `every 30m`, `hourly`, `daily 07:30` or \
-         `weekly mon 09:00`"
+        "unrecognised schedule {text:?}. Write `every 30m`, `hourly`, `daily 07:30`, \
+         `weekly mon 09:00` or `once 2026-12-09T07:30`"
     ))
+}
+
+/// `once 2026-12-09T07:30` — a date and a clock in local time.
+///
+/// The day is checked by round-tripping through `local_moment_ms`: `2026-02-30` parses as three
+/// integers and means nothing, and a job scheduled for a day that does not exist would sit in the
+/// file looking correct for ever.
+fn parse_once(rest: &str, original: &str) -> Result<Schedule> {
+    let split = rest
+        .find(['T', 't'])
+        .ok_or_else(|| bad_schedule(original))?;
+    let (date, clock) = (&rest[..split], &rest[split + 1..]);
+    let mut day = date.split('-');
+    let (Some(y), Some(mo), Some(d), None) = (day.next(), day.next(), day.next(), day.next())
+    else {
+        return Err(bad_schedule(original));
+    };
+    let y: i32 = y.parse().map_err(|_| bad_schedule(original))?;
+    let mo: u32 = mo.parse().map_err(|_| bad_schedule(original))?;
+    let d: u32 = d.parse().map_err(|_| bad_schedule(original))?;
+    let (hour, minute) = parse_clock(clock, original)?;
+    let at_ms = local_moment_ms(y, mo, d, hour, minute);
+    if local_parts(at_ms) != (y, mo, d, hour, minute) {
+        return Err(Error::Config(format!(
+            "{original:?}: {} does not name a day and a time in local time",
+            rest
+        )));
+    }
+    Ok(Schedule::Once { at_ms })
 }
 
 fn parse_every(rest: &str, original: &str) -> Result<Schedule> {
@@ -348,7 +409,21 @@ struct RawFile {
 struct RawJob {
     name: String,
     schedule: String,
+    #[serde(default)]
     prompt: String,
+    /// `script = ["./nightly.sh"]` — argv, not a shell line, so quoting is not a thing a job has
+    /// to survive.
+    #[serde(default)]
+    script: Vec<String>,
+    /// `monitor = "https://…"` or `monitor = ["prog", "arg"]`.
+    #[serde(default)]
+    monitor: Option<Monitor>,
+    /// `context_from = ["digest"]` — job names, defined above this block.
+    #[serde(default)]
+    context_from: Vec<String>,
+    /// `continuity = true` — hand this job its own previous run.
+    #[serde(default)]
+    continuity: bool,
     enabled: Option<bool>,
     route: Option<String>,
     workdir: Option<String>,
@@ -406,7 +481,33 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
         return Err(Error::Config("it has an empty name".into()));
     }
     validate_job_name(&r.name)?;
-    if r.prompt.trim().is_empty() {
+    let has_prompt = !r.prompt.trim().is_empty();
+    let has_script = !r.script.is_empty();
+    if has_prompt && has_script {
+        return Err(Error::Config(format!(
+            "`{}` has both a prompt and a script; a job runs an agent or a command, not both — \
+             delete one of the two",
+            r.name
+        )));
+    }
+    // A chain that names nothing is a chain that silently hands over no context, and the run looks
+    // exactly like a run whose source was empty (`#1189`). Cheap to catch here, and the message
+    // says which job is missing.
+    for from in &r.context_from {
+        if *from == r.name {
+            return Err(Error::Config(format!(
+                "`{}` asks for its own context; that is `continuity = true`",
+                r.name
+            )));
+        }
+        if !jobs.iter().any(|j| j.name == *from) {
+            return Err(Error::Config(format!(
+                "`{}` wants the context of `{from}`, and no job above it has that name",
+                r.name
+            )));
+        }
+    }
+    if !has_prompt && !has_script {
         return Err(Error::Config(format!(
             "`{}` has an empty prompt; a timer with nothing to say is not a job",
             r.name
@@ -427,6 +528,10 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
         name: r.name,
         schedule,
         prompt: r.prompt,
+        script: r.script,
+        monitor: r.monitor,
+        context_from: r.context_from,
+        continuity: r.continuity,
         enabled: r.enabled.unwrap_or(true),
         route: r.route,
         workdir: r.workdir,
@@ -457,6 +562,26 @@ fn block_for(job: &Job) -> String {
     let mut s = String::from("[[job]]\n");
     s.push_str(&format!("name = {}\n", quote(&job.name)));
     s.push_str(&format!("schedule = {}\n", quote(&job.schedule.describe())));
+    if !job.script.is_empty() {
+        let argv: Vec<String> = job.script.iter().map(|a| quote(a)).collect();
+        s.push_str(&format!("script = [{}]\n", argv.join(", ")));
+    }
+    if !job.context_from.is_empty() {
+        let list: Vec<String> = job.context_from.iter().map(|s| quote(s)).collect();
+        s.push_str(&format!("context_from = [{}]\n", list.join(", ")));
+    }
+    if job.continuity {
+        s.push_str("continuity = true\n");
+    }
+    if let Some(monitor) = &job.monitor {
+        match monitor {
+            Monitor::Url(url) => s.push_str(&format!("monitor = {}\n", quote(url))),
+            Monitor::Script(argv) => {
+                let args: Vec<String> = argv.iter().map(|a| quote(a)).collect();
+                s.push_str(&format!("monitor = [{}]\n", args.join(", ")));
+            }
+        }
+    }
     if !job.enabled {
         s.push_str("enabled = false\n");
     }
@@ -476,7 +601,9 @@ fn block_for(job: &Job) -> String {
     if let Some(schema) = &job.schema {
         s.push_str(&format!("schema = {}\n", quote(schema)));
     }
-    s.push_str(&format!("prompt = {}\n", quote(&job.prompt)));
+    if job.script.is_empty() {
+        s.push_str(&format!("prompt = {}\n", quote(&job.prompt)));
+    }
     s
 }
 
@@ -735,10 +862,113 @@ fn drop_block(text: &str, name: &str) -> Option<String> {
 // What ran
 // ---------------------------------------------------------------------------------------------
 
+/// What tells a `monitor` job whether anything moved (`#1189`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Monitor {
+    /// A URL, fetched with GET; the body is what is compared.
+    Url(String),
+    /// argv, no shell — the same rule a `script` job lives by, so a check is a command rather than
+    /// a line somebody has to quote correctly.
+    Script(Vec<String>),
+}
+
+impl Monitor {
+    pub fn describe(&self) -> String {
+        match self {
+            Monitor::Url(url) => url.clone(),
+            Monitor::Script(argv) => argv.join(" "),
+        }
+    }
+}
+
+/// A stable fingerprint of a monitor's output.
+///
+/// FNV-1a rather than `DefaultHasher`: the standard hasher is seeded per process, so the same body
+/// hashes differently in the tick that reads it and the tick that compares it. A gate that always
+/// says "changed" is worse than no gate — it costs every token a run costs and looks like it works.
+pub fn fingerprint(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// `text`, cut to at most `max` bytes on a character boundary, with a line saying it was cut.
+pub fn crop(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n[cut at {max} bytes]", &text[..cut])
+}
+
+/// Read the thing a monitor watches: a URL's body, or a command's stdout.
+pub async fn monitor_text(monitor: &Monitor, cwd: &std::path::Path) -> Result<String> {
+    match monitor {
+        Monitor::Url(url) => {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
+            let response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
+            if !status.is_success() {
+                return Err(Error::Monitor(format!("`{url}` answered {status}")));
+            }
+            Ok(crop(&body, 256 * 1024))
+        }
+        Monitor::Script(argv) => {
+            let (program, args) = argv
+                .split_first()
+                .ok_or_else(|| Error::Monitor("an empty `monitor` command".to_string()))?;
+            let out = tokio::process::Command::new(program)
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .await
+                .map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(Error::Monitor(format!(
+                    "`{program}` exited {}: {}",
+                    out.status
+                        .code()
+                        .map_or("by a signal".to_string(), |c| format!("{c}")),
+                    err.trim()
+                )));
+            }
+            Ok(crop(&String::from_utf8_lossy(&out.stdout), 256 * 1024))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JobState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_started_ms: Option<i64>,
+    /// The fingerprint of the monitor's last reading (`#1189`). `None` is "never read", which is
+    /// why the first tick after a job gains a monitor always runs: comparing against nothing would
+    /// swallow the change that was there before the job learned to look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_hash: Option<String>,
+    /// The body that fingerprint was taken over, so a run that follows a change can say what moved
+    /// without reading the monitor twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_finished_ms: Option<i64>,
     /// `ok`, or the first line of what went wrong.
@@ -828,7 +1058,12 @@ pub fn due<'a>(jobs: &'a [Job], state: &mut State, now_ms: i64) -> Vec<&'a Job> 
             let last = entry.and_then(|e| e.last_started_ms);
             match (last, j.schedule) {
                 (None, Schedule::Every(_)) => true,
+                // `#1189`: a job added for a moment that has already passed is late, not never.
+                (None, Schedule::Once { at_ms }) => now_ms >= at_ms,
                 (None, _) => false,
+                // Once it has started, its moment is spent — the retirement below is the record,
+                // but a tick that died before writing it must not fire the job again.
+                (Some(last), Schedule::Once { at_ms }) => last < at_ms && now_ms >= at_ms,
                 (Some(last), schedule) => now_ms >= schedule.next_due(last),
             }
         })
@@ -856,7 +1091,9 @@ pub fn seed_first_seen(jobs: &[Job], state: &mut State, now_ms: i64) -> Vec<Stri
             continue;
         }
         let mut entry = JobState::default();
-        if !matches!(job.schedule, Schedule::Every(_)) {
+        // `#1189`: a `once` job is anchored by its own moment, and seeding one with "seen now"
+        // would be a start that never happened — which `due` reads as spent.
+        if !matches!(job.schedule, Schedule::Every(_) | Schedule::Once { .. }) {
             entry.last_started_ms = Some(now_ms);
         }
         state.jobs.insert(job.name.clone(), entry);
@@ -1059,6 +1296,13 @@ pub fn write_run(root: &Path, job: &str, started_ms: i64, body: &str) -> Result<
     Ok(path)
 }
 
+/// The newest run of `job`, cut to `max` bytes — what a chained job is handed (`#1189`).
+pub fn last_run_text(root: &Path, job: &str, max: usize) -> Option<String> {
+    let path = recent_runs(root, job, 1).into_iter().next()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(crop(&text, max))
+}
+
 /// The most recent runs of a job, newest first.
 pub fn recent_runs(root: &Path, job: &str, limit: usize) -> Vec<PathBuf> {
     let dir = runs_dir(root, job);
@@ -1102,6 +1346,14 @@ pub struct JobView {
     pub schedule: String,
     pub enabled: bool,
     pub prompt: String,
+    /// The argv of a `script` job; empty for one that runs an agent.
+    pub script: Vec<String>,
+    /// The monitor as it is written in the file: a URL, or a command line for a display.
+    pub monitor: Option<String>,
+    /// Jobs this one is given the last output of.
+    pub context_from: Vec<String>,
+    /// Whether it is given its own.
+    pub continuity: bool,
     pub route: Option<String>,
     pub workdir: Option<String>,
     pub skills: Vec<String>,
@@ -1123,6 +1375,10 @@ pub fn view(job: &Job, state: &State, now_ms: i64) -> JobView {
         schedule: job.schedule.describe(),
         enabled: job.enabled,
         prompt: job.prompt.clone(),
+        script: job.script.clone(),
+        monitor: job.monitor.as_ref().map(Monitor::describe),
+        context_from: job.context_from.clone(),
+        continuity: job.continuity,
         route: job.route.clone(),
         workdir: job.workdir.clone(),
         skills: job.skills.clone(),
@@ -1234,7 +1490,20 @@ fn yes() -> bool {
 pub struct Draft {
     pub name: String,
     pub schedule: String,
+    #[serde(default)]
     pub prompt: String,
+    /// argv for a job that is a command rather than a prompt (`#1189`).
+    #[serde(default)]
+    pub script: Vec<String>,
+    /// A URL or an argv whose output decides whether the job runs (`#1189`).
+    #[serde(default)]
+    pub monitor: Option<Monitor>,
+    /// Other jobs whose last output this one is given (`#1189`).
+    #[serde(default)]
+    pub context_from: Vec<String>,
+    /// Whether the job is given its own previous output (`#1189`).
+    #[serde(default)]
+    pub continuity: bool,
     #[serde(default)]
     pub deliver: Option<String>,
     #[serde(default)]
@@ -1255,6 +1524,10 @@ impl Default for Draft {
             name: String::new(),
             schedule: String::new(),
             prompt: String::new(),
+            script: Vec::new(),
+            monitor: None,
+            context_from: Vec::new(),
+            continuity: false,
             deliver: None,
             route: None,
             workdir: None,
@@ -1273,8 +1546,17 @@ impl Draft {
     /// typo is a job whose files land somewhere else, or nowhere.
     pub fn to_job(&self) -> Result<Job> {
         validate_job_name(&self.name)?;
-        if self.prompt.trim().is_empty() {
-            return Err(Error::Config("a job needs a prompt".to_string()));
+        let has_prompt = !self.prompt.trim().is_empty();
+        if has_prompt && !self.script.is_empty() {
+            return Err(Error::Config(
+                "a job runs an agent or a command, not both: give it a prompt or a `script`"
+                    .to_string(),
+            ));
+        }
+        if !has_prompt && self.script.is_empty() {
+            return Err(Error::Config(
+                "a job needs a prompt or a `script`".to_string(),
+            ));
         }
         let schedule = Schedule::parse(&self.schedule)?;
         if let Some(dir) = &self.workdir {
@@ -1289,6 +1571,10 @@ impl Draft {
             name: self.name.clone(),
             schedule,
             prompt: self.prompt.clone(),
+            script: self.script.clone(),
+            monitor: self.monitor.clone(),
+            context_from: self.context_from.clone(),
+            continuity: self.continuity,
             enabled: self.enabled,
             route: self.route.clone(),
             workdir: self.workdir.clone(),
@@ -1304,6 +1590,10 @@ impl Draft {
             name: job.name.clone(),
             schedule: job.schedule.describe(),
             prompt: job.prompt.clone(),
+            script: job.script.clone(),
+            monitor: job.monitor.clone(),
+            context_from: job.context_from.clone(),
+            continuity: job.continuity,
             deliver: job.deliver.clone(),
             route: job.route.clone(),
             workdir: job.workdir.clone(),
@@ -1351,6 +1641,10 @@ mod tests {
             name: name.into(),
             schedule: Schedule::parse(schedule).unwrap(),
             prompt: "say something".into(),
+            script: Vec::new(),
+            monitor: None,
+            context_from: Vec::new(),
+            continuity: false,
             enabled: true,
             route: None,
             workdir: None,
@@ -1368,6 +1662,173 @@ mod tests {
         // guarantee and removes itself, which the hand-built path did not — one directory per cron
         // test, each with a `cron/jobs.toml`, was left in `$TMPDIR` after every run.
         crate::scratch::Scratch::dir("eclipse-cron-test-")
+    }
+
+    /// `#1189`: a chain that names nothing hands over no context, and the run looks exactly like a
+    /// run whose source was empty — so the name is checked when the file is read.
+    #[test]
+    fn a_chain_names_a_job_that_exists_above_it_and_never_itself() {
+        let digest = job("digest", "every 1h");
+        let consumer = |ctx: &str| {
+            let text = format!(
+                "[[job]]\nname = \"brief\"\nschedule = \"daily 07:30\"\nprompt = \"summarise\"\ncontext_from = [{ctx}]\n"
+            );
+            let file: RawFile = toml::from_str(&text).unwrap();
+            file.jobs.into_iter().next().unwrap()
+        };
+        let selfref = build_job(consumer("\"brief\""), std::slice::from_ref(&digest)).unwrap_err();
+        assert!(
+            selfref.to_string().contains("continuity = true"),
+            "{selfref}"
+        );
+        let missing = build_job(consumer("\"nope\""), std::slice::from_ref(&digest)).unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("no job above it has that name"),
+            "{missing}"
+        );
+        let ok = build_job(consumer("\"digest\""), &[digest]).unwrap();
+        assert_eq!(ok.context_from, ["digest".to_string()]);
+        assert!(!ok.continuity);
+        let reread: RawFile = toml::from_str(&block_for(&ok)).unwrap();
+        assert_eq!(reread.jobs[0].context_from, ok.context_from);
+    }
+
+    /// `#1189`: a chained job is handed the newest run, and a job that never ran is told so rather
+    /// than handed the string of an empty read.
+    #[test]
+    fn a_chained_job_is_handed_the_newest_run() {
+        let root = std::env::temp_dir().join(format!("eclipse-cron-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(last_run_text(&root, "digest", 8 * 1024).is_none());
+        write_run(&root, "digest", 1_000, "first").unwrap();
+        write_run(&root, "digest", 2_000, "second").unwrap();
+        let text = last_run_text(&root, "digest", 8 * 1024).unwrap();
+        assert!(text.starts_with("second"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#1189`: the gate compares two processes' readings of the same body, so the fingerprint has
+    /// to be stable across processes. `DefaultHasher` is seeded per process and would pass an
+    /// in-process test while making every tick say "changed"; the constant is the proof.
+    #[test]
+    fn a_fingerprint_is_stable_and_moves_only_with_the_body() {
+        assert_eq!(fingerprint("hello"), "a430d84680aabd0b");
+        assert_eq!(fingerprint(""), "cbf29ce484222325");
+        assert_eq!(fingerprint("a"), fingerprint("a"));
+        assert_ne!(fingerprint("a"), fingerprint("b"));
+        assert_ne!(fingerprint("a"), fingerprint("a "));
+    }
+
+    /// `#1189`: a monitor is a URL or an argv, told apart by the shape of the TOML value, and
+    /// written back in the shape it was read.
+    #[test]
+    fn a_monitor_is_a_url_or_an_argv_and_round_trips() {
+        let raw = |monitor: &str| {
+            let text = format!(
+                "[[job]]\nname = \"m\"\nschedule = \"every 1h\"\nprompt = \"look\"\n{monitor}\n"
+            );
+            let file: RawFile = toml::from_str(&text).unwrap();
+            build_job(file.jobs.into_iter().next().unwrap(), &[]).unwrap()
+        };
+        let url = raw("monitor = \"https://example.com/feed\"");
+        assert_eq!(
+            url.monitor,
+            Some(Monitor::Url("https://example.com/feed".to_string()))
+        );
+        let cmd = raw("monitor = [\"/bin/cat\", \"watch.txt\"]");
+        assert_eq!(
+            cmd.monitor,
+            Some(Monitor::Script(vec![
+                "/bin/cat".to_string(),
+                "watch.txt".to_string()
+            ]))
+        );
+        assert_eq!(
+            cmd.monitor.as_ref().unwrap().describe(),
+            "/bin/cat watch.txt"
+        );
+        let reread: RawFile = toml::from_str(&block_for(&cmd)).unwrap();
+        assert_eq!(reread.jobs[0].monitor, cmd.monitor);
+    }
+
+    /// `#1189`: a job is an agent or a command — never both, never neither — and the block written
+    /// back is one this build can read again.
+    #[test]
+    fn a_job_runs_a_prompt_or_a_script_and_never_both() {
+        let raw = |prompt: &str, script: Vec<&str>| RawJob {
+            name: "mix".into(),
+            schedule: "every 1h".into(),
+            prompt: prompt.into(),
+            script: script.into_iter().map(str::to_string).collect(),
+            monitor: None,
+            context_from: Vec::new(),
+            continuity: false,
+            enabled: None,
+            route: None,
+            workdir: None,
+            skills: Vec::new(),
+            deliver: None,
+            schema: None,
+        };
+        let both = build_job(raw("say it", vec!["true"]), &[]).unwrap_err();
+        assert!(
+            both.to_string().contains("both a prompt and a script"),
+            "{both}"
+        );
+        let neither = build_job(raw("", vec![]), &[]).unwrap_err();
+        assert!(neither.to_string().contains("empty prompt"), "{neither}");
+        let only = build_job(raw("", vec!["/bin/echo", "hi"]), &[]).unwrap();
+        assert_eq!(only.script, ["/bin/echo".to_string(), "hi".to_string()]);
+        let reread: RawFile = toml::from_str(&block_for(&only)).unwrap();
+        assert_eq!(reread.jobs[0].script, only.script);
+        assert!(reread.jobs[0].prompt.trim().is_empty());
+    }
+
+    /// `#1189`: `once` is a moment, so it must round-trip through the file, refuse a day that does
+    /// not exist, and answer the same moment however far past it a tick asks.
+    #[test]
+    fn a_once_schedule_round_trips_and_does_not_move() {
+        let schedule = Schedule::parse("once 2026-12-09T07:30").expect("a valid moment");
+        assert_eq!(schedule.describe(), "once 2026-12-09T07:30");
+        let at = match schedule {
+            Schedule::Once { at_ms } => at_ms,
+            other => panic!("parsed as {other:?}"),
+        };
+        assert_eq!(local_parts(at), (2026, 12, 9, 7, 30));
+        assert_eq!(schedule.next_due(at - 60_000), at);
+        assert_eq!(schedule.next_due(at + 86_400_000), at);
+    }
+
+    #[test]
+    fn a_date_that_does_not_exist_is_refused_rather_than_parsed() {
+        for bad in [
+            "once 2026-02-30T07:30",
+            "once 2026-12-09",
+            "once 2026-12-09T25:00",
+        ] {
+            assert!(Schedule::parse(bad).is_err(), "{bad} parsed");
+        }
+    }
+
+    /// `#1189`: due from its moment until it has started once, and never again after that — the
+    /// second half is what makes a tick that died before writing the retirement harmless.
+    #[test]
+    fn a_once_job_fires_at_its_moment_and_only_once() {
+        let at = local_moment_ms(2026, 12, 9, 7, 30);
+        let one = job("one", "once 2026-12-09T07:30");
+        assert_eq!(one.schedule, Schedule::Once { at_ms: at });
+        let mut state = State::default();
+        assert!(due(std::slice::from_ref(&one), &mut state, at - 60_000).is_empty());
+        // A moment needs no anchor: seeding must not invent a start that never happened.
+        assert_eq!(state.get("one").last_started_ms, None);
+        assert_eq!(
+            due(std::slice::from_ref(&one), &mut state, at + 1_000).len(),
+            1
+        );
+        state.jobs.get_mut("one").unwrap().last_started_ms = Some(at + 1_000);
+        assert!(due(&[one], &mut state, at + 61_000).is_empty());
     }
 
     #[test]
@@ -1696,6 +2157,7 @@ mod tests {
                 last_finished_ms: Some(6),
                 last_outcome: Some("ok".into()),
                 runs: 1,
+                ..Default::default()
             },
         );
         save_state(&root, &state).unwrap();

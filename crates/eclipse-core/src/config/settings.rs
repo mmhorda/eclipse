@@ -653,6 +653,7 @@ pub fn about(path: &str) -> &'static str {
         ("provider.temperature", "Sampling temperature, unset leaves whatever the server defaults to"),
         ("provider.timeout_secs", "Timeout in seconds for one provider request, from connect to last byte"),
         ("provider.tool_choice", "Tool selection mode: `auto`, `none`, `required`, or one tool name; unset = profile default"),
+        ("provider.tool_images", "Where a tool's picture goes: `followup` (a user message after the call, the default) or `native` (inside the tool message)"),
         ("provider.top_p", "Nucleus sampling (0–1 probability share); unset = do not send (server default)"),
         ("provider.vision", "Whether this route's model sees images; unset = inherit wire profile"),
         // [attachments]

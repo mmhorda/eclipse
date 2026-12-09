@@ -35,6 +35,16 @@ pub enum Error {
     /// reason is the point, and a caller that retries a cancelled run should not retry this.
     #[error("stopped by a hook: {0}")]
     Stopped(String),
+    /// A skill or plugin could not be installed, or its copy is not the copy that was recorded
+    /// (`#1199`). The sentence is the whole answer — what is already there, or which file the
+    /// person edited — printed as it stands rather than behind a prefix.
+    #[error("{0}")]
+    Install(String),
+    /// A `monitor` could not be read (`#1189`). Distinct from a failed run: the job has not
+    /// started, and a tick that treated this as "nothing changed" would go quiet exactly when the
+    /// thing it was watching broke.
+    #[error("monitor: {0}")]
+    Monitor(String),
     /// The turn was not started because it could not carry its pictures (`#346`). The sentence is
     /// the refusal itself — what cannot be done and what to change — because every surface prints
     /// it as it is, and two surfaces wording it differently is how a bug gets reported twice.

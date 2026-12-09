@@ -1,0 +1,36 @@
+# A plugin that lets the model see and drive the desktop.
+#
+# A plugin rather than core code (`#1261`): a driver is argv and a window manager is a host detail,
+# and the one thing that had to be in core — a tool result that can carry a picture — landed in
+# 0.25.x. Everything here is a command the machine either has or does not.
+#
+# Install: copy this directory to <config dir>/plugins/desktop and add
+#   [plugins]
+#   enabled = ["desktop"]
+# to config.toml. `eclipse plugins install ./examples/plugins/desktop` does the copy and records
+# where it came from; the `enabled` line is still yours to write.
+#
+# Requires, on X11: `xdotool` for the verbs and ImageMagick's `import` for the picture. Without them
+# the tools answer with which one is missing rather than failing silently. A Wayland session needs a
+# compositor-specific pair (`grim`, `wtype`); this plugin says so instead of pretending.
+name = "desktop"
+version = "0.1.0"
+api = 1
+description = "Screenshot, click and type on the desktop, behind approval"
+
+[[mcp]]
+name = "desktop"
+command = "python3"
+args = ["-u", "server.py"]
+cwd = "plugin"
+# Copied from the agent's environment: a server that scrubs its environment would otherwise have no
+# display to act on, and `DISPLAY` is the whole of what this one needs to be told.
+env = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"]
+timeout_secs = 30
+# Everything that moves the pointer or types asks. `screenshot` is `allow`: looking at the screen is
+# what makes the other four answerable, and refusing it would make the approval card unreadable.
+policy = "ask"
+policies = { screenshot = "allow" }
+
+[[prompt]]
+text = "The `desktop_*` tools act on the machine's real screen. Look before you act: call `desktop_screenshot` first, say what you see, then move or click. Coordinates are in the screenshot's own pixels."
