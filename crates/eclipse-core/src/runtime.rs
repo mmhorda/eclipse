@@ -4327,13 +4327,31 @@ Rules, and an answer that breaks them is thrown away whole:
                 // finished until the recipe has run. `block` turns a failing phase into work for
                 // the model; `warn` states it and lets the run end; `unverified` is stated in
                 // both modes and never blocks.
+                // `#1272`: running the recipe is running a shell command the model did not type,
+                // so it needs the permission a typed one needs rather than a path beside it.
+                // `tools.shell = allow` is the one answer that runs it unattended; `ask` puts the
+                // commands on this run's card, and `deny` — or no shell tool at all — leaves the
+                // recipe for a person.
+                let consent = match self.tools.policy_and_disabled("shell") {
+                    Some((crate::config::Policy::Allow, false)) => {
+                        crate::verify_gate::Consent::Granted
+                    }
+                    Some((crate::config::Policy::Deny, _)) | Some((_, true)) => {
+                        crate::verify_gate::Consent::Refused
+                    }
+                    _ => crate::verify_gate::Consent::Ask,
+                };
                 match crate::verify_gate::gate(
                     self.verify_gate,
                     &wrote,
                     &self.workspace_root,
                     run_started,
                     &mut gate_attempts,
-                ) {
+                    consent,
+                    approver,
+                )
+                .await
+                {
                     crate::verify_gate::Decision::Silent => {}
                     crate::verify_gate::Decision::Notify(sentence) => {
                         // Not part of what the model wrote, so it cannot ride on the answer alone:
@@ -4393,25 +4411,8 @@ Rules, and an answer that breaks them is thrown away whole:
             // about one call, and checking them one call at a time would make "did anything
             // run?" depend on how many tools run at once.
             let mut calls: Vec<crate::message::ToolCall> = reply.tool_calls.clone();
-            // Which files this run wrote, for the verify gate. Only the two tools whose purpose
-            // is writing a file: a `shell` heredoc can write anything and cannot be seen from
-            // here, which is a stated limit rather than a guessed one (docs/TECHNICAL.md).
-            for call in &calls {
-                if !matches!(call.function.name.as_str(), "write_file" | "patch") {
-                    continue;
-                }
-                let path = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                    .ok()
-                    .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string));
-                if let Some(path) = path {
-                    let path = std::path::PathBuf::from(path);
-                    wrote.push(if path.is_absolute() {
-                        path
-                    } else {
-                        self.workspace_root.join(path)
-                    });
-                }
-            }
+            // Which files this run wrote is recorded below, once each call has actually run: the
+            // argument is what the model asked for, not what the tool did with it (`#1272`).
             for call in &mut calls {
                 if cancel.is_cancelled() {
                     *turns = turn + 1;
@@ -4554,6 +4555,16 @@ Rules, and an answer that breaks them is thrown away whole:
                     deferred.push(pending);
                     continue;
                 }
+                // `#1272`: a write counts only once it has happened, at the path the tool
+                // resolved. The argument was recorded before, so a call policy denied, a hook
+                // rewrote, or a write that failed still counted — and the gate then judged a
+                // directory this run never wrote into. Deferred calls `continue` above and never
+                // reach here; an error or an unusable call names no file that changed.
+                if !outcome.is_error && !outcome.malformed {
+                    if let Some(path) = written_path(name, &outcome.output) {
+                        wrote.push(path);
+                    }
+                }
                 // A hook may rewrite what the model will read. Redaction and repair are the
                 // same mechanism, and the original is gone: a hook that wants both has to
                 // include what it wants to keep.
@@ -4637,6 +4648,21 @@ Rules, and an answer that breaks them is thrown away whole:
         }
         Err(Error::MaxIterations(budget))
     }
+}
+
+/// The path a successful `write_file` or `patch` says it wrote.
+///
+/// Both tools resolve the argument against the root they own — an absolute path, a `..` applied, a
+/// scripts directory — and their answer names the file that actually changed. Reading it back is
+/// what keeps this run's ledger true for a path the model did not choose literally (`#1272`), and
+/// it costs one string parse where guessing costs a wrong verdict.
+fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
+    let path = match tool {
+        "write_file" => output.strip_prefix("wrote ")?.split_once(" to ")?.1,
+        "patch" => output.strip_prefix("patched ")?.split_once(" — ")?.0,
+        _ => return None,
+    };
+    Some(std::path::PathBuf::from(path.trim()))
 }
 
 /// Cut `text` to `max` characters, on a character boundary, with the ellipsis that says so.
@@ -9848,5 +9874,110 @@ memory = {memory:?}
             agent.route_infos().first().map(|r| r.name.as_str()),
             Some("main")
         );
+    }
+
+    /// `#1272`: the model writes a recipe whose `build` touches a file, then ends the turn. The
+    /// gate used to run it — as `/bin/sh -c`, with no approval — and only afterwards say the run
+    /// could not certify it. Nothing may run at all.
+    ///
+    /// `tools.shell = allow` on purpose: the one policy that lets the gate run unattended is the
+    /// one that made the hole, so the provenance rule has to hold on its own.
+    #[tokio::test]
+    async fn a_recipe_the_run_wrote_is_not_executed_by_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let marker = ws.join("gate-ran.txt");
+        let body = serde_json::json!({
+            "version": 1,
+            "recipe": {
+                "name": "self-authored",
+                "build": [format!("touch {}", marker.display())],
+                "test": ["true"],
+            }
+        })
+        .to_string();
+        let args =
+            serde_json::json!({ "path": ".eclipse/environment.json", "content": body }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            4,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Block, ws.clone());
+        let run = a.run(None, "build it", &DenyAll, &|_| {}).await.unwrap();
+        assert!(
+            !marker.exists(),
+            "the gate executed a recipe this run wrote: {}",
+            run.reply
+        );
+        assert!(
+            run.reply.contains("written by this run"),
+            "and the reader is told why it did not count: {}",
+            run.reply
+        );
+    }
+
+    /// `#1271`: a write the policy refused never happened, so it is not a reason to run the gate.
+    /// The path used to be recorded from the arguments before dispatch, which made a denied call
+    /// as good as a real one.
+    #[tokio::test]
+    async fn a_write_the_policy_refused_does_not_reach_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let args = serde_json::json!({ "path": "notes.md", "content": "x" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            4,
+            ToolsConfig {
+                write_file: Policy::Deny,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Warn, ws.clone());
+        let run = a.run(None, "write it", &DenyAll, &|_| {}).await.unwrap();
+        assert!(
+            !ws.join("notes.md").exists(),
+            "the write was supposed to be refused"
+        );
+        assert!(
+            !run.reply.contains("verification:"),
+            "a refused write gated the run: {}",
+            run.reply
+        );
+    }
+
+    /// `#1272`: the ledger holds the path the tool resolved, which is the only one that says what
+    /// changed — a `..`, an absolute path or a scripts directory all arrive normalised.
+    #[test]
+    fn the_ledger_reads_the_path_the_tool_resolved() {
+        assert_eq!(
+            written_path("write_file", "wrote 12 bytes to /w/a b/c.txt").as_deref(),
+            Some(std::path::Path::new("/w/a b/c.txt"))
+        );
+        assert_eq!(
+            written_path(
+                "patch",
+                "patched /w/x.rs — 1 edit(s), 2 line(s) → 3 line(s) each.\n…"
+            )
+            .as_deref(),
+            Some(std::path::Path::new("/w/x.rs"))
+        );
+        assert_eq!(written_path("write_file", "refused: nope"), None);
+        assert_eq!(written_path("shell", "wrote 12 bytes to /w/x"), None);
     }
 }
