@@ -2154,18 +2154,23 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
 - Reasoning-capable backends stream `reasoning_content`: the TUI shows it as a dim block above
   the reply, and the dashboard emits it as a `reasoning` event. It is carried structurally and
   is skipped from the request body unless the wire profile says the backend wants it.
-- **The context figure is the model's own window.** When `provider.context_budget_tokens` is
-  untouched (0), the readout shows what the endpoint advertises for the model that will answer
-  next — and re-asks after `/model` switches to a different model or route, because the window
-  belongs to the model, not to the process. A configured budget always wins; an endpoint that
-  advertises nothing leaves the figure as a plain token count.
+- **The context figure is the model's own window.** The readout shows what the endpoint
+  advertises for the model that will answer next — and re-asks after `/model` switches to a
+  different model or route, because the window belongs to the model, not to the process. A
+  `[context] window_tokens` is the fallback when the endpoint states none, and it is the one case
+  where nothing is asked. A rail pinned in `provider.context_budget_tokens` never becomes the
+  denominator: it is a mark on the window, and when it is as large as the window it is named at the
+  bar's end instead of drawn — `87%` with no `│` then says why (`compacts at 100% of the window`),
+  so it cannot read as a tripwire that was missed.
 - **The bar ends at the window, and the compaction threshold is a mark on it.** `12.3K/328K
   ██░░░░░░│░ 4%` means what it says: 4% of a 328K model, with the tripwire at 85% drawn in red.
   The denominator is never the threshold (a bar that filled at 85% would claim the model was
   279K and hide the last 49K), the marker is visible from an empty bar so it can be predicted
   before it trips, and once the prompt reaches it the fill turns to `▓` and the readout warms up.
   `compact_at = 0` draws no marker and `/status` says `compaction off`; nobody stating a window
-  says `no budget` rather than guessing one. It is one function
+  says `no budget` rather than guessing one, and a rail pinned over an unknown window reads
+  `286K of 328K rail (estimated)` with no percentage — the prompt is the server's count and the
+  rail is the estimator's, and a ratio of the two is not a share anyone can check. It is one function
   (`eclipse_core::contextbar`), and the dashboard prints its answer too, so a percentage means the
   same thing on both screens.
 - **The effort is on the line, every turn.** The status line carries `effort high` — dim while it is

@@ -1146,10 +1146,14 @@ impl Agent {
     pub fn context_reading(&self, used: Option<u64>) -> crate::contextbar::Reading {
         let window = self.context_window();
         let budget = self.context_budget();
-        let denominator = if window > 0 { window } else { budget };
+        // `#1304`: the window is the denominator, always. A pinned rail is a mark on it — and when
+        // it is not below the window there is no mark to draw, so it rides along as a number for
+        // the read-out to name at the bar's end. The old shape fell back to the rail as the axis,
+        // which drew `87%` of a number the model was never told and lost the tripwire entirely.
         let marker =
             (window > 0 && budget > 0 && budget < window).then(|| budget as f64 / window as f64);
-        crate::contextbar::Reading::new(used, denominator, marker)
+        let reading = crate::contextbar::Reading::new(used, window, marker);
+        reading.with_rail(self.context_budget_tokens)
     }
 
     /// What the next request will ask for, in the one wording every surface uses (`#264`).
@@ -1185,6 +1189,12 @@ impl Agent {
         self.context_budget_tokens > 0
     }
 
+    /// True when `[context] window_tokens` states the window, which is the one number no probe
+    /// can improve on (`#1304`).
+    pub fn context_window_is_stated(&self) -> bool {
+        self.window_tokens > 0
+    }
+
     /// The model's window as this process understands it: what the endpoint advertised, else
     /// what `[context] window_tokens` says, else 0 = unknown.
     pub fn context_window(&self) -> usize {
@@ -1214,9 +1224,11 @@ impl Agent {
     ///
     /// Best effort and bounded, so a front end can call it at startup without a server
     /// holding the door open: a server that does not answer leaves the window unknown, and a
-    /// window nobody stated is never guessed at. Nothing is asked when the answer cannot change
-    /// anything — an explicit `provider.context_budget_tokens` or a `[context] window_tokens`
-    /// already say what the rail is. Returns [`Self::context_budget`] afterwards.
+    /// window nobody stated is never guessed at. A `[context] window_tokens` says what the window
+    /// is, so nothing is asked then; a pinned `provider.context_budget_tokens` does **not** end the
+    /// probe (`#1304`) — the rail decides when compaction runs, and the window decides what the bar
+    /// is a share of, so the answer still changes what a surface can draw. Returns
+    /// [`Self::context_budget`] afterwards.
     ///
     /// Without this a process has no window, so `compact_at` has nothing to take a share of and
     /// a long conversation is never compacted — which is why both front ends call it before
@@ -1226,7 +1238,7 @@ impl Agent {
         cfg: &crate::config::Config,
         timeout: std::time::Duration,
     ) -> usize {
-        if self.context_budget_tokens > 0 || self.window_tokens > 0 {
+        if self.window_tokens > 0 {
             return self.context_budget();
         }
         // The model whose window is asked about is the one this agent will send to: after
