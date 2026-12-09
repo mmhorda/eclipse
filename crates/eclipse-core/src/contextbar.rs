@@ -100,6 +100,13 @@ pub fn bar_marked(share: f64, marker: f64, width: usize) -> String {
 /// One reading of the context bar: what was used, out of what, with the tripwire where the
 /// compaction policy puts it.
 ///
+/// `#1304`: the denominator is the model's **window** and nothing else. A rail pinned in
+/// `provider.context_budget_tokens` is a mark on that bar, never its axis — and when the rail is
+/// as large as the window there is no mark to draw, so the read-out names it at the end instead.
+/// An install that pins a rail and states no window gets no percentage at all: `used` is the
+/// server's count and the rail is an estimate, and a ratio of two different measurements is a
+/// number no surface can back.
+///
 /// `used` is `None` before the first turn, which is not the same as zero: a bar that is 0% full
 /// and a bar that has not been measured look identical, and only one of them is a fact.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,8 +117,12 @@ pub struct Reading {
     /// The model's window where it is known, else the configured rail, else 0 for "nobody
     /// stated a number".
     pub denominator: usize,
-    /// Where compaction starts, as a share of the denominator. `None` when it is off or unknown.
+    /// Where compaction starts, as a share of the denominator. `None` when it is off, unknown, or
+    /// at the bar's end (a mark that cannot be drawn).
     pub marker: Option<f64>,
+    /// The rail a person pinned in `provider.context_budget_tokens`, in estimated tokens. It is
+    /// not the denominator; it is what the read-out names when it cannot be a mark.
+    pub rail: Option<usize>,
 }
 
 impl Reading {
@@ -120,7 +131,20 @@ impl Reading {
             used,
             denominator,
             marker,
+            rail: None,
         }
+    }
+
+    /// The pinned rail in force, when there is one (`#1304`).
+    pub fn with_rail(mut self, rail: usize) -> Self {
+        self.rail = (rail > 0).then_some(rail);
+        self
+    }
+
+    /// Whether the rail in force sits at the window's end, so the bar cannot mark it — the case
+    /// the read-out has to name in words because it cannot draw it.
+    pub fn rail_at_the_end(&self) -> bool {
+        self.rail.is_some() && self.denominator > 0 && self.marker.is_none()
     }
 
     /// The fill as a share of the window. `None` when there is nothing to be a share of.
@@ -152,6 +176,24 @@ impl Reading {
     /// bar instead of a bar against a number the model was never told.
     pub fn pieces(&self, width: usize) -> Pieces {
         if self.denominator == 0 {
+            // `#1304`: a pinned rail with no window is not a bar. `used` is the server's count of
+            // the last prompt and the rail is `ceil(chars / 4)`, so the two may be written side by
+            // side only with the word that says which is which — and never as a percentage.
+            if let Some(rail) = self.rail {
+                return Pieces {
+                    numbers: match self.used {
+                        Some(used) => format!(
+                            "{} of {} rail (estimated)",
+                            short_tokens(used),
+                            short_tokens(rail as u64)
+                        ),
+                        None => format!("-- of {} rail (estimated)", short_tokens(rail as u64)),
+                    },
+                    bar: String::new(),
+                    percent: None,
+                    note: None,
+                };
+            }
             return Pieces {
                 numbers: match self.used {
                     Some(used) => format!("{} tokens", short_tokens(used)),
@@ -170,7 +212,9 @@ impl Reading {
             },
             bar: self.bar(width),
             percent: self.share().map(|s| format!("{:.0}%", s * 100.0)),
-            note: None,
+            note: self
+                .rail_at_the_end()
+                .then_some("compacts at 100% of the window, rail `provider.context_budget_tokens`"),
         }
     }
 
@@ -314,6 +358,70 @@ mod tests {
             "a one-cell bar has no room but the marker"
         );
         assert_eq!(bar_marked(0.5, 0.85, 0), "", "no width, no bar");
+    }
+
+    /// `#1304`: a rail equal to the window is drawn at the bar's end and *named* there. The bar
+    /// cannot carry a mark at 100% (`bar_marked` refuses a marker that is not below the end, and
+    /// that is right for the shape), so the sentence is what keeps `87%` with no `│` from reading
+    /// as a tripwire that was missed.
+    #[test]
+    fn a_rail_at_the_window_is_named_at_the_end_instead_of_being_a_mark() {
+        let r = Reading::new(Some(286_294), 327_680, None).with_rail(327_680);
+        let pieces = r.pieces(10);
+        assert_eq!(pieces.numbers, "286K/328K", "the window is still the axis");
+        assert_eq!(pieces.percent.as_deref(), Some("87%"));
+        assert!(
+            !pieces.bar.contains(MARKER),
+            "no mark to draw: {}",
+            pieces.bar
+        );
+        assert!(r.rail_at_the_end());
+        assert!(
+            pieces
+                .note
+                .unwrap_or_default()
+                .contains("100% of the window")
+                && pieces
+                    .note
+                    .unwrap_or_default()
+                    .contains("context_budget_tokens"),
+            "the rail is named: {:?}",
+            pieces.note
+        );
+        assert_eq!(
+            r.text(10),
+            "ctx 286K/328K █████████░ 87% · compacts at 100% of the window, rail \
+             `provider.context_budget_tokens`"
+        );
+    }
+
+    /// `#1304`: below the window the rail is a mark at its own share, exactly as `compact_at` is —
+    /// the two differ in where the number comes from, not in how it is drawn.
+    #[test]
+    fn a_rail_below_the_window_is_a_mark_at_its_share() {
+        let r = Reading::new(Some(0), 327_680, Some(0.85)).with_rail(278_528);
+        assert_eq!(r.text(10), "ctx 0/328K ░░░░░░░░│░ 0%");
+        assert!(r.marker.is_some() && !r.rail_at_the_end());
+        assert!(r.pieces(10).note.is_none(), "the mark is the statement");
+    }
+
+    /// `#1304`: no window and a pinned rail prints what each number measures, and no percentage.
+    #[test]
+    fn a_rail_with_no_window_is_not_a_percentage() {
+        let r = Reading::new(Some(286_294), 0, None).with_rail(327_680);
+        let pieces = r.pieces(10);
+        assert_eq!(pieces.numbers, "286K of 328K rail (estimated)");
+        assert!(pieces.bar.is_empty(), "{}", pieces.bar);
+        assert!(
+            pieces.percent.is_none(),
+            "counts over an estimate is not a share"
+        );
+        assert_eq!(r.text(10), "ctx 286K of 328K rail (estimated)");
+        // Before the first turn, still no zero: nothing has been measured.
+        assert_eq!(
+            Reading::new(None, 0, None).with_rail(327_680).text(10),
+            "ctx -- of 328K rail (estimated)"
+        );
     }
 
     #[test]

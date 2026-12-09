@@ -2154,18 +2154,23 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
 - Reasoning-capable backends stream `reasoning_content`: the TUI shows it as a dim block above
   the reply, and the dashboard emits it as a `reasoning` event. It is carried structurally and
   is skipped from the request body unless the wire profile says the backend wants it.
-- **The context figure is the model's own window.** When `provider.context_budget_tokens` is
-  untouched (0), the readout shows what the endpoint advertises for the model that will answer
-  next — and re-asks after `/model` switches to a different model or route, because the window
-  belongs to the model, not to the process. A configured budget always wins; an endpoint that
-  advertises nothing leaves the figure as a plain token count.
+- **The context figure is the model's own window.** The readout shows what the endpoint
+  advertises for the model that will answer next — and re-asks after `/model` switches to a
+  different model or route, because the window belongs to the model, not to the process. A
+  `[context] window_tokens` is the fallback when the endpoint states none, and it is the one case
+  where nothing is asked. A rail pinned in `provider.context_budget_tokens` never becomes the
+  denominator: it is a mark on the window, and when it is as large as the window it is named at the
+  bar's end instead of drawn — `87%` with no `│` then says why (`compacts at 100% of the window`),
+  so it cannot read as a tripwire that was missed.
 - **The bar ends at the window, and the compaction threshold is a mark on it.** `12.3K/328K
   ██░░░░░░│░ 4%` means what it says: 4% of a 328K model, with the tripwire at 85% drawn in red.
   The denominator is never the threshold (a bar that filled at 85% would claim the model was
   279K and hide the last 49K), the marker is visible from an empty bar so it can be predicted
   before it trips, and once the prompt reaches it the fill turns to `▓` and the readout warms up.
   `compact_at = 0` draws no marker and `/status` says `compaction off`; nobody stating a window
-  says `no budget` rather than guessing one. It is one function
+  says `no budget` rather than guessing one, and a rail pinned over an unknown window reads
+  `286K of 328K rail (estimated)` with no percentage — the prompt is the server's count and the
+  rail is the estimator's, and a ratio of the two is not a share anyone can check. It is one function
   (`eclipse_core::contextbar`), and the dashboard prints its answer too, so a percentage means the
   same thing on both screens.
 - **The effort is on the line, every turn.** The status line carries `effort high` — dim while it is
@@ -3327,7 +3332,7 @@ The model can call:
 | `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is last on `PATH`, so a real command wins over a script of the same name. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
-| `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
+| `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python`/`node` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.flac`, `.webm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). Absent when `[audio] transcribe` is empty. |
@@ -3626,7 +3631,7 @@ bridge (you ran it outside a run) — so `&&` chains behave.
 `execute_code` is the same machinery without a file that keeps its name: the model writes code for
 one job, it runs in the **workspace**, and the file is deleted afterwards. Use `script` for a
 program worth keeping and `execute_code` for a one-off. A shebang in the code picks the interpreter
-when it is one this tool runs, and its flags are kept — `#!/bin/bash -e` still stops on the first
+when it is one this tool runs — `sh`, `bash`, `python`, `python3` or `node` — and its flags are kept — `#!/bin/bash -e` still stops on the first
 error — and a shebang below a blank first line counts as the declaration just the same.
 
 ### Deferring tools

@@ -1872,7 +1872,12 @@ never fill the queue they were given.
 **On by default, at 85% of the window.** `provider.context_budget_tokens` wins when it is set;
 otherwise the rail is `[context] compact_at` (0.85) times the window the endpoint advertised, or
 `[context] window_tokens` when the endpoint states none. Only two things turn compaction off:
-`compact_at = 0`, or a window nobody stated — a request is never shortened on a guess.
+`compact_at = 0`, or a window nobody stated — a request is never shortened on a guess. The 15% the
+default leaves is not a nicety: `used` is the server's own count while the budget is
+`ceil(chars / 4)`, and tool output tokenizes nearer 3.3 characters per token, so a rail pinned at
+the window has no headroom to absorb that error. The loop still honours such a rail, but no surface
+draws it as a tripwire — the read-out names it at 100% of the window, and `doctor` warns when a
+stated window leaves the rail less than a tenth free.
 
 - **Estimate**: `ceil(chars / 4)` per string plus 4 tokens of per-message overhead; the
   advertised tool specs (JSON, `/4`) count as fixed overhead. This is a heuristic, not a
