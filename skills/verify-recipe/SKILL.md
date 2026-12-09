@@ -30,9 +30,28 @@ eclipse verify                  # run it; the verdict is the evidence
 
 `--detect-only` writes nothing and is always safe to run first. `--save` writes the project's own
 `.eclipse/environment.json` when it has one, and otherwise `~/.eclipse/recipes/<hash>.json` — either
-way, `eclipse verify` prints `recipe: <path>` so you can read what was written. If detection
-proposes nothing for your tree, write the file yourself with `write_file`; the shape is a `version`
-and a `recipe` with `build` and `test` command lists.
+way, `eclipse verify` prints `recipe: <path>` so you can read what was written. Neither one runs
+anything, so neither one exits `0`: both answer `2`, "nothing was proven", and `0` stays what a
+recipe that actually passed answers.
+
+If detection proposes nothing for your tree, write the file yourself with `write_file`. This is the
+whole shape, and it parses:
+
+```json
+{
+  "version": 1,
+  "recipe": {
+    "name": "snake",
+    "build": [],
+    "test": ["node --test tests/game.test.js"]
+  }
+}
+```
+
+`name` is what the report calls the project; `build` and `test` are lists of shell commands, each
+run from the project root in order. Everything else — `bootstrap`, `start`, `port`,
+`readiness_path`, `evidence`, `kind` — is optional, and an empty list means "this phase does not
+exist here".
 
 ## The test command is the whole point
 
@@ -68,7 +87,8 @@ By design, a recipe written during this run does not count for this run: the ver
 2. run `eclipse verify` once, so you know what it actually reports,
 3. report that verdict and the command. `verdict: pass` is evidence; "it should work" is not.
 
-Exit codes: `0` pass, `1` fail, `2` unverified, `4` no recipe.
+Exit codes: `0` pass, `1` fail, `2` unverified (including `--save` and `--detect-only`, which run
+nothing), `4` no recipe.
 
 ## When the recipe itself is wrong
 

@@ -319,7 +319,22 @@ fn add_new_skills(from: &Path, to: &Path) -> Result<Vec<String>> {
         if dest.exists() {
             continue;
         }
-        copy_tree(&source, &dest).with_context(|| format!("copying {}", source.display()))?;
+        // `#1298`: a copy that died half-way used to leave `dest` behind, and the check above then
+        // skipped the skill forever. Copy beside it and rename only when the tree is whole: an
+        // interrupted copy leaves a temporary sibling, which the next run replaces.
+        std::fs::create_dir_all(to)?;
+        let temp = to.join(format!(
+            ".{}.incoming-{}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        let copied = copy_tree(&source, &temp)
+            .and_then(|()| std::fs::rename(&temp, &dest).map_err(anyhow::Error::from));
+        if let Err(e) = copied {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(e).with_context(|| format!("copying {}", source.display()));
+        }
         added.push(name.to_string_lossy().to_string());
     }
     Ok(added)
@@ -1578,5 +1593,47 @@ mod tests {
         // A short or non-hex digest next to the right name is a refusal, not a pass.
         std::fs::write(&sums, "deadbeef  eclipse.tar.gz\n").unwrap();
         assert!(expected_digest(&sums, "eclipse.tar.gz").is_err());
+    }
+
+    /// `#1298`: a copy that dies half-way used to leave `dest` behind, and `dest.exists()` then
+    /// skipped the skill on every later upgrade. The copy lands in a sibling and is renamed only
+    /// when the whole tree is there, so an interruption leaves nothing a later run mistakes for
+    /// installed.
+    #[test]
+    fn an_interrupted_skill_copy_is_retried_by_the_next_upgrade() {
+        let work = tempfile::tempdir().unwrap();
+        let (from, to) = (
+            work.path().join("tarball/skills"),
+            work.path().join("prefix/skills"),
+        );
+        std::fs::create_dir_all(from.join("verify-recipe")).unwrap();
+        std::fs::write(from.join("verify-recipe/SKILL.md"), "shipped").unwrap();
+        // A dangling symlink makes `copy_tree` fail after it has started, the shape of a copy that
+        // dies mid-way.
+        std::os::unix::fs::symlink(
+            work.path().join("does-not-exist"),
+            from.join("verify-recipe/broken"),
+        )
+        .unwrap();
+        assert!(
+            add_new_skills(&from, &to).is_err(),
+            "the copy with a dangling entry fails"
+        );
+        assert!(
+            !to.join("verify-recipe").exists(),
+            "a failed copy must not leave a directory the next upgrade skips"
+        );
+
+        std::fs::remove_file(from.join("verify-recipe/broken")).unwrap();
+        let added = add_new_skills(&from, &to).unwrap();
+        assert_eq!(
+            added,
+            vec!["verify-recipe".to_string()],
+            "the next upgrade retries the copy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to.join("verify-recipe/SKILL.md")).unwrap(),
+            "shipped"
+        );
     }
 }

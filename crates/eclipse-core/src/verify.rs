@@ -46,6 +46,18 @@ pub const DEFAULT_PHASE_TIMEOUT: Duration = Duration::from_secs(600);
 /// which is at the end; a phase that printed a megabyte should not cost a megabyte of context.
 const TAIL_BYTES: usize = 4096;
 
+/// What a drain is allowed to hold while a phase runs: [`TAIL_BYTES`] plus a character's worth, so
+/// the report can open on a boundary the command wrote rather than in the middle of a glyph.
+///
+/// The distinction from [`TAIL_BYTES`] is memory, not output: a `test` that prints two gigabytes
+/// used to sit in a `Vec` until the phase exited, which is an OOM in an agent that only wanted the
+/// last four kilobytes (`#1276`).
+const TAIL_HOLD: usize = TAIL_BYTES + 4;
+
+/// How long a drain may take to end after its child has: a process that escaped the group can hold
+/// the pipe open, and a report must not wait on one that will never answer (`#1275`).
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Error)]
 pub enum VerifyError {
     #[error("{path} is not a recipe this build understands: {why}")]
@@ -166,6 +178,10 @@ impl Source {
 /// it is a phase whose result would have been evidence — see [`Phase::is_evidence`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipe {
+    /// What the report calls this project. Absent is allowed: a recipe written by hand, or by a
+    /// model following `skills/verify-recipe/SKILL.md`, is about commands, and a missing name used to
+    /// fail the whole load with `missing field name` (`#1295`).
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub kind: String,
@@ -961,13 +977,46 @@ fn answering(port: u16, path: Option<&str>) -> bool {
 }
 
 /// The last [`TAIL_BYTES`] of a file, which is where a server's own explanation lives.
+///
+/// It seeks to the end rather than reading the file: a server that logs in a loop writes a file
+/// with no ceiling, and a report that only shows 4 KiB should not cost the whole log to produce
+/// (`#1276`). The read is capped for the same reason — the file can still be growing.
 fn tail_of(path: &Path) -> String {
-    std::fs::read(path)
-        .map(|bytes| {
-            let from = bytes.len().saturating_sub(TAIL_BYTES);
-            String::from_utf8_lossy(&bytes[from..]).to_string()
-        })
-        .unwrap_or_default()
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let from = len.saturating_sub(TAIL_BYTES as u64);
+    if std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(from)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::with_capacity(TAIL_BYTES);
+    if std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, TAIL_BYTES as u64),
+        &mut bytes,
+    )
+    .is_err()
+    {
+        return String::new();
+    }
+    tail_text(&bytes)
+}
+
+/// A byte tail as text, opening at the first whole character the cut left behind.
+///
+/// Cutting at `len - TAIL_BYTES` can land inside a multi-byte character. The report is for a
+/// person, so it starts at the first character the command actually wrote: at most three bytes are
+/// skipped, and only when the bytes that follow them are valid.
+fn tail_text(bytes: &[u8]) -> String {
+    let mut from = 0;
+    while from < bytes.len().min(4) {
+        match std::str::from_utf8(&bytes[from..]) {
+            Ok(_) => break,
+            Err(e) if e.valid_up_to() == 0 => from += 1,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes[from..]).into_owned()
 }
 
 /// Stop the process group and say which way it went, on the start phase's own row.
@@ -1043,14 +1092,22 @@ fn end_group(child: &mut std::process::Child) {
 /// command returned in milliseconds.
 fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> PhaseOutcome {
     let started = Instant::now();
-    let mut child = match Command::new("/bin/sh")
-        .arg("-c")
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(root)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    // Its own process group, exactly as `serve` does above and for the same reason (`#1275`: the
+    // comment there is the one that applies). A `cargo test`, an `npm run dev` or any `sh -c`
+    // grandchild is in this group, so teardown can reach it; killing the shell alone leaves the
+    // build running and holding the stdout pipe, which reads as a gate that hangs instead of fails.
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return PhaseOutcome {
@@ -1069,11 +1126,19 @@ fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> Phase
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
+            let mut held = Vec::with_capacity(TAIL_HOLD);
             if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => hold(&mut held, &chunk[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
             }
-            buf
+            held
         })
     };
     let out = drain(stdout.map(|s| Box::new(s) as Box<dyn Read + Send>));
@@ -1097,16 +1162,16 @@ fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> Phase
             }
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            // The same teardown the `start` phase uses: the group, not the shell (`#1275`).
+            end_group(&mut child);
             timed_out = true;
             break None;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+    let stdout = joined(out);
+    let stderr = joined(err);
     let combined = combine(&stdout, &stderr);
 
     let (verdict, exit_code, note) = match status {
@@ -1138,6 +1203,32 @@ fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> Phase
     }
 }
 
+/// Append one chunk to a held tail, dropping the front so the buffer never exceeds [`TAIL_HOLD`].
+///
+/// Chunk at a time rather than byte at a time: the drop is at most one chunk's worth, which keeps
+/// this O(1) amortised and keeps the allocation at its high-water mark instead of the output's.
+fn hold(held: &mut Vec<u8>, chunk: &[u8]) {
+    held.extend_from_slice(chunk);
+    if held.len() > TAIL_HOLD {
+        let excess = held.len() - TAIL_HOLD;
+        held.drain(..excess);
+    }
+}
+
+/// Join a drain, but not forever.
+///
+/// A child that exited has closed its pipe, so this returns at once. A process that escaped the
+/// group — `setsid` in a `test` — can keep the write end open, and the report has to be produced
+/// anyway: the empty tail is the honest consequence, and the phase's note already says it timed
+/// out (`#1275`).
+fn joined(handle: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(handle.join().unwrap_or_default());
+    });
+    rx.recv_timeout(DRAIN_GRACE).unwrap_or_default()
+}
+
 /// stdout then stderr, tail-limited. The failing line is usually the last thing written, and a
 /// phase that printed a megabyte should not cost a megabyte of context.
 fn combine(stdout: &[u8], stderr: &[u8]) -> String {
@@ -1149,15 +1240,10 @@ fn combine(stdout: &[u8], stderr: &[u8]) -> String {
         }
         all.extend_from_slice(stderr);
     }
-    let text = String::from_utf8_lossy(&all).to_string();
-    if text.len() <= TAIL_BYTES {
-        return text;
+    if all.len() <= TAIL_BYTES {
+        return String::from_utf8_lossy(&all).into_owned();
     }
-    let mut cut = text.len() - TAIL_BYTES;
-    while cut < text.len() && !text.is_char_boundary(cut) {
-        cut += 1;
-    }
-    format!("…{}", &text[cut..])
+    format!("…{}", tail_text(&all[all.len() - TAIL_BYTES..]))
 }
 
 impl Report {
@@ -1708,5 +1794,161 @@ mod tests {
         std::fs::create_dir_all(root.join(".eclipse")).unwrap();
         std::fs::write(root.join(RECIPE_FILE), "{ not json").unwrap();
         assert!(load(&root).is_err());
+    }
+
+    /// `#1275`: a phase that times out takes its process group with it. `child.kill()` signalled the
+    /// shell alone, so a `cargo test` or an `npm run dev` grandchild kept running — and kept the
+    /// stdout pipe it inherited open, which is why the gate hung instead of failing.
+    #[test]
+    fn a_timed_out_phase_takes_its_grandchildren_with_it() {
+        let root = scratch("timeout-group");
+        let pidfile = root.join("grandchild.pid");
+        let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let started = Instant::now();
+        let outcome = execute(&root, Phase::Test, &command, Duration::from_millis(400));
+        assert_eq!(outcome.verdict, Verdict::Fail);
+        assert!(
+            outcome
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out"),
+            "{:?}",
+            outcome.note
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "execute blocked on a pipe instead of returning: {:?}",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(&pidfile)
+            .expect("the grandchild's pid was written")
+            .trim()
+            .to_string();
+        let alive = || std::path::Path::new(&format!("/proc/{pid}")).exists();
+        for _ in 0..30 {
+            if !alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !alive(),
+            "the grandchild outlived the phase's teardown (pid {pid})"
+        );
+    }
+
+    /// `#1276`: a phase that prints 200 MB costs the report 4 KiB, and still names the last line.
+    #[test]
+    fn a_phase_that_prints_a_lot_keeps_only_its_tail() {
+        let root = scratch("flood");
+        let outcome = execute(
+            &root,
+            Phase::Test,
+            "yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 200000000; \
+             echo END-OF-OUTPUT",
+            Duration::from_secs(120),
+        );
+        assert_eq!(outcome.verdict, Verdict::Pass, "{:?}", outcome.note);
+        assert!(
+            outcome.output_tail.len() <= TAIL_BYTES + 8,
+            "the report held {} bytes",
+            outcome.output_tail.len()
+        );
+        assert!(
+            outcome.output_tail.trim_end().ends_with("END-OF-OUTPUT"),
+            "the tail is the end of the output, not its head"
+        );
+    }
+
+    /// `#1276`: the drain's buffer is bounded while the phase runs, not after it exits. This is the
+    /// part that was an OOM in an agent which only wanted the last four kilobytes.
+    #[test]
+    fn the_held_tail_never_exceeds_its_bound() {
+        let chunk: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        let mut held = Vec::new();
+        for _ in 0..2000 {
+            hold(&mut held, &chunk);
+            assert!(
+                held.len() <= TAIL_HOLD,
+                "held {} bytes after {} MB",
+                held.len(),
+                2000 * 8192 / 1024 / 1024
+            );
+        }
+        let mut whole = Vec::new();
+        for _ in 0..2000 {
+            whole.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            held[..],
+            whole[whole.len() - TAIL_HOLD..],
+            "and what it holds is the last bytes, in order"
+        );
+    }
+
+    /// `#1276`: the start log is read from its end, and the cut does not leave half a character at
+    /// the front of the report.
+    #[test]
+    fn tail_of_seeks_and_keeps_the_multi_byte_boundary() {
+        let root = scratch("tail-seek");
+        let log = root.join("server.log");
+        let mut body = String::new();
+        while body.len() < 2 * 1024 * 1024 {
+            body.push('€');
+        }
+        body.push_str("\nlast line\n");
+        std::fs::write(&log, &body).unwrap();
+        let tail = tail_of(&log);
+        assert!(
+            tail.len() <= TAIL_BYTES + 4,
+            "tail_of kept {} bytes of a 2 MiB log",
+            tail.len()
+        );
+        assert!(tail.ends_with("last line\n"), "{tail:?}");
+        assert!(
+            !tail.starts_with('\u{FFFD}'),
+            "the cut landed mid-character: {tail:?}"
+        );
+        assert!(std::str::from_utf8(tail.as_bytes()).is_ok());
+    }
+
+    /// `#1295`: a recipe with no `name` used to fail the whole load with `missing field name`, which
+    /// is the field the shipped skill's description did not mention.
+    #[test]
+    fn a_recipe_without_a_name_still_loads() {
+        let root = scratch("nameless");
+        std::fs::create_dir_all(root.join(".eclipse")).unwrap();
+        std::fs::write(
+            root.join(RECIPE_FILE),
+            r#"{"version":1,"recipe":{"build":["true"],"test":["true"]}}"#,
+        )
+        .unwrap();
+        let loaded = load(&root)
+            .expect("a nameless recipe is not a parse error")
+            .expect("and it is a recipe");
+        assert_eq!(loaded.name, "", "absent, not invented");
+        assert_eq!(loaded.test, vec!["true".to_string()]);
+    }
+
+    /// `#1295`: the example the skill tells a model to write is a recipe this build loads. It is read
+    /// from the document rather than copied here, so the prose and the parser cannot drift apart
+    /// again — the last drift cost a run its whole recipe.
+    #[test]
+    fn the_skills_example_recipe_parses() {
+        let skill = include_str!("../../../skills/verify-recipe/SKILL.md");
+        let open = skill
+            .find("```json")
+            .expect("the skill shows a recipe as a json block");
+        let body = &skill[open + "```json".len()..];
+        let close = body.find("```").expect("and the block ends");
+        let file: RecipeFile =
+            serde_json::from_str(body[..close].trim()).expect("the example is a recipe");
+        assert_eq!(file.version, 1);
+        assert_eq!(file.recipe.name, "snake");
+        assert!(
+            !file.recipe.test.is_empty(),
+            "the point of the example is a test command"
+        );
     }
 }
