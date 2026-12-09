@@ -28,6 +28,9 @@ pub struct Status {
     /// Turns kept verbatim at the tail by the compaction policy; 0 = not known here, and then
     /// the policy line leaves the clause out rather than inventing one.
     pub keep: usize,
+    /// Whether `provider.context_budget_tokens` is the rail in force, so the context row can say
+    /// that `context.compact_at` is not (`#1304`).
+    pub rail_pinned: bool,
     /// The model's last reported cost for one request.
     pub last: Option<TurnUsage>,
     /// The runtime's estimate of the prompt it assembled last. A fallback for the bar when
@@ -100,6 +103,7 @@ impl Status {
             budget,
             window: 0,
             keep: 0,
+            rail_pinned: false,
             last: None,
             context_tokens: None,
             totals: UsageTotals::default(),
@@ -239,6 +243,19 @@ pub fn short_session(id: &str) -> String {
 /// `0` budget with a known window means the threshold is off (`compact_at = 0`), which is a
 /// policy worth naming rather than an absence to hide behind "no budget set".
 pub fn budget_line(budget: usize, window: usize, keep: usize) -> String {
+    budget_line_with(budget, window, keep, false)
+}
+
+/// As [`budget_line`], for a rail pinned in `provider.context_budget_tokens` (`#1304`).
+///
+/// Such a rail is honoured whatever it says, so `context.compact_at` governs nothing — and a row
+/// that printed `budget 328K of 328K window` left a person to conclude the tripwire at 85% was
+/// there and had failed. This names the rail, its share, and what is no longer in force.
+pub fn budget_line_pinned(budget: usize, window: usize, keep: usize) -> String {
+    budget_line_with(budget, window, keep, true)
+}
+
+fn budget_line_with(budget: usize, window: usize, keep: usize, pinned: bool) -> String {
     let tail = match keep {
         0 => String::new(),
         1 => " · keeps the newest turn verbatim".to_string(),
@@ -247,6 +264,16 @@ pub fn budget_line(budget: usize, window: usize, keep: usize) -> String {
     match (budget, window) {
         (0, 0) => "no budget set".to_string(),
         (0, w) => format!("window {} · compaction off", short_tokens(w as u64)),
+        (b, 0) if pinned => format!(
+            "rail {} from `provider.context_budget_tokens` · window unknown — no percentage              can be drawn from a window nobody stated{tail}",
+            short_tokens(b as u64)
+        ),
+        (b, w) if pinned => format!(
+            "rail {} of {} window from `provider.context_budget_tokens` · compacts at {:.0}%              of the window; `compact_at` is not in force{tail}",
+            short_tokens(b as u64),
+            short_tokens(w as u64),
+            b as f64 / w as f64 * 100.0
+        ),
         (b, w) if w > b => format!(
             "budget {} of {} window · compacts at {:.0}%{tail}",
             short_tokens(b as u64),
@@ -335,6 +362,9 @@ impl Status {
                 " · compacts at {:.0}%",
                 reading.marker.unwrap_or(0.0) * 100.0
             )));
+        } else if reading.rail_at_the_end() {
+            // `#1304`: a rail at the window's end has no mark to draw, so the line says it.
+            ctx.push_str(&style.dim(" · compacts at 100% of the window"));
         }
         parts.push(ctx);
 
@@ -446,7 +476,14 @@ impl Status {
             "profile",
             self.profile.clone().unwrap_or_else(|| "default".into()),
         );
-        row("context", budget_line(self.budget, self.window, self.keep));
+        row(
+            "context",
+            if self.rail_pinned {
+                budget_line_pinned(self.budget, self.window, self.keep)
+            } else {
+                budget_line(self.budget, self.window, self.keep)
+            },
+        );
         // `#657`: `/status` and the line under the prompt say the same thing about the list; the
         // long form names the revision the client would be applying.
         if let Some(plan) = &self.plan {

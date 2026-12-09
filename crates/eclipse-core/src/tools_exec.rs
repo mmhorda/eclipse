@@ -33,6 +33,7 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("bash", "#!/usr/bin/env bash"),
     ("python", "#!/usr/bin/env python3"),
     ("python3", "#!/usr/bin/env python3"),
+    ("node", "#!/usr/bin/env node"),
 ];
 
 /// The default when `language` is not given and the code names no language of its own: the one
@@ -329,6 +330,15 @@ impl Tool for ExecuteCode {
         "execute_code"
     }
 
+    /// `#1271`: the paths the program names. A heredoc that writes a file is a write, and the
+    /// judge has to be able to see where it lands.
+    fn facts(&self, args: &Value) -> Vec<String> {
+        match args.get("code").and_then(Value::as_str) {
+            Some(code) => crate::tools::path_facts_from_text(&self.workspace, code),
+            None => Vec::new(),
+        }
+    }
+
     fn description(&self) -> &str {
         "Run a short program you write here, in a temporary file that is deleted afterwards. For \
          work a loop does better than many tool calls: read forty files look for those that \
@@ -339,8 +349,8 @@ impl Tool for ExecuteCode {
 
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
-            "code":{"type":"string","description":"The program. A shebang is optional: one this tool runs picks the interpreter, its flags are kept, and the line for `language` is written above the code. Without a shebang and without `language` the code runs under `sh`, so anything that is not shell says so: \"language\": \"python3\"."},
-            "language":{"type":"string","description":"sh (default), bash, python or python3."},
+            "code":{"type":"string","description":"The program. A shebang is optional: one this tool runs picks the interpreter, its flags are kept, and the line for `language` is written above the code. Without a shebang and without `language` the code runs under `sh`, so anything that is not shell says so: \"language\": \"python3\" — or \"node\" for JavaScript."},
+            "language":{"type":"string","description":"sh (default), bash, python, python3 or node."},
             "args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}
         },"required":["code"]})
     }
@@ -662,6 +672,65 @@ mod tests {
             .unwrap();
         assert!(out.contains("ran under #!/bin/sh"), "{out}");
         assert!(out.contains("shell ran"), "{out}");
+    }
+
+    /// `#1270`: JavaScript is the language a model reaches for when the artifact is a page — to
+    /// check its inline script or run a headless simulation of it — and it was not on the list, so
+    /// one check cost five calls and three approval cards.
+    #[test]
+    fn node_is_an_approved_language_with_its_own_shebang() {
+        assert_eq!(
+            script_text("node", "console.log(1)").unwrap(),
+            "#!/usr/bin/env node\nconsole.log(1)\n"
+        );
+        assert_eq!(
+            language_for(None, "#!/usr/bin/env node\nconsole.log(1)").unwrap(),
+            "node"
+        );
+        assert!(
+            language_list().contains("node"),
+            "the list names it: {}",
+            language_list()
+        );
+        // The list stays closed, and the refusal keeps naming what it does run.
+        let e = script_text("perl", "print 1").unwrap_err().to_string();
+        assert!(e.contains("node"), "{e}");
+    }
+
+    /// `#1270`: and the program really runs under node, with the result saying which interpreter
+    /// did it — including when the caller names no `language` and the shebang is the declaration.
+    #[tokio::test]
+    async fn a_node_program_runs_and_the_result_names_the_interpreter() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let out = tool(dir.path())
+            .call_scoped(
+                json!({"language": "node", "code": "console.log('node-js-ran')"}),
+                &s,
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("ran under #!/usr/bin/env node"), "{out}");
+        assert!(out.contains("node-js-ran"), "{out}");
+        let out = tool(dir.path())
+            .call_scoped(
+                json!({"code": "#!/usr/bin/env node\nconsole.log('declared node ran')"}),
+                &s,
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("ran under #!/usr/bin/env node"), "{out}");
+        assert!(out.contains("declared node ran"), "{out}");
     }
 
     #[test]
