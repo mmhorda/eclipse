@@ -1152,6 +1152,156 @@ The keyword vocabulary is closed and asserted by `check_schema` in `tools.rs`. I
 general validator and does not try to be one; it exists to fail on a typo'd keyword
 (`requried`), which every model server silently ignores, leaving the arguments unconstrained.
 
+## Verification: `eclipse verify` (`#1229`)
+
+`doctor` is a reachability surface: it reaches for each configured thing and says whether it
+answered. It cannot say whether the artifact a run just produced works, and the measurement behind
+`#1229` is why that gap matters — the same build, model and prompt produced one run that wrote a
+48-assertion harness and one that shipped on `node --check` while reporting "verified", one draw
+apart. A gate that depends on a model's care is not a gate, so the check lives in a command instead.
+
+The engine is `crates/eclipse-core/src/verify.rs`; `crates/eclipse-cli/src/verify_cli.rs` is the
+door. Three decisions in the engine are load-bearing:
+
+- **`Verdict` is declared `Pass < Unverified < Fail`**, so ordering *is* the rule and the report's
+  verdict is `max()` over its phases. A red test cannot be averaged away by a green build, and an
+  `Unverified` test cannot be turned into a pass by one either. Two values would have been simpler
+  and would have made "a single-file game with no harness" a pass, which is the sentence the issue
+  was filed about.
+- **`Phase::is_evidence` excludes `start`.** `bootstrap` is setup (it runs, and a failure fails the
+  run, but installing dependencies is not proof), `build` and `test` always count because a recipe
+  declaring neither has checked nothing. An *undeclared* `start` must not count: a library has no
+  server, and counting it made every tree unverified forever — caught by the engine's own tests
+  before this shipped. A *declared* `start` is reported where it runs, and reports `Unverified`
+  while the phase is unimplemented.
+- **Detection proposes and never writes.** `detect` has three arms — a `Cargo.toml`, a
+  `package.json` with a `test` script, a single-file `index.html` — and a tree matching none of them
+  is `None`, which the CLI turns into a refusal with exit `4`. A harness that invents a recipe and
+  then reports green against its own invention has verified nothing. The static-HTML arm is the one
+  this was written for, and it deliberately proposes a syntax `build` with **no** test command: a
+  generic detector cannot invent the assertions a game needs, so the honest report is `unverified`
+  until the project commits a smoke harness of its own.
+
+Two smaller things in `execute` are traps rather than choices. Both pipes are drained by their own
+threads while the child is polled — reading a child's pipe only after it exits deadlocks on any
+answer larger than a pipe buffer, and the symptom is a phase that "timed out" while the command
+returned in milliseconds. And a phase's output is tail-limited to 4 KiB: the failing line is the
+last thing written, and a phase that printed a megabyte must not cost a megabyte of context.
+
+Exit codes live in the CLI, not the engine, because they are a contract with a shell: `0` pass,
+`1` fail, `2` unverified, `4` no recipe.
+
+### The gate (`#1229` part B)
+
+A command nobody has to run changes nothing, so the runtime runs it. In `run_cancellable_with`, a
+turn that ends in an answer is checked before it is handed back: if this run wrote a file into the
+workspace with `write_file` or `patch`, and the workspace declares a recipe, the recipe is run.
+
+The split is deliberate. `crates/eclipse-core/src/verify_gate.rs` holds the policy — a [`Gate`] mode
+plus a [`Report`] becomes a `Decision` — and it runs no process and touches no state, so the whole
+table is tested without a model or a filesystem. The runtime's part is four lines: record the paths,
+ask, and act.
+
+- `Pass`, or no recipe, or a run that wrote nothing outside the workspace → `Silent`.
+- `Unverified` → **stated, never blocking**, in every mode. It is the report that nothing was proven;
+  there is nothing for the model to fix, and blocking on it would hold a run hostage to a recipe that
+  declares no test command.
+- `Fail` in `warn` (the default) → stated, and the run ends. A project's recipe can be stale, and a
+  stale command must not stop work on a tree somebody else configured months ago.
+- `Fail` in `block` → the failing phase, its exit code and its last 20 lines go back to the model as
+  a user message, and the run continues. Twice at most (`MAX_ATTEMPTS`): the first retry is the model
+  getting a real diagnosis, the second is a chance after a partial fix. Past that, the loop is a model
+  failing to converge and the honest output is the failure, stated.
+
+`Off` is honoured inside `decide` as well as in `gate` — a mode a function accepts but ignores is a
+trap for the next caller, and the tests check the table, not the wiring.
+
+Which files count is a stated limit, not a guess: only `write_file` and `patch`, because they name
+the file they write. A `shell` heredoc can write anything and cannot be seen from the runtime, so a
+run that only used shell is not gated. The same limit is why the gate keys on the *workspace* rather
+than on a discovered subdirectory: one tree, one recipe, one report.
+
+Nothing about the gate depends on the model's good behaviour: the mode is config, the trigger is a
+tool call that already happened, and the report comes from a process the runtime started.
+
+### Auto-detection, and why a guess may not block (`#1229`, follow-up)
+
+The first cut of `verify` refused a tree with no declared recipe, which made it useless on a fresh
+install — the place it is needed most. It now proposes one from the shape of the tree and runs it,
+under three rules.
+
+**The split is command versus loop, and the loop only accepts promises.** `eclipse verify` uses
+detection because a person typed it and can read the answer; `verify_gate::inspect` loads a declared
+recipe and returns `None` otherwise. That is not caution, it is a bug that ate a box: `cargo test`
+runs test binaries with the crate directory as their cwd, the crate holds a `Cargo.toml`, a detected
+recipe therefore proposes `cargo test --workspace`, and a gate that runs it re-enters the suite that
+is already running — 569 nested cargo processes at load 478 before it was killed. A guess run from
+inside the loop can be both expensive and side-effecting; a declaration is something somebody chose
+and can own.
+
+### Where a recipe lives, and why the key is a hash
+
+Two homes, one precedence rule. `verify::resolve_in` looks at the project's `.eclipse/environment.json`
+first and the store second, because a committed file is a project's own definition — the thing that
+works on a clone, in CI, on another machine — and nothing may shadow it. `save_in` follows the same
+rule in reverse: a project that committed a recipe has that file overwritten rather than silently
+forked into the store.
+
+The store is `$ECLIPSE_HOME/recipes/<key>.json`, and `<key>` is **FNV-1a over the canonical path**.
+FNV-1a rather than `DefaultHasher` because a file name has to outlive a Rust upgrade — `DefaultHasher`
+is explicitly not stable across releases. Canonicalising is what makes `/x/y`, `/x/y/` and a symlink
+one project.
+
+The key is a *path*, which has one honest consequence: delete a workspace and re-use it, and the
+project inherits the recipe the previous one wrote. The mitigations are visibility rather than magic
+— the file records its `workspace` and a mismatch is treated as absent (which covers a collision, a
+copied file, a store carried between machines), the command prints the path it read, and `--save`
+replaces it. There is deliberately no fingerprint of the tree: a heuristic that decides "this doesn't
+look like the same project" would silently discard a recipe that is still right.
+
+Writes are staged beside the target and renamed, so a half-written recipe cannot exist. And `save`
+panics under `#[cfg(test)]`: a unit test that reached it would drop a file in the developer's real
+`$ECLIPSE_HOME`, so tests call `save_in` with a store of their own. That guard is not paranoia — the
+first version of these tests did write into `~/.eclipse/recipes`.
+
+**`Report::source` is `Declared` or `Detected`, and only a declaration may block.** A detected recipe
+is a guess derived from a file name; a wrong guess that could stop a run would turn a bad table entry
+into a broken afternoon. So `verify_gate::decide` gates the retry on `Source::may_block()`, and the
+CLI prints which kind it ran.
+
+**A guess reports failures and stays quiet about the rest.** The policy table is not symmetric:
+
+| verdict | declared | detected |
+| --- | --- | --- |
+| `Pass` | silent | silent |
+| `Unverified` | **stated** — the project promised a check and did not run one | silent — a guess that proves nothing is not news |
+| `Fail` | stated, or handed back in `block` | stated, never handed back |
+
+The asymmetry is deliberate. "You said how this is checked and it is not being checked" is the draw
+that shipped on `node --check` while reporting "verified", so it stays loud. "My guess about your
+tree proves nothing" is nagging, and a gate that nags gets turned off.
+
+**Two arms propose nothing at all.** A `Makefile` can put a deploy in its default target, and
+`cargo test` means one thing while `make` means whatever the author typed. A single-file HTML page
+with no `<script>` has nothing to parse, and proposing a build for it reported "does not pass" about
+a perfectly good document. Both shapes are recognised, both return no commands, and both report
+`unverified` with the reason in `evidence`.
+
+### Provenance: the run that writes the recipe does not sit the exam (`#1229`)
+
+`verify_gate::inspect` takes the moment the run began. If the project's recipe file was modified at
+or after that moment, the report gets `written_this_run` and its verdict is raised to at least
+`Unverified`. `decide` then states it and never retries it — there is nothing to fix; the next run
+is held to the recipe normally.
+
+The reason is arithmetic rather than distrust of a particular model: a recipe is a promise made
+before the work, and a run that can write the exam and sit it in the same breath would pass a
+`test: ["true"]` and call it verification. The stamp means a model can only ever make promises for
+the *next* run, and a promise it made is honoured by a run with nothing to gain from it.
+
+`[agent] verify_gate` still decides whether any of this is said or acted on at all; `off` skips the
+whole path.
+
 ## Resuming: blocks are rebuilt, not re-run
 
 `tui::app::blocks_from` turns stored records into blocks, and it is the only place that knows the

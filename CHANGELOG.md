@@ -6,6 +6,34 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.25.0] — 2026-12-09
+### CLI
+
+- `eclipse verify`: run the recipe a project declares (`bootstrap`, `build`, `test`) and report
+  `pass`, `fail` or `unverified`, each with its own exit code. A tree with no recipe is refused
+  rather than guessed at, and detection only proposes (`--detect-only` / `--save`) (`#1229`).
+- `eclipse verify` proposes a recipe when a tree declares none (`Cargo.toml`, `package.json`,
+  `pyproject.toml`, `CMakeLists.txt`, `index.html`) and reports whether the recipe was `declared` or
+  `detected`; a detected recipe never blocks a run, and a `Makefile` or a script-less page is
+  recognised without being run. A recipe written *during* a run cannot certify that run (`#1229`).
+- Recipes live in `$ECLIPSE_HOME/recipes/<hash-of-path>.json` unless the project commits its own
+  `.eclipse/environment.json`; the project's file wins, the command prints which one it read, and a
+  store file that names a different workspace is ignored (`#1229`).
+### Agent
+
+- A run is now gated on the recipe its workspace declares. `[agent] verify_gate` is `off`, `warn` or
+  `block`, defaulting to `warn`: the verdict is stated to the model and to the reader, and `block`
+  hands a failing result back for another turn instead of ending the run. A recipe that the run
+  itself wrote cannot certify that run — the verdict is `unverified` and the next run in that
+  directory is held to it (`#1229`).
+
+### Skills
+
+- `verify-recipe` ships with the install: one project per directory (a recipe is keyed by the path),
+  `--detect-only` to see the inference, `--save` to write it, and what a `test` command has to be —
+  a test that has never been seen to fail proves nothing, and `node --check` tests the filesystem
+  rather than the program (`#1229`).
+
 ## [0.24.22] — 2026-12-08
 
 The fix batch from audit 0248: seventeen defects filed against the code written the day before,

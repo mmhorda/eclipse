@@ -1507,8 +1507,8 @@ do not edit it to make this test pass."
             seen += 1;
         }
         assert!(
-            seen >= 8,
-            "the install ships {seen} skills; six were added with the two original ones"
+            seen >= 9,
+            "the install ships {seen} skills; seven were added with the two original ones"
         );
     }
 }

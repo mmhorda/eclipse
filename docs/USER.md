@@ -636,6 +636,128 @@ fix to somebody's file is worse than a sentence naming the line — it is the fi
 exit code is 1. And a **broken skill is named and left alone**: there is no `[skills] disabled` list,
 so there is nothing to repair it into.
 
+### Does it work? `eclipse verify`
+
+`eclipse doctor` says whether the things you configured are reachable. `eclipse verify` answers a
+different question — does the project in front of you actually work — by running the commands the
+project itself declares:
+
+```text
+$ eclipse verify
+Static HTML app: /home/you/proj
+  build      pass          0.08s  node --check /tmp/eclipse-verify-app.js
+  test       unverified    0.00s  (nothing declared)
+             the recipe declares no test commands
+verdict: unverified
+```
+
+The recipe lives at `.eclipse/environment.json` in the project root, and can be as short as a build
+and a test command:
+
+```json
+{
+  "version": 1,
+  "recipe": {
+    "name": "FastAPI app",
+    "kind": "fastapi",
+    "bootstrap": ["uv sync"],
+    "test": ["uv run pytest"],
+    "start": "uv run uvicorn app:app --port 8088",
+    "port": 8088
+  }
+}
+```
+
+**Three verdicts, not two.** A phase that did not run is not a pass: a recipe with a green build and
+no test command reports `unverified`, because parsing a file is not evidence that it does anything,
+and one empty phase cannot be averaged away by a green one. The report is the worst of its phases.
+
+The exit code carries the verdict, so a script can tell "it works" from "nothing was checked":
+`0` pass · `1` fail · `2` unverified · `4` no recipe.
+
+- `--detect-only` prints the recipe this build would propose and runs nothing. Detection never
+  writes, and a tree it does not recognise is a plain refusal rather than a green no-op.
+- `--save` writes the recipe to `.eclipse/environment.json` — the only way one is created.
+- `--json` prints the report as one object: per phase, its command, verdict, exit code, duration,
+  the last lines of its output, and a note when it did not run.
+- `--phase test` runs one phase; the others are reported `unverified`, not omitted.
+- `--timeout N` bounds each phase (default 600 seconds).
+
+`start` is accepted in a recipe and reported `unverified` in this build: the readiness poll and the
+teardown that survives a server are not written yet, and a phase that silently did nothing would be
+worse than one that says so.
+
+#### The gate: `[agent] verify_gate`
+
+A command nobody runs changes nothing, so a run that wrote a file into the workspace is gated by the
+recipe the workspace declares. `[agent] verify_gate` says what happens when it does not pass:
+
+| value | what a run does |
+| --- | --- |
+| `off` | nothing. The command is still there for you to run. |
+| `warn` (default) | states the outcome in the answer and finishes. |
+| `block` | hands the failing phase back to the model as work to do — twice at most — before it may finish. |
+
+`unverified` is stated in every mode and never blocks: it is the report that nothing was proven, not
+a failure to fix. And a workspace with no recipe is silent — a project that has never said how it is
+checked is not being failed by this.
+
+Only `write_file` and `patch` count as writes. A file written through a `shell` heredoc cannot be
+seen, so a run that only used `shell` is not gated.
+
+#### No recipe? It runs what it can infer
+
+Writing the file by hand is not a requirement. Where a tree has no declared recipe, `eclipse
+verify` proposes one from the project's shape — `Cargo.toml`, `package.json`,
+`pyproject.toml`, `CMakeLists.txt`, or a single-file `index.html` — runs it, and says which kind of
+recipe it was:
+
+```text
+$ eclipse verify
+Python project (detected): /home/you/proj
+  build      pass          0.42s  python3 -m compileall -q .
+  test       pass          1.10s  python3 -m pytest -q
+verdict: pass
+```
+
+- `declared` is a promise the project made in `.eclipse/environment.json`.
+- `detected` is this build's guess about the shape of a tree. It is run and reported when you ask
+  for it, and **the gate never runs one**: a guess can be expensive and can have side effects, so it
+  stays a command a person invokes, or `--save` to make it a promise.
+
+Two arms propose deliberately nothing. A `Makefile` may put a deploy or a delete in its default
+target, and a page with no inline `<script>` has nothing to parse — both are recognised, both report
+`unverified`, and neither pretends otherwise.
+
+#### Where the recipe lives
+
+`eclipse verify --save` writes it in whichever of two places applies:
+
+- `<project>/.eclipse/environment.json` when the project already has one. This is the form that
+  travels with the code, so CI and a colleague's clone see it.
+- `~/.eclipse/recipes/<hash of the path>.json` otherwise. A workspace is often a scratch directory
+  that gets emptied, and a recipe that dies with `rm -rf` is a recipe somebody has to write twice.
+
+The project's own file wins when both exist, and `eclipse verify` prints the path it read, so there
+is never a question about which promise was kept. Because the store is keyed by path, a workspace
+that is deleted and re-used at the same path inherits the old recipe — `--save` replaces it, and the
+printed path is how you notice.
+
+#### The run that writes a recipe cannot pass on it
+
+A recipe is a promise made **before** the work. So when the file is created or modified *during* a
+run, that run's verdict is `unverified` however green the phases were, with the reason stated:
+
+```text
+verification: `C++ game` was written by this run, so it cannot certify it - the recipe states
+nothing before the work and everything after. The build was run and is reported above; from the
+next run in this directory it counts.
+```
+
+The next run in that directory is held to it normally. That is what makes a model-authored recipe
+safe: a model can raise the bar or lower it, but it can never award itself a tick in the same breath,
+and a weakened recipe shows up in the diff and in the report.
+
 ### A key nothing reads: `config check`
 
 A typo in the config is not an error. `shell_allowist = ["ls"]` loads, the file looks right, and the
