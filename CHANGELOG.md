@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Terminal
+
+- `[cli] mcp_startup` decides what the interface prints while it starts your `[[mcp]]` servers:
+  `lines` (the default, and exactly what every earlier release drew), `summary` (one line,
+  `mcp: 4 servers, 92 tools in 2.1 s`) or `off`. A server that failed is named in all three, so a
+  quiet boot can never make a broken server look like a fast one (`#1322`; `CONFIG_VERSION` 17).
+  The sink now carries a structured note instead of a finished sentence, which is what lets a front
+  end say less without parsing its own text.
+
 ## [0.28.0] — 2026-12-09
 
 ### Context

@@ -3468,6 +3468,19 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
             style.dim("prompt blocks:"),
             cfg.agent.prompt_blocks.summary(&cfg.provider.model)
         );
+        // `#1322`: the file says `lines` by omission, so a person wondering why the block is loud
+        // needs this line to find the key that quiets it.
+        println!(
+            "{} {}",
+            style.dim("mcp startup:"),
+            match cfg.cli.mcp_startup {
+                eclipse_core::config::McpStartup::Lines =>
+                    "lines (one per server as it starts, one as it settles)",
+                eclipse_core::config::McpStartup::Summary =>
+                    "summary (one line when the registry settles)",
+                eclipse_core::config::McpStartup::Off => "off (failures only)",
+            }
+        );
         if !cfg.audio.transcribe.trim().is_empty() || !cfg.audio.speak.trim().is_empty() {
             let t = if cfg.audio.transcribe.trim().is_empty() {
                 "(off)"
@@ -5817,13 +5830,42 @@ async fn real_main() -> Result<()> {
             if tui_ok {
                 tui::boot_banner(&cfg, &process_env);
             }
+            // `#1322`: which of those lines this process draws. The tally is what `summary` prints
+            // instead of them, so the sink counts as it goes rather than parsing its own text back.
+            let startup = cfg.cli.mcp_startup;
+            let clock = std::time::Instant::now();
+            // `Arc`, not a plain counter: the sink is a `'static` trait object, so what it counts in
+            // has to outlive this scope on its own.
+            let servers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tools = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let agent = if tui_ok {
+                use eclipse_core::config::McpStartup;
+                use eclipse_core::plugins::Note;
+                use std::sync::atomic::Ordering;
                 let sink = std::sync::Arc::clone(&hook_notes);
-                let progress =
-                    eclipse_core::plugins::Progress::to(std::sync::Arc::new(|line: &str| {
-                        println!("  {line}")
-                    }));
-                Agent::from_config_progress(
+                let counted_servers = std::sync::Arc::clone(&servers);
+                let counted_tools = std::sync::Arc::clone(&tools);
+                let progress = eclipse_core::plugins::Progress::to(std::sync::Arc::new(
+                    move |note: Note<'_>| {
+                        match note {
+                            // A failure is said in every mode, `off` included: a quiet flag must not
+                            // turn a server that never started into one that started quietly.
+                            Note::Failure(text) => println!("  {text}"),
+                            Note::Starting(name) if startup == McpStartup::Lines => {
+                                println!("  starting mcp `{name}`");
+                            }
+                            Note::Settled(name, count) => {
+                                counted_servers.fetch_add(1, Ordering::Relaxed);
+                                counted_tools.fetch_add(count, Ordering::Relaxed);
+                                if startup == McpStartup::Lines {
+                                    println!("  mcp `{name}`: {count} tools");
+                                }
+                            }
+                            _ => {}
+                        }
+                    },
+                ));
+                let built = Agent::from_config_progress(
                     &cfg,
                     &process_env,
                     eclipse_core::hooks::Reporting::to(std::sync::Arc::new(move |line: &str| {
@@ -5832,7 +5874,18 @@ async fn real_main() -> Result<()> {
                         }
                     })),
                     progress,
-                )?
+                );
+                if startup == McpStartup::Summary {
+                    let servers = servers.load(std::sync::atomic::Ordering::Relaxed);
+                    if servers > 0 {
+                        println!(
+                            "  mcp: {servers} servers, {} tools in {:.1} s",
+                            tools.load(std::sync::atomic::Ordering::Relaxed),
+                            clock.elapsed().as_secs_f64()
+                        );
+                    }
+                }
+                built?
             } else {
                 Agent::from_config(&cfg)?
             };

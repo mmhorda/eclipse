@@ -844,12 +844,21 @@ this check says nothing about them.
 approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux route first
 # approval_timeout_secs = 120   # how long a card waits for you before it is a refusal; 0 waits forever
 history_size = 1000   # arrow-up entries the REPL keeps
+# reasoning_display = "folded"  # "full" draws every reasoning block; "hidden" draws none
+# mcp_startup = "lines"         # "summary" is one line when MCP settles; "off" is failures only
 
 [web]
 # session_ttl_hours = 12   # how long a browser stays signed in; 0 means the default
 # default_profile = "work" # which profile the dashboard serves when none is named
 # terminal = true          # draw the terminal pane: your own shell, in the workspace
 ```
+
+`mcp_startup` is what the interface prints while it starts your `[[mcp]]` servers. `lines` is the
+default and is what every release before the key printed: one line as each server starts, one when
+it settles. `summary` replaces the block with `mcp: 4 servers, 92 tools in 2.1 s`, and `off` prints
+nothing at a start that worked. Neither quiet word can hide a server that **failed**: the sentence
+that says why is printed in every mode, because a flag that makes a broken server look like a fast
+one is worse than the noise it removes. The list is always one command away — `eclipse mcp`.
 
 `approval = "auto"` is the `--yes` flag written down, so it is worth being deliberate about:
 it means a tool whose policy is `ask` runs without showing you what it is about to do. With
