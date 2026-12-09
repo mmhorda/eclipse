@@ -1621,6 +1621,41 @@ fn profile_in_the_repl_names_the_file_the_home_and_the_store() {
 ///
 /// The unit is a scratch one and `systemctl` is a stand-in on `PATH`: the live unit on a real box
 /// must never be the thing a test reads.
+/// `#1189`: a moment fires once and the tick writes the retirement, so the next tick has nothing
+/// to do and the file says what happened. The model call cannot connect on purpose — a failed run
+/// still spent the moment, which is exactly the case a crash-then-repeat would get wrong.
+#[cfg(unix)]
+#[test]
+fn a_once_job_fires_once_and_retires_itself() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nmax_retries = 0\n",
+    );
+    let root = home.path().join(".eclipse");
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    std::fs::write(
+        root.join("cron/jobs.toml"),
+        "[[job]]\nname = \"one\"\nschedule = \"once 2026-01-01T07:30\"\nprompt = \"say it\"\n",
+    )
+    .unwrap();
+
+    let _ = run(home.path(), &["cron", "run", "--json"]);
+
+    let out = run(home.path(), &["cron", "list", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let job = &doc["jobs"][0];
+    assert_eq!(job["enabled"], false, "{doc}");
+    let outcome = job["last_outcome"].as_str().unwrap_or_default();
+    assert!(outcome.starts_with("fired"), "{doc}");
+
+    // The moment is spent: the next tick has nothing to run.
+    let again = run(home.path(), &["cron", "run", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&again)).unwrap();
+    assert_eq!(doc["ran"], 0, "{doc}");
+}
+
 #[cfg(unix)]
 #[test]
 fn gateway_in_the_repl_reports_the_unit_the_port_and_the_jobs() {

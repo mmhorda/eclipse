@@ -80,6 +80,11 @@ pub enum Schedule {
         hour: u32,
         minute: u32,
     },
+    /// One moment, in local time, and then the job is done (`#1189`). Not a relative `in 40m`:
+    /// the schedule file should say a moment, because that is the thing a reader can check.
+    Once {
+        at_ms: i64,
+    },
 }
 
 /// A minute is the floor: anything finer is a busy loop wearing a schedule's clothes, and the
@@ -104,6 +109,12 @@ impl Schedule {
                 "weekly {} {hour:02}:{minute:02}",
                 WEEKDAYS[(*weekday as usize).min(6)]
             ),
+            // The one shape that keeps its date: `describe` is what `parse` accepts back, and a
+            // moment that lost its day would be a different job on the next edit.
+            Schedule::Once { at_ms } => {
+                let (y, mo, d, h, mi) = local_parts(*at_ms);
+                format!("once {y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}")
+            }
         }
     }
 
@@ -119,6 +130,12 @@ impl Schedule {
         if let Some(rest) = lower.strip_prefix("daily ") {
             let (hour, minute) = parse_clock(rest.trim(), text)?;
             return Ok(Schedule::Daily { hour, minute });
+        }
+        // The original, not the lowercased copy: `T` is part of the moment's shape, and folding
+        // the whole string first turned the separator into `t` and made every timestamp
+        // unparseable.
+        if lower.starts_with("once ") {
+            return parse_once(t[5..].trim(), text);
         }
         if let Some(rest) = lower.strip_prefix("weekly ") {
             let mut parts = rest.split_whitespace();
@@ -158,15 +175,47 @@ impl Schedule {
                 hour,
                 minute,
             } => next_matching(after_ms, Some(weekday), hour, minute),
+            // A moment does not move. `due` is what decides it has been and gone; answering the
+            // moment again is what makes a missed tick late rather than never.
+            Schedule::Once { at_ms } => at_ms,
         }
     }
 }
 
 fn bad_schedule(text: &str) -> Error {
     Error::Config(format!(
-        "unrecognised schedule {text:?}. Write `every 30m`, `hourly`, `daily 07:30` or \
-         `weekly mon 09:00`"
+        "unrecognised schedule {text:?}. Write `every 30m`, `hourly`, `daily 07:30`, \
+         `weekly mon 09:00` or `once 2026-12-09T07:30`"
     ))
+}
+
+/// `once 2026-12-09T07:30` — a date and a clock in local time.
+///
+/// The day is checked by round-tripping through `local_moment_ms`: `2026-02-30` parses as three
+/// integers and means nothing, and a job scheduled for a day that does not exist would sit in the
+/// file looking correct for ever.
+fn parse_once(rest: &str, original: &str) -> Result<Schedule> {
+    let split = rest
+        .find(['T', 't'])
+        .ok_or_else(|| bad_schedule(original))?;
+    let (date, clock) = (&rest[..split], &rest[split + 1..]);
+    let mut day = date.split('-');
+    let (Some(y), Some(mo), Some(d), None) = (day.next(), day.next(), day.next(), day.next())
+    else {
+        return Err(bad_schedule(original));
+    };
+    let y: i32 = y.parse().map_err(|_| bad_schedule(original))?;
+    let mo: u32 = mo.parse().map_err(|_| bad_schedule(original))?;
+    let d: u32 = d.parse().map_err(|_| bad_schedule(original))?;
+    let (hour, minute) = parse_clock(clock, original)?;
+    let at_ms = local_moment_ms(y, mo, d, hour, minute);
+    if local_parts(at_ms) != (y, mo, d, hour, minute) {
+        return Err(Error::Config(format!(
+            "{original:?}: {} does not name a day and a time in local time",
+            rest
+        )));
+    }
+    Ok(Schedule::Once { at_ms })
 }
 
 fn parse_every(rest: &str, original: &str) -> Result<Schedule> {
@@ -828,7 +877,12 @@ pub fn due<'a>(jobs: &'a [Job], state: &mut State, now_ms: i64) -> Vec<&'a Job> 
             let last = entry.and_then(|e| e.last_started_ms);
             match (last, j.schedule) {
                 (None, Schedule::Every(_)) => true,
+                // `#1189`: a job added for a moment that has already passed is late, not never.
+                (None, Schedule::Once { at_ms }) => now_ms >= at_ms,
                 (None, _) => false,
+                // Once it has started, its moment is spent — the retirement below is the record,
+                // but a tick that died before writing it must not fire the job again.
+                (Some(last), Schedule::Once { at_ms }) => last < at_ms && now_ms >= at_ms,
                 (Some(last), schedule) => now_ms >= schedule.next_due(last),
             }
         })
@@ -856,7 +910,9 @@ pub fn seed_first_seen(jobs: &[Job], state: &mut State, now_ms: i64) -> Vec<Stri
             continue;
         }
         let mut entry = JobState::default();
-        if !matches!(job.schedule, Schedule::Every(_)) {
+        // `#1189`: a `once` job is anchored by its own moment, and seeding one with "seen now"
+        // would be a start that never happened — which `due` reads as spent.
+        if !matches!(job.schedule, Schedule::Every(_) | Schedule::Once { .. }) {
             entry.last_started_ms = Some(now_ms);
         }
         state.jobs.insert(job.name.clone(), entry);
@@ -1368,6 +1424,51 @@ mod tests {
         // guarantee and removes itself, which the hand-built path did not — one directory per cron
         // test, each with a `cron/jobs.toml`, was left in `$TMPDIR` after every run.
         crate::scratch::Scratch::dir("eclipse-cron-test-")
+    }
+
+    /// `#1189`: `once` is a moment, so it must round-trip through the file, refuse a day that does
+    /// not exist, and answer the same moment however far past it a tick asks.
+    #[test]
+    fn a_once_schedule_round_trips_and_does_not_move() {
+        let schedule = Schedule::parse("once 2026-12-09T07:30").expect("a valid moment");
+        assert_eq!(schedule.describe(), "once 2026-12-09T07:30");
+        let at = match schedule {
+            Schedule::Once { at_ms } => at_ms,
+            other => panic!("parsed as {other:?}"),
+        };
+        assert_eq!(local_parts(at), (2026, 12, 9, 7, 30));
+        assert_eq!(schedule.next_due(at - 60_000), at);
+        assert_eq!(schedule.next_due(at + 86_400_000), at);
+    }
+
+    #[test]
+    fn a_date_that_does_not_exist_is_refused_rather_than_parsed() {
+        for bad in [
+            "once 2026-02-30T07:30",
+            "once 2026-12-09",
+            "once 2026-12-09T25:00",
+        ] {
+            assert!(Schedule::parse(bad).is_err(), "{bad} parsed");
+        }
+    }
+
+    /// `#1189`: due from its moment until it has started once, and never again after that — the
+    /// second half is what makes a tick that died before writing the retirement harmless.
+    #[test]
+    fn a_once_job_fires_at_its_moment_and_only_once() {
+        let at = local_moment_ms(2026, 12, 9, 7, 30);
+        let one = job("one", "once 2026-12-09T07:30");
+        assert_eq!(one.schedule, Schedule::Once { at_ms: at });
+        let mut state = State::default();
+        assert!(due(std::slice::from_ref(&one), &mut state, at - 60_000).is_empty());
+        // A moment needs no anchor: seeding must not invent a start that never happened.
+        assert_eq!(state.get("one").last_started_ms, None);
+        assert_eq!(
+            due(std::slice::from_ref(&one), &mut state, at + 1_000).len(),
+            1
+        );
+        state.jobs.get_mut("one").unwrap().last_started_ms = Some(at + 1_000);
+        assert!(due(&[one], &mut state, at + 61_000).is_empty());
     }
 
     #[test]
