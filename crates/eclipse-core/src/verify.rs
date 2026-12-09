@@ -78,7 +78,10 @@ impl Phase {
 
     /// Every phase, in run order.
     pub fn all() -> [Phase; 4] {
-        [Phase::Bootstrap, Phase::Build, Phase::Test, Phase::Start]
+        // `start` runs before `test`, because the server exists for the tests: a phase that boots
+        // the thing under test after the tests have finished would be a phase that only proves a
+        // process can be launched (`#1231`).
+        [Phase::Bootstrap, Phase::Build, Phase::Start, Phase::Test]
     }
 
     /// Phases whose result is evidence about the artifact.
@@ -1603,7 +1606,7 @@ mod tests {
     #[test]
     fn a_saved_recipe_round_trips_through_the_store() {
         let root = scratch("roundtrip");
-        let store = scratch("store");
+        let store = scratch("store-a_saved_recipe_round_trips_through_the_store");
         let r = recipe(&["cargo build"], &["cargo test"]);
         let path = save_in(&root, &r, Some(&store)).expect("a recipe can be written");
         assert_eq!(path, store.join(format!("{}.json", path_key(&root))));
@@ -1625,7 +1628,7 @@ mod tests {
     fn a_stored_recipe_for_another_workspace_is_ignored() {
         let root = scratch("mine");
         let other = scratch("theirs");
-        let store = scratch("store");
+        let store = scratch("store-a_stored_recipe_for_another_workspace_is_ignored");
         let r = recipe(&["cargo build"], &[]);
         // Same key, claiming to be somebody else's: a collision, or a copied file.
         let path = store.join(format!("{}.json", path_key(&root)));
@@ -1645,7 +1648,7 @@ mod tests {
     #[test]
     fn a_project_that_committed_a_recipe_keeps_it_there() {
         let root = scratch("committed");
-        let store = scratch("store");
+        let store = scratch("store-a_project_that_committed_a_recipe_keeps_it_there");
         let r = recipe(&["make"], &[]);
         let local = root.join(RECIPE_FILE);
         std::fs::create_dir_all(root.join(".eclipse")).unwrap();
@@ -1688,7 +1691,7 @@ mod tests {
     #[test]
     fn a_wiped_workspace_keeps_its_recipe() {
         let root = scratch("wiped");
-        let store = scratch("store");
+        let store = scratch("store-a_wiped_workspace_keeps_its_recipe");
         let r = recipe(&["cargo build"], &["cargo test"]);
         save_in(&root, &r, Some(&store)).unwrap();
         // The user nukes the workspace and makes it again, empty: the promise survives, because it
