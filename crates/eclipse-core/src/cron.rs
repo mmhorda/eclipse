@@ -931,6 +931,11 @@ pub fn crop(text: &str, max: usize) -> String {
 }
 
 /// Read the thing a monitor watches: a URL's body, or a command's stdout.
+///
+/// Whole, not cropped (`#1291`): the fingerprint that decides whether the job runs is one pass
+/// over these bytes, and cropping to 256 KiB first meant a change past that point hashed the same
+/// and the job was recorded `skipped, unchanged` for ever. The 8 KiB a run is *shown* is
+/// `cron_cli`'s crop of this, which is a window on the reading and not the thing compared.
 pub async fn monitor_text(monitor: &Monitor, cwd: &std::path::Path) -> Result<String> {
     match monitor {
         Monitor::Url(url) => {
@@ -951,7 +956,7 @@ pub async fn monitor_text(monitor: &Monitor, cwd: &std::path::Path) -> Result<St
             if !status.is_success() {
                 return Err(Error::Monitor(format!("`{url}` answered {status}")));
             }
-            Ok(crop(&body, 256 * 1024))
+            Ok(body)
         }
         Monitor::Script(argv) => {
             let (program, args) = argv
@@ -973,7 +978,7 @@ pub async fn monitor_text(monitor: &Monitor, cwd: &std::path::Path) -> Result<St
                     err.trim()
                 )));
             }
-            Ok(crop(&String::from_utf8_lossy(&out.stdout), 256 * 1024))
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         }
     }
 }
@@ -2847,5 +2852,41 @@ mod tests {
         let err = append_job(&root, &shaped).unwrap_err().to_string();
         assert!(err.contains("`ghost`"), "{err}");
         assert_eq!(load(&root).unwrap().len(), 2);
+    }
+    /// `#1291`: the reading used to be cropped to 256 KiB before it was hashed, so a change past
+    /// that crop produced the same fingerprint and the job was recorded `skipped, unchanged` for
+    /// ever. The fingerprint has to cover the body as it arrived.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reading_that_moves_past_the_old_crop_moves_the_fingerprint() {
+        let root = temp_root();
+        let path = root.join("feed.txt");
+        let mut body = "x".repeat(300 * 1024);
+        body.push_str("tail-one");
+        std::fs::write(&path, &body).unwrap();
+        let monitor = Monitor::Script(vec!["/bin/cat".to_string(), path.display().to_string()]);
+
+        let first = monitor_text(&monitor, &root).await.unwrap();
+        assert_eq!(
+            first.len(),
+            body.len(),
+            "the reading is the body as it arrived"
+        );
+
+        let mut changed = body.clone();
+        changed.pop();
+        changed.push('2');
+        std::fs::write(&path, &changed).unwrap();
+        let second = monitor_text(&monitor, &root).await.unwrap();
+        assert_eq!(
+            first[..256 * 1024],
+            second[..256 * 1024],
+            "the change is past the old 256 KiB crop"
+        );
+        assert_ne!(
+            fingerprint(&first),
+            fingerprint(&second),
+            "a change at 300 KiB must start a run"
+        );
     }
 }
