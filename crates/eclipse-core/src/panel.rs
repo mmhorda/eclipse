@@ -194,7 +194,11 @@ pub struct Counts {
 /// print, so no surface can name a different step as the one in progress.
 pub fn plan_section(plan: Option<&Plan>, limit: Option<usize>) -> Option<Section> {
     let plan = plan?;
-    if plan.items.is_empty() {
+    // `#1337`: a plan with nothing left to do is not a section. `items.is_empty()` used to be the
+    // whole test, so a plan whose every step was `done` still drew — a header reading `plan 5/5`
+    // with no rows under it, above the composer, for the rest of the session. An empty plan already
+    // drew nothing and a finished one is the same fact from the reader's side: nothing is left.
+    if plan.is_finished() {
         return None;
     }
     let shown = limit.unwrap_or(usize::MAX);
@@ -508,7 +512,12 @@ pub fn counts(
     flares: &[FlareRunRow],
 ) -> Counts {
     Counts {
-        plan: plan.map(Plan::progress).unwrap_or((0, 0)),
+        // `#1337`: the panel's own count, so it cannot disagree with the section: no section, nothing
+        // to count. `Plan::progress` still answers the plan's own numbers for `/plan`.
+        plan: plan
+            .filter(|p| !p.is_finished())
+            .map(Plan::progress)
+            .unwrap_or((0, 0)),
         background: tasks.len(),
         queued: queued.len(),
         delegates: children.len(),
@@ -991,6 +1000,32 @@ mod tests {
             "{}",
             section.rows.last().unwrap().line()
         );
+    }
+
+    /// `#1337`: a plan whose steps are all finished is not a section. Its header was `plan 5/5`
+    /// and its rows were the steps still to do — none of them — so the panel kept a bare count
+    /// above the composer for the rest of the session's life, and a reload drew the same thing.
+    /// The plan itself still answers `5/5` to `/plan`: it is the *panel* that has nothing to say.
+    #[test]
+    fn a_plan_with_every_step_finished_draws_no_section_and_counts_nothing() {
+        let finished = plan_with(5, 5);
+        assert_eq!(finished.progress(), (5, 5), "the plan's own numbers stand");
+        assert!(
+            plan_section(Some(&finished), Some(PLAN_ROWS)).is_none(),
+            "nothing is left to do, so there is no section to draw"
+        );
+        let c = counts(Some(&finished), &[], &[], &[], &[]);
+        assert_eq!(c.plan, (0, 0), "and the count agrees with the section");
+        // A cancelled step is finished too: the plan is over, not merely done well.
+        let mut cancelled = plan_with(2, 0);
+        cancelled.items[0].status = Status::Cancelled;
+        cancelled.items[1].status = Status::Cancelled;
+        assert!(plan_section(Some(&cancelled), Some(PLAN_ROWS)).is_none());
+        // The line either side of it: one step left draws, and the numbers keep moving.
+        let running = plan_with(5, 4);
+        let section = plan_section(Some(&running), Some(PLAN_ROWS)).expect("a plan with one step");
+        assert_eq!(section.header, "plan 4/5 · next #554");
+        assert_eq!(section.rows.len(), 1, "the step still to do");
     }
 
     /// One budget for the stack: every section keeps its header while any header is drawn, then

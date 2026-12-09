@@ -11140,6 +11140,73 @@ mod tests {
         );
     }
 
+    /// `#1336`: the card opens *upward* from the row it hangs from. That row is the last one above
+    /// the composer, so a card dropped from its bottom edge landed on the composer and the window's
+    /// bottom edge — and the rows past `Up` (restarts, the lanes, the foot) were exactly the ones
+    /// cut off. It is the same direction `#238` gave the model menu, for the same reason, and a tall
+    /// card scrolls rather than being clipped at the top instead.
+    #[tokio::test]
+    async fn the_gateway_card_opens_upward_from_the_row_it_hangs_from() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("#gwpanel { position:absolute; left:20px; bottom:calc(100% + 6px);"),
+            "the card hangs from the row's top edge, so it opens upward"
+        );
+        assert!(
+            !page.contains("#gwpanel { position:absolute; left:20px; top:calc(100% + 6px);"),
+            "and nothing drops it downward from that row any more"
+        );
+        assert!(
+            page.contains(
+                "\n    max-width:min(420px, 90vw); max-height:min(60vh, 460px); overflow-y:auto;"
+            ),
+            "a box with many lanes scrolls inside the window instead of running off its top"
+        );
+        // Dismissal is not part of the placement: Escape, the ✕ and a click outside still close it.
+        for needle in [
+            "if (!gwpanel.hidden && !gwpanel.contains(e.target)) gwOpen(false);",
+            "if (e.key === 'Escape' && !gwpanel.hidden) { gwOpen(false); gwbtn.focus(); }",
+        ] {
+            assert!(page.contains(needle), "dismiss still works: {needle}");
+        }
+    }
+
+    /// `#1339`: the fold in the transcript is for a wall, not for ordinary typing. It fired at six
+    /// lines **or 160 characters** — the composer chip's limit, a different question — so a one-line
+    /// 196-character question was replaced by `1 lines · 196 chars — click to read` and the person's
+    /// own words were hidden until they clicked. The rule is height now: ten lines, with the
+    /// character count kept only as a backstop for a wall with no newlines in it, and the first line
+    /// on the summary so the fold never hides everything.
+    #[tokio::test]
+    async fn an_ordinary_message_is_not_folded_and_a_wall_is_ten_lines_with_its_first_line_shown() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("const PASTE_FOLD_LINES = 10;"),
+            "a wall is ten lines, not six"
+        );
+        assert!(
+            page.contains("const PASTE_FOLD_CHARS = 8000;")
+                && page.contains("if (lines === 1 || (lines <= PASTE_FOLD_LINES && chars <= PASTE_FOLD_CHARS)) {"),
+            "one line never folds, and above that the fold is height with a character backstop"
+        );
+        assert!(
+            !page.contains("chars <= PASTE_LIMIT"),
+            "the composer's chip limit (`#220`) is not the transcript's fold rule"
+        );
+        assert!(
+            page.contains("peek.className = 'peek';")
+                && page.contains("peek.textContent = text.split('\\n')[0];"),
+            "a folded turn still shows its first line, cut by CSS rather than hidden"
+        );
+        // The chip rule itself is untouched: it is a different surface and a different question.
+        assert!(
+            page.contains(
+                "return pasteLines(text) === 1 && Array.from(text).length <= PASTE_LIMIT;"
+            ),
+            "one line and 160 characters still stays inline in the composer"
+        );
+    }
+
     /// `#1323`: a session row is one line, whatever its title costs. `.name` was
     /// `overflow-wrap:anywhere` with no ceiling, so a 120-character title drew three rows while its
     /// neighbours drew one — the rail became unscannable and the ⋮ drifted away from the name it
