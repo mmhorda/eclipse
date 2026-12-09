@@ -6,12 +6,14 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** **0.26.0**, **beta**, **public** (cut 2026-12-09). M1–M27 are done. The tree is
-  **206 740 lines of Rust in four crates** — `eclipse-core` 126 174, `eclipse-cli` 47 613,
-  `eclipse-web` 23 902, `eclipse-gateway` 9 051 — plus a hand-written dashboard (`index.html`) and
-  a TOML writer that keeps a file's comments. **2 886 test functions**, `fmt` + `clippy -D
-  warnings` clean, CI green on both jobs (`verify` running the suite, and MSRV 1.95 compiling every
-  target) for every push. **The issue backlog is empty.**
+- **Status:** **0.27.0**, **beta**, **public** (cut 2026-12-09). M1–M27 are done. The tree is
+  **212 066 lines of Rust in four crates** — `eclipse-core` 129 939, `eclipse-cli` 48 875,
+  `eclipse-web` 23 997, `eclipse-gateway` 9 255 — plus a hand-written dashboard (`index.html`,
+  7 829 lines) and a TOML writer that keeps a file's comments. **2 965 test functions**, `fmt` +
+  `clippy -D warnings` clean, CI green on both jobs (`verify` running the suite, and MSRV 1.95
+  compiling every target) for every push. **The issue backlog is one open defect plus one
+  follow-up:** `#1271` (the judge, three of its four changes shipped in this release) and `#1310`
+  (nothing reports a weak judge before it costs a card).
 - **What it is now:** a whole agent from one binary, and no service needed to start it. The loop
   — streaming, reasoning, tool calls, compaction — behind three front ends over one command
   table (REPL, full-screen TUI, loopback dashboard); sessions in SQLite with search and
