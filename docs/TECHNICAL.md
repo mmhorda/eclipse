@@ -1287,6 +1287,36 @@ with no `<script>` has nothing to parse, and proposing a build for it reported "
 a perfectly good document. Both shapes are recognised, both return no commands, and both report
 `unverified` with the reason in `evidence`.
 
+### The gate judges the project, not the configured workspace (`#1229`)
+
+The first version passed `[tools] workspace_root` to `verify_gate::gate`, and that is the wrong
+directory whenever a workspace holds more than one project. On a real run — a game written to
+`~/.eclipse/workspace/flying-shooter/index.html` with `workspace_root = ~/.eclipse/workspace` — the
+gate asked the workspace for a recipe, found none, and returned `Silent`. Two failures in one line:
+the project was never judged, and a recipe saved at the workspace root would have appeared to cover
+every subproject at once.
+
+`project_root` now derives the directory from the writes themselves — the deepest common ancestor of
+the files written, clamped to the workspace — and `inspect_nearest` walks from there up to the
+workspace, stopping at the first *declared* recipe. Nearest wins, so `game/.eclipse/environment.json`
+beats a recipe at the workspace root, and a repository-level recipe still covers a nested directory.
+The report carries the directory it ran in, so "verified" can always be read as "verified against
+that".
+
+**A project with no recipe is now a sentence, not silence.** `Ok(None)` from the walk used to return
+`Silent`; it now returns `Notify` naming the directory and `eclipse verify --save`. It is not a
+failure and never retries — there is nothing to fix inside the run — but a gate that says nothing
+about an unchecked project is a gate that cannot do its job. This is the same asymmetry as
+`Pass`/`Unverified`: the loud case is the one nobody could see.
+
+### The prompt carries it too (`#1229`)
+
+A skill only fires if the model loads it, and on two consecutive real runs a 35B local model did not:
+it wrote the file, ran it by hand, and reported done. So the rule also lives in a **universal** prompt
+block (`verification`), because a block reaches every model and a skill is opt-in by name. The block
+is three sentences and names the three commands; the skill keeps the detail (what a test has to be,
+why a never-failing assertion is worthless).
+
 ### Provenance: the run that writes the recipe does not sit the exam (`#1229`)
 
 `verify_gate::inspect` takes the moment the run began. If the project's recipe file was modified at

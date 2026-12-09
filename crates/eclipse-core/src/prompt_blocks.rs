@@ -45,6 +45,7 @@ pub const MAX_CHARS: usize = 4_000;
 const UNIVERSAL_TASK: &str = "task-completion";
 const UNIVERSAL_BATCH: &str = "parallel-tool-calls";
 const UNIVERSAL_ENFORCE: &str = "tool-use-enforcement";
+const UNIVERSAL_VERIFY: &str = "verification";
 const UNIVERSAL_CODE_STYLE: &str = "code-style";
 
 /// The library, in the order the blocks appear in the prompt.
@@ -92,6 +93,15 @@ after the sentence that says what it is — the line is the attachment, the sent
 voice and stay, but a fenced code block carries no decorative emoji — code is copied and run, \
 and an emoji inside a string is a character the reader must delete before pasting. Emoji the \
 reader explicitly asks for inside a program's output are content, and stay.",
+    },
+    Block {
+        name: UNIVERSAL_VERIFY,
+        families: &[],
+        body: "Finish a build by making the claim checkable. A project you changed should say how \
+it builds and how it is tested: `eclipse verify --detect-only` shows what this build infers from \
+the tree, `eclipse verify --save` writes it, `eclipse verify` runs it. Report the verdict you got \
+and the command that produced it - a syntax check and \"it should work\" are not verdicts, and a \
+test you have never seen fail proves nothing.",
     },
     Block {
         name: "execution-guidance",
@@ -296,6 +306,7 @@ mod tests {
                 "tool-use-enforcement",
                 "file-delivery",
                 "code-style",
+                "verification",
                 "execution-guidance"
             ]
         );
@@ -307,6 +318,7 @@ mod tests {
                 "tool-use-enforcement",
                 "file-delivery",
                 "code-style",
+                "verification",
                 "google-operational"
             ],
             "Gemma gets the operational block instead of the execution one"
@@ -318,7 +330,8 @@ mod tests {
                 "parallel-tool-calls",
                 "tool-use-enforcement",
                 "file-delivery",
-                "code-style"
+                "code-style",
+                "verification"
             ],
             "a family nothing claims still gets the rules that hold for every reader (#904)"
         );

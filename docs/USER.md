@@ -705,6 +705,24 @@ checked is not being failed by this.
 Only `write_file` and `patch` count as writes. A file written through a `shell` heredoc cannot be
 seen, so a run that only used `shell` is not gated.
 
+#### Which project it judges
+
+A run's writes are judged against the directory they landed in, not against the configured workspace.
+Write `workspace/flying-shooter/index.html` and the gate looks in `flying-shooter/`, then in
+`workspace/`, and stops at the first recipe it finds — the nearest promise wins, so a subproject's
+own recipe beats one its parent declared.
+
+When neither has one, the gate says so in the answer:
+
+```text
+verification: `flying-shooter` declares no way to build or test it, so nothing here has been checked
+beyond the commands this run typed. `eclipse verify --save` in that directory writes a recipe, and the
+next run there is held to it.
+```
+
+That sentence is the point of the gate. A project nobody declared a way to check is exactly what it
+exists to name, and saying nothing about it is how a 33 KB game came back reported as done.
+
 #### No recipe? It runs what it can infer
 
 Writing the file by hand is not a requirement. Where a tree has no declared recipe, `eclipse
