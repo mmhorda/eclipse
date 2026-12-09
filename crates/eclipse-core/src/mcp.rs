@@ -541,7 +541,9 @@ impl std::fmt::Debug for Server {
 impl Server {
     /// Start a server and ask it what it can do. Blocking on purpose: this runs while a registry is
     /// being built, outside any turn, and a manifest that names a broken server should say so at
-    /// startup rather than at the first tool call.
+    /// startup rather than at the first tool call. Blocking per *server*: the registry starts the
+    /// declared servers on their own threads (`#1251`), so one slow handshake does not hold the
+    /// others behind it.
     pub fn start(
         spec: &Spec,
         plugin_dir: &Path,
