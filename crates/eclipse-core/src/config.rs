@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 15;
+pub const CONFIG_VERSION: u32 = 16;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1877,6 +1877,12 @@ pub struct ContextPolicyConfig {
     pub compact_at: f64,
     /// Turns kept verbatim at the tail. `0` is read as `1`: the newest turn is never dropped.
     pub protect_last_n: usize,
+    /// The tokens the verbatim tail may spend, newest turn included (`#1315`).
+    ///
+    /// Unset is read as a quarter of the window in force: a count of turns is not a size, and six
+    /// tool-heavy turns can be the whole rail. `0` is read as "no budget", which is exactly how
+    /// 0.27.0 behaved before the key existed — an existing config cannot get worse by being old.
+    pub protect_last_tokens: Option<usize>,
     /// Ask one model one bounded question about *why* the dropped turns went the way they did,
     /// and take its answer only if every name in it appears in the digest it was written from.
     /// Off by default: it is the one part of compaction that spends a provider request.
@@ -1896,6 +1902,7 @@ impl Default for ContextPolicyConfig {
         Self {
             compact_at: 0.85,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            protect_last_tokens: None,
             judge: true,
             judge_timeout_secs: 20,
             window_tokens: 0,
@@ -1911,6 +1918,17 @@ impl ContextPolicyConfig {
             return 0;
         }
         (window_tokens as f64 * self.compact_at) as usize
+    }
+
+    /// The tokens the verbatim tail may spend against `window_tokens`: unset means a quarter of
+    /// it, `0` means no budget at all (the 0.27.0 behaviour), and a window nobody stated yields
+    /// 0 rather than a guess — the same "no budget" a config without the key always had.
+    pub fn tail_budget_for(&self, window_tokens: usize) -> usize {
+        match self.protect_last_tokens {
+            None => window_tokens / 4,
+            Some(0) => 0,
+            Some(tokens) => tokens,
+        }
     }
 
     /// `compact_at` is a share of a window, so anything outside (0, 1] is a mistake worth
@@ -8456,6 +8474,24 @@ model = \"cm\"
             ..c
         };
         assert_eq!(half.budget_for(131_072), 65_536);
+    }
+
+    /// `#1315`: the tail's size is a key, and unset means a quarter of the window in force.
+    /// `0` is the spelling for "no budget", which is what 0.27.0 did before the key existed.
+    #[test]
+    fn the_tail_budget_is_a_quarter_of_the_window_unless_a_person_says_otherwise() {
+        let unset = parse("[context]\nwindow_tokens = 131072\n");
+        assert_eq!(unset.context.protect_last_tokens, None);
+        assert_eq!(unset.context.tail_budget_for(131_072), 32_768);
+        assert_eq!(
+            unset.context.tail_budget_for(0),
+            0,
+            "a window nobody stated is not a budget"
+        );
+        let off = parse("[context]\nprotect_last_tokens = 0\nwindow_tokens = 131072\n");
+        assert_eq!(off.context.tail_budget_for(131_072), 0, "0 is no budget");
+        let set = parse("[context]\nprotect_last_tokens = 9000\n");
+        assert_eq!(set.context.tail_budget_for(131_072), 9_000);
     }
 
     #[test]

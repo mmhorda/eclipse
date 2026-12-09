@@ -4704,10 +4704,22 @@ windows instead of whole: the **head** (the system prompt and the opening turns)
 them — a **compiled handoff**. The transcript on disk is never changed, and the model is told, in
 its system prompt, that earlier conversation is only in the handoff.
 
+The tail is bounded by **size** as well as by that count. `[context] protect_last_tokens` is the
+token budget those turns may spend, newest turn included; left out, it is a quarter of the window
+in force, and `0` means no budget at all — which is exactly what 0.27.0 did before the key existed,
+so an older config never gets worse by being old. A count of turns is not a size: six turns that
+each read a large file and ran a gate can be the whole window on their own, and then the rail is
+already exceeded before compaction is planned. Inside the tail a tool result larger than 2 000
+estimated tokens is sent as its head and its last lines with a `[tool result cut ...]` marker naming
+what was left out — readable, and honest about being cut; the whole result is still in the
+transcript. `eclipse context show` names what the tail spent against its budget, and with `-s
+<id>` what the next request for that session would spend.
+
 That tail is kept **verbatim**, so it is the floor under any compaction: a compaction can drop
 every turn between the first one and the tail, and nothing else. Raise `protect_last_n` for more
 live state; lower it when `/compress` leaves you near the rail, because a turn that ran a dozen
-tools can be most of the window on its own.
+tools can be most of the window on its own — or leave the count alone and set
+`protect_last_tokens`, which stops the tail at a size instead of a number of turns.
 
 The handoff is deterministic, local, no provider request: the user's own asks, the assistant lines
 that carried decision language, files and commands touched, and a log of `[#N]` rows pointing back

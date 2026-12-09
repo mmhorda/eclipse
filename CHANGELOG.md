@@ -6,6 +6,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Context
+
+- The verbatim tail is bounded by a token budget as well as by a count of turns. The new
+  `[context] protect_last_tokens` defaults to a quarter of the window in force; `0` means "no
+  budget" and behaves exactly as 0.27.0 did, so an old config cannot get worse by being old. Six
+  tool-heavy turns can cost more than the whole rail, which is how a request used to reach the
+  provider already over budget and come back refused instead of compacted. Inside the tail a tool
+  result over 2 000 estimated tokens is sent as its head and its tail with a marker naming the
+  omission, and `eclipse context show`, `/compress` and the `# budget:` line say what the tail
+  spent against what it was allowed (`#1315`; `CONFIG_VERSION` 16).
+- **A choice, stated:** the shipped default is a **quarter of the window** (the issue's suggested
+  number, and Max has not asked for another). It is a share, not a fixed value, so it follows
+  `window_tokens` and the endpoint's advertised window instead of assuming a size.
+
 ## [0.27.0] — 2026-12-09
 
 The first release that carries the audit batch merged into `develop` after 0.26.0 was tagged
