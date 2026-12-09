@@ -99,7 +99,7 @@ pub fn parse_origin(text: &str) -> Result<Origin, Error> {
         )));
     }
     Ok(Origin::Git {
-        url: expand(&url),
+        url: expand(&url)?,
         reference,
     })
 }
@@ -129,17 +129,28 @@ fn check_reference(reference: &str) -> Result<(), Error> {
 }
 
 /// `github.com/u/r` is not a URL git can clone; `https://` is the default every host understands.
-fn expand(url: &str) -> String {
-    if url.starts_with("http://")
-        || url.starts_with("https://")
-        || url.starts_with("git://")
-        || url.starts_with("git@")
-        || url.starts_with('/')
-    {
-        url.to_string()
-    } else {
-        format!("https://{url}")
+///
+/// `#1297`: `http://` and `git://` were accepted and both are unauthenticated — a checkout that
+/// arrived over one cannot be told from one an attacker wrote. Only `https://`, `ssh://` and the
+/// `git@host:path` scp spelling are transports this command installs from.
+fn expand(url: &str) -> Result<String, Error> {
+    if let Some((scheme, _)) = url.split_once("://") {
+        return match scheme {
+            "https" | "ssh" => Ok(url.to_string()),
+            _ => Err(refuse_scheme(url, scheme)),
+        };
     }
+    if url.starts_with("git@") || url.starts_with('/') {
+        Ok(url.to_string())
+    } else {
+        Ok(format!("https://{url}"))
+    }
+}
+
+fn refuse_scheme(url: &str, scheme: &str) -> Error {
+    Error::Install(format!(
+        "`{url}` is `{scheme}://`, which is unauthenticated; install from `https://`, `ssh://` or `git@host:path`"
+    ))
 }
 
 /// One installed directory, as the ledger keeps it.
@@ -276,13 +287,98 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The most a skill may be (`#1297`).
+///
+/// A checkout is fetched into `std::env::temp_dir()`, which is a tmpfs on this host, and nothing
+/// bounded the walk, the copy or the digest that followed: a repository could fill the RAM-backed
+/// filesystem and read every byte of itself into the digest buffer. A skill is text — the largest
+/// in this repository is a few hundred KiB — so these are generous and still finite.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    files: usize,
+    depth: usize,
+    file_bytes: u64,
+    total_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            files: 10_000,
+            depth: 32,
+            file_bytes: 8 * 1024 * 1024,
+            total_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// What one walk or copy has spent so far, checked against [`Limits`].
+struct Budget {
+    limits: Limits,
+    files: usize,
+    bytes: u64,
+}
+
+impl Budget {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            files: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Count one regular file, refusing it whole before it is read or written.
+    fn spend(&mut self, path: &Path, size: u64) -> Result<(), Error> {
+        if size > self.limits.file_bytes {
+            return Err(Error::Install(format!(
+                "`{}` is {size} bytes, past the {} this command copies from one file; refusing it",
+                path.display(),
+                self.limits.file_bytes
+            )));
+        }
+        self.files += 1;
+        self.bytes = self.bytes.saturating_add(size);
+        if self.files > self.limits.files {
+            return Err(Error::Install(format!(
+                "`{}` holds more than {} files; refusing to copy it",
+                path.display(),
+                self.limits.files
+            )));
+        }
+        if self.bytes > self.limits.total_bytes {
+            return Err(Error::Install(format!(
+                "the tree is past {} bytes at `{}`; refusing to copy it",
+                self.limits.total_bytes,
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn descend(&self, depth: usize, path: &Path) -> Result<(), Error> {
+        if depth > self.limits.depth {
+            return Err(Error::Install(format!(
+                "`{}` is nested deeper than {} directories; refusing to walk it",
+                path.display(),
+                self.limits.depth
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A directory's content, as one number: paths and bytes, in sorted order.
 ///
 /// FNV-1a and not a cryptographic hash — nothing here defends against a forged digest, it detects
 /// an edit, and a digest that two processes disagreed about would make every update a refusal.
 pub fn digest_dir(dir: &Path) -> Result<String, Error> {
+    digest_dir_with(dir, Limits::default())
+}
+
+fn digest_dir_with(dir: &Path, limits: Limits) -> Result<String, Error> {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for (rel, path) in walk(dir)? {
+    for (rel, path) in walk_with(dir, limits)? {
         let mut bytes = rel.to_string_lossy().into_owned().into_bytes();
         bytes.push(0);
         bytes.extend(std::fs::read(&path).unwrap_or_default());
@@ -302,9 +398,14 @@ pub fn digest_dir(dir: &Path) -> Result<String, Error> {
 /// `file_type()` is the entry's own type; anything that is not a regular file or a real directory
 /// is refused by name, because a skill the installer cannot enumerate is a skill it cannot verify.
 fn walk(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+    walk_with(dir, Limits::default())
+}
+
+fn walk_with(dir: &Path, limits: Limits) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+    let mut budget = Budget::new(limits);
     let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((current, depth)) = stack.pop() {
         let entries = std::fs::read_dir(&current).map_err(|e| Error::io(&current, e))?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -315,8 +416,12 @@ fn walk(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
             }
             let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
             if kind.is_dir() {
-                stack.push(path);
+                budget.descend(depth + 1, &path)?;
+                stack.push((path, depth + 1));
             } else if kind.is_file() {
+                // `DirEntry::metadata` is an `lstat`: the size of the entry, not of a link target.
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                budget.spend(&path, size)?;
                 let rel = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
                 out.push((rel, path));
             } else {
@@ -329,6 +434,11 @@ fn walk(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
     }
     out.sort();
     Ok(out)
+}
+
+/// Refuse a checkout that is already past the ceilings, before anything is copied out of it.
+fn ensure_within(dir: &Path, limits: Limits) -> Result<(), Error> {
+    walk_with(dir, limits).map(|_| ())
 }
 
 /// The files of `dir`, with their sizes: what a receipt and a person both read.
@@ -551,6 +661,14 @@ fn verify(dir: &Path, kind: Kind) -> Result<(), Error> {
 /// key material into the installed skill and `loop -> ..` recursed until the disk filled. The
 /// entry's own `file_type` decides; a symlink is refused by name rather than copied.
 fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
+    copy_tree_with(from, to, Limits::default())
+}
+
+fn copy_tree_with(from: &Path, to: &Path, limits: Limits) -> Result<(), Error> {
+    copy_into(from, to, &mut Budget::new(limits), 0)
+}
+
+fn copy_into(from: &Path, to: &Path, budget: &mut Budget, depth: usize) -> Result<(), Error> {
     std::fs::create_dir_all(to).map_err(|e| Error::io_write(to, e))?;
     for entry in std::fs::read_dir(from)
         .map_err(|e| Error::io(from, e))?
@@ -564,8 +682,12 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
         let target = to.join(&name);
         let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
         if kind.is_dir() {
-            copy_tree(&path, &target)?;
+            budget.descend(depth + 1, &path)?;
+            copy_into(&path, &target, budget, depth + 1)?;
         } else if kind.is_file() {
+            // Counted before the copy, so a tree past its ceiling is refused before it is on disk.
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            budget.spend(&path, size)?;
             std::fs::copy(&path, &target).map_err(|e| Error::io_write(&target, e))?;
         } else {
             return Err(Error::Install(format!(
@@ -586,6 +708,9 @@ pub fn install(
     ledger_path: &Path,
 ) -> Result<Vec<Done>, Error> {
     let checkout = fetch(origin)?;
+    // `#1297`: a checkout lives on a tmpfs until it is copied, so its size is a ceiling before
+    // anything is read out of it — for `Pick::Named` as well as for the whole repository.
+    ensure_within(&checkout.dir, Limits::default())?;
     let picks: Vec<PathBuf> = match &pick {
         Pick::Root => vec![checkout.dir.clone()],
         Pick::Named(name) => vec![safe_join(&checkout.dir, name)?],
@@ -766,6 +891,7 @@ pub fn update(kind: Kind, name: &str, dest: &Path, ledger_path: &Path) -> Result
 
     let origin = origin_of(&entry)?;
     let checkout = fetch(&origin)?;
+    ensure_within(&checkout.dir, Limits::default())?;
     // The same name has to be found again in the source: a directory named for the skill, else the
     // source root (a `Pick::Root` install).
     let from = if checkout.dir.join(name).is_dir() {
@@ -1502,6 +1628,85 @@ mod tests {
             .unwrap();
         worker.join().unwrap().unwrap();
         assert_eq!(Ledger::load(&ledger).unwrap().installed.len(), 1);
+    }
+
+    /// `#1297`: `http://` and `git://` are unauthenticated, so nothing is installed over them.
+    #[test]
+    fn only_authenticated_transports_are_accepted() {
+        for bad in [
+            "git:http://host/u/r",
+            "git:git://host/u/r",
+            "git:ftp://host/u/r",
+        ] {
+            let err = parse_origin(bad).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("unauthenticated") || text.contains("https://"),
+                "{bad}: {text}"
+            );
+        }
+        for good in [
+            "git:https://host/u/r",
+            "git:ssh://git@host/u/r",
+            "git:git@github.com:u/r",
+            "git:host/u/r",
+        ] {
+            assert!(parse_origin(good).is_ok(), "{good}");
+        }
+    }
+
+    /// `#1297`: a copy stops at its ceiling. The limit is injected small, so the test proves the
+    /// refusal without writing a huge file anywhere.
+    #[test]
+    fn a_copy_past_its_ceiling_is_refused() {
+        let root = temp();
+        let from = root.0.join("src/plain");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("five.txt"), "12345").unwrap();
+
+        let to = root.0.join("out");
+        let tiny = Limits {
+            file_bytes: 4,
+            ..Limits::default()
+        };
+        let err = copy_tree_with(&from, &to, tiny).unwrap_err();
+        assert!(err.to_string().contains("five.txt"), "{err}");
+        assert!(!to.join("five.txt").exists(), "nothing was copied");
+
+        // The same ceiling holds for the digest, which used to read every file whole.
+        let err = digest_dir_with(&from, tiny).unwrap_err();
+        assert!(err.to_string().contains("five.txt"), "{err}");
+    }
+
+    /// `#1297`: file count and depth are ceilings too — a tree that is not a skill is refused
+    /// instead of walked, copied and digested.
+    #[test]
+    fn a_tree_past_its_count_or_depth_ceiling_is_refused() {
+        let root = temp();
+        let flat = root.0.join("src/flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(flat.join(name), "x").unwrap();
+        }
+        let one_file = Limits {
+            files: 1,
+            ..Limits::default()
+        };
+        let err = walk_with(&flat, one_file).unwrap_err();
+        assert!(err.to_string().contains("more than 1 files"), "{err}");
+
+        let deep = root.0.join("src/deep/one/two");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), "x").unwrap();
+        let shallow = Limits {
+            depth: 1,
+            ..Limits::default()
+        };
+        // The checkout is held to the same depth: `install` refuses where it fetched from.
+        let err = ensure_within(&root.0.join("src/deep"), shallow).unwrap_err();
+        assert!(err.to_string().contains("nested deeper"), "{err}");
+        let err = walk_with(&root.0.join("src/deep"), shallow).unwrap_err();
+        assert!(err.to_string().contains("nested deeper"), "{err}");
     }
 
     /// `#1199`: the spelling a person types round-trips, including a URL that carries a user.
