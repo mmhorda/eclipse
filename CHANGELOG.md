@@ -14,6 +14,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `pyproject.toml`, `CMakeLists.txt`, `index.html`) and reports whether the recipe was `declared` or
   `detected`; a detected recipe never blocks a run, and a `Makefile` or a script-less page is
   recognised without being run. A recipe written *during* a run cannot certify that run (`#1229`).
+- Recipes live in `$ECLIPSE_HOME/recipes/<hash-of-path>.json` unless the project commits its own
+  `.eclipse/environment.json`; the project's file wins, the command prints which one it read, and a
+  store file that names a different workspace is ignored (`#1229`).
+
 
 
 

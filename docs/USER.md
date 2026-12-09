@@ -729,6 +729,20 @@ Two arms propose deliberately nothing. A `Makefile` may put a deploy or a delete
 target, and a page with no inline `<script>` has nothing to parse — both are recognised, both report
 `unverified`, and neither pretends otherwise.
 
+#### Where the recipe lives
+
+`eclipse verify --save` writes it in whichever of two places applies:
+
+- `<project>/.eclipse/environment.json` when the project already has one. This is the form that
+  travels with the code, so CI and a colleague's clone see it.
+- `~/.eclipse/recipes/<hash of the path>.json` otherwise. A workspace is often a scratch directory
+  that gets emptied, and a recipe that dies with `rm -rf` is a recipe somebody has to write twice.
+
+The project's own file wins when both exist, and `eclipse verify` prints the path it read, so there
+is never a question about which promise was kept. Because the store is keyed by path, a workspace
+that is deleted and re-used at the same path inherits the old recipe — `--save` replaces it, and the
+printed path is how you notice.
+
 #### The run that writes a recipe cannot pass on it
 
 A recipe is a promise made **before** the work. So when the file is created or modified *during* a

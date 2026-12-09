@@ -150,13 +150,12 @@ pub fn inspect(root: &Path, run_started: SystemTime) -> Result<Option<Report>, S
     // effects, and `cargo test --workspace` proposed for a tree that happens to hold a
     // `Cargo.toml` re-enters the suite that is already running (which is how this gate once ate a
     // box at load 478).
-    let recipe = match verify::load(root) {
-        Ok(Some(recipe)) => recipe,
-        Ok(None) => return Ok(None),
-        Err(e) => return Err(format!("{e}")),
+    let Some(loaded) = verify::resolve(root).map_err(|e| format!("{e}"))? else {
+        return Ok(None);
     };
+    let recipe = loaded.recipe;
     let declared = true;
-    let written_this_run = declared && written_at_or_after(root, run_started);
+    let written_this_run = declared && written_at_or_after(&loaded.path, run_started);
     let mut report = if declared {
         verify::run(root, &recipe, &verify::Options::default())
     } else {
@@ -170,9 +169,9 @@ pub fn inspect(root: &Path, run_started: SystemTime) -> Result<Option<Report>, S
     Ok(Some(report))
 }
 
-/// Whether the project's recipe file was modified at or after `since`.
-fn written_at_or_after(root: &Path, since: SystemTime) -> bool {
-    std::fs::metadata(root.join(verify::RECIPE_FILE))
+/// Whether the recipe file that was read was modified at or after `since`.
+fn written_at_or_after(path: &Path, since: SystemTime) -> bool {
+    std::fs::metadata(path)
         .and_then(|m| m.modified())
         .map(|written| written >= since)
         .unwrap_or(false)
@@ -295,7 +294,7 @@ mod tests {
         if let Some(command) = test {
             recipe.test = vec![command.to_string()];
         }
-        verify::save(&root, &recipe).unwrap();
+        verify::save_local(&root, &recipe).unwrap();
         let report = verify::run(&root, &recipe, &verify::Options::default());
         (root, report)
     }
@@ -464,7 +463,7 @@ mod tests {
         let root = scratch("fresh");
         let run_started = SystemTime::now();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        verify::save(
+        verify::save_local(
             &root,
             &verify::Recipe {
                 name: "self-certified".into(),

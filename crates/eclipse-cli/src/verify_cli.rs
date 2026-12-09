@@ -46,7 +46,11 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
         bail!("{} is not a directory", root.display());
     }
 
-    let stored = verify::load(&root)?;
+    // The path matters: a project's own file and the store are both legitimate homes, and the
+    // reader should never have to wonder which promise was kept.
+    let resolved = verify::resolve(&root)?;
+    let recipe_path = resolved.as_ref().map(|loaded| loaded.path.clone());
+    let stored = resolved.map(|loaded| loaded.recipe);
 
     if args.detect_only || args.save {
         let recipe = match stored.clone().or_else(|| verify::detect(&root)) {
@@ -86,9 +90,12 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
             }
             None => {
                 println!("no recipe at {}", root.join(verify::RECIPE_FILE).display());
+                if let Some(store) = verify::store_dir() {
+                    println!("and none stored for it in {}", store.display());
+                }
                 println!(
-                    "and no recognizable project at {} either: write {} to declare how it is \
-                     built and tested",
+                    "and no recognizable project at {} either: `eclipse verify --save` writes one \
+                     for you, or write {} to declare how it is built and tested",
                     root.display(),
                     verify::RECIPE_FILE
                 );
@@ -126,6 +133,10 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
             report.source.name(),
             root.display()
         );
+        match &recipe_path {
+            Some(path) => println!("recipe: {}", path.display()),
+            None => println!("recipe: nothing saved yet - inferred from the tree"),
+        }
         for phase in &report.phases {
             println!(
                 "  {:<10} {:<11} {:>6.2}s  {}",

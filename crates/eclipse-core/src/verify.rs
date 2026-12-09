@@ -189,6 +189,10 @@ pub struct Recipe {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipeFile {
     pub version: u32,
+    /// Which workspace a stored recipe was written for. Absent from a project's own file, where
+    /// the location is the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     pub recipe: Recipe,
 }
 
@@ -204,42 +208,178 @@ impl Recipe {
     }
 }
 
-/// Load the recipe a project committed, if it has one.
-pub fn load(root: &Path) -> Result<Option<Recipe>, VerifyError> {
-    let path = root.join(RECIPE_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
+/// A recipe and the file it came from. The path matters: an edit during a run is what the
+/// provenance stamp looks at, and it is no longer always the project's own file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    pub recipe: Recipe,
+    pub path: PathBuf,
+}
+
+/// Where recipes live when a project has not committed one: `$ECLIPSE_HOME/recipes`.
+///
+/// The project's own `.eclipse/environment.json` travels with the code - it is the form that works
+/// in CI and on somebody else's clone. This store is the other half: a workspace here is a scratch
+/// directory that gets emptied, and a recipe that dies with a `rm -rf` is a recipe somebody has to
+/// write twice. Same file, two homes; the project wins when both exist.
+pub fn store_dir_in(env: crate::config::EnvFn<'_>) -> Option<PathBuf> {
+    crate::config::home_root(env).map(|root| root.join("recipes"))
+}
+
+/// The store this process reads and writes.
+pub fn store_dir() -> Option<PathBuf> {
+    store_dir_in(&crate::config::process_env)
+}
+
+/// A stable key for a workspace path: FNV-1a over the canonical path.
+///
+/// Stable across builds and releases (`DefaultHasher` is not), and dependency-free. Canonicalising
+/// is what makes `/x/y`, `/x/y/` and a symlink to it one project. The key is a *path*, so a
+/// workspace that is deleted and re-used inherits the old recipe - which is why the file records
+/// its workspace, and why the command prints the path it read.
+pub fn path_key(root: &Path) -> String {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn canonical(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn read_recipe_file(path: &Path) -> Result<Option<RecipeFile>, VerifyError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(VerifyError::BadRecipe {
-                path,
+                path: path.to_path_buf(),
                 why: e.to_string(),
             })
         }
     };
-    let file: RecipeFile = serde_json::from_str(&text).map_err(|e| VerifyError::BadRecipe {
-        path: path.clone(),
-        why: e.to_string(),
-    })?;
-    Ok(Some(file.recipe))
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| VerifyError::BadRecipe {
+            path: path.to_path_buf(),
+            why: e.to_string(),
+        })
 }
 
-/// Write a recipe into a project — the only path that ever creates one.
-pub fn save(root: &Path, recipe: &Recipe) -> Result<PathBuf, VerifyError> {
-    let dir = root.join(".eclipse");
-    let path = dir.join("environment.json");
-    let body = RecipeFile {
-        version: 1,
-        recipe: recipe.clone(),
+/// Find the recipe for `root`: the project's own file first, then the store.
+pub fn resolve_in(root: &Path, store: Option<&Path>) -> Result<Option<Loaded>, VerifyError> {
+    let local = root.join(RECIPE_FILE);
+    if let Some(file) = read_recipe_file(&local)? {
+        return Ok(Some(Loaded {
+            recipe: file.recipe,
+            path: local,
+        }));
+    }
+    let Some(store) = store else {
+        return Ok(None);
     };
-    let text = serde_json::to_string_pretty(&body).unwrap_or_default();
+    let path = store.join(format!("{}.json", path_key(root)));
+    let Some(file) = read_recipe_file(&path)? else {
+        return Ok(None);
+    };
+    // The name is a hash, so the file says which workspace it is for. A mismatch means this is not
+    // ours - a collision, a copied file, a store carried between machines - and silence is right.
+    if let Some(saved_for) = file.workspace.as_deref() {
+        if canonical(Path::new(saved_for)) != canonical(root) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(Loaded {
+        recipe: file.recipe,
+        path,
+    }))
+}
+
+/// Find the recipe for `root`, using this process's store.
+pub fn resolve(root: &Path) -> Result<Option<Loaded>, VerifyError> {
+    resolve_in(root, store_dir().as_deref())
+}
+
+/// Load the recipe for a project, if it has one anywhere.
+pub fn load(root: &Path) -> Result<Option<Recipe>, VerifyError> {
+    Ok(resolve(root)?.map(|loaded| loaded.recipe))
+}
+
+fn write_recipe(path: &Path, body: &RecipeFile) -> Result<(), VerifyError> {
     let unwritable = |why: String| VerifyError::Unwritable {
-        path: path.clone(),
+        path: path.to_path_buf(),
         why,
     };
-    std::fs::create_dir_all(&dir).map_err(|e| unwritable(e.to_string()))?;
-    std::fs::write(&path, text + "\n").map_err(|e| unwritable(e.to_string()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| unwritable(e.to_string()))?;
+    }
+    let text = serde_json::to_string_pretty(body).unwrap_or_default();
+    // Written beside the target and renamed: a half-written recipe is a promise nobody made.
+    let staging = path.with_extension("json.tmp");
+    std::fs::write(&staging, text + "\n").map_err(|e| unwritable(e.to_string()))?;
+    std::fs::rename(&staging, path).map_err(|e| unwritable(e.to_string()))
+}
+
+/// Write a recipe into the project itself, whatever the store says.
+pub fn save_local(root: &Path, recipe: &Recipe) -> Result<PathBuf, VerifyError> {
+    let path = root.join(RECIPE_FILE);
+    write_recipe(
+        &path,
+        &RecipeFile {
+            version: 1,
+            workspace: None,
+            recipe: recipe.clone(),
+        },
+    )?;
     Ok(path)
+}
+
+/// Write a recipe - the only path that ever creates one.
+///
+/// A project that already committed `.eclipse/environment.json` keeps it there, rather than
+/// silently forking the source of truth; otherwise the recipe goes to the store, where it outlives
+/// a wiped workspace.
+pub fn save_in(root: &Path, recipe: &Recipe, store: Option<&Path>) -> Result<PathBuf, VerifyError> {
+    let local = root.join(RECIPE_FILE);
+    if local.exists() {
+        return save_local(root, recipe);
+    }
+    let Some(store) = store else {
+        return Err(VerifyError::Unwritable {
+            path: local,
+            why: "no config directory to keep a recipe store in".into(),
+        });
+    };
+    let path = store.join(format!("{}.json", path_key(root)));
+    write_recipe(
+        &path,
+        &RecipeFile {
+            version: 1,
+            workspace: Some(canonical(root).to_string_lossy().into_owned()),
+            recipe: recipe.clone(),
+        },
+    )?;
+    Ok(path)
+}
+
+/// Write a recipe, using this process's store.
+pub fn save(root: &Path, recipe: &Recipe) -> Result<PathBuf, VerifyError> {
+    // A unit test that reaches this would write into the developer's real `$ECLIPSE_HOME`. Tests
+    // use `save_in` with a store of their own; anything else is a mistake worth failing on rather
+    // than a stray file in somebody's home.
+    #[cfg(test)]
+    {
+        let _ = (root, recipe);
+        panic!("a unit test must call save_in with its own store, not save");
+    }
+    #[cfg(not(test))]
+    {
+        save_in(root, recipe, store_dir().as_deref())
+    }
 }
 
 /// Propose a recipe for a tree, or `None`.
@@ -956,12 +1096,101 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_recipe_round_trips() {
+    fn a_saved_recipe_round_trips_through_the_store() {
         let root = scratch("roundtrip");
+        let store = scratch("store");
         let r = recipe(&["cargo build"], &["cargo test"]);
-        let path = save(&root, &r).expect("a recipe can be written");
-        assert!(path.ends_with(RECIPE_FILE));
-        assert_eq!(load(&root).expect("it loads"), Some(r));
+        let path = save_in(&root, &r, Some(&store)).expect("a recipe can be written");
+        assert_eq!(path, store.join(format!("{}.json", path_key(&root))));
+        let found = resolve_in(&root, Some(&store))
+            .unwrap()
+            .expect("it resolves");
+        assert_eq!(found.recipe, r);
+        assert_eq!(found.path, path);
+        // The name is a hash, so the file has to say whose it is.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let canonical = root.canonicalize().unwrap();
+        assert!(
+            text.contains(canonical.to_string_lossy().as_ref()),
+            "the stored recipe names its workspace: {text}"
+        );
+    }
+
+    #[test]
+    fn a_stored_recipe_for_another_workspace_is_ignored() {
+        let root = scratch("mine");
+        let other = scratch("theirs");
+        let store = scratch("store");
+        let r = recipe(&["cargo build"], &[]);
+        // Same key, claiming to be somebody else's: a collision, or a copied file.
+        let path = store.join(format!("{}.json", path_key(&root)));
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "version": 1,
+                "workspace": other.canonicalize().unwrap(),
+                "recipe": r,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(resolve_in(&root, Some(&store)).unwrap(), None);
+    }
+
+    #[test]
+    fn a_project_that_committed_a_recipe_keeps_it_there() {
+        let root = scratch("committed");
+        let store = scratch("store");
+        let r = recipe(&["make"], &[]);
+        let local = root.join(RECIPE_FILE);
+        std::fs::create_dir_all(root.join(".eclipse")).unwrap();
+        std::fs::write(
+            &local,
+            serde_json::json!({ "version": 1, "recipe": r }).to_string(),
+        )
+        .unwrap();
+        // Saving targets the committed file rather than forking the source of truth.
+        assert_eq!(save_in(&root, &r, Some(&store)).unwrap(), local);
+        assert_eq!(
+            resolve_in(&root, Some(&store)).unwrap().unwrap().path,
+            local
+        );
+        assert!(
+            !store.join(format!("{}.json", path_key(&root))).exists(),
+            "nothing is written to the store once the project owns its recipe"
+        );
+    }
+
+    #[test]
+    fn the_store_key_is_stable_for_a_path_and_distinct_between_paths() {
+        let a = scratch("key-a");
+        let b = scratch("key-b");
+        assert_eq!(
+            path_key(&a),
+            path_key(&a),
+            "a key cannot drift between runs"
+        );
+        assert_ne!(path_key(&a), path_key(&b), "two projects are two entries");
+        assert_eq!(path_key(&a).len(), 16);
+        let trailing = std::path::PathBuf::from(format!("{}/", a.display()));
+        assert_eq!(
+            path_key(&a),
+            path_key(&trailing),
+            "a trailing slash is the same project"
+        );
+    }
+
+    #[test]
+    fn a_wiped_workspace_keeps_its_recipe() {
+        let root = scratch("wiped");
+        let store = scratch("store");
+        let r = recipe(&["cargo build"], &["cargo test"]);
+        save_in(&root, &r, Some(&store)).unwrap();
+        // The user nukes the workspace and makes it again, empty: the promise survives, because it
+        // was never in the tree.
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(resolve_in(&root, Some(&store)).unwrap().unwrap().recipe, r);
     }
 
     #[test]
