@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Agent
+
+- A bot's agent no longer builds a second plugin registry: `Agent::for_bot_on` takes the registry
+  the process already has, so a gateway with one declared bot stops running two full sets of every
+  `[[mcp]]` server — two initializes, two copies of each schema, two `docker exec` sessions into
+  whatever container a server fronts — and a settings write restarts one fleet instead of N+1
+  (`#1325`).
+
 ### Terminal
 
 - `[cli] mcp_startup` decides what the interface prints while it starts your `[[mcp]]` servers:
