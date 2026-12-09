@@ -51,11 +51,33 @@ fn describe(found: &Found) -> serde_json::Value {
 /// `eclipse skills list`.
 pub fn list(cfg: &Config, style: &Style, as_json: bool) -> Result<()> {
     let (roots, report) = discover_for(cfg);
+    let ledger = ledger_of(cfg)?;
+    // `#1199`: a skill that came from a ref says so, instead of the bare `shared` it landed in.
+    // The directory is what decides — two installs of one name in different roots are two copies.
+    let origin = |found: &Found| -> String {
+        ledger
+            .for_dir(found.path.parent().unwrap_or(&found.path))
+            .map(|entry| entry.source.clone())
+            .unwrap_or_else(|| found.source.label().to_string())
+    };
     for problem in &report.problems {
         eprintln!("{} {problem}", style.yellow("warning:"));
     }
     if as_json {
-        let all: Vec<_> = report.found.iter().map(describe).collect();
+        let all: Vec<_> = report
+            .found
+            .iter()
+            .map(|found| {
+                let mut entry = describe(found);
+                if let Some(installed) = ledger.for_dir(found.path.parent().unwrap_or(&found.path))
+                {
+                    entry["installed_from"] = json!(installed.source);
+                    entry["commit"] = json!(installed.commit);
+                    entry["reference"] = json!(installed.reference);
+                }
+                entry
+            })
+            .collect();
         println!("{}", serde_json::to_string_pretty(&all)?);
         return Ok(());
     }
@@ -90,7 +112,7 @@ pub fn list(cfg: &Config, style: &Style, as_json: bool) -> Result<()> {
     let source_width = report
         .found
         .iter()
-        .map(|f| f.source.label().chars().count())
+        .map(|f| origin(f).chars().count())
         .chain(std::iter::once(6))
         .max()
         .unwrap_or(6);
@@ -110,7 +132,7 @@ pub fn list(cfg: &Config, style: &Style, as_json: bool) -> Result<()> {
         };
         println!(
             "{name}  {:<source_width$}  {}",
-            found.source.label(),
+            origin(found),
             found.path.display()
         );
         if let Some(reason) = found.broken_reason() {
@@ -124,6 +146,176 @@ pub fn list(cfg: &Config, style: &Style, as_json: bool) -> Result<()> {
                 shadowed.source.label()
             );
         }
+    }
+    Ok(())
+}
+
+/// `state/installed.json`, or an empty ledger when this machine never installed anything.
+fn ledger_of(cfg: &Config) -> Result<eclipse_core::skills_install::Ledger> {
+    let path = cfg.state_dir(&process_env)?.join("installed.json");
+    Ok(eclipse_core::skills_install::Ledger::load(&path)?)
+}
+
+fn ledger_path(cfg: &Config) -> Result<std::path::PathBuf> {
+    Ok(cfg.state_dir(&process_env)?.join("installed.json"))
+}
+
+/// Where an installed skill goes: the profile's directory when a profile is in effect, else the
+/// shared one — the same answer `skill_manage create` gives, so an installed skill and a written
+/// one land in one place.
+fn install_root(cfg: &Config) -> Result<std::path::PathBuf> {
+    let (roots, _) = discover_for(cfg);
+    let root = skills::user_root(&roots)
+        .ok_or_else(|| anyhow::anyhow!("this install has no skills directory to write to"))?;
+    std::fs::create_dir_all(&root.dir).ok();
+    Ok(root.dir.clone())
+}
+
+/// `eclipse skills install <path|git:url@ref>`: copy, verify, and record.
+pub fn install(
+    cfg: &Config,
+    style: &Style,
+    source: String,
+    name: Option<&str>,
+    set: bool,
+    as_json: bool,
+) -> Result<()> {
+    use eclipse_core::skills_install::{self, Kind, Origin, Pick};
+    let origin = skills_install::parse_origin(&source)?;
+    let pick = match (set, name) {
+        (true, Some(_)) => {
+            anyhow::bail!("`--set` installs what `skills.json` names; leave `--name` off")
+        }
+        (true, None) => Pick::Set,
+        (false, Some(name)) => Pick::Named(name.to_string()),
+        (false, None) => match origin {
+            // A repository that is not one skill needs to say which one it is.
+            Origin::Git { .. } => Pick::Root,
+            Origin::Path(_) => Pick::Root,
+        },
+    };
+    let dest = install_root(cfg)?;
+    let ledger = ledger_path(cfg)?;
+    let done = skills_install::install(&origin, pick, Kind::Skill, &dest, &ledger)?;
+    if as_json {
+        let out: Vec<_> = done
+            .iter()
+            .map(|d| {
+                json!({
+                    "name": d.entry.name,
+                    "source": d.entry.source,
+                    "reference": d.entry.reference,
+                    "commit": d.entry.commit,
+                    "dir": d.entry.dir,
+                    "files": d.files.iter().map(|(rel, size)| json!({"path": rel, "bytes": size})).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json!(out))?);
+        return Ok(());
+    }
+    for d in done {
+        println!(
+            "{} {} {}",
+            style.green("installed"),
+            style.cyan(&d.entry.name),
+            style.dim(&d.entry.source)
+        );
+        for (rel, size) in &d.files {
+            println!("  {:<40} {:>8} B", rel, size);
+        }
+        if let Some(commit) = &d.entry.commit {
+            println!("  {}", style.dim(&format!("commit {commit}")));
+        }
+    }
+    Ok(())
+}
+
+/// `eclipse skills update [name|--all]`: re-fetch at the recorded ref, refuse a dirty target.
+pub fn update(
+    cfg: &Config,
+    style: &Style,
+    name: Option<&str>,
+    all: bool,
+    as_json: bool,
+) -> Result<()> {
+    use eclipse_core::skills_install::{self, Changed};
+    let dest = install_root(cfg)?;
+    let ledger = ledger_path(cfg)?;
+    let recorded = skills_install::Ledger::load(&ledger)?;
+    let names: Vec<String> = match (all, name) {
+        (true, _) => recorded.installed.iter().map(|i| i.name.clone()).collect(),
+        (false, Some(name)) => vec![name.to_string()],
+        (false, None) => anyhow::bail!("name a skill, or pass `--all`"),
+    };
+    if names.is_empty() {
+        println!("{}", style.dim("nothing installed by this command"));
+        return Ok(());
+    }
+    let mut results = Vec::new();
+    let mut failures = 0usize;
+    for name in &names {
+        match skills_install::update(name, &dest, &ledger) {
+            Ok(changed) => results.push((name.clone(), changed)),
+            Err(e) => {
+                failures += 1;
+                eprintln!("{} {name}: {e}", style.red("failed:"));
+                results.push((name.clone(), Changed::Same));
+            }
+        }
+    }
+    if as_json {
+        let out: Vec<_> = results
+            .iter()
+            .map(|(name, changed)| match changed {
+                Changed::Same => json!({"name": name, "changed": false}),
+                Changed::Replaced {
+                    added,
+                    changed,
+                    removed,
+                } => json!({
+                    "name": name,
+                    "changed": true,
+                    "added": added,
+                    "modified": changed,
+                    "removed": removed,
+                }),
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json!(out))?);
+        if failures > 0 {
+            anyhow::bail!("{failures} skill(s) could not be updated");
+        }
+        return Ok(());
+    }
+    for (name, changed) in &results {
+        match changed {
+            Changed::Same => println!(
+                "{} {} {}",
+                style.dim("unchanged"),
+                name,
+                style.dim("same as its source")
+            ),
+            Changed::Replaced {
+                added,
+                changed,
+                removed,
+            } => {
+                println!("{} {}", style.green("updated"), style.cyan(name));
+                for rel in added {
+                    println!("  {} {rel}", style.green("added"));
+                }
+                for rel in changed {
+                    println!("  {} {rel}", style.yellow("changed"));
+                }
+                for rel in removed {
+                    println!("  {} {rel}", style.red("removed"));
+                }
+            }
+        }
+    }
+    if failures > 0 {
+        anyhow::bail!("{failures} skill(s) could not be updated");
     }
     Ok(())
 }
