@@ -339,7 +339,7 @@ impl Tool for ExecuteCode {
 
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
-            "code":{"type":"string","description":"The program. A shebang is optional: one this tool runs picks the interpreter, its flags are kept, and the line for `language` is written above the code."},
+            "code":{"type":"string","description":"The program. A shebang is optional: one this tool runs picks the interpreter, its flags are kept, and the line for `language` is written above the code. Without a shebang and without `language` the code runs under `sh`, so anything that is not shell says so: \"language\": \"python3\"."},
             "language":{"type":"string","description":"sh (default), bash, python or python3."},
             "args":{"type":"array","items":{"type":"string"},"description":"Arguments passed to the program."}
         },"required":["code"]})

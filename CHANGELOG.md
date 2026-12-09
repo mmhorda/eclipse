@@ -5,6 +5,27 @@ All notable changes to Eclipse. The format follows
 versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
+### Agent
+
+- The verify gate judges the **project** a run wrote into — the deepest common directory of the files
+  written, then each parent up to the workspace, stopping at the nearest declared recipe. A run whose
+  project sat one directory below `[tools] workspace_root` used to be judged against the workspace,
+  find nothing, and say nothing (`#1229`).
+- A run that writes into a project with no declared recipe is told so, by name, with the command that
+  fixes it. Silence there was the draw: 33 KB of game, no recipe, no sentence (`#1229`).
+
+### Prompt
+
+- A universal `verification` block: finish a build by making the claim checkable — `eclipse verify
+  --detect-only`, `--save`, `verify` — report the verdict and the command, and remember that a syntax
+  check and a test you have never seen fail are not verdicts. Universal rather than family-gated
+  because the models that skip a skill are the ones that need the line (`#1229`).
+
+### Tools
+
+- `execute_code` states its default: without a shebang and without `language` the code runs under
+  `sh`, so a Python snippet passes `"language": "python3"`. A run lost a round trip to `import: not
+  found` because the description only said a shebang was optional (`#1229`).
 
 ## [0.25.0] — 2026-12-09
 ### CLI
