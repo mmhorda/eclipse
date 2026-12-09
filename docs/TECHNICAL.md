@@ -3146,6 +3146,12 @@ stop control, in both fronts.
   `ORDER`, and nothing for an empty one. `sections_whole` is the same stack with the plan whole: the
   terminal's region lists three steps and counts the rest (thirteen rows, five sections), the page's
   section is bounded by CSS and lists them all, and `/activity` promises every row.
+- **A plan with nothing left is not a section (`#1337`).** `plan_section` asks `Plan::is_finished`
+  — every step `done` or `cancelled`, or no steps at all — not `items.is_empty()`. Its rows were
+  `plan.active()`, so a finished plan drew a header (`plan 5/5`) with no rows under it, above the
+  composer, for the rest of the session, in the served page and in `/activity` alike. `Counts::plan`
+  asks the same question, so the numbers cannot outlive the section they describe; `Plan::progress`
+  itself is untouched, because `/plan` is a record and a read-out is not.
 - A `Section` is `{ kind, header, rows, news }`. **The header is the existing words and nothing
   invented**: `Plan::summary` (`plan 3/8 · next #550`), `tasks::State::word` counted by state
   (`background · 2 running · 1 died`), the queued count, `describe_children`'s `failed`

@@ -2776,8 +2776,11 @@ what the run is doing. It has five sections, always in this order:
 | `delegates` | `delegates · 3 · 1 failed` — the children this run delegated | route, session, tokens; `failed` on the one that failed |
 
 A section with nothing in it draws nothing at all: no plan, no background runs, no flare runs,
-nothing waiting, no children, and the region costs you not a single line. Every header carries its
-own count, so a collapsed section still tells you whether it is worth opening.
+nothing waiting, no children, and the region costs you not a single line. A plan whose every step is
+done or cancelled is one of those: nothing is left to do, so the `plan 5/5` line leaves when the work
+does rather than sitting above the composer for the rest of the session (`/plan --all` still has the
+record). Every header carries its own count, so a collapsed section still tells you whether it is
+worth opening.
 
 **Opening one.** The plan is open at rest. In the terminal, `/tasks` opens the background section
 (and puts up its list), and `/activity <section>` — `plan`, `background`, `flares`, `queued` or
@@ -3422,7 +3425,10 @@ The same list is drawn three ways, from one string (`plan 3/8 · next #550`):
 - **The dashboard** draws the same panel above the composer, beside the effort and the model. It
   is fed by the live run and, when a session is opened or a page reloaded, by the session's own
   stored list — both are the same rows, so a reload shows exactly what the run painted, including
-  which single step is in progress.
+  which single step is in progress. While a session is open it re-reads that list every three
+  seconds, because the run marking a step done need not be this tab's: a `/plan` tick from a
+  gateway bot, a shell, or another window changes the store and puts nothing on this page's stream,
+  and the panel used to keep the old count until someone reloaded (`#1337`).
 
 Compaction quotes the plan into the handoff as its own `## Plan` section: one line per step still
 to do, with its id, and the finished ones left out — a finished step in a handoff invites the model

@@ -6411,10 +6411,17 @@
   // this without a reload, and a tab left open overnight should not keep yesterday's news.
   refreshUpdate();
   setInterval(refreshUpdate, 30 * 60 * 1000);
-  // `#723`: a background run changes state with no event to carry it — it finishes, or it dies —
-  // so the panel is re-read on a slow clock while a run is in flight, the way the terminal's region
-  // re-reads its registry. Nothing polls while the page is idle.
-  setInterval(() => { if (busy && sessionId) loadPanel(sessionId, true); }, 3000);
+  // `#723`: a background run changes state with no event to carry it — it finishes, or it dies — so
+  // the panel is re-read on a slow clock. `#1337`: that clock ran only while *this tab* owned a run
+  // (`busy`), which is not when a plan changes: the run that marks a step done may be the gateway's,
+  // a bot's, a shell's or another tab's, and between turns the person is looking at a `plan 2/5`
+  // that stopped being true. So it re-reads whenever a session is open — nothing polls with no
+  // session on screen, and nothing polls behind a hidden tab, which comes back to a fresh read.
+  const PANEL_TICK_MS = 3000;
+  setInterval(() => { if (sessionId && !document.hidden) loadPanel(sessionId, true); }, PANEL_TICK_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && sessionId) loadPanel(sessionId, true);
+  });
 
   // ---------------------------------------------------------------------------------------
   // Scheduled jobs. The pane is a viewer and an editor of the same file the timer reads: every
