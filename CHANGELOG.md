@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-09
+
 ### Context
 
 - The verbatim tail is bounded by a token budget as well as by a count of turns. The new
