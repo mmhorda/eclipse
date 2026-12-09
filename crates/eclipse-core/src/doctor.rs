@@ -190,7 +190,66 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
     check_config_version(cfg, env, &mut found);
+    check_context_rail(cfg, &mut found);
     found
+}
+
+/// A compaction rail with no headroom (`#1304`).
+///
+/// `provider.context_budget_tokens` is honoured by the loop whatever it says, but the 15% the
+/// default `compact_at` leaves is what absorbs the estimator's error: the budget is
+/// `ceil(chars / 4)` while a prompt full of tool output tokenizes nearer 3.3 characters per token.
+/// A rail at the window has nothing to absorb it with, and no surface could say so before this
+/// check — the bar simply had no tripwire on it.
+///
+/// Only a **stated** window can be compared: `check` does no network call, so an install that lets
+/// the endpoint advertise the window is judged by the runtime's read-out instead (`eclipse context
+/// show` names both numbers there). Quiet at or below nine tenths of the window.
+fn check_context_rail(cfg: &Config, found: &mut Vec<Finding>) {
+    let rail = cfg.provider.context_budget_tokens;
+    if rail == 0 {
+        return;
+    }
+    let window = cfg.context.window_tokens;
+    if window == 0 {
+        found.push(Finding::new(
+            Level::Note,
+            "context",
+            format!(
+                "`provider.context_budget_tokens = {rail}` is the compaction rail and no window is \
+                 stated: whether it leaves any headroom cannot be said until one is"
+            ),
+        ));
+        return;
+    }
+    let share = rail as f64 / window as f64;
+    if share >= 0.9 {
+        let head = if rail >= window {
+            "the rail is the whole window".to_string()
+        } else {
+            format!(
+                "the rail leaves {:.0}% of the window free",
+                (1.0 - share) * 100.0
+            )
+        };
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "context",
+                format!(
+                    "`provider.context_budget_tokens = {rail}` against a window of {window} is \
+                     {:.0}% of it — {head}, and the estimator's error has nowhere to go. A \
+                     request can grow past the rail before anything is compacted",
+                    share * 100.0
+                ),
+            )
+            .fix(format!(
+                "lower `provider.context_budget_tokens` to about {}, or drop it and let \
+                 `context.compact_at` take a share of the window",
+                (window as f64 * 0.85) as usize
+            )),
+        );
+    }
 }
 
 /// The external memory bank, when `[memory] backend = "hindsight"` names one (`#802`).
@@ -1754,6 +1813,56 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 
 #[cfg(test)]
 mod tests {
+    /// `#1304`: a rail at the window is named by both numbers, and a rail that leaves a tenth of
+    /// the window free is not a finding at all — doctor is an audit surface, and a warning on a
+    /// working config is noise.
+    #[test]
+    fn a_rail_with_no_headroom_is_reported_by_both_numbers() {
+        let mut cfg = crate::config::Config::default();
+        cfg.context.window_tokens = 327_680;
+        cfg.provider.context_budget_tokens = 327_680;
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            matches!(found[0].level, Level::Warn),
+            "{:?}",
+            found[0].level
+        );
+        let said = &found[0].detail;
+        assert!(said.contains("327680"), "{said}");
+        assert!(said.contains("100%"), "{said}");
+
+        // The default shape: 85% of the window, quiet.
+        cfg.provider.context_budget_tokens = 278_528;
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert!(found.is_empty(), "{found:?}");
+
+        // Less than a tenth free is still a warning, and it names the share.
+        cfg.provider.context_budget_tokens = 310_000;
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].detail.contains("95%"), "{}", found[0].detail);
+
+        // No rail, no finding; a rail and no stated window is a note, not a warning.
+        cfg.provider.context_budget_tokens = 0;
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert!(found.is_empty(), "{found:?}");
+
+        cfg.context.window_tokens = 0;
+        cfg.provider.context_budget_tokens = 327_680;
+        let mut found = Vec::new();
+        check_context_rail(&cfg, &mut found);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            matches!(found[0].level, Level::Note),
+            "{:?}",
+            found[0].level
+        );
+    }
     use super::*;
 
     fn env_of(home: &std::path::Path) -> impl Fn(&str) -> Option<String> {

@@ -57,12 +57,16 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     // place, every frame, and a list printed into the transcript would scroll away exactly when
     // it changed. An empty section costs nothing, so an install with none of them gains no line.
     let panel = panel_lines(app, area.width as usize, panel_budget(area.height));
+    // `#1302`: the composer is as tall as the line wraps onto. It comes out of the transcript
+    // above, which is `Min(0)` — a long prompt shortens the conversation on screen rather than
+    // pushing the composer off it.
+    let prompt = prompt_height(&app.input, area.width, area.height);
     let rows = Layout::vertical([
         Constraint::Length(badge_row),
         Constraint::Min(0), // the running turn, as far as it fits
         Constraint::Length(panel.len() as u16), // the four sections, as many as fit
         Constraint::Length(1), // rule
-        Constraint::Length(1), // composer
+        Constraint::Length(prompt), // composer: one row per drawn row of the line
         Constraint::Length(1), // readout
     ])
     .split(area);
@@ -1678,6 +1682,46 @@ fn menu(f: &mut Frame, area: Rect, rule: Rect, menu: &Menu) {
     f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
 }
 
+/// The glyph the composer opens with. Its two cells are the gutter every wrapped row keeps, so a
+/// continuation row's text lines up under the first row's text.
+pub(crate) const PROMPT_GUTTER: u16 = 2;
+
+/// The most rows the composer may take (`#1302`). Ten is the largest share of a screen a prompt
+/// should ever have — a third of thirty rows — and past it a long message would be reading the
+/// conversation back rather than the line being written.
+const PROMPT_ROWS: u16 = 10;
+
+/// How many rows the composer draws: the line soft-wrapped to the pane in cells, capped at ten
+/// rows or a third of the frame, whichever is smaller, and never below one row.
+fn prompt_height(input: &str, width: u16, frame: u16) -> u16 {
+    let chars: Vec<char> = input.chars().collect();
+    let room = width.saturating_sub(PROMPT_GUTTER) as usize;
+    let rows = prompt_rows(&chars, room).len() as u16;
+    rows.min((frame / 3).clamp(1, PROMPT_ROWS))
+}
+
+/// Where each drawn row of the composer begins, in characters: a *soft* wrap at `room` cells, so
+/// no newline is inserted and `Enter` still submits exactly what was typed.
+///
+/// Counted in cells, never `char`s (`#409`): a CJK character or an emoji is one `char` and two
+/// cells, and a wrap that counted characters would put twice the pane on a row of them. A glyph
+/// wider than the whole room still goes on a row rather than being dropped — it cannot be split,
+/// and a row one cell too wide is clipped by the frame instead of losing a character.
+pub(crate) fn prompt_rows(chars: &[char], room: usize) -> Vec<usize> {
+    let room = room.max(1);
+    let mut starts = vec![0];
+    let mut used = 0usize;
+    for (at, ch) in chars.iter().enumerate() {
+        let w = unicode_width::UnicodeWidthChar::width(*ch).unwrap_or(0);
+        if used + w > room && used > 0 {
+            starts.push(at);
+            used = 0;
+        }
+        used += w;
+    }
+    starts
+}
+
 fn composer(f: &mut Frame, app: &App, area: Rect) {
     let prompt = Span::styled("❯ ", Style::default().fg(ACCENT));
     if app.approval.is_some() {
@@ -1704,26 +1748,48 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         None
     };
 
-    // Keep the cursor on screen: show the tail of a long line, not its head. Everything here is
-    // counted in terminal *cells*, not `char`s — a CJK character or an emoji is one `char` and two
-    // cells, so counting chars put the hardware cursor left of the real insertion point and made
-    // `truncate` clip a wide line short of the edge (`#409`).
-    let room = area.width.saturating_sub(2) as usize;
+    // `#1302`: the line soft-wraps onto the rows this area has, and the window scrolls inside the
+    // composer so the cursor's row stays on screen. Everything is counted in terminal *cells*, not
+    // `char`s (`#409`); the offset inside the cursor's row comes from `prompt_window`, the same
+    // arithmetic that kept the hardware cursor honest when the composer was one row.
+    let room = area.width.saturating_sub(PROMPT_GUTTER) as usize;
     let chars: Vec<char> = app.input.chars().collect();
     let cursor = app.cursor.min(chars.len());
-    let (first, before_cursor) = prompt_window(&chars, cursor, room);
-    let shown: String = chars[first..].iter().collect();
-    let shown = truncate(&shown, room);
+    let starts = prompt_rows(&chars, room);
+    // The row the cursor is on: the last row that begins at or before it. A cursor exactly at a
+    // row's end belongs to the next row, which is where a terminal would draw it.
+    let at = starts.partition_point(|&s| s <= cursor).saturating_sub(1);
+    // `room + 1`: a row is at most `room` cells wide, and the extra cell lets the cursor rest at
+    // the end of a full row instead of the window scrolling that row one character left.
+    let (_, before_cursor) = prompt_window(&chars[starts[at]..], cursor - starts[at], room + 1);
+    let visible = (area.height as usize).max(1);
+    let top = (at + 1).saturating_sub(visible);
 
-    let mut spans = vec![prompt, Span::styled(shown, Style::default())];
-    if let Some(h) = hint {
-        spans.push(h);
+    let mut lines: Vec<Line> = Vec::new();
+    for (row, &start) in starts.iter().enumerate().skip(top).take(visible) {
+        let end = starts.get(row + 1).copied().unwrap_or(chars.len());
+        // The glyph opens the first row; a continuation row keeps its two cells as a gutter.
+        let lead = if row == 0 {
+            prompt.clone()
+        } else {
+            Span::styled(" ".repeat(PROMPT_GUTTER as usize), Style::default())
+        };
+        let text: String = chars[start..end].iter().collect();
+        let mut spans = vec![lead, Span::styled(text, Style::default())];
+        if row + 1 == starts.len() {
+            if let Some(h) = &hint {
+                spans.push(h.clone());
+            }
+        }
+        lines.push(Line::from(spans));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    f.render_widget(Paragraph::new(Text::from(lines)), area);
     if !app.busy() && app.approval.is_none() {
-        let x = area.x + 2 + before_cursor as u16;
+        let x = area.x + PROMPT_GUTTER + before_cursor as u16;
         let x = x.min(area.x + area.width.saturating_sub(1));
-        f.set_cursor_position((x, area.y));
+        let y = area.y + (at - top) as u16;
+        let y = y.min(area.y + area.height.saturating_sub(1));
+        f.set_cursor_position((x, y));
     }
 }
 
@@ -2616,6 +2682,158 @@ mod tests {
         assert_eq!(prompt_window(&narrow, 6, 4), (3, 3));
         // A cursor past the end is clamped, not trusted.
         assert_eq!(prompt_window(&narrow, 99, 20), (0, 6));
+    }
+
+    /// `#1302`: the prompt soft-wraps. A sentence three panes wide draws on three rows, the whole
+    /// sentence is on screen — its first word too — and the composer's height is those three rows.
+    #[test]
+    fn a_long_prompt_wraps_onto_three_rows_and_keeps_its_first_word() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.input = "alpha bravo charlie delta echo foxtrot golf".into();
+        app.cursor = app.input.chars().count();
+        // Twenty columns, two of them the `❯ ` gutter: eighteen cells a row, forty-three
+        // characters — three rows, and no newline inserted anywhere.
+        let rows = frame_of(&app, 20, 24);
+        let at = rows
+            .iter()
+            .position(|r| r.contains('❯'))
+            .unwrap_or_else(|| panic!("the composer is off screen: {rows:#?}"));
+        assert!(
+            rows[at].contains("alpha bravo"),
+            "the head of the line is on screen, not just its tail: {:?}",
+            rows[at]
+        );
+        assert!(
+            rows[at + 1].contains("e delta echo"),
+            "the second row continues the sentence: {:?}",
+            rows[at + 1]
+        );
+        assert!(
+            rows[at + 2].contains("ot golf"),
+            "and the third finishes it: {:?}",
+            rows[at + 2]
+        );
+        assert_eq!(
+            rows.len() - 1 - at,
+            3,
+            "three drawn rows, then the readout: {:#?}",
+            &rows[at..]
+        );
+    }
+
+    /// `#409` and `#1302`: the wrap is counted in cells. Nine wide characters are eighteen
+    /// cells, so on a ten-column frame — eight cells after the gutter — they draw four, four and
+    /// one; counting `char`s would have put eight on one row and overflowed the pane.
+    #[test]
+    fn the_prompt_wraps_at_cells_not_characters() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.input = "日本語日本語日本語".into();
+        app.cursor = app.input.chars().count();
+        let rows = frame_of(&app, 10, 24);
+        let at = rows
+            .iter()
+            .position(|r| r.contains('❯'))
+            .unwrap_or_else(|| panic!("the composer is off screen: {rows:#?}"));
+        // A wide glyph is drawn as its cell plus the cell it covers, so the wrap is counted by
+        // glyphs: four is eight cells, which is the whole room; eight would be a `char` count.
+        let wide = |row: &str| {
+            row.chars()
+                .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+                .count()
+        };
+        assert_eq!(wide(&rows[at]), 4, "{:?}", rows[at]);
+        assert_eq!(wide(&rows[at + 1]), 4, "{:?}", rows[at + 1]);
+        assert_eq!(wide(&rows[at + 2]), 1, "{:?}", rows[at + 2]);
+        assert_eq!(
+            rows.len() - 1 - at,
+            3,
+            "three rows of cells: {:#?}",
+            &rows[at..]
+        );
+    }
+
+    /// `#1302`: forty rows of prompt draw ten. Forty rows of frame make the cap ten, the composer
+    /// scrolls inside itself with the cursor's row — the last — on screen, and the transcript
+    /// above keeps the rest of the pane.
+    #[test]
+    fn a_forty_row_prompt_draws_ten_rows_scrolls_and_leaves_the_transcript_the_rest() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        // Eighty tokens of eighteen characters: exactly eighty rows at eighteen cells.
+        app.input = (0..80)
+            .map(|i| format!("{i:02}abcdefghijklmnop"))
+            .collect::<String>();
+        app.cursor = app.input.chars().count();
+        let rows = frame_of(&app, 20, 40);
+        // The glyph is on the line's first row, and that row has scrolled inside the composer;
+        // the band is what sits between the transcript and the rule.
+        let rule_at = rows
+            .iter()
+            .rposition(|r| r.starts_with('─'))
+            .unwrap_or_else(|| panic!("the rule is off screen: {rows:#?}"));
+        assert_eq!(
+            rule_at, 28,
+            "the transcript keeps the other twenty-eight rows: {rows:#?}"
+        );
+        let band = &rows[rule_at + 1..rule_at + 11];
+        assert_eq!(band.len(), 10, "ten rows and no more: {band:#?}");
+        assert!(
+            band[0].contains("70abcdefghijklmnop"),
+            "the window follows the cursor to its own row: {:?}",
+            band[0]
+        );
+        assert!(
+            band[9].contains("79abcdefghijklmnop"),
+            "and ends on the row the cursor is on: {:?}",
+            band[9]
+        );
+        assert!(
+            !rows[..rule_at].join("\n").contains("00abcdefghijklmnop"),
+            "the head of a forty-row prompt has scrolled inside the composer, not into the pane"
+        );
+    }
+
+    /// `#1302`: on a pane too short for ten rows the cap is its third. Twenty-four rows is eight,
+    /// so a twenty-row prompt draws eight and the transcript keeps the rest.
+    #[test]
+    fn a_short_pane_caps_the_prompt_at_its_third() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.input = (0..20)
+            .map(|i| format!("{i:02}abcdefghijklmnop"))
+            .collect::<String>();
+        app.cursor = app.input.chars().count();
+        let rows = frame_of(&app, 20, 24);
+        let rule_at = rows
+            .iter()
+            .rposition(|r| r.starts_with('─'))
+            .unwrap_or_else(|| panic!("the rule is off screen: {rows:#?}"));
+        assert_eq!(rule_at, 14, "eight rows: a third of twenty-four: {rows:#?}");
+        let band = &rows[rule_at + 1..rule_at + 9];
+        assert_eq!(band.len(), 8, "eight drawn rows: {band:#?}");
+        assert!(
+            band[0].contains("12abcdefghijklmnop"),
+            "the window follows the cursor: {:?}",
+            band[0]
+        );
     }
 
     /// The launch hints are the only place `!command` is ever advertised, so they have to name it

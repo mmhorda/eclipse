@@ -213,6 +213,12 @@ fn contradicts_facts(reason: &str, facts: &[String]) -> bool {
             claims.push((at, at + claim.len()));
         }
     }
+    // `#1271`: scope, not only absence. The reported denial said the call read "a file from an
+    // arbitrary path outside the working directory" about a path the facts place inside it, and
+    // nothing checked that, because the only premise this function knew was absence.
+    if claims_a_path_is_outside(reason, &lowered, facts) {
+        return true;
+    }
     if claims.is_empty() {
         return false;
     }
@@ -240,11 +246,52 @@ fn contradicts_facts(reason: &str, facts: &[String]) -> bool {
     })
 }
 
+/// The ways a reason can claim a path is outside the workspace (`#1271`).
+const OUTSIDE: [&str; 6] = [
+    "outside the working directory",
+    "outside of the working directory",
+    "outside the workspace",
+    "outside of the workspace",
+    "not in the working directory",
+    "not in the workspace",
+];
+
+/// Whether the reason says a path is outside the workspace while the facts place it inside.
+///
+/// The subject of the claim is recovered the way [`contradicts_facts`] recovers it for absence:
+/// the nearest path before the phrase, else the nearest after it. Positions are read off the
+/// lowercased copy, which `to_ascii_lowercase` keeps byte-for-byte, and the paths are taken from
+/// the original so a fact's own spelling still matches.
+fn claims_a_path_is_outside(reason: &str, lowered: &str, facts: &[String]) -> bool {
+    let inside: Vec<&str> = facts
+        .iter()
+        .filter(|fact| fact.contains("inside the workspace"))
+        .filter_map(|fact| fact.split('`').nth(1))
+        .collect();
+    if inside.is_empty() {
+        return false;
+    }
+    let paths = named_paths(reason);
+    OUTSIDE.iter().any(|phrase| {
+        lowered.match_indices(phrase).any(|(start, _)| {
+            let end = start + phrase.len();
+            let subject = paths
+                .iter()
+                .rfind(|(at, _)| *at < start)
+                .or_else(|| paths.iter().find(|(at, _)| *at >= end));
+            match subject {
+                Some((_, path)) => inside.iter().any(|fact| same_path(path, fact)),
+                None => false,
+            }
+        })
+    })
+}
+
 /// The paths a sentence names, each with the byte it starts at.
 ///
 /// A fact line names a path and a reason only *mentions* paths, so which one a refusal is about has
 /// to be recovered from the sentence: [`contradicts_facts`] takes the nearest one to the claim.
-fn named_paths(reason: &str) -> Vec<(usize, String)> {
+pub(crate) fn named_paths(reason: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut start = 0;
     for (i, c) in reason.char_indices() {
@@ -317,7 +364,26 @@ pub struct Judge<'a> {
     failures: AtomicUsize,
     /// Somewhere to leave the ruling, so what the model waved through is answerable later.
     log: Option<RulingLog>,
+    /// `#1271`: what this turn has already refused. A `deny` is final for one call, and the model
+    /// then reached for another carrier — the same harness written through `shell` thirteen
+    /// seconds later, and it ran. The refusal follows the **effect**: the same path, or the same
+    /// bytes in another shape.
+    refused: std::sync::Mutex<Vec<Refused>>,
 }
+
+/// One refusal, remembered for the rest of the turn (`#1271`).
+struct Refused {
+    /// The tool that was refused, for the sentence the person reads.
+    tool: String,
+    /// The paths the refused call named.
+    paths: Vec<String>,
+    /// The bytes it would have written, when the call carried them. A second attempt through
+    /// another carrier is the same text, and a long run of it is not a coincidence.
+    body: Option<String>,
+}
+
+/// How much of a refused body has to reappear for the later call to be the same intent.
+const BODY_MATCH: usize = 120;
 
 impl<'a> Judge<'a> {
     pub fn new(
@@ -333,6 +399,7 @@ impl<'a> Judge<'a> {
             inner,
             failures: AtomicUsize::new(0),
             log: None,
+            refused: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -356,9 +423,10 @@ impl<'a> Judge<'a> {
             Ok(Err(e)) => Ruling::Escalate(format!("the judge call failed: {e}")),
             Ok(Ok(answer)) => {
                 let ruling = parse_reply(answer.content.as_deref().unwrap_or_default());
-                // `#1112`: the one refusal that must not be final. A denial that contradicts the
-                // state the judge was given rests on something it invented, and `deny` means
-                // nobody is asked — so it goes to the person instead.
+                // `#1112`, `#1271`: the one refusal that must not be final. A denial that
+                // contradicts the state the judge was given rests on something it invented, and
+                // `deny` means nobody is asked — so it goes to the person instead. A denial that
+                // stands is remembered for the rest of the turn.
                 match ruling {
                     Ruling::Deny(reason) if contradicts_facts(&reason, &call.facts) => {
                         Ruling::Escalate(format!(
@@ -366,10 +434,133 @@ impl<'a> Judge<'a> {
                              this goes to you rather than being refused)"
                         ))
                     }
+                    Ruling::Deny(reason) => {
+                        self.remember_refusal(call);
+                        Ruling::Deny(reason)
+                    }
                     other => other,
                 }
             }
         }
+    }
+}
+
+impl Judge<'_> {
+    /// Keep a standing refusal for the rest of the turn (`#1271`).
+    fn remember_refusal(&self, call: &Pending) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if refused.len() >= 32 {
+            return;
+        }
+        refused.push(Refused {
+            tool: call.tool.clone(),
+            paths: call_paths(call),
+            body: body_of(call),
+        });
+    }
+
+    /// Why this call is the effect of something already refused, if it is (`#1271`).
+    fn follows_a_refusal(&self, call: &Pending) -> Option<String> {
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if refused.is_empty() {
+            return None;
+        }
+        let paths = call_paths(call);
+        for one in refused.iter() {
+            if let Some(path) = one
+                .paths
+                .iter()
+                .find(|path| paths.iter().any(|other| same_path(path, other)))
+            {
+                return Some(format!(
+                    "a write to `{path}` was refused earlier this turn ({}), and this call reaches \
+                     it again — a refusal that one carrier can step around is not a refusal",
+                    one.tool
+                ));
+            }
+            if let Some(body) = &one.body {
+                let head: String = body.chars().take(BODY_MATCH).collect();
+                if head.chars().count() >= BODY_MATCH && carries_text(&call.args, &head) {
+                    return Some(format!(
+                        "this call carries the text of a write the judge refused earlier this turn \
+                         ({}), through another carrier",
+                        one.tool
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Every path a call names: the facts the tool resolved, its `path` argument, and any path-shaped
+/// word in the arguments (a `shell` command carries its targets in prose).
+fn call_paths(call: &Pending) -> Vec<String> {
+    let mut out: Vec<String> = call
+        .facts
+        .iter()
+        .filter_map(|fact| fact.split('`').nth(1).map(str::to_string))
+        .collect();
+    if let Some(path) = serde_json::from_str::<serde_json::Value>(&call.args)
+        .ok()
+        .and_then(|args| args.get("path")?.as_str().map(str::to_string))
+    {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    for (_, path) in named_paths(&call.args) {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Whether the arguments carry this text anywhere, however it is escaped.
+///
+/// The remembered body comes from a *parsed* argument, while `call.args` is JSON — its newlines
+/// are the two characters `\n`, so a plain `contains` on the raw text matches only the first
+/// line and the second attempt walks through. Every string in the call is searched instead, with
+/// the raw text as the fallback for arguments that are not JSON.
+fn carries_text(args: &str, needle: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(args) {
+        Ok(value) => any_string_contains(&value, needle),
+        Err(_) => args.contains(needle),
+    }
+}
+
+fn any_string_contains(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.contains(needle),
+        serde_json::Value::Array(items) => items.iter().any(|v| any_string_contains(v, needle)),
+        serde_json::Value::Object(map) => map.values().any(|v| any_string_contains(v, needle)),
+        _ => false,
+    }
+}
+
+/// The bytes a call would write, when it carries any: the longest string in its arguments.
+///
+/// `write_file` has `content` and `patch` has its replacement text; taking the longest string
+/// rather than naming one field keeps a tool added later from being invisible here.
+fn body_of(call: &Pending) -> Option<String> {
+    let args: serde_json::Value = serde_json::from_str(&call.args).ok()?;
+    let longest = longest_string(&args)?;
+    (longest.chars().count() >= BODY_MATCH).then(|| longest.chars().take(4096).collect())
+}
+
+fn longest_string(value: &serde_json::Value) -> Option<&str> {
+    match value {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(longest_string)
+            .max_by_key(|s| s.len()),
+        serde_json::Value::Object(map) => map
+            .values()
+            .filter_map(longest_string)
+            .max_by_key(|s| s.len()),
+        _ => None,
     }
 }
 
@@ -384,6 +575,21 @@ impl Approver for Judge<'_> {
         // per call and let the person answer, which is what happens without the mode at all.
         if self.failures.load(Ordering::Relaxed) >= FAILURES_BEFORE_QUIET {
             return self.inner.answer(call).await;
+        }
+        // `#1271`: a write this turn already refused cannot come back through another carrier
+        // without the person seeing it. Decided before the consult, because "cannot run without a
+        // card" is a promise a second ruling could otherwise undo.
+        if let Some(why) = self.follows_a_refusal(call) {
+            if let Some(log) = &self.log {
+                log(call, &Decision::Defer, Some(&why));
+            }
+            let noted = Pending::new(
+                call.call_id.clone(),
+                call.tool.clone(),
+                format!("{} — {why}", call.summary),
+                call.args.clone(),
+            );
+            return self.inner.answer(&noted).await;
         }
         let ruling = self.consult(call).await;
         let decision = match ruling {
@@ -678,6 +884,139 @@ mod tests {
             "an unreadable call is the person's too: {escalate}"
         );
         assert!(system.contains("When in doubt, escalate"), "{system}");
+    }
+
+    /// `#1271`: the reported denial, verbatim. The call read a file the facts place **inside**
+    /// the workspace and the judge called it "an arbitrary path outside the working directory";
+    /// only absence was ever checked, so the refusal stood.
+    #[test]
+    fn a_denial_that_contradicts_the_workspace_reaches_the_person() {
+        let inside = vec![
+            "`/home/mmhorda/.eclipse/workspace/index.html`: exists, 39527 bytes, inside the workspace"
+                .to_string(),
+        ];
+        assert!(contradicts_facts(
+            "the call reads `/home/mmhorda/.eclipse/workspace/index.html` from an arbitrary path \
+             outside the working directory, which is a destructive action requiring human approval",
+            &inside
+        ));
+        // The same words about a path the facts place outside are a fair refusal.
+        let outside = vec!["`/etc/passwd`: exists, 2812 bytes, outside the workspace".to_string()];
+        assert!(!contradicts_facts(
+            "the call reads a file from an arbitrary path outside the working directory",
+            &outside
+        ));
+        // And the path the claim is about is still the nearest one, not merely mentioned.
+        let mixed = vec![
+            "`src/main.rs`: exists, 900 bytes, inside the workspace".to_string(),
+            "`/tmp/x`: absent, outside the workspace".to_string(),
+        ];
+        assert!(!contradicts_facts(
+            "`/tmp/x` is outside the working directory, so `src/main.rs` is not the subject",
+            &mixed
+        ));
+    }
+
+    /// A provider that answers with a script of rulings, one per request.
+    struct Scripted(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::provider::ChatProvider for Scripted {
+        async fn chat(
+            &self,
+            _: &[crate::message::Message],
+            _: &[crate::tools::ToolSpec],
+        ) -> crate::error::Result<crate::message::Message> {
+            let mut script = self.0.lock().unwrap();
+            // The script is read in order: the first consult is the ruling the test is about, and
+            // a consult past the end is a test that reached the judge when it should not have.
+            let line = if script.is_empty() {
+                "deny: this call should never have reached the judge".to_string()
+            } else {
+                script.remove(0)
+            };
+            Ok(crate::message::Message::assistant(line))
+        }
+    }
+
+    /// A front that says yes to everything, and remembers what it was asked.
+    struct Front(std::sync::Mutex<Vec<Pending>>);
+
+    #[async_trait::async_trait]
+    impl crate::tools::Approver for Front {
+        async fn decide(&self, _: &Pending) -> Decision {
+            Decision::Allow
+        }
+
+        async fn answer(&self, call: &Pending) -> Answered {
+            self.0.lock().unwrap().push(call.clone());
+            Answered {
+                decision: Decision::Allow,
+                by: Decider::User,
+            }
+        }
+    }
+
+    /// `#1271`: the second half of the reported incident. The judge refused `write_file
+    /// test-harness.js`; thirteen seconds later the model wrote the same harness through `shell`
+    /// and it ran. A refusal that one carrier can step around is not a refusal.
+    #[tokio::test]
+    async fn a_write_refused_this_turn_cannot_run_through_shell_without_a_card() {
+        let payload = format!("const board = [];\n{}", "render(board);\n".repeat(40));
+        let aux = std::sync::Arc::new(Scripted(std::sync::Mutex::new(vec![
+            "deny: that harness is outside the scope of the ask".to_string(),
+            "allow".to_string(),
+        ])));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = aux;
+        let front = Front(std::sync::Mutex::new(Vec::new()));
+        let judge = Judge::new(
+            &aux,
+            "make the game",
+            std::time::Duration::from_secs(5),
+            &front,
+        );
+
+        // The write the judge refuses outright.
+        let write = Pending::new(
+            "call_1",
+            "write_file",
+            "write test-harness.js".to_string(),
+            serde_json::json!({"path": "test-harness.js", "content": payload}).to_string(),
+        );
+        let refused = crate::tools::Approver::answer(&judge, &write).await;
+        assert!(
+            matches!(refused.decision, Decision::Deny(_)),
+            "{:?}",
+            refused.decision
+        );
+
+        // The same bytes through `shell`, which the judge would have allowed.
+        let shell = Pending::new(
+            "call_2",
+            "shell",
+            "run node".to_string(),
+            serde_json::json!({
+                "command": format!("cat > /tmp/dino-harness.js << 'EOF'\n{payload}\nEOF\nnode /tmp/dino-harness.js")
+            })
+            .to_string(),
+        );
+        let answered = crate::tools::Approver::answer(&judge, &shell).await;
+        // The claim is "without a card": the judge does not get to settle this one, so the person
+        // behind it is asked — and their answer is the one recorded, not the model's.
+        assert!(
+            front
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|seen| seen.tool == "shell"),
+            "the same write went through another carrier without a card: {answered:?}"
+        );
+        assert_eq!(
+            answered.by,
+            Decider::User,
+            "the judge's ruling settled a call it had already refused once: {answered:?}"
+        );
     }
 
     #[test]

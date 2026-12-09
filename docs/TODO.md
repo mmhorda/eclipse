@@ -6,12 +6,14 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** **0.24.22**, **beta**, **public** (cut 2026-12-08). M1–M27 are done. The tree is
-  **197 875 lines of Rust in four crates** — `eclipse-core` 118 632, `eclipse-cli` 46 290,
-  `eclipse-web` 23 902, `eclipse-gateway` 9 051 — plus a hand-written dashboard (`index.html`) and
-  a TOML writer that keeps a file's comments. **2 794 test functions**, `fmt` + `clippy -D
-  warnings` clean, CI green on both jobs (`verify` running the suite, and MSRV 1.95 compiling every
-  target) for every push. **The issue backlog is empty.**
+- **Status:** **0.27.0**, **beta**, **public** (cut 2026-12-09). M1–M27 are done. The tree is
+  **212 066 lines of Rust in four crates** — `eclipse-core` 129 939, `eclipse-cli` 48 875,
+  `eclipse-web` 23 997, `eclipse-gateway` 9 255 — plus a hand-written dashboard (`index.html`,
+  7 829 lines) and a TOML writer that keeps a file's comments. **2 965 test functions**, `fmt` +
+  `clippy -D warnings` clean, CI green on both jobs (`verify` running the suite, and MSRV 1.95
+  compiling every target) for every push. **The issue backlog is one open defect plus one
+  follow-up:** `#1271` (the judge, three of its four changes shipped in this release) and `#1310`
+  (nothing reports a weak judge before it costs a card).
 - **What it is now:** a whole agent from one binary, and no service needed to start it. The loop
   — streaming, reasoning, tool calls, compaction — behind three front ends over one command
   table (REPL, full-screen TUI, loopback dashboard); sessions in SQLite with search and
@@ -2770,8 +2772,14 @@ is a request rather than a plan: kept so it is not lost in a chat log.
     (at `compact_at`) and **manual** (`/compress`, alias `/compact`). 22d's `compare` therefore
     has no A/B reference left: it measures wall clock, size and fact retention against the
     transcript, which is the honest baseline.
-13. **Compaction defaults stay at 0.85 / 20 turns / 6000 chars** until 22d has numbers on Eclipse's
-    own sessions. Max, 2026-11-29: no pre-emptive tightening to 0.75.
+13. **Compaction defaults are 0.85 / 6 turns / 6000 chars.** The 20-turn tail was Max's 2026-11-29
+    decision, held open until 22d had numbers from Eclipse's own sessions. It has them (2026-12-09):
+    session `1796819126949-1689556-0` reached 286K of a 328K window at 87% with nothing compacted,
+    and after a manual `/compress` — 12 turns and 222 messages replaced by a 5 933-char handoff —
+    it was still 234K, because the twenty newest turns were 175 519 estimated tokens on their own
+    (turn 27 alone: 74 552, from twelve tool calls). That session's last six turns are 34 558. The
+    rail and `handoff_chars` stay: 0.85 is where a person notices, and 6 000 chars of handoff
+    compiles to ~1.5K tokens against a 34K tail.
 14. **The Session Log outranks the ledgers, and gets 40% of the budget.** Decided 2026-11-29 on
     precedent plus a number, not taste. In the old order the log was the first thing the budget
     ate (378 dropped messages → 3 rows at the 6 000 default) while `## Blocked` kept 1.5 K chars.

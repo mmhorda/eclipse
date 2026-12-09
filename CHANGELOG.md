@@ -6,6 +6,47 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.27.0] — 2026-12-09
+
+The first release that carries the audit batch merged into `develop` after 0.26.0 was tagged
+(PR #1305, 37 commits across 28 files), the six issues closed since (#1268, #1269, #1270, #1302,
+#1303, #1304), and the damage-stopping half of #1271.
+
+### Agent
+
+- The opening pane no longer builds a second MCP registry: it reads the one the run dispatches
+  through, so every `[[mcp]]` entry starts once instead of twice, and a session no longer keeps a
+  second set of servers alive beside the first (`#1268`).
+- A registry built from the server cache says nothing about a server it did not start, so a cache
+  hit no longer prints a second block of `starting mcp` lines and tool counts (`#1269`).
+- `execute_code` runs `node` under its own shebang, named in the closed language list and in the
+  parameter description, so a JavaScript check is one call instead of five and three cards
+  (`#1270`).
+- The context bar's denominator is the model's window, always. A pinned
+  `provider.context_budget_tokens` is a mark on it — named at the bar's end when it cannot be drawn
+  — and with no window known the read-out says `286K of 328K rail (estimated)` and prints no
+  percentage. The window is probed even when a rail is pinned, `/status` and `eclipse context show`
+  name what is in force, and `doctor` warns when a stated window leaves a rail less than a tenth
+  free (`#1304`).
+- The judge is given facts for `shell` and `execute_code` — the paths the call names and whether
+  each is inside the workspace — a `deny` whose reason contradicts those facts is escalated rather
+  than final, and a write refused this turn cannot be re-attempted through another carrier without
+  a card (`#1271`).
+
+### Terminal
+
+- The composer soft-wraps: a long prompt draws on as many rows as it needs, up to ten or a third
+  of the pane, and then scrolls inside itself with the cursor's row in view. `⌃←`/`⌃→` move by
+  word, `⌃Backspace`/`⌃Delete` delete to that boundary, `⌃↑`/`⌃↓` walk the drawn rows, and `Home`/
+  `End` act on the row the cursor is on while `⌃A`/`⌃E` stay the whole message (`#1302`).
+
+### Dashboard
+
+- The prompt grows with the message: three lines' worth at rest, ten lines at most (or 40% of a
+  short window), then it scrolls inside itself with the caret kept in view. It grows upward into
+  the transcript's space, so the Send button stays on screen (`#1303`).
+
+
 ## [0.26.0] — 2026-12-09
 ### Workers
 

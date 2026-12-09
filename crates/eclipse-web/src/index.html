@@ -701,6 +701,10 @@
   .paste:hover { color:var(--fg); border-color:var(--bad); }
   .paste .x { color:var(--faint); }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
+  /* `#1303`: the composer's floor is what it always was — `rows="2"` plus the padding — and the
+     script grows it from there. `max-height` repeats the script's window cap, so a page whose
+     script has not run cannot grow the box past the screen either. */
+  #input { min-height: calc(2 * 1.4em + 22px); max-height: 40vh; }
   /* Two controls now (#646). Send always sends — while a run is in flight it queues the words for
      that run instead of cancelling it — and Stop is its own button, shown only while there is
      something to stop. The one-button relabelling was what made "I have another thought"
@@ -719,6 +723,11 @@
   #openname { font-weight:600; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
   #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* The read-out's tripwire, in the two colours the terminal gives it: `│` is the column where
+     compaction begins and `▓` is a fill that has already reached it. Both characters come from
+     `eclipse_core::contextbar`; the page's whole share is this colour (#264). */
+  #stats .trip { color:var(--bad); }
+  #stats .past { color:var(--warn); }
   /* A row describing a turn nobody is watching (#344): the suffix says so in words, and the
      dimming says it before the words are read. Opacity, not a colour — the palette owns colour. */
   #stats.last { opacity:.72; }
@@ -2182,7 +2191,7 @@
     return Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') + 'm';
   }
 
-  function statsLine(d) {
+  function statsParts(d) {
     // The context field is the server's, character for character: `eclipse_core::contextbar`
     // builds `ctx 12.3K/328K ██░░░░░░│░░ 4%` and the CLI prints the same call's answer, so the two
     // surfaces cannot disagree about a denominator or a percentage (#264).
@@ -2191,6 +2200,9 @@
     // into the HTML when the page was served, which is a fact about a model that may not be the
     // one that ran, printed as though it were the one about to run. Nothing is measured until a
     // turn finishes, so nothing is drawn: `ctx --` is the honest row.
+    // Two characters of that string are painted apart from the rest — `│` where compaction
+    // begins, `▓` where the fill has passed it (`ctxNodes` below). The denominator, the share and
+    // the bar itself stay the server's; the page is only allowed to colour them.
     const ctx = d.ctx || 'ctx --';
     const cache = (typeof d.cached_tokens !== 'number')
       ? '⚡' + UNKNOWN
@@ -2205,7 +2217,34 @@
       'wall ' + duration(d.latency_ms),
       '↑' + speed + ' t/s',
       cache,
-    ].join(' · ');
+    ];
+  }
+
+  // The context cell as nodes: every character is text except the bar's own tripwire and the
+  /// fill past it, which become spans. A text node cannot carry a colour, and the alternative —
+  /// recomputing the bar here — is the second arithmetic `#264` removed.
+  function ctxNodes(text) {
+    const out = [];
+    let buf = '';
+    for (const ch of String(text)) {
+      const cls = ch === '│' ? 'trip' : (ch === '▓' ? 'past' : '');
+      if (!cls) { buf += ch; continue; }
+      if (buf) { out.push(document.createTextNode(buf)); buf = ''; }
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = ch;
+      out.push(span);
+    }
+    if (buf) out.push(document.createTextNode(buf));
+    return out;
+  }
+
+  // Paint the row: the context cell in spans, everything after it as the one line it always was.
+  function paintStats(parts, age) {
+    const nodes = ctxNodes(parts[0]);
+    const rest = parts.slice(1).join(' · ') + (age ? ' · ' + age : '');
+    if (rest) nodes.push(document.createTextNode(' · ' + rest));
+    stats.replaceChildren(...nodes);
   }
 
   function setEffort(label, detail, session) {
@@ -2238,9 +2277,7 @@
     stats.title = cost
       ? 'the last turn in this session, ' + ago(cost.at_ms) + ' — send a message for the current one'
       : LIVE_TITLE;
-    stats.textContent = cost
-      ? statsLine(cost) + ' · ' + ago(cost.at_ms)
-      : statsLine({});
+    paintStats(statsParts(cost || {}), cost ? ago(cost.at_ms) : '');
   }
 
   // The one row that is about now. Separate from `paintCost` because a live turn has no age to
@@ -2248,7 +2285,7 @@
   function paintLive(d) {
     stats.classList.remove('last');
     stats.title = LIVE_TITLE;
-    stats.textContent = statsLine(d);
+    paintStats(statsParts(d), '');
   }
 
   // What the store says this session's last turn cost, read off the row it was opened from. The
@@ -5136,10 +5173,14 @@
     const rows = document.createElement('div');
     rows.className = 'actions';
     const picked = new Set();
-    let line = null;
+    // `#1301`: what the card knows about its own end. `question_resolved` carries the id and
+    // nothing else, so which way it went is what this card remembers — the answer it sent, the
+    // decline it sent, or its own fuse running out.
+    const pending = { note, clock, line: null, stop: () => {}, outcome: null };
     const settle = async payload => {
+      pending.outcome = payload.decline ? 'declined' : 'answered';
       for (const b of el.querySelectorAll('button')) b.disabled = true;
-      if (line) line.disabled = true;
+      if (pending.line) pending.line.disabled = true;
       try {
         const r = await post('/api/questions/' + encodeURIComponent(d.id), payload);
         if (r.status === 401) location.reload();
@@ -5161,13 +5202,14 @@
     }
     const typing = document.createElement('div');
     typing.className = 'actions';
-    line = document.createElement('input');
+    const line = document.createElement('input');
     line.type = 'text';
     line.placeholder = 'or type an answer';
     line.addEventListener('keydown', ev => {
       if (ev.key === 'Enter' && line.value.trim()) { ev.preventDefault(); settle({ answer: line.value }); }
     });
     typing.appendChild(line);
+    pending.line = line;
     if (d.multi) {
       const send = document.createElement('button');
       send.type = 'button'; send.className = 'yes'; send.textContent = 'Send';
@@ -5178,13 +5220,17 @@
     decline.type = 'button'; decline.className = 'no'; decline.textContent = 'Decline';
     decline.addEventListener('click', () => settle({ decline: 'declined in the dashboard' }));
     typing.appendChild(decline);
-    const stop = countdown(clock, d.timeout_secs, () => {
+    pending.stop = countdown(clock, d.timeout_secs, () => {
+      // `#1301`: a fuse that ran out is not an answer, and the clock has to stop on that word —
+      // it used to freeze on "expires in 1s" under a note saying the question was over.
+      pending.outcome = 'expired';
       for (const b of el.querySelectorAll('button')) b.disabled = true;
-      if (line) line.disabled = true;
-      clock.textContent = 'expired — declined without an answer; the run continued';
+      if (pending.line) pending.line.disabled = true;
+      clock.textContent = 'expired';
+      note.textContent = 'expired — declined without an answer; the run continued';
     });
     el.append(text, note, clock, rows, typing);
-    pendingQuestions.set(d.id, { note, stop });
+    pendingQuestions.set(d.id, pending);
     log.appendChild(el);
     status.textContent = 'waiting for your answer…';
     follow();
@@ -5196,8 +5242,18 @@
     pendingQuestions.delete(d.id);
     p.stop();
     const card = p.note.parentElement;
-    for (const b of card ? card.querySelectorAll('button') : []) b.disabled = true;
-    p.note.textContent = 'Answered.';
+    // `#1301`: every way into the card closes. The buttons were disabled and the text input was
+    // not, so an answer typed after the server had resolved the question posted to a route that
+    // answers 404 — a field that looked live and could only fail.
+    for (const el of card ? card.querySelectorAll('button, input') : []) el.disabled = true;
+    // And the note says which of the two happened: a lapse is not an answer. The clock stops on
+    // the same word rather than counting down beside a decision that is already made.
+    p.note.textContent = {
+      answered: 'Answered.',
+      declined: 'Declined.',
+      expired: 'Expired — the run carried on without an answer.',
+    }[p.outcome] || 'Resolved.';
+    p.clock.textContent = p.outcome === 'expired' ? 'expired' : '';
     status.textContent = 'thinking…';
   }
 
@@ -5795,6 +5851,7 @@
     input.value = '';
     pastes.length = 0;
     renderPastes();
+    sizeComposer();
     status.textContent = 'queued for this run — it reads the message at its next step';
     try {
       const resp = await post('/api/runs/' + encodeURIComponent(runId) + '/steer',
@@ -5900,6 +5957,8 @@
       attached.length = 0;
       attached.push(...attachedBefore);
       renderAttached();
+      // `#1303`: the words come back with the height they need.
+      sizeComposer();
     };
     // `#1156`: the line about to go owns the pane from here, so a session read still in flight is
     // disowned rather than left to paint a stored transcript over this turn.
@@ -5915,6 +5974,9 @@
     renderPastes();
     attached.length = 0;
     renderAttached();
+    // `#1303`: emptied, the box goes back to its floor rather than keeping the height the long
+    // message needed.
+    sizeComposer();
     input.dataset.last = text.slice(0, 50);
     // A line that starts with `/` is a command the server answers, not a turn (#254), so the echo
     // waits for the answer: a refused command must not look like something the model was asked.
@@ -5983,6 +6045,7 @@
       // `session` event — go back into the composer. Nothing was queued, so nothing is lost.
       if (held) {
         input.value = held.typed;
+        sizeComposer();
         held = null;
         status.textContent = 'the run never started — your message is back in the composer';
       }
@@ -6154,7 +6217,31 @@
   }
   loadCommands();
 
+  // `#1303`: the composer grows with its text and stops at ten rows, then scrolls inside itself
+  // with the caret kept in view. The height is measured, not guessed: `scrollHeight` after a reset
+  // to `auto`, capped by the font's own line height and by 40% of the window — a larger font or a
+  // phone in landscape must not turn "ten rows" into half the screen. The stylesheet's
+  // `min-height` is the floor the first paint uses, so an empty box does not start tall.
+  function sizeComposer() {
+    const style = getComputedStyle(input);
+    const line = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) || 14) * 1.4;
+    const pad = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    const border = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+    const cap = Math.min(line * 10 + pad + border, window.innerHeight * 0.4);
+    // Setting the height drops the inner scroll, and a box that jumps back to its top on every
+    // keystroke hides the caret the person is typing at. Typing at the end keeps the view at the
+    // end; editing higher up keeps the place it had.
+    const atEnd = input.selectionStart === input.value.length;
+    const keep = input.scrollTop;
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight + border, cap) + 'px';
+    input.style.overflowY = input.scrollHeight + border > cap ? 'auto' : 'hidden';
+    input.scrollTop = atEnd ? input.scrollHeight : keep;
+  }
+  // The cap is a share of the window, so a resize re-measures rather than leaving a stale ceiling.
+  window.addEventListener('resize', sizeComposer);
   input.addEventListener('input', () => {
+    sizeComposer();
     const word = commandWord();
     if (word === null) return closeCmdMenu();
     if (commands === null) { loadCommands(); return; }

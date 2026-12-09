@@ -686,6 +686,12 @@ The exit code carries the verdict, so a script can tell "it works" from "nothing
 - `--timeout N` bounds each phase (default 600 seconds).
 - `--ready-timeout N` bounds a declared `start`'s wait for an answer (default 30 seconds).
 
+`--save` and `--detect-only` answer `2` too: they write or print a recipe and run nothing, so a script
+that read `0` as "verified" was wrong on exactly the trees that had no evidence. Under `--json` the
+`wrote <path>` line goes to stderr, because stdout is one JSON document on every path — a tree with
+no recipe and a recipe that will not parse both answer `verdict: unverified` with the reason in
+`error`, instead of two prose sentences and nothing.
+
 **`start` runs, and it is polled.** A recipe that declares `start` with a `port` — and optionally a
 `readiness_path` — has its command run in the project root, in its own process group, with its output
 going to a log beside the report. The phase is a `pass` only when something answers on
@@ -716,6 +722,13 @@ the sentence for you to read.
 
 Only `write_file` and `patch` count as writes. A file written through a `shell` heredoc cannot be
 seen, so a run that only used `shell` is not gated.
+
+Two rules decide whether the recipe runs at all. A recipe this run wrote is never executed: the
+report says the recipe is new, and the next run in that directory is held to it, because the run that
+writes the exam does not sit it. And the gate takes the permission a typed command takes:
+`[tools] shell = "allow"` runs it unattended, `ask` puts every phase's command on one approval card,
+and `deny` leaves it alone and reports `unverified`. A subagent's writes count too — a delegated child
+inherits its parent's gate, so a run that only delegates is still judged.
 
 #### Which project it judges
 
@@ -1066,6 +1079,11 @@ label, anything else is your own words, and enter alone declines.
 **In the dashboard.** A card at the bottom of the transcript, immediately above the composer, with
 a button per option, an input for words the model did not offer, and a decline. It posts the label,
 not a boolean.
+
+Once it is resolved the card closes every way in — the input as well as the buttons, which it used to
+leave live under a route that answers 404 — and the note says which way it went: `Answered.`,
+`Declined.`, or `Expired — the run carried on without an answer.` The clock stops on that same word
+instead of counting down beside a decision already made.
 
 **When nobody can answer.** `eclipse run`, `eclipse cron` and the gateway have no front to draw a
 card on, so the tool answers in one sentence that says so — `--yes` approves tool calls; it does not
@@ -1592,6 +1610,15 @@ success for a run that never answered.
 the same card, the same `y/s/N`, the same pending row if nobody is there. A denial is sent back to
 the worker in its protocol's own words, so it stops rather than guessing.
 
+`policy` decides before any of that: `deny` refuses with a sentence naming the entry, `allow` answers,
+and `ask` is the card above — and that card names the program asking, with an id prefixed by the
+worker's name, so a replay cannot answer for another worker's call.
+
+**`command` is your configuration, not the model's.** A worker's argv comes from `config.toml` and is
+not run through `risk::danger`, the classifier that stops a model's `shell` call on `rm -rf`: the
+policy decides whether the program runs, and nothing looks at what it will do. Keep that list to
+programs you would run yourself.
+
 **Which protocols this build speaks.** `jsonl` is documented in `docs/TECHNICAL.md` and is what the
 tests drive end to end. `acp` is implemented against the published v1 schema and is **proven
 against a fake worker, not against a real agent** — none was installed on the machine this was
@@ -1946,6 +1973,16 @@ refuses a target you have edited, naming the file — your edit is the one thing
 reconstruct. A plugin installs the same way and is **not** trusted by it: its tools still ask until
 `plugins.trust` names it.
 
+A few rules the copy follows. An origin is `https://`, `ssh://` or `git@host:path` and nothing else:
+`http://`, `git://` and a `::` transport are refused, a ref beginning with `-` is refused because git
+would read it as an option rather than a branch, and a checkout that ships a symlink is refused by
+name rather than followed. A tree over 10 000 files, 32 directories deep, 8 MiB in one file or 64 MiB
+altogether is refused before it is copied. The ledger is keyed on kind and name, so installing a
+plugin called `desktop` does not evict the skill of that name, and each `--all` is its own kind —
+`update --all` for skills leaves the plugins alone. An update that fails puts the installed copy back
+and says so, and `update --json` answers a `failed` row with the sentence it failed with, never
+`{"changed": false}`, which would say the skill was compared and found unchanged.
+
 **A plugin's tool can show the agent a picture.** An MCP server may answer with an `image` content
 item, and the agent looks at it: the picture rides in the transcript exactly as a built-in tool's
 does, under `[provider] tool_images`. That is what makes `examples/plugins/desktop` worth shipping —
@@ -2117,18 +2154,23 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
 - Reasoning-capable backends stream `reasoning_content`: the TUI shows it as a dim block above
   the reply, and the dashboard emits it as a `reasoning` event. It is carried structurally and
   is skipped from the request body unless the wire profile says the backend wants it.
-- **The context figure is the model's own window.** When `provider.context_budget_tokens` is
-  untouched (0), the readout shows what the endpoint advertises for the model that will answer
-  next — and re-asks after `/model` switches to a different model or route, because the window
-  belongs to the model, not to the process. A configured budget always wins; an endpoint that
-  advertises nothing leaves the figure as a plain token count.
+- **The context figure is the model's own window.** The readout shows what the endpoint
+  advertises for the model that will answer next — and re-asks after `/model` switches to a
+  different model or route, because the window belongs to the model, not to the process. A
+  `[context] window_tokens` is the fallback when the endpoint states none, and it is the one case
+  where nothing is asked. A rail pinned in `provider.context_budget_tokens` never becomes the
+  denominator: it is a mark on the window, and when it is as large as the window it is named at the
+  bar's end instead of drawn — `87%` with no `│` then says why (`compacts at 100% of the window`),
+  so it cannot read as a tripwire that was missed.
 - **The bar ends at the window, and the compaction threshold is a mark on it.** `12.3K/328K
   ██░░░░░░│░ 4%` means what it says: 4% of a 328K model, with the tripwire at 85% drawn in red.
   The denominator is never the threshold (a bar that filled at 85% would claim the model was
   279K and hide the last 49K), the marker is visible from an empty bar so it can be predicted
   before it trips, and once the prompt reaches it the fill turns to `▓` and the readout warms up.
   `compact_at = 0` draws no marker and `/status` says `compaction off`; nobody stating a window
-  says `no budget` rather than guessing one. It is one function
+  says `no budget` rather than guessing one, and a rail pinned over an unknown window reads
+  `286K of 328K rail (estimated)` with no percentage — the prompt is the server's count and the
+  rail is the estimator's, and a ratio of the two is not a share anyone can check. It is one function
   (`eclipse_core::contextbar`), and the dashboard prints its answer too, so a percentage means the
   same thing on both screens.
 - **The effort is on the line, every turn.** The status line carries `effort high` — dim while it is
@@ -2274,6 +2316,10 @@ above it in the file — a chain names its source, and a typo is refused rather 
 over nothing. `continuity = true` does the same for the job's own previous run, which is how a
 digest says what changed since yesterday.
 
+The reference is checked when the job is written, not only when the file is next read: a `context_from`
+naming nothing above it is refused at `add`, where it used to be appended and then make the next
+`cron list`, tick and dashboard fail until the file was edited by hand.
+
 **A job can wait for something to change.** `monitor = "https://example.com/feed"` (or
 `monitor = ["/bin/cat", "watch.txt"]` — argv, no shell) is read every tick and costs nothing; the
 agent is only started when the reading differs from the last one, and its prompt says what moved.
@@ -2281,6 +2327,11 @@ The first tick always runs, because "unchanged" against nothing would swallow a 
 already there. A monitor that cannot answer is a run, not a silence — a broken check and a quiet one
 look identical otherwise. `cron add --monitor-url …` / `--monitor-script …` writes one, and
 `--force` runs past the gate.
+
+The reading is fenced in the prompt as untrusted data, under a heading that says so, because an
+endpoint or a command decides what that text is and the job runs with every `ask` tool auto-approved.
+The fingerprint that decides whether the job runs covers the whole reading; the run log shows 8 KiB of
+it and says when the change is outside that window.
 
 **A job can be a command instead of a prompt.** `script = ["/usr/bin/df", "-h"]` runs that argv —
 no shell, so there is no quoting to get wrong — and its stdout is the answer. No model is called and
@@ -2336,6 +2387,11 @@ timer expands it against the tick's home, so approving it here would not be appr
 runs), and a field of the wrong type is an error rather than being dropped — a job whose `deliver`
 was silently ignored writes nowhere while you were told it would. To schedule something outside the
 workspace, add it yourself with `eclipse cron add`.
+
+It also renders every field that makes a job a command — `script`, `monitor`, `context_from`,
+`continuity` — whole, with a script's argv as an array, and refuses a `continuity` that is not a
+boolean or a `monitor` with no readings in it, rather than creating a job without the behaviour that
+was asked for.
 
 **A shape, for work something else parses.** `--schema <file|json>` (or `schema =` in the file,
 or the `schema` argument to the `cronjob_manage` tool) puts a JSON Schema into the request as
@@ -2445,6 +2501,10 @@ straight off a camera works, and nothing about it is lost.
   deleting — `eclipse sessions delete <id>`, the dashboard, or a prune pass.
 - A shrink is given 30 seconds. A helper that has not finished by then is killed and the attach is
   refused by name, rather than leaving the turn blocked on a process that will never return.
+
+- **The agent's own `view_image` stops at 2 MiB.** That is what a request may carry, not what you may
+  attach: the tool refuses a bigger file by naming its size and the limit rather than shrinking it,
+  because a silent downscale is a picture the model will describe as if it were the original.
 
 ## A standing goal: `/goal`
 
@@ -3272,7 +3332,7 @@ The model can call:
 | `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is last on `PATH`, so a real command wins over a script of the same name. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
-| `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
+| `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python`/`node` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.flac`, `.webm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). Absent when `[audio] transcribe` is empty. |
@@ -3571,7 +3631,7 @@ bridge (you ran it outside a run) — so `&&` chains behave.
 `execute_code` is the same machinery without a file that keeps its name: the model writes code for
 one job, it runs in the **workspace**, and the file is deleted afterwards. Use `script` for a
 program worth keeping and `execute_code` for a one-off. A shebang in the code picks the interpreter
-when it is one this tool runs, and its flags are kept — `#!/bin/bash -e` still stops on the first
+when it is one this tool runs — `sh`, `bash`, `python`, `python3` or `node` — and its flags are kept — `#!/bin/bash -e` still stops on the first
 error — and a shebang below a blank first line counts as the declaration just the same.
 
 ### Deferring tools
@@ -3976,6 +4036,12 @@ after the answer arrives, so the trail is still readable. A typing action ticks 
 runs, and the client's "/" menu is filled with the commands this lane serves, so they can be
 discovered instead of guessed. An edited message is answered — "an edit is not a new message" —
 rather than re-run (which would spend a turn and leave two answers) or dropped.
+
+Two limits are Telegram's and not the turn's. The progress block is clipped inside its wrapper — a
+`<pre>` cut in half is a parse error the client answers `400`, and the block then stays plain for the
+rest of the turn — and a card is one message, so it cannot be split into several: it is clipped at a
+character boundary with `… (clipped)` where the cut is, because a body that stops mid-sentence reads
+as the whole answer to the person deciding under it.
 
 **Replies keep their place and their formatting.** A message sent in a forum topic is answered
 in that topic, and the answer goes out as Telegram markdown; if Telegram refuses to parse it,
@@ -4634,9 +4700,14 @@ Models have finite context windows. Compaction is **on** unless you turn it off,
 a rough *characters ÷ 4* heuristic plus a few tokens per message, so it is only approximate).
 Then a request that would not fit is sent in three
 windows instead of whole: the **head** (the system prompt and the opening turns), a verbatim
-**tail** of the last `[context] protect_last_n` turns (20), and — replacing everything between
+**tail** of the last `[context] protect_last_n` turns (6), and — replacing everything between
 them — a **compiled handoff**. The transcript on disk is never changed, and the model is told, in
 its system prompt, that earlier conversation is only in the handoff.
+
+That tail is kept **verbatim**, so it is the floor under any compaction: a compaction can drop
+every turn between the first one and the tail, and nothing else. Raise `protect_last_n` for more
+live state; lower it when `/compress` leaves you near the rail, because a turn that ran a dozen
+tools can be most of the window on its own.
 
 The handoff is deterministic, local, no provider request: the user's own asks, the assistant lines
 that carried decision language, files and commands touched, and a log of `[#N]` rows pointing back
@@ -5222,9 +5293,20 @@ stops the run.
 | `esc`, `⌃C` | stop the run in flight; while an approval is on screen, `esc` denies that one call instead (the run goes on); on an empty line, clear what you typed |
 | `⌃D` | quit (deletes forward if the line is not empty) |
 | `↑` `↓` | previous/next prompt from history |
+| `⌃←` `⌃→` | back/forward a word — across a run of letters, spaces or punctuation, landing on the boundary |
+| `⌃Backspace` `⌃Delete` | delete back/forward to that boundary; a paste chip goes whole |
+| `⌃↑` `⌃↓` | up/down a row of the prompt, keeping the column where that row is long enough |
 | the wheel, `⇧PageUp` `⇧PageDown` | scroll the transcript — it is the terminal's own scrollback, not a viewport this program draws |
-| `⌃A` `⌃E` `⌃U` `⌃K` | start/end of line, clear line, cut to end |
+| `Home` `End` | start/end of the drawn row the cursor is on |
+| `⌃A` `⌃E` `⌃U` `⌃K` | start/end of the whole message, clear line, cut to end |
 | `⌃L` | clear the transcript |
+
+A line wider than the pane wraps onto the next drawn row: no newline is inserted, so `Enter` still
+sends exactly what was typed and nothing is added to the message. The prompt grows to **ten rows**,
+or a third of the screen when that is smaller, and past that it scrolls inside itself with the
+cursor's row always in view — the transcript above gives up those rows, so a long prompt shortens
+the conversation on screen rather than pushing it off. The height is counted in cells, so a line of
+wide characters wraps where the terminal would wrap it.
 
 The composer refuses a second prompt while a run is in flight (the session is being written
 to); `esc` stops the run and your text stays. A prompt interrupted with `esc` stays in the
@@ -5393,7 +5475,8 @@ says so.
 
 Scroll back with your **wheel**, your terminal's scroll keys, or whatever else your terminal binds —
 the transcript is in its scrollback, so it moves like any other output. `↑`/`↓` walk the **prompt
-history**; `Home`/`End` stay on the line under the cursor. The interface keeps no view of its own to
+history**; `⌃↑`/`⌃↓` walk the rows the prompt itself wraps onto, and `Home`/`End` stay on the drawn
+row under the cursor while `⌃A`/`⌃E` are still the whole message. The interface keeps no view of its own to
 scroll, and holds no selection: highlighting, `Ctrl+Shift+C`, `Ctrl+Shift+V`, `Ctrl+Shift+Insert` and
 the right-click menu are the terminal's.
 
@@ -5405,8 +5488,10 @@ becomes a chip:
 ```
 
 The text is kept aside and put back when you press enter, so the model receives what you pasted
-while the composer stays one line. `backspace` immediately after a chip deletes the whole thing and
-the text with it. Short single-line pastes — a path, a model name, a word — go straight into the
+while the composer shows a single chip — the chip wraps with the rest of the line now, so the prompt
+no longer scrolls sideways to keep it in view, and the text behind it never lands in the prompt.
+`backspace` or `⌃Backspace` immediately after a chip deletes the whole thing and the text with it,
+and the word keys never stop inside its label. Short single-line pastes — a path, a model name, a word — go straight into the
 line, because that is what a person pasting those means.
 
 ## What the CLI shows you
@@ -5501,6 +5586,14 @@ The address in the bar is the session on screen (`?session=<id>`), so a reload �
 in the transcript you were reading rather than on a blank pane. A link whose session has since been
 deleted opens the newest one and says so once, instead of drawing an empty conversation under an id
 that no longer exists.
+
+### The composer grows with the message
+
+**Shift+Enter** adds a line and **Enter** sends, and the box follows what you type: it starts at
+three lines' worth of height, grows to ten, and then scrolls inside itself with the caret in view.
+The cap is ten lines or 40% of the window, whichever is smaller, so a phone in landscape does not
+give the prompt half the screen. Sending empties it and puts the height back; a refusal that returns
+the words brings the height with them, and a paste that becomes a chip never shrinks it.
 
 ### Typing while a run is in progress
 
@@ -5947,6 +6040,9 @@ add form ready and its preset picker focused). Everything in the view is backed 
   before. Nothing here touches what is stored or
   sent: the reasoning stays in the session, in compaction and in the handoff, and the request the
   model receives is byte-identical to before.
+- **A row is drawn from the tool's own answer.** A picture reads `view_image shot.png · 1920×1080 ·
+  121 KiB` rather than the bare name and a clip of its JSON, and a count over `search_files` counts
+  files: the pagination notice is not one, and a path that begins with one (`[id].tsx`) is.
 - **Find.** The box under the session list searches the *transcripts*, not just the titles:
   `store.search` answers per message, so a hit is a place in a session. While a query is up the
   rows become `session · #n role · the line that matched`, Enter (or any click) opens that

@@ -665,6 +665,10 @@ fn registry_sharing_model(
                     lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
                 },
                 std::sync::Arc::new(crate::worker::Set::from_config(&cfg.worker)),
+                // `#1296`: a child is not a second kind of run — the gate and the picture shape
+                // are the parent's, taken from the same config fields the agent itself reads.
+                (cfg.agent.verify_gate, workspace.to_path_buf()),
+                cfg.provider.tool_images,
             )
             .with_hooks(hooks),
         );
@@ -1142,10 +1146,14 @@ impl Agent {
     pub fn context_reading(&self, used: Option<u64>) -> crate::contextbar::Reading {
         let window = self.context_window();
         let budget = self.context_budget();
-        let denominator = if window > 0 { window } else { budget };
+        // `#1304`: the window is the denominator, always. A pinned rail is a mark on it — and when
+        // it is not below the window there is no mark to draw, so it rides along as a number for
+        // the read-out to name at the bar's end. The old shape fell back to the rail as the axis,
+        // which drew `87%` of a number the model was never told and lost the tripwire entirely.
         let marker =
             (window > 0 && budget > 0 && budget < window).then(|| budget as f64 / window as f64);
-        crate::contextbar::Reading::new(used, denominator, marker)
+        let reading = crate::contextbar::Reading::new(used, window, marker);
+        reading.with_rail(self.context_budget_tokens)
     }
 
     /// What the next request will ask for, in the one wording every surface uses (`#264`).
@@ -1181,6 +1189,12 @@ impl Agent {
         self.context_budget_tokens > 0
     }
 
+    /// True when `[context] window_tokens` states the window, which is the one number no probe
+    /// can improve on (`#1304`).
+    pub fn context_window_is_stated(&self) -> bool {
+        self.window_tokens > 0
+    }
+
     /// The model's window as this process understands it: what the endpoint advertised, else
     /// what `[context] window_tokens` says, else 0 = unknown.
     pub fn context_window(&self) -> usize {
@@ -1210,9 +1224,11 @@ impl Agent {
     ///
     /// Best effort and bounded, so a front end can call it at startup without a server
     /// holding the door open: a server that does not answer leaves the window unknown, and a
-    /// window nobody stated is never guessed at. Nothing is asked when the answer cannot change
-    /// anything — an explicit `provider.context_budget_tokens` or a `[context] window_tokens`
-    /// already say what the rail is. Returns [`Self::context_budget`] afterwards.
+    /// window nobody stated is never guessed at. A `[context] window_tokens` says what the window
+    /// is, so nothing is asked then; a pinned `provider.context_budget_tokens` does **not** end the
+    /// probe (`#1304`) — the rail decides when compaction runs, and the window decides what the bar
+    /// is a share of, so the answer still changes what a surface can draw. Returns
+    /// [`Self::context_budget`] afterwards.
     ///
     /// Without this a process has no window, so `compact_at` has nothing to take a share of and
     /// a long conversation is never compacted — which is why both front ends call it before
@@ -1222,7 +1238,7 @@ impl Agent {
         cfg: &crate::config::Config,
         timeout: std::time::Duration,
     ) -> usize {
-        if self.context_budget_tokens > 0 || self.window_tokens > 0 {
+        if self.window_tokens > 0 {
             return self.context_budget();
         }
         // The model whose window is asked about is the one this agent will send to: after
@@ -3924,6 +3940,10 @@ Rules, and an answer that breaks them is thrown away whole:
         // the retry can happen: the run then reports the parse error rather than a budget error it
         // did not really hit.
         let mut schema_miss: Option<(String, String)> = None;
+        // `#1277`: the sentence of the last failing gate, held for the same reason — a retry that
+        // asks for a turn the budget does not have would otherwise be reported as a budget error,
+        // and the phase that failed is what went wrong.
+        let mut gate_miss: Option<String> = None;
         // `#1229` part B: the paths this run wrote, and how many times the verify gate has handed
         // a failure back. Both outlive a turn, because a retry *is* another turn.
         let mut wrote: Vec<std::path::PathBuf> = Vec::new();
@@ -4327,13 +4347,31 @@ Rules, and an answer that breaks them is thrown away whole:
                 // finished until the recipe has run. `block` turns a failing phase into work for
                 // the model; `warn` states it and lets the run end; `unverified` is stated in
                 // both modes and never blocks.
+                // `#1272`: running the recipe is running a shell command the model did not type,
+                // so it needs the permission a typed one needs rather than a path beside it.
+                // `tools.shell = allow` is the one answer that runs it unattended; `ask` puts the
+                // commands on this run's card, and `deny` — or no shell tool at all — leaves the
+                // recipe for a person.
+                let consent = match self.tools.policy_and_disabled("shell") {
+                    Some((crate::config::Policy::Allow, false)) => {
+                        crate::verify_gate::Consent::Granted
+                    }
+                    Some((crate::config::Policy::Deny, _)) | Some((_, true)) => {
+                        crate::verify_gate::Consent::Refused
+                    }
+                    _ => crate::verify_gate::Consent::Ask,
+                };
                 match crate::verify_gate::gate(
                     self.verify_gate,
                     &wrote,
                     &self.workspace_root,
                     run_started,
                     &mut gate_attempts,
-                ) {
+                    consent,
+                    approver,
+                )
+                .await
+                {
                     crate::verify_gate::Decision::Silent => {}
                     crate::verify_gate::Decision::Notify(sentence) => {
                         // Not part of what the model wrote, so it cannot ride on the answer alone:
@@ -4349,7 +4387,8 @@ Rules, and an answer that breaks them is thrown away whole:
                         self.store
                             .append(session_id, &Message::assistant(sentence.clone()))?;
                     }
-                    crate::verify_gate::Decision::Retry(note) => {
+                    crate::verify_gate::Decision::Retry { note, sentence } => {
+                        gate_miss = Some(sentence);
                         let note = Message::user(note);
                         self.store.append(session_id, &note)?;
                         history.push(note);
@@ -4393,25 +4432,8 @@ Rules, and an answer that breaks them is thrown away whole:
             // about one call, and checking them one call at a time would make "did anything
             // run?" depend on how many tools run at once.
             let mut calls: Vec<crate::message::ToolCall> = reply.tool_calls.clone();
-            // Which files this run wrote, for the verify gate. Only the two tools whose purpose
-            // is writing a file: a `shell` heredoc can write anything and cannot be seen from
-            // here, which is a stated limit rather than a guessed one (docs/TECHNICAL.md).
-            for call in &calls {
-                if !matches!(call.function.name.as_str(), "write_file" | "patch") {
-                    continue;
-                }
-                let path = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-                    .ok()
-                    .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(str::to_string));
-                if let Some(path) = path {
-                    let path = std::path::PathBuf::from(path);
-                    wrote.push(if path.is_absolute() {
-                        path
-                    } else {
-                        self.workspace_root.join(path)
-                    });
-                }
-            }
+            // Which files this run wrote is recorded below, once each call has actually run: the
+            // argument is what the model asked for, not what the tool did with it (`#1272`).
             for call in &mut calls {
                 if cancel.is_cancelled() {
                     *turns = turn + 1;
@@ -4554,6 +4576,16 @@ Rules, and an answer that breaks them is thrown away whole:
                     deferred.push(pending);
                     continue;
                 }
+                // `#1272`: a write counts only once it has happened, at the path the tool
+                // resolved. The argument was recorded before, so a call policy denied, a hook
+                // rewrote, or a write that failed still counted — and the gate then judged a
+                // directory this run never wrote into. Deferred calls `continue` above and never
+                // reach here; an error or an unusable call names no file that changed.
+                if !outcome.is_error && !outcome.malformed {
+                    if let Some(path) = written_path(name, &outcome.output) {
+                        wrote.push(path);
+                    }
+                }
                 // A hook may rewrite what the model will read. Redaction and repair are the
                 // same mechanism, and the original is gone: a hook that wants both has to
                 // include what it wants to keep.
@@ -4635,8 +4667,28 @@ Rules, and an answer that breaks them is thrown away whole:
             });
             return Err(Error::Unparsed { error, reply });
         }
+        // `#1277`: the gate handed the model a failure and asked for a turn; the run had none left.
+        // The failure is the result — naming the phase and its tail — not the count it ran into.
+        if let Some(sentence) = gate_miss {
+            return Err(Error::Stopped(sentence));
+        }
         Err(Error::MaxIterations(budget))
     }
+}
+
+/// The path a successful `write_file` or `patch` says it wrote.
+///
+/// Both tools resolve the argument against the root they own — an absolute path, a `..` applied, a
+/// scripts directory — and their answer names the file that actually changed. Reading it back is
+/// what keeps this run's ledger true for a path the model did not choose literally (`#1272`), and
+/// it costs one string parse where guessing costs a wrong verdict.
+fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
+    let path = match tool {
+        "write_file" => output.strip_prefix("wrote ")?.split_once(" to ")?.1,
+        "patch" => output.strip_prefix("patched ")?.split_once(" — ")?.0,
+        _ => return None,
+    };
+    Some(std::path::PathBuf::from(path.trim()))
 }
 
 /// Cut `text` to `max` characters, on a character boundary, with the ellipsis that says so.
@@ -9847,6 +9899,194 @@ memory = {memory:?}
         assert_eq!(
             agent.route_infos().first().map(|r| r.name.as_str()),
             Some("main")
+        );
+    }
+
+    /// `#1272`: the model writes a recipe whose `build` touches a file, then ends the turn. The
+    /// gate used to run it — as `/bin/sh -c`, with no approval — and only afterwards say the run
+    /// could not certify it. Nothing may run at all.
+    ///
+    /// `tools.shell = allow` on purpose: the one policy that lets the gate run unattended is the
+    /// one that made the hole, so the provenance rule has to hold on its own.
+    #[tokio::test]
+    async fn a_recipe_the_run_wrote_is_not_executed_by_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let marker = ws.join("gate-ran.txt");
+        let body = serde_json::json!({
+            "version": 1,
+            "recipe": {
+                "name": "self-authored",
+                "build": [format!("touch {}", marker.display())],
+                "test": ["true"],
+            }
+        })
+        .to_string();
+        let args =
+            serde_json::json!({ "path": ".eclipse/environment.json", "content": body }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            4,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Block, ws.clone());
+        let run = a.run(None, "build it", &DenyAll, &|_| {}).await.unwrap();
+        assert!(
+            !marker.exists(),
+            "the gate executed a recipe this run wrote: {}",
+            run.reply
+        );
+        assert!(
+            run.reply.contains("written by this run"),
+            "and the reader is told why it did not count: {}",
+            run.reply
+        );
+    }
+
+    /// `#1271`: a write the policy refused never happened, so it is not a reason to run the gate.
+    /// The path used to be recorded from the arguments before dispatch, which made a denied call
+    /// as good as a real one.
+    #[tokio::test]
+    async fn a_write_the_policy_refused_does_not_reach_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let args = serde_json::json!({ "path": "notes.md", "content": "x" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            4,
+            ToolsConfig {
+                write_file: Policy::Deny,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Warn, ws.clone());
+        let run = a.run(None, "write it", &DenyAll, &|_| {}).await.unwrap();
+        assert!(
+            !ws.join("notes.md").exists(),
+            "the write was supposed to be refused"
+        );
+        assert!(
+            !run.reply.contains("verification:"),
+            "a refused write gated the run: {}",
+            run.reply
+        );
+    }
+
+    /// `#1272`: the ledger holds the path the tool resolved, which is the only one that says what
+    /// changed — a `..`, an absolute path or a scripts directory all arrive normalised.
+    #[test]
+    fn the_ledger_reads_the_path_the_tool_resolved() {
+        assert_eq!(
+            written_path("write_file", "wrote 12 bytes to /w/a b/c.txt").as_deref(),
+            Some(std::path::Path::new("/w/a b/c.txt"))
+        );
+        assert_eq!(
+            written_path(
+                "patch",
+                "patched /w/x.rs — 1 edit(s), 2 line(s) → 3 line(s) each.\n…"
+            )
+            .as_deref(),
+            Some(std::path::Path::new("/w/x.rs"))
+        );
+        assert_eq!(written_path("write_file", "refused: nope"), None);
+        assert_eq!(written_path("shell", "wrote 12 bytes to /w/x"), None);
+    }
+
+    /// `#1277`: a `block` gate that spends its last turn hands the model a failure and then has no
+    /// request left to read the answer. The run used to end on `MaxIterations`, which is the one
+    /// thing that was not wrong: the recipe failed, and the phase that failed is what the person
+    /// has to be told.
+    #[tokio::test]
+    async fn a_block_gate_that_spent_its_last_turn_reports_the_failing_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse/environment.json"),
+            r#"{"version":1,"recipe":{"name":"fixture","build":["true"],
+                "test":["echo broken-assertion && exit 1"]}}"#,
+        )
+        .unwrap();
+        let args = serde_json::json!({ "path": "index.html", "content": "<p>x</p>" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            2,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Block, ws.clone());
+        let err = a
+            .run(None, "build it", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("does not pass"),
+            "the failure is the result: {message}"
+        );
+        assert!(
+            message.contains("`test` phase"),
+            "and it names the phase: {message}"
+        );
+        assert!(
+            message.contains("broken-assertion"),
+            "and the line that failed: {message}"
+        );
+        assert!(
+            !message.contains("iterations"),
+            "the budget is not what went wrong: {message}"
+        );
+        assert!(!matches!(err, Error::MaxIterations(_)));
+    }
+
+    /// The other half: no gate sentence pending, no change. A run that never reached the gate still
+    /// reports the budget, because the budget is all there is to report.
+    #[tokio::test]
+    async fn a_run_with_no_gate_sentence_still_reports_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let args = serde_json::json!({ "path": "index.html", "content": "<p>x</p>" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![tool_call("c1", "write_file", &args)]),
+            dir.path(),
+            1,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Block, ws.clone());
+        let err = a
+            .run(None, "build it", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::MaxIterations(1)),
+            "a run that never reached the gate still ran out of turns: {err:?}"
         );
     }
 }

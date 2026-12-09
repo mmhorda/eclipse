@@ -721,6 +721,42 @@ could say where it came from, and M4 has no honest user for it: a skill is Markd
 reads, not code Eclipse runs, so there is nothing to register. It is left in place and
 untouched rather than faked.
 
+## Installing and updating a skill (`#1273`)
+
+`eclipse skills install` is a copy plus a record: the directory lands in a skills root, and the entry
+in `state/installed.json` is what makes it updatable. The ledger is keyed on `(kind, name)` and not on
+the name alone — a skill and a plugin of one name are two installs in two directories, and recording
+the second used to evict the first, leaving its files on disk with nothing that remembered where they
+came from (`#1286`). Each CLI's `--all` stays in its own lane for the same reason.
+
+**One parser for an origin.** `git:github.com/u/r@v1`, `git@github.com:u/r` and a plain path are read
+by `parse_origin`, and the ledger stores `Origin::describe()`, its exact inverse, so `update`
+re-parses what was written instead of splitting on the first `@` — which turned every `git@…` install
+into `https://git` and left it un-updatable (`#1285`). A ref is a name git resolves, never an option
+it parses: `--upload-pack=sh` is remote execution from one pasted argument, so a leading `-` is
+refused, `::` is refused (git's own transports-with-a-command), and `git fetch` carries `--` before
+the origin as the backstop (`#1273`). Only `https://`, `ssh://` and the `git@host:path` spelling are
+transports this command installs over: `http://` and `git://` are unauthenticated, and a checkout that
+arrived over one cannot be told from one an attacker wrote (`#1297`).
+
+**Nothing is copied or joined through a symlink.** `path.is_dir()` follows a link, so a checkout that
+shipped `ssh -> ~/.ssh` had the keys read into the digest and one that shipped `loop -> ..` recursed
+until the disk filled; the entry's own `file_type` decides, and anything that is not a regular file or
+a real directory is refused by name, because a skill the installer cannot enumerate is a skill it
+cannot verify (`#1283`). A name in `skills.json` goes through `safe_join`, which canonicalises the
+source and the target and refuses a result outside the source — the lexical check is the fast
+refusal, and the resolved path is the one that holds (`#1284`). The walk, the copy and the digest share
+one budget, because the checkout is fetched into a temporary directory that is a tmpfs on some hosts:
+10 000 files, 32 directories deep, 8 MiB for one file, 64 MiB for the tree (`#1297`).
+
+**An update either lands or leaves what was there.** The new tree is staged beside the target, the old
+one moves to `.previous`, and the second rename puts the old copy back if it fails — an update that
+died between the two used to leave the installed skill nowhere while the ledger still said it was
+installed. The ledger's read-modify-write is one section under a `flock` on `installed.json.lock`
+beside it, because two installs that both read the old ledger and both wrote it back dropped an entry
+(`#1297`). A failed update is a failure row — `failed`, and the sentence it failed with — never
+`{"changed": false}`, which says the skill was compared and found the same (`#1297`).
+
 ## Provider: requests, retry/backoff, SSE streaming
 
 `OpenAiProvider` posts to the chat-completions endpoint with `reqwest` (rustls). The
@@ -1034,6 +1070,12 @@ truncated to the tool output cap leaving room for the usage footer.
 builds each child with it, so `redact-secrets` covers a child's tool output; before M9b the
 child was built with none, which would have made delegation a way round the filter.
 
+The gate and the picture shape are inherited the same way, and they are constructor arguments now:
+`DelegateTool::new` takes the run's `Gate` and `[provider] tool_images` — the two values the agent
+itself reads — so a call site that forgets them does not compile. A child built by a hand-made
+`Agent::new` had `Gate::Off` and the wire picture shape, so a parent that only delegated never had its
+child's writes looked at, and a configured `tool_images = "native"` stopped at the parent (`#1296`).
+
 **Not inherited:** the conversation, `AGENT.md`/`USER.md`/`MEMORY.md`, the skills index,
 `[agent] system_prompt`, the router (no fallback hops), and the parent's cancel token.
 The route's `/model` override is shared through one `Arc<Mutex<Option<String>>>` cell, but only
@@ -1069,12 +1111,21 @@ that is made anywhere; the first real agent is the real test. Two details the sc
 guess would have got wrong: a JSON-RPC reply must echo the id with its original type, and
 `session/new` wants an absolute `cwd`.
 
+The option list is the agent's, but not its order: `allow_once` now wins over every other `allow*`,
+because an agent that listed `allow_always` first turned one approval into a standing one. A request
+that offers no allow option at all is refused without a card, in the protocol's own words — it used
+to be shown to a person and then answered `cancelled` whatever they pressed (`#1296`).
+
 **One place owns the process.** `Worker` holds the `Child`, `stop()` writes the protocol's goodbye,
 closes stdin (EOF is what ends a `for line in stdin` worker) and then takes the whole process group
 down through `tools::pgroup::kill_now`; `Drop` is the same path. A run that is abandoned — a
 cancelled turn, a panic, a future dropped — therefore leaves no orphan, which is the lesson
 `mcp::Pipe::drop` learned in `#418`. The worker gets the scrubbed child baseline plus the names its
 `env` lists, never this process's provider keys (`#842`).
+
+`stop()` takes the group on its fast path too. A worker that backgrounded a daemon and exited inside
+the grace period was called finished before the group was killed, and the group outlives its leader —
+that call is the one place its lifetime ends (`#1296`).
 
 **The verdict is one function.** `verdict()` decides, in this order: a non-zero exit is a failure
 and the sentence names the code and keeps the stderr tail; then an `error` event; then the text the
@@ -1089,6 +1140,28 @@ session as `Message::assistant_tool_calls` and `Message::tool_result`. Nothing i
 phrase table draws "Reading src/main.rs". ACP names the *kind* of work rather than the tool, so the
 adapter maps `read`/`edit`/`execute`/`search`/`fetch` onto the builtin whose line already exists and
 fills the path from `locations` when `rawInput` has none.
+
+**The run's rules reach the worker.** A `[[worker]]` entry's `policy` is carried into the run and
+decides before the gate: `deny` refuses in a sentence naming the entry, `allow` answers, `ask` (the
+default) is the gate as before (`#1278`). A permission request becomes the ordinary card, but its id
+is prefixed with the worker's name and its summary says which program is asking — the card used to be
+built from the worker's own payload, so a foreign program chose the tool name a person approved, and a
+replayed id could be answered out of `approvals::Recorded` without a second card (`#1279`); the
+protocol's raw id is still what `adapter.answer` is given. The wait for that card is raced against the
+run's cancel and against its deadline, and an answer that never comes is refused in a sentence saying
+which of the two ended it (`#1296`).
+
+**A line has a ceiling, and the queue has a bound.** Both pipes are read through `read_line_capped`,
+the reader `mcp.rs` uses (`#418`), so a worker that writes without a newline fails the call with a
+sentence naming the limit instead of growing a `Vec` to the whole resident heap; past the ceiling the
+line is never held. The stdout channel is a `sync_channel`, so a flood stops the reader and then the
+worker on its next write — back-pressure rather than growth — and an over-long stderr line is dropped
+in place, because the tail there is a failure sentence and not a log (`#1280`).
+
+**`command` is config, and nothing classifies it.** A `[[worker]]` entry's `command` is
+operator-declared: the argv in `config.toml` is what you chose to run, and it does not pass
+`risk::danger` the way a model's `shell` command does. The entry's `policy` decides whether the
+program runs at all; what it will do with its arguments is not examined (`#1281`).
 
 **Reach.** `delegate` takes `worker` next to `route`, and `run_child` branches to `run_worker`
 before it resolves a provider, so a worker job needs no route. `flares` carries `worker` on each job
@@ -1115,6 +1188,12 @@ about concurrency, not about who runs the work.
   are still honoured; `Policy::Ask` on those worktree-confined file tools is promoted to
   `Policy::Allow` inside the isolated worktree because the `flares` call itself was already gated
   once at the lead's approval prompt.
+
+A `write: false` flare cannot name a `worker` at all. A program outside Eclipse's tool layer never
+consults the registry it is handed, so `run_worker` ran it in `job.workspace` — or, with neither, in
+the gateway's own working directory, which is not a workspace. `parse_jobs` refuses the entry by name
+and says to ask for `write: true` or to drop `worker`; a write-capable flare still runs its worker in
+the worktree it was given (`#1282`).
 
 **Approvals never reach a child flare.** `FlareTool::execute` does not accept the lead's
 `scope.approver` at all; every child runs with `NoChildApprovals`, which declines any tool that
@@ -1187,6 +1266,12 @@ follows `read_file`'s policy; it judges a file by its bytes, never its extension
 over the wire limit rather than re-encoding it. And the text half still goes through the hooks and
 the output cap, so a redactor sees what the model sees of the words.
 
+`view_image` enforces the number its own description advertises: `message::MAX_PICTURE_BYTES`, 2 MiB,
+is what the sentence promises and what the tool refuses past, before the file is read. The refusal
+names the file's size and the limit, because a model can act on a number — a 20 MiB screenshot used
+to be read whole, base64-encoded and carried in every later request while the description said two
+(`#1288`).
+
 ## One description per tool
 
 `ToolRegistry::descriptors()` returns a `ToolDescriptor` per registered tool — name,
@@ -1245,8 +1330,13 @@ door. Three decisions in the engine are load-bearing:
   run, but installing dependencies is not proof), `build` and `test` always count because a recipe
   declaring neither has checked nothing. An *undeclared* `start` must not count: a library has no
   server, and counting it made every tree unverified forever — caught by the engine's own tests
-  before this shipped. A *declared* `start` is reported where it runs, and reports `Unverified`
-  while the phase is unimplemented.
+  before this shipped. A *declared* `start` is implemented (`serve`): it is launched in its own
+  process group, polled on the recipe's `port` — plus one HTTP request when it names
+  `readiness_path`, any status counting — until it answers or `ready_timeout` runs out, kept alive
+  for the phases after it, and torn down with its group when the run ends. It is `Pass` when it
+  answered, `Fail` with the log's tail when it exited or never answered, and `Unverified` when the
+  recipe declares no `port`, because a server that was only launched is not a server that
+  answers.
 - **Detection proposes and never writes.** `detect` has three arms — a `Cargo.toml`, a
   `package.json` with a `test` script, a single-file `index.html` — and a tree matching none of them
   is `None`, which the CLI turns into a refusal with exit `4`. A harness that invents a recipe and
@@ -1255,25 +1345,45 @@ door. Three decisions in the engine are load-bearing:
   generic detector cannot invent the assertions a game needs, so the honest report is `unverified`
   until the project commits a smoke harness of its own.
 
-Two smaller things in `execute` are traps rather than choices. Both pipes are drained by their own
+Three things in `execute` are traps rather than choices. Both pipes are drained by their own
 threads while the child is polled — reading a child's pipe only after it exits deadlocks on any
 answer larger than a pipe buffer, and the symptom is a phase that "timed out" while the command
-returned in milliseconds. And a phase's output is tail-limited to 4 KiB: the failing line is the
-last thing written, and a phase that printed a megabyte must not cost a megabyte of context.
+returned in milliseconds. The phase runs in its own process group, and a timeout tears the group
+down with the same `end_group` helper the `start` phase uses: killing the shell alone leaves the
+`cargo` or `npm` it spawned running, holding the inherited pipe, and the gate hangs instead of
+failing. And the output is bounded *while it runs* — each drain keeps a ring of 4 KiB, the start log
+is read from a seek to its end, and the report is the last 4 KiB: the failing line is the last thing
+written, and a phase that printed a gigabyte must not cost a gigabyte of memory to say so.
 
 Exit codes live in the CLI, not the engine, because they are a contract with a shell: `0` pass,
-`1` fail, `2` unverified, `4` no recipe.
+`1` fail, `2` unverified, `4` no recipe. `--save` and `--detect-only` answer `2` as well: they write
+or print a recipe and run nothing, so they are not a pass. `--json` is the same contract in another
+dialect — every path, including a tree with no recipe and a recipe that will not parse, prints one
+JSON object with a `verdict` and an `error`.
 
 ### The gate (`#1229` part B)
 
-A command nobody has to run changes nothing, so the runtime runs it. In `run_cancellable_with`, a
-turn that ends in an answer is checked before it is handed back: if this run wrote a file into the
-workspace with `write_file` or `patch`, and the workspace declares a recipe, the recipe is run.
+A command nobody has to run changes nothing, so the runtime runs it — but only what it may. In
+`run_cancellable_with`, a turn that ends in an answer is checked before it is handed back: if this
+run wrote a file into the workspace with `write_file` or `patch`, and the workspace declares a
+recipe, the recipe is considered.
 
-The split is deliberate. `crates/eclipse-core/src/verify_gate.rs` holds the policy — a [`Gate`] mode
-plus a [`Report`] becomes a `Decision` — and it runs no process and touches no state, so the whole
-table is tested without a model or a filesystem. The runtime's part is four lines: record the paths,
-ask, and act.
+Two rules decide whether it is *run*, and both are in `verify_gate::gate`:
+
+- **a recipe this run wrote is never executed.** The run that writes the exam does not sit it, and
+  it does not sit it later in the same run either: the report says the recipe is new and the next
+  run in that directory is held to it. The check runs *before* the command is spawned — as a
+  verdict it was a report about a hole rather than a gate on one.
+- **nothing runs without the permission a typed command needs.** `Consent` is what the registry's
+  `shell` policy says: `allow` runs the recipe unattended, `ask` puts its commands on the run's own
+  approval card (one card, naming every phase), and `deny` — or no shell tool at all — leaves the
+  recipe for a person and reports `unverified`. A new execution path is wired into the rule that
+  already exists, not beside it.
+
+The split is deliberate. `crates/eclipse-core/src/verify_gate.rs` holds the policy — a `Gate` mode
+plus a `Report` becomes a `Decision` — so the whole table is tested without a model or a
+filesystem. The runtime's part is four things: record the paths the tools reported writing, read the
+policy, ask, and act.
 
 - `Pass`, or no recipe, or a run that wrote nothing outside the workspace → `Silent`.
 - `Unverified` → **stated, never blocking**, in every mode. It is the report that nothing was proven;
@@ -1286,13 +1396,22 @@ ask, and act.
   getting a real diagnosis, the second is a chance after a partial fix. Past that, the loop is a model
   failing to converge and the honest output is the failure, stated.
 
+A `block` gate that spends its last turn on that retry has nothing left to hand back to, and the loop
+used to end as `MaxIterations`: a run whose tests failed was told it had run out of turns. The
+sentence `decide` built for the failing phase travels back with the retry now, and the runtime holds
+it the way it holds a schema miss, so a loop that ends with one pending reports the phase, its exit
+code and its tail; a run that never reached the gate still reports the budget, unchanged (`#1277`).
+
 `Off` is honoured inside `decide` as well as in `gate` — a mode a function accepts but ignores is a
 trap for the next caller, and the tests check the table, not the wiring.
 
 Which files count is a stated limit, not a guess: only `write_file` and `patch`, because they name
-the file they write. A `shell` heredoc can write anything and cannot be seen from the runtime, so a
-run that only used shell is not gated. The same limit is why the gate keys on the *workspace* rather
-than on a discovered subdirectory: one tree, one recipe, one report.
+the file they write — and the path is read from the tool's own answer, after it succeeded, so a call
+a policy refused and a write that failed do not count, and a `..` is already resolved when it gets
+here. A `shell` heredoc can write anything and cannot be seen from the runtime, so a run that only
+used shell is not gated; that is why the freshness check keeps a second signal, the recipe file's
+mtime. The gate then judges the deepest directory the writes share, clamped to the workspace:
+`workspace/game/` is a project and `workspace/` is only the directory it sits in.
 
 Nothing about the gate depends on the model's good behaviour: the mode is config, the trigger is a
 tool call that already happened, and the report comes from a process the runtime started.
@@ -1753,7 +1872,12 @@ never fill the queue they were given.
 **On by default, at 85% of the window.** `provider.context_budget_tokens` wins when it is set;
 otherwise the rail is `[context] compact_at` (0.85) times the window the endpoint advertised, or
 `[context] window_tokens` when the endpoint states none. Only two things turn compaction off:
-`compact_at = 0`, or a window nobody stated — a request is never shortened on a guess.
+`compact_at = 0`, or a window nobody stated — a request is never shortened on a guess. The 15% the
+default leaves is not a nicety: `used` is the server's own count while the budget is
+`ceil(chars / 4)`, and tool output tokenizes nearer 3.3 characters per token, so a rail pinned at
+the window has no headroom to absorb that error. The loop still honours such a rail, but no surface
+draws it as a tripwire — the read-out names it at 100% of the window, and `doctor` warns when a
+stated window leaves the rail less than a tenth free.
 
 - **Estimate**: `ceil(chars / 4)` per string plus 4 tokens of per-message overhead; the
   advertised tool specs (JSON, `/4`) count as fixed overhead. This is a heuristic, not a
@@ -2055,6 +2179,11 @@ they never stop the agent, because a broken plugin must not lock you out of your
 | env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the payload, only when it fits in 64 KiB — one env string cannot exceed 131072 bytes and a bigger one made `spawn` fail with `E2BIG`, `#371`; `ECLIPSE_ARGS_BYTES` states the size when it does not), `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR`, and `ECLIPSE_SCRIPTS_DIR` when a scripts directory is known (`PATH` itself is passed unchanged) — never the agent's whole environment, which can hold the API key |
 | lifetime | `kill_on_drop(true)`, own process group on Unix, timeout default 30 s clamped to 1–600 s |
 
+An argument is one element and never a command line to split: the desktop example built
+`-window <name>` by splitting a string on spaces, so a window title containing one went out as two
+arguments and a title beginning with `-write` arrived as an ImageMagick option. It passes the name as
+a single argv element now, which is what the row above means (`#1298`).
+
 Hooks: a `before_tool` hook that cannot run (spawn failure, timeout, no such file) yields
 `Verdict::Deny`, i.e. fail closed. An `after_tool` hook that fails leaves the outcome
 untouched (fail open for edits, since the tool already ran).
@@ -2298,6 +2427,11 @@ cancelled parent left a subagent calling the model for minutes. `RunScope` now c
 `run_cancellable`. `McpTool` takes the same flag through `call_scoped`: a call is a blocking pipe read
 and cannot be interrupted, but the *wait* can — `request` ticks at [`CANCEL_TICK`] and, on cancel,
 drops the connection, which kills the server and lets the next call start a fresh one.
+
+The door the model's calls arrive through is the same door. `McpTool::call_output` built a fresh
+`Cancel`, so `/stop` during an MCP call waited out the server's timeout — thirty seconds by default,
+up to `[mcp] timeout_secs` — while the run had already stopped. It takes `scope.run.cancel` now, and a
+cancelled call ends with the cancel rather than with the server's silence (`#1287`).
 
 **Two smaller findings from the same work.** A server that dies before the handshake used to report
 `could not send initialize: Broken pipe` with no reason, because the stderr reader had not been
@@ -3068,6 +3202,26 @@ the tick expands `~` against its own home and a check here would approve one dir
 job ran in another. `describe_call` carries the clipped prompt, `workdir`, `deliver`, `route` and
 the skill count: a gate that shows only `name (schedule)` is not a gate on what will happen.
 
+That card is the only human gate in a flow that ends in a recurring, unattended run, so it renders
+every field that makes a job a command — `script`, `monitor`, `context_from`, `continuity` — with the
+argv shown whole, and the same `Draft` refuses what a later load would only skip: `continuity` must be
+a boolean, and `monitor = []` is refused, because a monitor with nothing to read is a gate that can
+only fail every tick (`#1274`, `#1299`). `context_from` is checked against `load(root)` before the
+block is written; the reference rule lived in `build_job`, which runs on the next load, so
+`cronjob_manage add` could append a block that made the next `cron list`, tick and dashboard fail
+until somebody edited `jobs.toml` by hand (`#1290`).
+
+**A monitor's reading is data.** It is up to 8 KiB of whatever an endpoint returned or an argv
+printed, pasted into a prompt in a lane where every `ask` tool is auto-approved, so a body that
+changed could write the next run's instructions. Both readings are fenced in one block whose tag no
+body carries (lengthened until neither contains it, so a body cannot close the block it is quoted in)
+and labelled as untrusted data under an "Untrusted data" heading instead of a bare rule; a monitor
+that failed to answer is fenced the same way (`#1289`). The fingerprint is taken over the whole body
+while 8 KiB is what the run log shows: the reading used to be cropped to 256 KiB before it was
+hashed, so a change past that produced the same fingerprint and the job was recorded "skipped,
+unchanged" for ever. When the two excerpts are identical while the fingerprint moved, the note says
+the change is outside the shown window (`#1291`).
+
 ## `/retry` is `resume`, not a second run (#224)
 
 `drive` appends the user row only when `!opts.resume`, so a retry built from the store's last user
@@ -3197,6 +3351,14 @@ directory. Two rules make it usable:
   (`bash script.sh`) is **not** followed: that is a file, and reading it is the parser this module
   refuses to be. Following it is scoped to `-c` on purpose — flagging every `bash` would put a
   prompt in front of `bash -c "ls"` and teach the answer that a real `rm` then arrives on.
+
+Two wrapper shapes hid their command behind an operand of their own. `flock FILE -c CMD` puts the
+file between the wrapper and its command flag, and the walk used to stop at the first non-flag word,
+so `flock /tmp/l -c 'rm -rf build'` — the documented spelling of `flock` — read as `flock`.
+`chroot NEWROOT CMD` is the harder shape, because the program after the root can be a name this
+classifier cannot resolve (`chroot / x rm -rf build`), so every word after the root is classified as
+a candidate program (`#1281`). One unnecessary question is the price of not missing a delete behind
+two bare words.
 
 Whole-command shapes catch what a program name cannot: `git push --force`, `curl … | sh`,
 `of=/dev/sda`, `chmod -R 777 /`, `-delete`/`--delete` wherever it appears (`find . -delete` and
@@ -3336,6 +3498,18 @@ with the next frame — and `paint` prints everything between `line_offset_of(pr
 `line_offset_of(finished)` with `insert_before`, once. Nothing is ever reprinted, which is also why
 there are no scroll keys left: the transcript above the composer is the terminal's, and its own keys
 move through it. ↑/↓ are the **prompt history** again, which is what they were before any of this.
+
+**The composer's height is the wrap, not a constant** (`#1302`). The line is soft-wrapped at the
+pane width in cells — `prompt_rows`, the same cell arithmetic as `prompt_window`, because counting
+`char`s is what put the cursor in the wrong place on wide characters (`#409`) — and the layout is
+asked for that many rows (`Constraint::Length`), with the transcript above it holding `Min(0)`, so
+the rows come out of the conversation on screen instead of off the bottom of it. The cap is
+`min(10, frame / 3)`: ten is the largest share of a screen a prompt should ever have (a third of
+thirty rows), and a third is the most it may take of a short one — in the thirteen-row inline
+region that third is four rows, so the ten only binds on a taller frame. Past the cap the composer
+scrolls inside itself (`top = cursor_row + 1 - visible`), which is why the cursor's row is the one
+always kept, and why no newline is ever inserted: `Enter` still submits exactly what was typed. No
+character is dropped or duplicated by the wrap, so the drawn rows and the line are the same text.
 
 **A long answer is handed over while it streams** (`#837`). A reply is the one block that can grow
 past the region: reasoning is folded to a preview and a count, and a tool call is a handful of lines.
@@ -4035,6 +4209,11 @@ plan without fetching an asset. An up-to-date install answers "already up to dat
 stops there: the config migration that an ordinary run performs when no binary moves does not run
 behind a plan's back (`#601`).
 
+The skills a release tarball ships are copied into `<prefix>/skills` and a name that is already there
+is left alone, so that copy is staged beside its destination and renamed only when the tree is whole:
+one killed half-way used to leave the directory that the skip test then honoured on every later
+upgrade, and a skill a release shipped was never installed again (`#1298`).
+
 **No runtime inside the runtime.** The download and the release question run on a
 current-thread runtime of their own, on a scoped thread, so `release::run` stays synchronous
 inside the `#[tokio::main]` that called it. `eclipse upgrade` is a batch command that starts
@@ -4424,6 +4603,13 @@ default, `name {json}`) is rejected by `dumps_arguments` and the tool is named i
 in either table may print the arguments as JSON, and a result the table does not understand says
 what shape it is (`returned 3 fields`) rather than pasting a brace.
 
+Two tools were missing an arm, and both are ones a person reads first. `view_image` had no phrase, so
+a turn that looked at a picture drew the bare name and a clip of its JSON while the tool's own answer
+already said `shot.png (124000 bytes, image/png, 1920×1080, 121 KiB)`; the row is `Looking at
+shot.png` with `1920×1080 · 121 KiB` under it (`#1300`). And `search_files`'s verdict counts files,
+not lines: the pagination notice is not one, and a path whose first segment is bracketed — `[id].tsx`,
+`[...slug].ts` — is, where the filter skipped every line opening with `[` (`#1294`).
+
 Entry order is the chat's: every value is escaped for `&`, `<` and `>`, a call whose arguments
 match the previous line increments that row's `count` (`×2`) instead of pushing a second, a call
 that follows a block of the same tool drops its header (`header: false`) so two commands read as
@@ -4435,6 +4621,14 @@ most every `PROGRESS_EDIT_EVERY` (2 s), trimmed by whole lines to `PROGRESS_BUDG
 (`TELEGRAM_MAX_MESSAGE_CHARS - 512`, in UTF-16 code units — `#1142`); a refused send or edit
 mutes it instead of retrying every tick, and the answer waits for the task
 (`PROGRESS_SETTLE`, 10 s) so a chat never reads the turn backwards.
+
+The trim counts the text inside a wrapper, not the rendered string: a budget spent by clipping
+`<pre>…` sends a tag Telegram cannot parse, answers `400 can't parse entities`, and mutes the block to
+plain for the rest of the turn — so the wrapper stays whole and what it holds is cut (`#1292`). A card
+cannot be trimmed at all: every chunk would need its buttons and a press resolves by the message it
+sits on, so a card over 4096 UTF-16 units went out whole, and the 400 that came back is not retried —
+the card never appeared. It is clipped at a character boundary with `… (clipped)` in the body, where
+the person deciding under a button can see that something was dropped (`#1293`).
 
 **The thread and timeout model — why a wedged poll cannot take the dashboard down.**
 
@@ -4642,6 +4836,16 @@ without an `[plugins] enabled` entry.
 ## Web dashboard internals
 
 Binary `eclipse-web` (library `eclipse_web`), router in `eclipse-web/src/app.rs`.
+
+**The composer's height** (`#1303`) is measured, not set: `sizeComposer` resets `height` to `auto`,
+reads `scrollHeight`, and writes `min(scrollHeight + borders, cap)` on every `input` event and on a
+window resize. The cap is `min(ten rows, 40vh)` in the font's own computed line height, so a larger
+font or a short window cannot turn "ten rows" into half the screen; the stylesheet's `min-height`
+is the floor the first paint uses and `max-height: 40vh` repeats the window cap for a page whose
+script has not run. Below the cap the box grows upward into the transcript's space — the chat column
+keeps its own scroll and the page body does not — so the Send button stays on screen. Emptied by a
+send, or refilled by a refusal, it is re-measured; inserting a paste chip does not re-measure,
+because a chip is a peer of the textarea and must not shrink it.
 
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 32
 characters (trimmed, the same floor Hermes uses for its dashboard session token); resolves
@@ -5121,6 +5325,14 @@ stream emits `cancelled` then `done`, and the session keeps the prompt without a
 *flag* is shared with the work it started — see `## Cancellation reach` — so the model request is
 dropped, a child agent stops, and an MCP wait ends with its server.
 Both are covered by tests.
+
+**A question resolves once, and the card says which way.** `question_resolved` carries the id and
+nothing else, so the card remembers its own outcome — the answer it sent, the decline it sent, its
+fuse running out — and the note names it: `Answered.`, `Declined.`, `Expired — the run carried on
+without an answer.` Every way into the card closes, the text input included; it stayed live, and a
+line typed after the server had resolved the question posted to a route that answers 404. The clock
+stops on the same word instead of freezing at `expires in 1s` beside a decision already made
+(`#1301`).
 
 ### The terminal socket (`#813`)
 

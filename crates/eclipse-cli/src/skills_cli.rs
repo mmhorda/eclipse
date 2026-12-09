@@ -239,12 +239,19 @@ pub fn update(
     all: bool,
     as_json: bool,
 ) -> Result<()> {
-    use eclipse_core::skills_install::{self, Changed};
+    use eclipse_core::skills_install::{self, Changed, Kind};
     let dest = install_root(cfg)?;
     let ledger = ledger_path(cfg)?;
     let recorded = skills_install::Ledger::load(&ledger)?;
     let names: Vec<String> = match (all, name) {
-        (true, _) => recorded.installed.iter().map(|i| i.name.clone()).collect(),
+        // `#1286`: both CLIs write one ledger, so `--all` is the skills in it, not every entry —
+        // a plugin updated as a skill is a failure the person cannot act on.
+        (true, _) => recorded
+            .installed
+            .iter()
+            .filter(|i| i.kind == Kind::Skill)
+            .map(|i| i.name.clone())
+            .collect(),
         (false, Some(name)) => vec![name.to_string()],
         (false, None) => anyhow::bail!("name a skill, or pass `--all`"),
     };
@@ -252,35 +259,25 @@ pub fn update(
         println!("{}", style.dim("nothing installed by this command"));
         return Ok(());
     }
-    let mut results = Vec::new();
+    let mut results: Vec<(String, std::result::Result<Changed, String>)> = Vec::new();
     let mut failures = 0usize;
     for name in &names {
-        match skills_install::update(name, &dest, &ledger) {
-            Ok(changed) => results.push((name.clone(), changed)),
+        match skills_install::update(Kind::Skill, name, &dest, &ledger) {
+            Ok(changed) => results.push((name.clone(), Ok(changed))),
             Err(e) => {
                 failures += 1;
                 eprintln!("{} {name}: {e}", style.red("failed:"));
-                results.push((name.clone(), Changed::Same));
+                // `#1297`: a failed update is not an unchanged one. Pushing `Changed::Same` here
+                // made stdout say "unchanged" and `--json` say `{"changed": false}` for a skill
+                // that was not updated at all.
+                results.push((name.clone(), Err(e.to_string())));
             }
         }
     }
     if as_json {
         let out: Vec<_> = results
             .iter()
-            .map(|(name, changed)| match changed {
-                Changed::Same => json!({"name": name, "changed": false}),
-                Changed::Replaced {
-                    added,
-                    changed,
-                    removed,
-                } => json!({
-                    "name": name,
-                    "changed": true,
-                    "added": added,
-                    "modified": changed,
-                    "removed": removed,
-                }),
-            })
+            .map(|(name, outcome)| outcome_json(name, outcome))
             .collect();
         println!("{}", serde_json::to_string_pretty(&json!(out))?);
         if failures > 0 {
@@ -288,19 +285,19 @@ pub fn update(
         }
         return Ok(());
     }
-    for (name, changed) in &results {
-        match changed {
-            Changed::Same => println!(
+    for (name, outcome) in &results {
+        match outcome {
+            Ok(Changed::Same) => println!(
                 "{} {} {}",
                 style.dim("unchanged"),
                 name,
                 style.dim("same as its source")
             ),
-            Changed::Replaced {
+            Ok(Changed::Replaced {
                 added,
                 changed,
                 removed,
-            } => {
+            }) => {
                 println!("{} {}", style.green("updated"), style.cyan(name));
                 for rel in added {
                     println!("  {} {rel}", style.green("added"));
@@ -312,12 +309,42 @@ pub fn update(
                     println!("  {} {rel}", style.red("removed"));
                 }
             }
+            // The failure is already on stderr, with its own sentence; stdout must not call it
+            // "unchanged" as well (`#1297`).
+            Err(_) => {}
         }
     }
     if failures > 0 {
         anyhow::bail!("{failures} skill(s) could not be updated");
     }
     Ok(())
+}
+
+/// One row of `skills update`'s answer, as JSON (`#1297`).
+///
+/// A failure is its own row — `failed` and the sentence it failed with — and never a
+/// `"changed": false`, which says the skill was compared and found the same. A skill that was not
+/// updated at all is not a skill that did not need updating.
+fn outcome_json(
+    name: &str,
+    outcome: &std::result::Result<eclipse_core::skills_install::Changed, String>,
+) -> serde_json::Value {
+    use eclipse_core::skills_install::Changed;
+    match outcome {
+        Ok(Changed::Same) => json!({"name": name, "changed": false}),
+        Ok(Changed::Replaced {
+            added,
+            changed,
+            removed,
+        }) => json!({
+            "name": name,
+            "changed": true,
+            "added": added,
+            "modified": changed,
+            "removed": removed,
+        }),
+        Err(error) => json!({"name": name, "failed": true, "error": error}),
+    }
 }
 
 /// `eclipse skills view <name>`: the frontmatter, the body and the files the skill ships.
@@ -413,4 +440,40 @@ pub fn validate(cfg: &Config, style: &Style) -> Result<()> {
         report.active().count()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eclipse_core::skills_install::Changed;
+
+    /// `#1297`: a failed update used to be pushed as `Changed::Same`, so `--json` answered
+    /// `{"changed": false}` for a skill that was not updated at all. The two shapes are different
+    /// rows, so a caller waiting for an update cannot read a failure as "nothing to do".
+    #[test]
+    fn a_failed_update_is_a_failure_and_not_an_unchanged_skill() {
+        let failed = outcome_json("x", &Err("git fetch failed".to_string()));
+        assert_eq!(failed["name"], json!("x"));
+        assert_eq!(failed["failed"], json!(true));
+        assert_eq!(failed["error"], json!("git fetch failed"));
+        assert!(
+            failed.get("changed").is_none(),
+            "a failure must not say `changed`: {failed}"
+        );
+
+        let same = outcome_json("y", &Ok(Changed::Same));
+        assert_eq!(same["changed"], json!(false));
+        assert!(same.get("failed").is_none(), "{same}");
+
+        let replaced = outcome_json(
+            "z",
+            &Ok(Changed::Replaced {
+                added: vec!["a.md".to_string()],
+                changed: vec!["b.md".to_string()],
+                removed: Vec::new(),
+            }),
+        );
+        assert_eq!(replaced["changed"], json!(true));
+        assert_eq!(replaced["added"], json!(["a.md"]));
+    }
 }

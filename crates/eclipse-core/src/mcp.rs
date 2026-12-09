@@ -2013,11 +2013,14 @@ impl Tool for McpTool {
     async fn call_output(
         &self,
         args: Value,
-        _scope: &crate::tools::CallScope<'_>,
+        scope: &crate::tools::CallScope<'_>,
     ) -> Result<crate::tools::ToolOutput, ToolError> {
         let server = Arc::clone(&self.server);
         let remote = self.remote.clone();
-        let cancel = crate::cancel::Cancel::new();
+        // `#1287`: the dispatcher reaches this door, so a call made through it must carry the
+        // run's own flag. A fresh one here meant `/stop` during an MCP call waited out the
+        // server's timeout — 30 s by default, up to 600 s per `[mcp] timeout_secs`.
+        let cancel = scope.run.cancel.clone();
         let out =
             tokio::task::spawn_blocking(move || server.call_tool_output(&remote, &args, &cancel))
                 .await
@@ -4216,6 +4219,61 @@ sys.exit(3)
         assert!(
             why.contains("not a name a credential file can be keyed by"),
             "{why}"
+        );
+    }
+
+    /// `#1287`: the dispatcher calls `call_output`, and that door built a fresh flag — so `/stop`
+    /// during an MCP call waited out the server's timeout (30 s by default, up to 600 s per
+    /// `[mcp] timeout_secs`). The call has to see the flag the run carries.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_run_stops_waiting_through_the_tool_door() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(dir.path(), "fake.py", FAKE);
+        let (server, tools) = Server::start(
+            &spec(&fake, 60),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+            None,
+        )
+        .expect("the fake server starts");
+        let tool = McpTool::new(server, &tools[0]);
+        let registry = crate::tools::ToolRegistry::default();
+        let run = crate::tools::RunScope {
+            cancel: crate::cancel::Cancel::new(),
+            ..Default::default()
+        };
+        let flag = run.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            flag.cancel();
+        });
+        let scope = crate::tools::CallScope {
+            approver: &crate::tools::AllowAll,
+            run: &run,
+            registry: &registry,
+            call_id: None,
+        };
+        let started = std::time::Instant::now();
+        // The fake hangs the call for 30 s. Once the run is cancelled the answer has nowhere to
+        // go, so the door must return at the cancel rather than at the server's timeout.
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            tool.call_output(json!({"text": "x", "sleep": true}), &scope),
+        )
+        .await
+        .expect("the call must end at the cancel, not at the server's timeout");
+        let err = ended.expect_err("a cancelled call is an error, not an answer");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the wait ended at the cancel: {:.2}s",
+            started.elapsed().as_secs_f32()
         );
     }
 }

@@ -649,7 +649,7 @@ impl Tool for FlareTool {
             Some(_) => return Err(ToolError::InvalidArgs("`write` is not a boolean".into())),
         };
 
-        let jobs = self.parse_jobs(raw)?;
+        let jobs = self.parse_jobs(raw, write)?;
         let run = self.store.new_id();
         // `#171` slice 3: write-capable flares require isolated git worktrees before anything runs.
         // If worktrees cannot be created, refuse immediately with the named error — no model calls
@@ -895,8 +895,13 @@ that belong to your job, because disjoint branches are merged back together once
 colliding writes to the same file are refused.";
 
 impl FlareTool {
-    /// The jobs a call names, checked before anything runs — including `worker` (`#1188`).
-    fn parse_jobs(&self, raw: &[Value]) -> Result<Vec<FlareJob>, ToolError> {
+    /// The jobs a call names, checked before anything runs — including `worker` (`#1188`, `#1282`).
+    ///
+    /// `write` is what the call asked for, and a worker needs it: a worker is a program outside
+    /// Eclipse's tool layer, running its own tools in whatever directory it was given, so the
+    /// read-only registry a flare builds is a fence it never touches. Refusing here is the only
+    /// honest answer — the alternative is handing the daemon's working directory to it.
+    fn parse_jobs(&self, raw: &[Value], write: bool) -> Result<Vec<FlareJob>, ToolError> {
         let mut jobs = Vec::with_capacity(raw.len());
         for job in raw {
             let prompt = job
@@ -926,6 +931,15 @@ impl FlareTool {
                 Some(Value::String(name)) => Some(name.clone()),
                 Some(_) => return Err(ToolError::InvalidArgs("`worker` is not a string".into())),
             };
+            if let (Some(name), false) = (&worker, write) {
+                return Err(ToolError::InvalidArgs(format!(
+                    "a read-only flare cannot name a worker (`worker = \"{name}\"`): a program \
+                     outside Eclipse's tool layer runs its own tools and never consults the \
+                     read-only registry this flare would give it, so there is nothing fencing it \
+                     off. Ask for `write: true` to run it in a worktree of its own, or drop \
+                     `worker` to run an agent on `route`"
+                )));
+            }
             jobs.push(FlareJob {
                 prompt: prompt.to_string(),
                 route: Some(route.unwrap_or_else(|| self.default_route())),
@@ -1423,6 +1437,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let slots = vec![RouteSlot {
             name: "local".to_string(),
@@ -1915,6 +1931,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let slots = vec![RouteSlot {
             name: "local".to_string(),
@@ -2001,6 +2019,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let slots = vec![RouteSlot {
             name: "local".into(),
@@ -2014,10 +2034,13 @@ mod tests {
             slots,
         );
         let jobs = tool
-            .parse_jobs(&[
-                json!({"prompt": "one", "worker": "pi"}),
-                json!({"prompt": "two"}),
-            ])
+            .parse_jobs(
+                &[
+                    json!({"prompt": "one", "worker": "pi"}),
+                    json!({"prompt": "two"}),
+                ],
+                true,
+            )
             .expect("both jobs parse");
         assert_eq!(jobs[0].worker.as_deref(), Some("pi"));
         assert_eq!(
@@ -2027,10 +2050,65 @@ mod tests {
         );
         assert_eq!(jobs[1].worker, None);
         assert!(
-            tool.parse_jobs(&[json!({"prompt": "x", "worker": 7})])
+            tool.parse_jobs(&[json!({"prompt": "x", "worker": 7})], true)
                 .is_err(),
             "a worker name that is not a string is refused"
         );
+    }
+
+    /// `#1282`: a worker is a program outside Eclipse's tool layer, so a read-only flare's
+    /// registry is not something it can be given — it never consults one. Refusing at parse time
+    /// is the only honest answer, and the sentence has to say what would let it run.
+    #[test]
+    fn a_read_only_flare_refuses_a_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let provider: Arc<dyn ChatProvider> = Scripted::new(&["unused"]);
+        let routes = Routes {
+            routes: vec![("local".to_string(), Arc::clone(&provider))],
+            default: "local".to_string(),
+        };
+        let delegate = Arc::new(DelegateTool::new(
+            Arc::new(routes),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 8000,
+                max_malformed_calls: 3,
+                tool_concurrency: 1,
+                lock_wait: std::time::Duration::from_secs(5),
+            },
+            Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
+        ));
+        let tool = FlareTool::new(
+            delegate,
+            store,
+            crate::config::FlaresConfig::default(),
+            vec![RouteSlot {
+                name: "local".into(),
+                parallel: 1,
+                group: None,
+            }],
+        );
+        let refused = tool
+            .parse_jobs(&[json!({"prompt": "one", "worker": "pi"})], false)
+            .expect_err("a read-only flare cannot be given a worker");
+        let said = refused.to_string();
+        assert!(
+            said.contains("`worker = \"pi\"`"),
+            "it names the entry: {said}"
+        );
+        assert!(
+            said.contains("write: true"),
+            "it says what would let the job run: {said}"
+        );
+        // A write-capable flare still takes one: the refusal is about the registry, not the worker.
+        let jobs = tool
+            .parse_jobs(&[json!({"prompt": "one", "worker": "pi"})], true)
+            .expect("a write-capable flare may name a worker");
+        assert_eq!(jobs[0].worker.as_deref(), Some("pi"));
     }
 
     /// The unnamed default follows the pool: the delegate route when the pool holds it, else the
@@ -2059,6 +2137,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let both = vec![
             RouteSlot {
