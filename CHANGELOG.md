@@ -5,6 +5,8 @@ All notable changes to Eclipse. The format follows
 versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
+
+## [0.25.4] — 2026-12-09
 ### Agent
 
 - `start` runs before `test`. It shipped the other way round in 0.25.3, which made the phase nearly
@@ -13,6 +15,7 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   (`#1231`).
 - The `verify` tests no longer share a scratch store directory, which made
   `a_saved_recipe_round_trips_through_the_store` fail under the parallel runner while passing alone.
+
 ## [0.25.3] — 2026-12-09
 ### Agent
 
