@@ -1281,10 +1281,19 @@ pub async fn run(
     let gate = Gate { tx };
     let sink = sink.cloned();
     let prompt = prompt.to_string();
-    let cancel = cancel.clone();
+    // Two clones: one for the thread that drives the worker, one for the gate below, which has to
+    // see `/stop` while it is waiting for an answer (`#1296`).
+    let worker_cancel = cancel.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let mut calls = 0usize;
-        let ending = worker.drive(&prompt, deadline, &cancel, &gate, sink.as_ref(), &mut calls);
+        let ending = worker.drive(
+            &prompt,
+            deadline,
+            &worker_cancel,
+            &gate,
+            sink.as_ref(),
+            &mut calls,
+        );
         // Ended first — a `done` leaves the worker waiting for a prompt that will never come —
         // then reaped, so the status is this worker's own and not a group's.
         worker.stop();
@@ -1306,15 +1315,43 @@ pub async fn run(
 
     // The gate is awaited here, on the run's own thread — the one place allowed to block on a
     // person — while the worker waits on its own thread for the answer.
+    //
+    // `#1296`: a question is raced against `/stop` and against the deadline rather than awaited
+    // inside the branch that receives it. Awaiting it there meant neither could reach a person who
+    // had walked away from the card until they came back and pressed something — the worker held
+    // its thread, and the turn held the run.
     let mut handle = handle;
     let mut gate_closed = false;
+    let answer_deadline = tokio::time::Instant::from_std(deadline);
+    let mut asking: Option<Pending> = None;
+    let mut reply: Option<std::sync::mpsc::Sender<Decision>> = None;
     let finished = loop {
+        if let Some(pending) = asking.take() {
+            let decision = tokio::select! {
+                decision = approver.decide(&pending) => decision,
+                // Nobody answered: the worker is told no, and the run ends the way a cancel always
+                // does — with the request refused rather than hanging on a card nobody is reading.
+                _ = cancel.cancelled() => Decision::Deny(
+                    format!("the run was cancelled before anyone answered worker `{name}`"),
+                ),
+                _ = tokio::time::sleep_until(answer_deadline) => Decision::Deny(format!(
+                    "worker `{name}` asked for permission and nobody answered within its {} s \
+                     window, so the request was refused",
+                    spec.timeout().as_secs()
+                )),
+                joined = &mut handle => break joined,
+            };
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(decision);
+            }
+            continue;
+        }
         tokio::select! {
-            asked = rx.recv(), if !gate_closed => {
-                match asked {
+            next = rx.recv(), if !gate_closed => {
+                match next {
                     Some(asked) => {
-                        let decision = approver.decide(&asked.pending).await;
-                        let _ = asked.reply.send(decision);
+                        asking = Some(asked.pending);
+                        reply = Some(asked.reply);
                     }
                     None => gate_closed = true,
                 }
