@@ -6,6 +6,7 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.25.3] — 2026-12-09
 ### Agent
 
 - `eclipse verify` runs a declared `start` for real: the command spawns in its own process group, the
