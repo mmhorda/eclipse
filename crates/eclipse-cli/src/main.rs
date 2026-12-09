@@ -262,6 +262,9 @@ enum Cmd {
         /// Per-phase timeout in seconds
         #[arg(long)]
         timeout: Option<u64>,
+        /// How long a declared `start` gets to answer, in seconds
+        #[arg(long)]
+        ready_timeout: Option<u64>,
     },
     /// The files the agent edits, snapped before and restorable after: list, diff, roll back
     Checkpoints {
@@ -4006,6 +4009,7 @@ async fn real_main() -> Result<()> {
             json,
             phase,
             timeout,
+            ready_timeout,
         }) => {
             let cfg = load_config(&cli)?;
             let style = Style::for_stdout().with_color_pref(cfg.cli.color);
@@ -4018,6 +4022,7 @@ async fn real_main() -> Result<()> {
                     json: *json,
                     phases: phase.clone(),
                     timeout_secs: *timeout,
+                    ready_timeout_secs: *ready_timeout,
                 },
             )?;
             if code != 0 {

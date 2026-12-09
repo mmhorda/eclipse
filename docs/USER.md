@@ -159,7 +159,9 @@ On a **release** install the same three commands fetch a tag's tarball instead (
 Your config, sessions and context files are never touched — the command says so once, and
 `--upgrade` tells `install.sh` not to create or change anything under the config directory, which
 is where `memory/AGENT.md`, `memory/USER.md` and `memory/MEMORY.md` live. An upgrade replaces the
-binaries and nothing an operator wrote. (The starter text *does* change between releases; the
+binaries and nothing an operator wrote. Skills the release ships are added when the prefix does not
+already have them and are never overwritten, so an upgrade prints `skills added: <names>` and a skill
+you have edited stays yours. (The starter text *does* change between releases; the
 change reaches the next install, never this one.) A running `eclipse` or `eclipse-web` keeps the
 old version until restarted.
 
@@ -682,10 +684,17 @@ The exit code carries the verdict, so a script can tell "it works" from "nothing
   the last lines of its output, and a note when it did not run.
 - `--phase test` runs one phase; the others are reported `unverified`, not omitted.
 - `--timeout N` bounds each phase (default 600 seconds).
+- `--ready-timeout N` bounds a declared `start`'s wait for an answer (default 30 seconds).
 
-`start` is accepted in a recipe and reported `unverified` in this build: the readiness poll and the
-teardown that survives a server are not written yet, and a phase that silently did nothing would be
-worse than one that says so.
+**`start` runs, and it is polled.** A recipe that declares `start` with a `port` — and optionally a
+`readiness_path` — has its command run in the project root, in its own process group, with its output
+going to a log beside the report. The phase is a `pass` only when something answers on
+`127.0.0.1:<port>`: a TCP connect, plus an HTTP request when `readiness_path` names one, where any
+status counts, because "the server is speaking" is what readiness can claim and "the route exists" is
+the test's job. Nothing answering within `--ready-timeout` is a `fail` carrying the tail of the
+server's own output, not a hang. When the run finishes the whole process group is stopped, so a server
+that daemonised does not outlive the report, and the note says whether it was stopped or had already
+exited. A `start` with no `port` has nothing to poll and says exactly that, as `unverified`.
 
 #### The gate: `[agent] verify_gate`
 
@@ -696,11 +705,14 @@ recipe the workspace declares. `[agent] verify_gate` says what happens when it d
 | --- | --- |
 | `off` | nothing. The command is still there for you to run. |
 | `warn` (default) | states the outcome in the answer and finishes. |
-| `block` | hands the failing phase back to the model as work to do — twice at most — before it may finish. |
+| `block` | hands the failing phase back to the model as work to do — twice at most — before it may finish, and asks a project with no recipe to declare one. |
 
 `unverified` is stated in every mode and never blocks: it is the report that nothing was proven, not
-a failure to fix. And a workspace with no recipe is silent — a project that has never said how it is
-checked is not being failed by this.
+a failure to fix. A project with no recipe is not a failure either — it is a finding, and it is said
+in the answer: once, and the run finishes. Under `block` the same finding is a request, because a
+model that is told how its project would be checked can be asked to declare it; that request is
+bounded by the two attempts a failing phase gets, and a model that ignores it still ends the run with
+the sentence for you to read.
 
 Only `write_file` and `patch` count as writes. A file written through a `shell` heredoc cannot be
 seen, so a run that only used `shell` is not gated.
@@ -726,9 +738,9 @@ exists to name, and saying nothing about it is how a 33 KB game came back report
 #### No recipe? It runs what it can infer
 
 Writing the file by hand is not a requirement. Where a tree has no declared recipe, `eclipse
-verify` proposes one from the project's shape — `Cargo.toml`, `package.json`,
-`pyproject.toml`, `CMakeLists.txt`, or a single-file `index.html` — runs it, and says which kind of
-recipe it was:
+verify` proposes one from the project's shape — `Cargo.toml`, `package.json`, `pyproject.toml` or a
+bare `.py` tree with no pyproject at all, `CMakeLists.txt`, or a single-file `index.html` — runs it,
+and says which kind of recipe it was:
 
 ```text
 $ eclipse verify
@@ -737,6 +749,9 @@ Python project (detected): /home/you/proj
   test       pass          1.10s  python3 -m pytest -q
 verdict: pass
 ```
+
+A tree whose Python is a script and a `test_*.py` beside it is recognised on that alone: the build
+compiles it, and pytest runs because the test file is the project saying there is something to run.
 
 - `declared` is a promise the project made in `.eclipse/environment.json`.
 - `detected` is this build's guess about the shape of a tree. It is run and reported when you ask

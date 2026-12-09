@@ -6,6 +6,24 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.25.3] — 2026-12-09
+### Agent
+
+- `eclipse verify` runs a declared `start` for real: the command spawns in its own process group, the
+  phase waits until something answers on its `port` (and its `readiness_path`, when it names one) for
+  `--ready-timeout` seconds, and the whole group is stopped when the run finishes. Nothing answering
+  is a `fail` carrying the server's own output rather than a hang (`#1231`).
+- A bare Python tree is recognised: a `.py` in the root and a `test_*.py` beside it are enough to
+  propose `python3 -m compileall -q .` and `python3 -m pytest -q`, where the answer used to be "no
+  recognizable project" (`#1244`).
+- `block` asks an undeclared project to declare itself: the sentence naming the directory becomes a
+  request with one turn to run `eclipse verify --save`, bounded by the same two attempts a failing
+  phase gets, and a model that ignores it still ends the run with the sentence. `warn` states it and
+  finishes (`#1244`).
+- `eclipse upgrade` adds skills the release ships that the prefix does not already have, and never
+  overwrites one that is there. It prints what it added; before this, a skill reached fresh installs
+  only (`#1237`).
+
 ## [0.25.2] — 2026-12-09
 ### Agent
 

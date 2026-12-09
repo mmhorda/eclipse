@@ -34,6 +34,7 @@ pub struct Args {
     pub json: bool,
     pub phases: Vec<String>,
     pub timeout_secs: Option<u64>,
+    pub ready_timeout_secs: Option<u64>,
 }
 
 pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
@@ -117,6 +118,10 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
             .timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(verify::DEFAULT_PHASE_TIMEOUT),
+        ready_timeout: args
+            .ready_timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or(verify::DEFAULT_READY_TIMEOUT),
     };
 
     let report = if detected {
