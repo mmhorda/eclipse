@@ -1542,11 +1542,14 @@ fn ask_models_from(l: &Loop, app: &mut App, route: Option<String>) {
     });
 }
 
-/// Ask the endpoint what the model now in use can hold. A configured budget wins, so the
-/// probe is skipped entirely then — the readout is not allowed to disagree with the config.
-/// What the readout shows is the rail the loop will use, which is a share of that window.
+/// Ask the endpoint what the model now in use can hold, after `/model` moved to a different one.
+///
+/// A stated `[context] window_tokens` is the one thing a probe cannot improve on, so that is what
+/// skips it. A *pinned rail* does not skip it (`#1304`): the rail decides when compaction runs, and
+/// the window decides what the bar is a share of, so a rail at the window still needs the window
+/// to say `100% of it` rather than guessing.
 fn reprobe_budget(l: &Loop) {
-    if l.agent.context_budget_is_configured() {
+    if l.agent.context_window_is_stated() {
         return;
     }
     let agent = Arc::clone(&l.agent);

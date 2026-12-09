@@ -2109,6 +2109,7 @@ fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
     s.profile = cfg.profile.clone();
     s.window = agent.context_window();
     s.keep = cfg.context.protect_last_n.max(1);
+    s.rail_pinned = agent.context_budget_is_configured();
     s.max_iterations = agent.max_iterations();
     s.concurrency = agent.tool_concurrency();
     s.pinned = agent.chain_source() == eclipse_core::config::ChainSource::Pinned;
@@ -4769,14 +4770,22 @@ async fn real_main() -> Result<()> {
                 } else {
                     cfg.context.budget_for(window)
                 };
+                // `#1304`: name what is in force, not what was typed. With a rail pinned,
+                // `compact_at` is not the threshold and the window is not the axis — the two lines
+                // said the opposite, and a person reading them concluded the tripwire had failed.
+                let pinned = cfg.provider.context_budget_tokens;
                 println!(
                     "# window: {}",
-                    match (window, cfg.context.compact_at > 0.0) {
-                        (0, false) => "compaction off (context.compact_at = 0)".to_string(),
-                        (0, true) => "unknown; set [context] window_tokens, or run a prompt to \
+                    match (window, cfg.context.compact_at > 0.0, pinned) {
+                        (0, false, 0) => "compaction off (context.compact_at = 0)".to_string(),
+                        (0, true, 0) => "unknown; set [context] window_tokens, or run a prompt to \
                                       ask the endpoint"
                             .to_string(),
-                        (w, _) => format!(
+                        (0, _, rail) => format!(
+                            "unknown; `provider.context_budget_tokens = {rail}` times compaction \
+                             and no percentage can be drawn from a window nobody stated"
+                        ),
+                        (w, _, 0) => format!(
                             "{} ({})",
                             w,
                             if cfg.context.compact_at > 0.0 {
@@ -4785,13 +4794,27 @@ async fn real_main() -> Result<()> {
                                 "compaction off".to_string()
                             }
                         ),
+                        (w, _, _) => format!(
+                            "{w} (the model's window; `provider.context_budget_tokens` is the rail                              — a mark on this window, not its axis)"
+                        ),
                     }
                 );
                 println!(
                     "# budget: {} (protect_last_n {} turns verbatim at the tail)",
-                    match budget {
-                        0 => "none: a request is never shortened".to_string(),
-                        b => format!("{b} estimated tokens"),
+                    match (budget, pinned) {
+                        (0, _) => "none: a request is never shortened".to_string(),
+                        (b, 0) => format!("{b} estimated tokens"),
+                        (b, _) if window > 0 => format!(
+                            "{b} estimated tokens from `provider.context_budget_tokens` — compacts \
+                             at {:.0}% of the window; `context.compact_at` {} is not in force",
+                            b as f64 / window as f64 * 100.0,
+                            cfg.context.compact_at
+                        ),
+                        (b, _) => format!(
+                            "{b} estimated tokens from `provider.context_budget_tokens`; \
+                             `context.compact_at` {} is not in force",
+                            cfg.context.compact_at
+                        ),
                     },
                     cfg.context.protect_last_n.max(1)
                 );
