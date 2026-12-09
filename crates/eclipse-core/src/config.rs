@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 14;
+pub const CONFIG_VERSION: u32 = 15;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1737,6 +1737,10 @@ pub struct Config {
     /// shipped. Tools they list are reported as `config:mcp:<server>`.
     #[serde(default)]
     pub mcp: Vec<crate::mcp::Spec>,
+    /// `[[worker]]`: a program that is not this one (`#1188`). One entry per agent work may be
+    /// handed to; `delegate` and `flares` name it with `worker = "…"` next to `route`.
+    #[serde(default)]
+    pub worker: Vec<crate::worker::Spec>,
     /// `--no-mcp`: start no MCP server for this process. Not part of the file — it is a decision
     /// about one invocation, and it exists because a server that hangs at startup must not be
     /// able to lock someone out of their own agent.

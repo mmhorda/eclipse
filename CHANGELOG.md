@@ -5,6 +5,16 @@ All notable changes to Eclipse. The format follows
 versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
+### Workers
+
+- `[[worker]]` declares a program that is not Eclipse — `command`, `protocol = "jsonl" | "acp"`,
+  `env`, `timeout_secs`, `policy` — and `delegate` / `flares` name it with `worker = "…"` beside
+  `route`. One adapter boundary owns each protocol; the process is owned in one place and its group
+  killed on drop; its calls are stored as the tool-call rows every surface already draws. A worker
+  that exits non-zero, or emits an error event, fails the call by name (`#1188`).
+- The `acp` adapter follows the published v1 schema and is proven against a fake agent only: no
+  ACP-speaking binary is installed here, and the release notes say so rather than implying more
+  (`#1188`).
 ### Agent
 
 - A plugin's MCP answer can carry a picture: `image` content items become `ImagePart`s and ride in

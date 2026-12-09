@@ -1547,6 +1547,96 @@ The child's own session is a row in the store, marked as a child, and
 `--continue` never picks a child session, and the child counts toward `eclipse sessions prune` like
 any other.
 
+### Outside agents: `[[worker]]`
+
+`delegate` and `flares` can hand a job to a program that is not Eclipse — Pi, Copilot,
+Antigravity, anything that speaks the Agent Client Protocol. Declare it once in `config.toml`:
+
+```toml
+[[worker]]
+name = "pi"
+command = ["pi", "--mode", "rpc"]
+protocol = "acp"           # or "jsonl" for a line-protocol CLI
+env = ["PATH", "HOME"]     # names of variables to copy, never values
+timeout_secs = 900
+policy = "ask"
+```
+
+and name it beside the route, so "who does this job" stops being only a model choice:
+
+```text
+delegate to worker `pi`: "Find where Foo is defined." (+1 more line)
+```
+
+The tool takes `worker = "…"` next to `route`; a job that names a worker needs no route at all, and
+one that names neither goes to the delegate route. In `flares` it is a field of each job:
+
+```json
+{"jobs": [{"prompt": "port the parser", "worker": "pi"},
+          {"prompt": "review the tests", "route": "big"}]}
+```
+
+**What a worker costs and what it keeps.** It is one process per call: started when the job starts,
+ended when it answers. Its calls are written into its own session as the rows a builtin's calls
+are, so `eclipse sessions show <id>` and the dashboard draw "Reading src/main.rs" and
+"Running `cargo test`" with the same words they use for `read_file` and `shell` — a worker's edit
+reads like an edit, not like an opaque blob. Its answer is the tool result, followed by the same
+usage line a subagent gets.
+
+**A worker that dies is a failure.** A worker that exits non-zero fails the call and the sentence
+names the status and its stderr; an `error` event fails it even on a clean exit. A worker that says
+it finished and then crashes is *not* a success, which is the mistake that made a wrapper report
+success for a run that never answered.
+
+**Permissions.** A worker's own permission request becomes an ordinary Eclipse approval prompt —
+the same card, the same `y/s/N`, the same pending row if nobody is there. A denial is sent back to
+the worker in its protocol's own words, so it stops rather than guessing.
+
+**Which protocols this build speaks.** `jsonl` is documented in `docs/TECHNICAL.md` and is what the
+tests drive end to end. `acp` is implemented against the published v1 schema and is **proven
+against a fake worker, not against a real agent** — none was installed on the machine this was
+built on. Treat the first real ACP CLI as the first real test.
+
+**A worker picks its own model**, inside its own configuration. Eclipse does not choose it, one
+worker session belongs to one Eclipse turn, and the command is local: there are no remote workers
+over SSH.
+
+### The cheaper path: a one-shot plugin
+
+If all you need is one prompt in and one string out, do not declare a worker — a `[[tool]]` already
+runs an outside binary. One file, `~/.eclipse/plugins/oneshot/plugin.toml`:
+
+```toml
+name = "oneshot"
+
+[[tool]]
+name = "ask_pi"
+description = "Hand one job to an outside agent."
+command = ["python3", "agent.py"]
+policy = "allow"
+```
+
+and `agent.py` beside it, which is the whole protocol: the call arrives as JSON on stdin, the
+answer is what you print.
+
+```python
+#!/usr/bin/env python3
+import json, sys
+
+job = json.load(sys.stdin)
+prompt = job.get("arguments", {}).get("prompt", "")
+print(f"one-shot worker saw: {prompt}")
+```
+
+`eclipse tools list` now shows `ask_pi`, and the model can call it. This example runs anywhere
+python3 does; for a coding CLI the pair becomes `command = ["pi", "-p"]` or
+`command = ["copilot", "-p"]`, which read the prompt from stdin.
+
+What this path does **not** give you: streamed events (a call is one row that appears when it
+finishes), a session, steering or stopping it mid-run, a permission prompt, and a way to tell a
+worker that died mid-run from one that finished — a plugin's non-zero exit is an error, but its
+last line is still the only output there is. Those are what `[[worker]]` is for.
+
 ### Provider failures
 
 What you are told, and what gets retried:

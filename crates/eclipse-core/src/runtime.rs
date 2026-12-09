@@ -664,6 +664,7 @@ fn registry_sharing_model(
                     tool_concurrency: cfg.tools.concurrency,
                     lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
                 },
+                std::sync::Arc::new(crate::worker::Set::from_config(&cfg.worker)),
             )
             .with_hooks(hooks),
         );
