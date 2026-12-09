@@ -574,6 +574,10 @@ enum ProfilesCmd {
 }
 
 #[derive(Subcommand)]
+/// A clap parse tree, built once and dropped. Its largest variant carries `Add`'s many flags, and
+/// the difference between variants is a few dozen bytes in a value that lives for one dispatch —
+/// boxing it would put every argument behind a pointer for no reader's benefit.
+#[allow(clippy::large_enum_variant)]
 enum CronCmd {
     /// What is scheduled, what ran, and when it fires next
     List {
@@ -606,6 +610,14 @@ enum CronCmd {
         /// Its stdout is the answer. The first argument is the program.
         #[arg(long = "script", value_name = "ARGV", num_args = 1.., allow_hyphen_values = true)]
         script: Vec<String>,
+        /// Only run when this URL's body has changed since the last run. Read every tick for
+        /// nothing; the first tick after the job gains a monitor always runs.
+        #[arg(long = "monitor-url", value_name = "URL")]
+        monitor_url: Option<String>,
+        /// Only run when this command's output has changed: argv, no shell. Its stdout is compared,
+        /// not delivered.
+        #[arg(long = "monitor-script", value_name = "ARGV", num_args = 1.., allow_hyphen_values = true)]
+        monitor_script: Vec<String>,
         /// Also write the reply to this file (`~/notes/brief.md`)
         #[arg(long)]
         deliver: Option<String>,
@@ -4066,6 +4078,8 @@ async fn real_main() -> Result<()> {
                     schedule,
                     prompt,
                     script,
+                    monitor_url,
+                    monitor_script,
                     deliver,
                     route,
                     workdir,
@@ -4077,6 +4091,16 @@ async fn real_main() -> Result<()> {
                     schedule,
                     prompt.as_deref(),
                     script.clone(),
+                    match (monitor_url, monitor_script.is_empty()) {
+                        (Some(url), true) => Some(eclipse_core::cron::Monitor::Url(url.clone())),
+                        (None, false) => Some(eclipse_core::cron::Monitor::Script(monitor_script.clone())),
+                        (None, true) => None,
+                        (Some(_), false) => {
+                            return Err(anyhow::anyhow!(
+                                "a job has one monitor: `--monitor-url` or `--monitor-script`, not both"
+                            ))
+                        }
+                    },
                     deliver.as_deref(),
                     route.as_deref(),
                     workdir.as_deref(),

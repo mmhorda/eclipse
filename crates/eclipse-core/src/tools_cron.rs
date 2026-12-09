@@ -332,6 +332,29 @@ just this conversation."
                     schedule: schedule.to_string(),
                     prompt,
                     script,
+                    monitor: match args.get("monitor") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(url)) => Some(cron::Monitor::Url(url.clone())),
+                        Some(Value::Array(items)) => Some(cron::Monitor::Script(
+                            items
+                                .iter()
+                                .map(|v| {
+                                    v.as_str().map(str::to_string).ok_or_else(|| {
+                                        ToolError::InvalidArgs(
+                                            "`monitor` must be a URL string or an array of strings"
+                                                .to_string(),
+                                        )
+                                    })
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                        )),
+                        Some(other) => {
+                            return Err(ToolError::InvalidArgs(format!(
+                                "`monitor` must be a URL string or an argv array, but it is {}",
+                                kind(other)
+                            )))
+                        }
+                    },
                     enabled: true,
                     route,
                     workdir,

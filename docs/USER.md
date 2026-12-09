@@ -2150,6 +2150,14 @@ Schedules, in **local** time:
 | `weekly mon 09:00` | every week on that weekday (three-letter name) at that time |
 | `once 2026-12-09T07:30` | a single moment; the job runs once and writes itself disabled (`#1189`) |
 
+**A job can wait for something to change.** `monitor = "https://example.com/feed"` (or
+`monitor = ["/bin/cat", "watch.txt"]` — argv, no shell) is read every tick and costs nothing; the
+agent is only started when the reading differs from the last one, and its prompt says what moved.
+The first tick always runs, because "unchanged" against nothing would swallow a change that was
+already there. A monitor that cannot answer is a run, not a silence — a broken check and a quiet one
+look identical otherwise. `cron add --monitor-url …` / `--monitor-script …` writes one, and
+`--force` runs past the gate.
+
 **A job can be a command instead of a prompt.** `script = ["/usr/bin/df", "-h"]` runs that argv —
 no shell, so there is no quoting to get wrong — and its stdout is the answer. No model is called and
 no session is opened, so it costs nothing and it works on a machine with no endpoint configured;
