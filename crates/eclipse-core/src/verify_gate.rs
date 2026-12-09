@@ -120,16 +120,16 @@ pub fn gate(
     if mode == Gate::Off || wrote.is_empty() {
         return Decision::Silent;
     }
-    if !wrote.iter().any(|path| path.starts_with(workspace)) {
+    // Judge the project the run wrote into, not the directory the workspace was configured with:
+    // `workspace/game/` is a project and `workspace/` is only the directory it sits in, so a gate
+    // anchored on the workspace asks the wrong tree for a recipe and always finds none.
+    let Some(root) = project_root(wrote, workspace) else {
         return Decision::Silent;
-    }
-    match inspect(workspace, run_started) {
-        Ok(None) => Decision::Silent,
-        Err(why) => {
-            // A recipe that cannot be read is a finding in itself, and worth saying once. It does
-            // not retry: the model cannot fix a file it was not asked to write.
-            Decision::Notify(format!("verification: {why}"))
-        }
+    };
+    match inspect_nearest(&root, workspace, run_started) {
+        // A recipe that cannot be read is a finding in itself, and worth saying once. It does not
+        // retry: the model cannot fix a file it was not asked to write.
+        Err(why) => Decision::Notify(format!("verification: {why}")),
         Ok(Some(report)) => {
             let decision = decide(mode, &report, *attempts);
             if matches!(decision, Decision::Retry(_)) {
@@ -137,7 +137,80 @@ pub fn gate(
             }
             decision
         }
+        // Nothing declared anywhere up to the workspace: said once, because a project nobody
+        // declared a way to check is the reason this gate exists. Silence here was the whole
+        // failure - a 33 KB game, no recipe, and nothing said.
+        Ok(None) => Decision::Notify(no_recipe_sentence(&root, workspace)),
     }
+}
+
+/// The project directory a run's writes belong to: the deepest common ancestor of the files it
+/// wrote, clamped to the workspace.
+///
+/// One file in `workspace/game/` is the project `workspace/game`. Two files in `game/` and one in
+/// the workspace root resolve to the workspace, because there is no narrower answer that is true.
+fn project_root(wrote: &[std::path::PathBuf], workspace: &Path) -> Option<std::path::PathBuf> {
+    let mut dirs = wrote
+        .iter()
+        .filter(|path| path.starts_with(workspace))
+        .map(|path| path.parent().unwrap_or(workspace).to_path_buf());
+    let mut common = dirs.next()?;
+    for dir in dirs {
+        while !dir.starts_with(&common) {
+            match common.parent() {
+                Some(parent) => common = parent.to_path_buf(),
+                None => return Some(workspace.to_path_buf()),
+            }
+        }
+    }
+    if common.starts_with(workspace) {
+        Some(common)
+    } else {
+        Some(workspace.to_path_buf())
+    }
+}
+
+/// The nearest declared recipe for `root`: itself first, then each parent up to the workspace.
+///
+/// Nearest wins, so a subproject's own promise beats one its parent made, and a recipe in the
+/// parent still covers a nested directory - which is what a repository-level recipe is for. The
+/// report carries the directory it ran in, so "verified against something" can always be read as
+/// "verified against that".
+fn inspect_nearest(
+    root: &Path,
+    workspace: &Path,
+    run_started: SystemTime,
+) -> Result<Option<Report>, String> {
+    let mut at = Some(root);
+    while let Some(dir) = at {
+        if !dir.starts_with(workspace) {
+            break;
+        }
+        if let Some(report) = inspect(dir, run_started)? {
+            return Ok(Some(report));
+        }
+        if dir == workspace {
+            break;
+        }
+        at = dir.parent();
+    }
+    Ok(None)
+}
+
+/// What the reader is told when a run wrote something into a project that declares no way to check
+/// it. Names the directory, because the fix is a command typed *there*.
+fn no_recipe_sentence(root: &Path, workspace: &Path) -> String {
+    let named = root
+        .strip_prefix(workspace)
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| format!("`{}`", path.display()))
+        .unwrap_or_else(|| "this workspace".to_string());
+    format!(
+        "verification: {named} declares no way to build or test it, so nothing here has been \
+         checked beyond the commands this run typed. `eclipse verify --save` in that directory \
+         writes a recipe, and the next run there is held to it."
+    )
 }
 
 /// Run what the workspace declares, or what this build proposes for its shape.
@@ -339,14 +412,27 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_with_no_recipe_is_silent_rather_than_failed() {
+    fn a_project_with_no_recipe_is_said_not_failed() {
         let root = scratch("norecipe");
         std::fs::write(root.join("index.html"), "x").unwrap();
         let mut attempts = 0;
         let wrote = vec![root.join("index.html")];
+        // Not a failure - there is nothing to fix and nothing to retry - but no longer silent. A
+        // project that declares no way to be checked is the thing this gate exists to say, and the
+        // 0.25.0 run that wrote 33 KB of game and heard nothing is why.
+        let Decision::Notify(sentence) =
+            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts)
+        else {
+            panic!("a missing recipe is said once, not failed and not ignored");
+        };
+        assert!(
+            sentence.contains("declares no way to build or test"),
+            "{sentence}"
+        );
+        assert!(sentence.contains("--save"), "the fix is named: {sentence}");
         assert_eq!(
-            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
-            Decision::Silent
+            attempts, 0,
+            "nothing is handed back: there is nothing to fix"
         );
     }
 
@@ -493,7 +579,7 @@ mod tests {
     /// A detected recipe is a guess about the shape of a tree. It is run, it is reported, and it
     /// never holds a run open - a wrong table entry must not be able to fail somebody's afternoon.
     #[test]
-    fn a_detected_recipe_is_run_but_never_blocks() {
+    fn a_tree_with_no_declared_recipe_is_said_and_never_run() {
         let root = scratch("detected-gate");
         // A python tree with a syntax error: the detected build fails for real, which is a tier-1
         // failure worth saying - and still not worth retrying, because nobody declared it.
@@ -502,11 +588,151 @@ mod tests {
         let wrote = vec![root.join("index.html")];
         let mut attempts = 0;
         // No declared recipe: the gate does not run a guess, so a python tree with a syntax error
-        // is *silent* here. It is still a tier-1 failure the command reports when asked.
+        // is not run at all. It says there is no way to check the project, and names the fix.
+        let decision = gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts);
+        let Decision::Notify(sentence) = decision else {
+            panic!("nothing declared is said, never run: {decision:?}");
+        };
+        assert!(sentence.contains("--save"), "{sentence}");
+        assert_eq!(attempts, 0);
+    }
+
+    /// The 0.25.0 bug: the gate asked the *workspace* for a recipe while the project lived one
+    /// directory down. A game that declared nothing was judged against a directory it was never in,
+    /// and a recipe at the workspace root would have covered every subproject at once.
+    #[test]
+    fn a_write_in_a_subdirectory_judges_that_subdirectory() {
+        let workspace = scratch("ws-deep");
+        let game = workspace.join("flying-shooter");
+        std::fs::create_dir_all(&game).unwrap();
+        let mut recipe = verify::Recipe {
+            name: "game".into(),
+            build: vec!["true".into()],
+            ..verify::Recipe::default()
+        };
+        recipe.test = vec!["true".into()];
+        verify::save_local(&game, &recipe).unwrap();
+        std::fs::write(game.join("index.html"), "x").unwrap();
+
+        let mut attempts = 0;
+        // The subproject's recipe passes, so there is nothing to say - which is only true if the
+        // gate looked in `flying-shooter/` and not at the workspace.
         assert_eq!(
-            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
+            gate(
+                Gate::Block,
+                &[game.join("index.html")],
+                &workspace,
+                SystemTime::now(),
+                &mut attempts
+            ),
             Decision::Silent
         );
-        assert_eq!(attempts, 0);
+        // A write at the workspace root is a different project with no recipe, so it speaks.
+        std::fs::write(workspace.join("notes.md"), "x").unwrap();
+        let decision = gate(
+            Gate::Block,
+            &[workspace.join("notes.md")],
+            &workspace,
+            SystemTime::now(),
+            &mut attempts,
+        );
+        let Decision::Notify(sentence) = decision else {
+            panic!("the workspace root declares nothing, so it has to be said: {decision:?}");
+        };
+        assert!(sentence.contains("this workspace"), "{sentence}");
+    }
+
+    #[test]
+    fn a_recipe_in_a_parent_covers_a_nested_write() {
+        let workspace = scratch("ws-nested");
+        let game = workspace.join("game");
+        let src = game.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut recipe = verify::Recipe {
+            name: "game".into(),
+            build: vec!["true".into()],
+            ..verify::Recipe::default()
+        };
+        recipe.test = vec!["true".into()];
+        verify::save_local(&game, &recipe).unwrap();
+        std::fs::write(src.join("main.js"), "x").unwrap();
+
+        let mut attempts = 0;
+        assert_eq!(
+            gate(
+                Gate::Block,
+                &[src.join("main.js")],
+                &workspace,
+                SystemTime::now(),
+                &mut attempts
+            ),
+            Decision::Silent,
+            "the nearest recipe is the one in game/, found by walking up from game/src"
+        );
+    }
+
+    #[test]
+    fn the_nearest_recipe_wins_over_its_parent() {
+        let workspace = scratch("ws-nearest");
+        let game = workspace.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let mut failing = verify::Recipe {
+            name: "root".into(),
+            build: vec!["true".into()],
+            ..verify::Recipe::default()
+        };
+        failing.test = vec!["exit 1".into()];
+        verify::save_local(&workspace, &failing).unwrap();
+        let mut passing = verify::Recipe {
+            name: "game".into(),
+            build: vec!["true".into()],
+            ..verify::Recipe::default()
+        };
+        passing.test = vec!["true".into()];
+        verify::save_local(&game, &passing).unwrap();
+        std::fs::write(game.join("index.html"), "x").unwrap();
+
+        let mut attempts = 0;
+        assert_eq!(
+            gate(
+                Gate::Warn,
+                &[game.join("index.html")],
+                &workspace,
+                SystemTime::now(),
+                &mut attempts
+            ),
+            Decision::Silent,
+            "the subproject's own promise beats the one its parent made"
+        );
+    }
+
+    #[test]
+    fn the_project_root_is_the_deepest_common_directory() {
+        let workspace = Path::new("/w");
+        let one = vec![std::path::PathBuf::from("/w/game/index.html")];
+        assert_eq!(
+            project_root(&one, workspace),
+            Some(std::path::PathBuf::from("/w/game")),
+            "one file in a subdirectory is a project in that subdirectory"
+        );
+        let nested = vec![
+            std::path::PathBuf::from("/w/game/a.js"),
+            std::path::PathBuf::from("/w/game/src/b.js"),
+        ];
+        assert_eq!(
+            project_root(&nested, workspace),
+            Some(std::path::PathBuf::from("/w/game"))
+        );
+        let scattered = vec![
+            std::path::PathBuf::from("/w/game/a.js"),
+            std::path::PathBuf::from("/w/notes.md"),
+        ];
+        assert_eq!(
+            project_root(&scattered, workspace),
+            Some(std::path::PathBuf::from("/w")),
+            "writes either side of the workspace are the workspace's own"
+        );
+        let outside = vec![std::path::PathBuf::from("/tmp/x")];
+        assert_eq!(project_root(&outside, workspace), None);
     }
 }
