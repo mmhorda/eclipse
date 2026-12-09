@@ -1437,6 +1437,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let slots = vec![RouteSlot {
             name: "local".to_string(),
@@ -1929,6 +1931,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let slots = vec![RouteSlot {
             name: "local".to_string(),
@@ -2015,6 +2019,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let slots = vec![RouteSlot {
             name: "local".into(),
@@ -2073,6 +2079,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let tool = FlareTool::new(
             delegate,
@@ -2129,6 +2137,8 @@ mod tests {
                 lock_wait: std::time::Duration::from_secs(5),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         ));
         let both = vec![
             RouteSlot {

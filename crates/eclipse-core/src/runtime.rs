@@ -665,6 +665,10 @@ fn registry_sharing_model(
                     lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
                 },
                 std::sync::Arc::new(crate::worker::Set::from_config(&cfg.worker)),
+                // `#1296`: a child is not a second kind of run — the gate and the picture shape
+                // are the parent's, taken from the same config fields the agent itself reads.
+                (cfg.agent.verify_gate, workspace.to_path_buf()),
+                cfg.provider.tool_images,
             )
             .with_hooks(hooks),
         );

@@ -459,9 +459,9 @@ pub struct DelegateTool {
     workers: Arc<crate::worker::Set>,
     /// `#1296`: the verify gate every child agent runs under, and the tree it gates. `None` keeps
     /// `Agent::new`'s own default, which is what a hand-built tool has always had.
-    gate: Option<(crate::verify_gate::Gate, std::path::PathBuf)>,
+    gate: (crate::verify_gate::Gate, std::path::PathBuf),
     /// `#1296`: where a child's tool pictures ride the wire (`[provider] tool_images`).
-    tool_images: Option<crate::config::ToolImages>,
+    tool_images: crate::config::ToolImages,
     description: String,
 }
 
@@ -472,6 +472,8 @@ impl DelegateTool {
         store: SessionStore,
         settings: DelegateSettings,
         workers: Arc<crate::worker::Set>,
+        gate: (crate::verify_gate::Gate, std::path::PathBuf),
+        tool_images: crate::config::ToolImages,
     ) -> Self {
         let routes = providers.routes();
         let listed: Vec<String> = routes
@@ -509,8 +511,8 @@ impl DelegateTool {
             store,
             settings,
             workers,
-            gate: None,
-            tool_images: None,
+            gate,
+            tool_images,
             hooks: LoopHooks::default(),
             description,
         }
@@ -525,14 +527,14 @@ impl DelegateTool {
         gate: crate::verify_gate::Gate,
         workspace: std::path::PathBuf,
     ) -> Self {
-        self.gate = Some((gate, workspace));
+        self.gate = (gate, workspace);
         self
     }
 
     /// `#1296`: what a child does with a tool's picture. Without this a child uses the wire shape a
     /// hand-built agent gets, not the operator's `[provider] tool_images`.
     pub fn with_tool_images(mut self, mode: crate::config::ToolImages) -> Self {
-        self.tool_images = Some(mode);
+        self.tool_images = mode;
         self
     }
 
@@ -1099,12 +1101,9 @@ impl DelegateTool {
         // gets — `Gate::Off` and the default wire shape for a tool's picture — so a parent that
         // only delegates never had its child's writes looked at, and a child ignored
         // `[provider] tool_images = "native"`. Both come from the tool that built it.
-        if let Some((gate, workspace)) = &self.gate {
-            child = child.with_verify_gate(*gate, workspace.clone());
-        }
-        if let Some(mode) = self.tool_images {
-            child = child.with_tool_images(mode);
-        }
+        child = child
+            .with_verify_gate(self.gate.0, self.gate.1.clone())
+            .with_tool_images(self.tool_images);
 
         let usage = Mutex::new(Usage::default());
         let marked = ChildApprover {
@@ -1292,6 +1291,8 @@ for line in sys.stdin:
                 lock_wait: Duration::from_secs(1),
             },
             workers,
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         );
         let outcome = tool
             .run_child(
@@ -1444,6 +1445,8 @@ for line in sys.stdin:
                 lock_wait: Duration::from_secs(1),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         )
     }
 
@@ -2211,6 +2214,8 @@ for line in sys.stdin:
                 lock_wait: Duration::from_secs(1),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         )
     }
 
