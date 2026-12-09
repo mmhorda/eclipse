@@ -190,8 +190,15 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn find(&self, name: &str) -> Option<&Installed> {
-        self.installed.iter().find(|i| i.name == name)
+    /// The entry for one installed directory, by the key the ledger is written under (`#1286`).
+    ///
+    /// Name alone is not the key: a skill and a plugin may both be called `x`, they live in
+    /// different directories, and evicting one because the other was installed left its files on
+    /// disk with nothing that remembers where they came from.
+    pub fn find(&self, kind: Kind, name: &str) -> Option<&Installed> {
+        self.installed
+            .iter()
+            .find(|i| i.kind == kind && i.name == name)
     }
 
     /// The entry whose directory is `dir`, for a `list` that wants to name a skill's origin.
@@ -200,7 +207,8 @@ impl Ledger {
     }
 
     fn record(&mut self, entry: Installed) {
-        self.installed.retain(|i| i.name != entry.name);
+        self.installed
+            .retain(|i| i.kind != entry.kind || i.name != entry.name);
         self.installed.push(entry);
     }
 }
@@ -656,13 +664,16 @@ fn origin_of(entry: &Installed) -> Result<Origin, Error> {
 /// Re-fetch `name` at the ref it was installed at.
 ///
 /// A dirty target is a refusal: the edit is the one thing here that cannot be reconstructed, so it
-/// is named rather than overwritten.
-pub fn update(name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Error> {
+/// is named rather than overwritten. `kind` is part of the lookup (`#1286`) — a skill and a plugin
+/// of one name are two entries, and `update` must not pick the other one's directory.
+pub fn update(kind: Kind, name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Error> {
     let mut ledger = Ledger::load(ledger_path)?;
-    let entry = ledger
-        .find(name)
-        .cloned()
-        .ok_or_else(|| Error::Install(format!("`{name}` was not installed by this command")))?;
+    let entry = ledger.find(kind, name).cloned().ok_or_else(|| {
+        Error::Install(format!(
+            "`{name}` was not installed as a {} by this command",
+            kind.noun()
+        ))
+    })?;
     let target = PathBuf::from(&entry.dir);
     if !target.is_dir() {
         return Err(Error::Install(format!(
@@ -835,7 +846,7 @@ mod tests {
         assert!(dest.join("my-skill/SKILL.md").is_file());
 
         let saved = Ledger::load(&ledger).unwrap();
-        let entry = saved.find("my-skill").expect("recorded");
+        let entry = saved.find(Kind::Skill, "my-skill").expect("recorded");
         assert_eq!(entry.digest, digest_dir(&dest.join("my-skill")).unwrap());
         assert_eq!(
             entry.source,
@@ -879,12 +890,16 @@ mod tests {
         commit(&repo, "two");
         let saved = Ledger::load(&ledger).unwrap();
         assert_eq!(
-            saved.find("my-skill").unwrap().commit.as_deref(),
+            saved
+                .find(Kind::Skill, "my-skill")
+                .unwrap()
+                .commit
+                .as_deref(),
             Some(pinned.as_str())
         );
         // The tag still names the commit it named, so an update at `v1` finds nothing to do: that
         // is the pinning property, and it is why the commit is recorded rather than the tag alone.
-        let changed = update("my-skill", &dest, &ledger).unwrap();
+        let changed = update(Kind::Skill, "my-skill", &dest, &ledger).unwrap();
         assert!(matches!(changed, Changed::Same), "{changed:?}");
     }
 
@@ -906,7 +921,7 @@ mod tests {
         .unwrap();
 
         std::fs::write(dest.join("my-skill/notes.txt"), "edited\n").unwrap();
-        let err = update("my-skill", &dest, &ledger).unwrap_err();
+        let err = update(Kind::Skill, "my-skill", &dest, &ledger).unwrap_err();
         assert!(err.to_string().contains("was edited"), "{err}");
         assert!(
             err.to_string().contains("notes.txt"),
@@ -935,11 +950,14 @@ mod tests {
             &ledger,
         )
         .unwrap();
-        assert_eq!(update("my-skill", &dest, &ledger).unwrap(), Changed::Same);
+        assert_eq!(
+            update(Kind::Skill, "my-skill", &dest, &ledger).unwrap(),
+            Changed::Same
+        );
 
         std::fs::write(source.join("notes.txt"), "two\n").unwrap();
         std::fs::write(source.join("extra.md"), "new\n").unwrap();
-        match update("my-skill", &dest, &ledger).unwrap() {
+        match update(Kind::Skill, "my-skill", &dest, &ledger).unwrap() {
             Changed::Replaced {
                 added,
                 changed,
@@ -1243,6 +1261,84 @@ mod tests {
         assert_eq!(
             safe_join(&base, "nested/deeper").unwrap(),
             base.join("nested/deeper").canonicalize().unwrap()
+        );
+    }
+
+    /// `#1286`: the ledger is keyed on `(kind, name)`. A skill and a plugin called `x` are two
+    /// installs, in two directories, and recording the second must not evict the first — that left
+    /// its files on disk with nothing that knew where they came from.
+    #[test]
+    fn a_skill_and_a_plugin_of_one_name_are_two_entries() {
+        let root = temp();
+        let skills = root.0.join("skills");
+        let plugins = root.0.join("plugins");
+        let ledger = root.0.join("state/installed.json");
+
+        let as_skill = root.0.join("src/skill/x");
+        skill(&as_skill, "x");
+        let as_plugin = root.0.join("src/plugin/x");
+        std::fs::create_dir_all(&as_plugin).unwrap();
+        std::fs::write(
+            as_plugin.join("plugin.toml"),
+            "name = \"x\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        install(
+            &Origin::Path(as_skill),
+            Pick::Root,
+            Kind::Skill,
+            &skills,
+            &ledger,
+        )
+        .unwrap();
+        install(
+            &Origin::Path(as_plugin),
+            Pick::Root,
+            Kind::Plugin,
+            &plugins,
+            &ledger,
+        )
+        .unwrap();
+
+        let saved = Ledger::load(&ledger).unwrap();
+        assert_eq!(saved.installed.len(), 2, "{:?}", saved.installed);
+        assert!(saved.find(Kind::Skill, "x").is_some());
+        assert!(saved.find(Kind::Plugin, "x").is_some());
+        assert_eq!(
+            saved.find(Kind::Skill, "x").unwrap().dir,
+            skills.join("x").display().to_string()
+        );
+        assert_eq!(
+            saved.find(Kind::Plugin, "x").unwrap().dir,
+            plugins.join("x").display().to_string()
+        );
+
+        // `update` stays in its lane too: the skill is found under its own kind, and an entry that
+        // is only a plugin is not reachable as a skill.
+        assert_eq!(
+            update(Kind::Skill, "x", &skills, &ledger).unwrap(),
+            Changed::Same
+        );
+        let only_plugin = root.0.join("src/plugin/only-plugin");
+        std::fs::create_dir_all(&only_plugin).unwrap();
+        std::fs::write(
+            only_plugin.join("plugin.toml"),
+            "name = \"only-plugin\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        install(
+            &Origin::Path(only_plugin),
+            Pick::Root,
+            Kind::Plugin,
+            &plugins,
+            &ledger,
+        )
+        .unwrap();
+        let err = update(Kind::Skill, "only-plugin", &skills, &ledger).unwrap_err();
+        assert!(
+            err.to_string().contains("not installed as a skill"),
+            "{err}"
         );
     }
 

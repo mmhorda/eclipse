@@ -100,7 +100,7 @@ pub fn update(
     let mut failures = 0usize;
     let mut rows = Vec::new();
     for name in &names {
-        match skills_install::update(name, &dir, &path) {
+        match skills_install::update(Kind::Plugin, name, &dir, &path) {
             Ok(Changed::Same) => {
                 if !as_json {
                     println!(

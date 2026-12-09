@@ -239,12 +239,19 @@ pub fn update(
     all: bool,
     as_json: bool,
 ) -> Result<()> {
-    use eclipse_core::skills_install::{self, Changed};
+    use eclipse_core::skills_install::{self, Changed, Kind};
     let dest = install_root(cfg)?;
     let ledger = ledger_path(cfg)?;
     let recorded = skills_install::Ledger::load(&ledger)?;
     let names: Vec<String> = match (all, name) {
-        (true, _) => recorded.installed.iter().map(|i| i.name.clone()).collect(),
+        // `#1286`: both CLIs write one ledger, so `--all` is the skills in it, not every entry —
+        // a plugin updated as a skill is a failure the person cannot act on.
+        (true, _) => recorded
+            .installed
+            .iter()
+            .filter(|i| i.kind == Kind::Skill)
+            .map(|i| i.name.clone())
+            .collect(),
         (false, Some(name)) => vec![name.to_string()],
         (false, None) => anyhow::bail!("name a skill, or pass `--all`"),
     };
@@ -255,7 +262,7 @@ pub fn update(
     let mut results = Vec::new();
     let mut failures = 0usize;
     for name in &names {
-        match skills_install::update(name, &dest, &ledger) {
+        match skills_install::update(Kind::Skill, name, &dest, &ledger) {
             Ok(changed) => results.push((name.clone(), changed)),
             Err(e) => {
                 failures += 1;
