@@ -65,6 +65,10 @@ impl Origin {
 ///
 /// The ref is split on the **last** `@`, and only when nothing after it looks like a path, so an
 /// `https://user@host/repo` keeps its user and `git@github.com:u/r` has no ref at all.
+///
+/// This is the one parser for that spelling (`#1273`, `#1285`). `update` used to re-derive the
+/// origin from the ledger with a first-`@` split, which turned every `git@github.com:u/r` install
+/// into `https://git` and left it un-updatable; and nothing stopped a `ref` from being an option.
 pub fn parse_origin(text: &str) -> Result<Origin, Error> {
     let Some(rest) = text.strip_prefix("git:") else {
         let path = PathBuf::from(text);
@@ -84,24 +88,69 @@ pub fn parse_origin(text: &str) -> Result<Origin, Error> {
     if url.trim().is_empty() {
         return Err(Error::Install(format!("`{text}` names no repository")));
     }
+    if let Some(reference) = &reference {
+        check_reference(reference)?;
+    }
+    // `ext::sh -c …` and `file::/…` are git's own transports-with-a-command, and neither is a
+    // repository somebody meant to install a skill from (`#1273`).
+    if url.contains("::") {
+        return Err(Error::Install(format!(
+            "`{url}` contains `::`, which git reads as a transport that runs a command; name an `https://` or `ssh://` repository"
+        )));
+    }
     Ok(Origin::Git {
-        url: expand(&url),
+        url: expand(&url)?,
         reference,
     })
 }
 
-/// `github.com/u/r` is not a URL git can clone; `https://` is the default every host understands.
-fn expand(url: &str) -> String {
-    if url.starts_with("http://")
-        || url.starts_with("https://")
-        || url.starts_with("git://")
-        || url.starts_with("git@")
-        || url.starts_with('/')
-    {
-        url.to_string()
-    } else {
-        format!("https://{url}")
+/// A ref is a name git resolves, never an option it parses (`#1273`).
+///
+/// `git fetch … origin --upload-pack=sh` is `/bin/echo`-proved remote execution: git takes the
+/// argument for an option because it comes before any refspec. The `--` in `fetch` is the
+/// backstop; this is the refusal, and it keeps the ledger from recording an option as a ref.
+fn check_reference(reference: &str) -> Result<(), Error> {
+    if reference.is_empty() {
+        return Err(Error::Install(
+            "the ref is empty; name a branch, a tag or a commit after the `@`".to_string(),
+        ));
     }
+    if reference.starts_with('-') {
+        return Err(Error::Install(format!(
+            "`{reference}` starts with `-`; git would read it as an option, not as a ref — name a branch, a tag or a commit"
+        )));
+    }
+    if reference.contains("::") {
+        return Err(Error::Install(format!(
+            "`{reference}` contains `::`; a ref is a name, not a transport"
+        )));
+    }
+    Ok(())
+}
+
+/// `github.com/u/r` is not a URL git can clone; `https://` is the default every host understands.
+///
+/// `#1297`: `http://` and `git://` were accepted and both are unauthenticated — a checkout that
+/// arrived over one cannot be told from one an attacker wrote. Only `https://`, `ssh://` and the
+/// `git@host:path` scp spelling are transports this command installs from.
+fn expand(url: &str) -> Result<String, Error> {
+    if let Some((scheme, _)) = url.split_once("://") {
+        return match scheme {
+            "https" | "ssh" => Ok(url.to_string()),
+            _ => Err(refuse_scheme(url, scheme)),
+        };
+    }
+    if url.starts_with("git@") || url.starts_with('/') {
+        Ok(url.to_string())
+    } else {
+        Ok(format!("https://{url}"))
+    }
+}
+
+fn refuse_scheme(url: &str, scheme: &str) -> Error {
+    Error::Install(format!(
+        "`{url}` is `{scheme}://`, which is unauthenticated; install from `https://`, `ssh://` or `git@host:path`"
+    ))
 }
 
 /// One installed directory, as the ledger keeps it.
@@ -152,8 +201,15 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn find(&self, name: &str) -> Option<&Installed> {
-        self.installed.iter().find(|i| i.name == name)
+    /// The entry for one installed directory, by the key the ledger is written under (`#1286`).
+    ///
+    /// Name alone is not the key: a skill and a plugin may both be called `x`, they live in
+    /// different directories, and evicting one because the other was installed left its files on
+    /// disk with nothing that remembers where they came from.
+    pub fn find(&self, kind: Kind, name: &str) -> Option<&Installed> {
+        self.installed
+            .iter()
+            .find(|i| i.kind == kind && i.name == name)
     }
 
     /// The entry whose directory is `dir`, for a `list` that wants to name a skill's origin.
@@ -162,9 +218,58 @@ impl Ledger {
     }
 
     fn record(&mut self, entry: Installed) {
-        self.installed.retain(|i| i.name != entry.name);
+        self.installed
+            .retain(|i| i.kind != entry.kind || i.name != entry.name);
         self.installed.push(entry);
     }
+}
+
+/// An advisory lock on a file beside the ledger, held across the read-modify-write (`#1297`).
+///
+/// The ledger write is atomic, but `load` → `record` → `save` is not: two installs that both read
+/// the old ledger and both write it back drop one of the two entries and leave that directory
+/// unmanaged. `flock` is the lock this crate already uses elsewhere — the kernel drops it when the
+/// handle closes, so a process killed mid-install does not leave the ledger locked.
+struct LedgerLock {
+    _guard: std::fs::File,
+}
+
+impl LedgerLock {
+    fn take(ledger: &Path) -> Result<Self, Error> {
+        if let Some(dir) = ledger.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
+        }
+        let mut name = ledger.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let path = ledger.with_file_name(name);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            // Never truncated: the file holds no state, the `flock` on it does.
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| Error::io_write(&path, e))?;
+        lock_exclusive(&file).map_err(|e| Error::io_write(&path, e))?;
+        Ok(Self { _guard: file })
+    }
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // Blocking, not try-lock: the critical section is one JSON write, so the second install waits
+    // for it instead of failing and losing its entry to a race it cannot retry out of.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
+    // Without `flock` the atomic write is all there is, as it was before `#1297`.
+    Ok(())
 }
 
 /// What one install did, for the receipt the command prints.
@@ -182,13 +287,98 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The most a skill may be (`#1297`).
+///
+/// A checkout is fetched into `std::env::temp_dir()`, which is a tmpfs on this host, and nothing
+/// bounded the walk, the copy or the digest that followed: a repository could fill the RAM-backed
+/// filesystem and read every byte of itself into the digest buffer. A skill is text — the largest
+/// in this repository is a few hundred KiB — so these are generous and still finite.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    files: usize,
+    depth: usize,
+    file_bytes: u64,
+    total_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            files: 10_000,
+            depth: 32,
+            file_bytes: 8 * 1024 * 1024,
+            total_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// What one walk or copy has spent so far, checked against [`Limits`].
+struct Budget {
+    limits: Limits,
+    files: usize,
+    bytes: u64,
+}
+
+impl Budget {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            files: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Count one regular file, refusing it whole before it is read or written.
+    fn spend(&mut self, path: &Path, size: u64) -> Result<(), Error> {
+        if size > self.limits.file_bytes {
+            return Err(Error::Install(format!(
+                "`{}` is {size} bytes, past the {} this command copies from one file; refusing it",
+                path.display(),
+                self.limits.file_bytes
+            )));
+        }
+        self.files += 1;
+        self.bytes = self.bytes.saturating_add(size);
+        if self.files > self.limits.files {
+            return Err(Error::Install(format!(
+                "`{}` holds more than {} files; refusing to copy it",
+                path.display(),
+                self.limits.files
+            )));
+        }
+        if self.bytes > self.limits.total_bytes {
+            return Err(Error::Install(format!(
+                "the tree is past {} bytes at `{}`; refusing to copy it",
+                self.limits.total_bytes,
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn descend(&self, depth: usize, path: &Path) -> Result<(), Error> {
+        if depth > self.limits.depth {
+            return Err(Error::Install(format!(
+                "`{}` is nested deeper than {} directories; refusing to walk it",
+                path.display(),
+                self.limits.depth
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A directory's content, as one number: paths and bytes, in sorted order.
 ///
 /// FNV-1a and not a cryptographic hash — nothing here defends against a forged digest, it detects
 /// an edit, and a digest that two processes disagreed about would make every update a refusal.
 pub fn digest_dir(dir: &Path) -> Result<String, Error> {
+    digest_dir_with(dir, Limits::default())
+}
+
+fn digest_dir_with(dir: &Path, limits: Limits) -> Result<String, Error> {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for (rel, path) in walk(dir)? {
+    for (rel, path) in walk_with(dir, limits)? {
         let mut bytes = rel.to_string_lossy().into_owned().into_bytes();
         bytes.push(0);
         bytes.extend(std::fs::read(&path).unwrap_or_default());
@@ -202,10 +392,20 @@ pub fn digest_dir(dir: &Path) -> Result<String, Error> {
 }
 
 /// Every file under `dir`, relative path and absolute path, sorted so the digest is stable.
+///
+/// `#1283`: `path.is_dir()` follows a symlink, so a checkout that ships `loop -> ..` recursed
+/// until the stack gave out and one that ships `ssh -> ~/.ssh` had the keys read into a digest.
+/// `file_type()` is the entry's own type; anything that is not a regular file or a real directory
+/// is refused by name, because a skill the installer cannot enumerate is a skill it cannot verify.
 fn walk(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+    walk_with(dir, Limits::default())
+}
+
+fn walk_with(dir: &Path, limits: Limits) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
+    let mut budget = Budget::new(limits);
     let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((current, depth)) = stack.pop() {
         let entries = std::fs::read_dir(&current).map_err(|e| Error::io(&current, e))?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -214,16 +414,31 @@ fn walk(dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, Error> {
             if entry.file_name() == ".git" {
                 continue;
             }
-            if path.is_dir() {
-                stack.push(path);
-            } else {
+            let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
+            if kind.is_dir() {
+                budget.descend(depth + 1, &path)?;
+                stack.push((path, depth + 1));
+            } else if kind.is_file() {
+                // `DirEntry::metadata` is an `lstat`: the size of the entry, not of a link target.
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                budget.spend(&path, size)?;
                 let rel = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
                 out.push((rel, path));
+            } else {
+                return Err(Error::Install(format!(
+                    "`{}` is not a regular file or a directory (a symlink?); a skill the installer cannot verify is refused",
+                    path.display()
+                )));
             }
         }
     }
     out.sort();
     Ok(out)
+}
+
+/// Refuse a checkout that is already past the ceilings, before anything is copied out of it.
+fn ensure_within(dir: &Path, limits: Limits) -> Result<(), Error> {
+    walk_with(dir, limits).map(|_| ())
 }
 
 /// The files of `dir`, with their sizes: what a receipt and a person both read.
@@ -295,14 +510,21 @@ fn fetch(origin: &Origin) -> Result<Checkout, Error> {
             commit: None,
         }),
         Origin::Git { url, reference } => {
+            // `#1273`: a ref that reached a ledger written by an older version must not reach git
+            // as an option either — refuse before `git init` runs.
+            if let Some(reference) = reference {
+                check_reference(reference)?;
+            }
             let guard = TempDir::new("fetch")?;
             git(&["init", "--quiet"], &guard.0)?;
             git(&["remote", "add", "origin", url], &guard.0)?;
             // Fetched by name: `--depth 1` on a branch or a tag is one commit, and a full SHA is
             // fetched directly. Without one, the default branch.
             let refspec = reference.clone().unwrap_or_else(|| "HEAD".to_string());
+            // `--` before the remote (`#1273`): everything after it is a repository and a refspec,
+            // so a ref can never be parsed as an option again, whatever the ledger holds.
             git(
-                &["fetch", "--quiet", "--depth", "1", "origin", &refspec],
+                &["fetch", "--quiet", "--depth", "1", "--", "origin", &refspec],
                 &guard.0,
             )?;
             git(&["checkout", "--quiet", "FETCH_HEAD"], &guard.0)?;
@@ -362,7 +584,12 @@ fn place(
     // directory that looks installed.
     let stage = dest.join(format!(".{name}.installing"));
     let _ = std::fs::remove_dir_all(&stage);
-    copy_tree(from, &stage)?;
+    // A refused copy (a symlink in the checkout, `#1283`) must not leave the staging directory
+    // behind: the next install would remove it, but until then the tree says something is coming.
+    if let Err(e) = copy_tree(from, &stage) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
     if let Err(e) = verify(&stage, kind) {
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
@@ -428,7 +655,20 @@ fn verify(dir: &Path, kind: Kind) -> Result<(), Error> {
     Ok(())
 }
 
+/// Copy a directory tree, refusing anything the installer could not have put there.
+///
+/// `#1283`: `path.is_dir()` and `std::fs::copy` both follow a symlink, so `ssh -> ~/.ssh` copied
+/// key material into the installed skill and `loop -> ..` recursed until the disk filled. The
+/// entry's own `file_type` decides; a symlink is refused by name rather than copied.
 fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
+    copy_tree_with(from, to, Limits::default())
+}
+
+fn copy_tree_with(from: &Path, to: &Path, limits: Limits) -> Result<(), Error> {
+    copy_into(from, to, &mut Budget::new(limits), 0)
+}
+
+fn copy_into(from: &Path, to: &Path, budget: &mut Budget, depth: usize) -> Result<(), Error> {
     std::fs::create_dir_all(to).map_err(|e| Error::io_write(to, e))?;
     for entry in std::fs::read_dir(from)
         .map_err(|e| Error::io(from, e))?
@@ -440,10 +680,20 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), Error> {
             continue;
         }
         let target = to.join(&name);
-        if path.is_dir() {
-            copy_tree(&path, &target)?;
-        } else {
+        let kind = entry.file_type().map_err(|e| Error::io(&path, e))?;
+        if kind.is_dir() {
+            budget.descend(depth + 1, &path)?;
+            copy_into(&path, &target, budget, depth + 1)?;
+        } else if kind.is_file() {
+            // Counted before the copy, so a tree past its ceiling is refused before it is on disk.
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            budget.spend(&path, size)?;
             std::fs::copy(&path, &target).map_err(|e| Error::io_write(&target, e))?;
+        } else {
+            return Err(Error::Install(format!(
+                "`{}` is not a regular file or a directory (a symlink?); refusing to copy it",
+                path.display()
+            )));
         }
     }
     Ok(())
@@ -458,6 +708,9 @@ pub fn install(
     ledger_path: &Path,
 ) -> Result<Vec<Done>, Error> {
     let checkout = fetch(origin)?;
+    // `#1297`: a checkout lives on a tmpfs until it is copied, so its size is a ceiling before
+    // anything is read out of it — for `Pick::Named` as well as for the whole repository.
+    ensure_within(&checkout.dir, Limits::default())?;
     let picks: Vec<PathBuf> = match &pick {
         Pick::Root => vec![checkout.dir.clone()],
         Pick::Named(name) => vec![safe_join(&checkout.dir, name)?],
@@ -470,6 +723,9 @@ pub fn install(
         return Err(Error::Install("the set names nothing".to_string()));
     }
 
+    // `#1297`: the ledger is read, modified and written back under one lock, so two installs in
+    // flight add two entries instead of one evicting the other.
+    let _lock = LedgerLock::take(ledger_path)?;
     let mut ledger = Ledger::load(ledger_path)?;
     let mut placed: Vec<Installed> = Vec::new();
     for from in picks {
@@ -498,7 +754,9 @@ pub fn install(
 /// A path inside the source that cannot escape it.
 ///
 /// The names come from a `skills.json` in somebody else's repository, so `../../etc` is a thing
-/// that will be tried.
+/// that will be tried — and so is `escape`, a symlink to `/etc` (`#1284`). The lexical pass is the
+/// fast refusal; the canonical comparison is the one that holds, because a component that is a
+/// symlink passes every lexical check and resolves wherever it likes.
 fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, Error> {
     let candidate = Path::new(rel);
     if candidate.is_absolute() {
@@ -519,7 +777,16 @@ fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, Error> {
             "the source has no directory `{rel}`"
         )));
     }
-    Ok(joined)
+    let base = std::fs::canonicalize(base).map_err(|e| Error::io(base, e))?;
+    let resolved = std::fs::canonicalize(&joined).map_err(|e| Error::io(&joined, e))?;
+    if !resolved.starts_with(&base) {
+        return Err(Error::Install(format!(
+            "`{rel}` resolves to {}, outside the source {}; a source may only name a directory inside itself",
+            resolved.display(),
+            base.display()
+        )));
+    }
+    Ok(resolved)
 }
 
 /// The skills a source's `skills.json` names.
@@ -553,16 +820,67 @@ pub enum Changed {
     },
 }
 
+/// The origin a ledger entry was installed from, read back with the parser that wrote it.
+///
+/// `#1285`: `update` re-derived this by hand and split on the **first** `@`, so a `git@…` origin
+/// became `https://git` and an `https://user@host` one became `https://user` — every such skill
+/// failed to update with a message naming a host that does not exist. The ledger stores
+/// `Origin::describe()`, so `parse_origin` is the exact inverse of what wrote it.
+fn origin_of(entry: &Installed) -> Result<Origin, Error> {
+    if entry.source.starts_with("git:") {
+        parse_origin(&entry.source)
+    } else {
+        // A path origin is recorded as the canonical path it was copied from. It is not a URL,
+        // and `parse_origin`'s "must still exist" rule would turn a removed source into a
+        // grammar error instead of the fetch failure it is.
+        Ok(Origin::Path(PathBuf::from(&entry.source)))
+    }
+}
+
+/// Move `stage` into `target`, keeping the old `target` at `backup` until the swap has worked.
+///
+/// `#1297`: these were two renames and no way back, so a failure on the second left the installed
+/// skill nowhere — the directory was `.previous` and nothing named it, while the ledger still said
+/// the skill was installed.
+fn swap_in(target: &Path, stage: &Path, backup: &Path) -> Result<(), Error> {
+    std::fs::rename(target, backup).map_err(|e| Error::io_write(target, e))?;
+    if let Err(e) = std::fs::rename(stage, target) {
+        // Put the installed copy back before returning: an update that failed leaves the skill it
+        // was updating exactly as it was.
+        let restored = std::fs::rename(backup, target);
+        let _ = std::fs::remove_dir_all(stage);
+        return Err(Error::Install(format!(
+            "`{}` could not be replaced ({e}); {}",
+            target.display(),
+            if restored.is_ok() {
+                "the installed copy is unchanged".to_string()
+            } else {
+                format!(
+                    "the installed copy is at {} — move it back by hand",
+                    backup.display()
+                )
+            }
+        )));
+    }
+    Ok(())
+}
+
 /// Re-fetch `name` at the ref it was installed at.
 ///
 /// A dirty target is a refusal: the edit is the one thing here that cannot be reconstructed, so it
-/// is named rather than overwritten.
-pub fn update(name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Error> {
+/// is named rather than overwritten. `kind` is part of the lookup (`#1286`) — a skill and a plugin
+/// of one name are two entries, and `update` must not pick the other one's directory.
+pub fn update(kind: Kind, name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Error> {
+    // `#1297`: an update reads the ledger, rewrites a directory and writes the ledger back. Two of
+    // them at once would interleave both, so the whole of it is one critical section.
+    let _lock = LedgerLock::take(ledger_path)?;
     let mut ledger = Ledger::load(ledger_path)?;
-    let entry = ledger
-        .find(name)
-        .cloned()
-        .ok_or_else(|| Error::Install(format!("`{name}` was not installed by this command")))?;
+    let entry = ledger.find(kind, name).cloned().ok_or_else(|| {
+        Error::Install(format!(
+            "`{name}` was not installed as a {} by this command",
+            kind.noun()
+        ))
+    })?;
     let target = PathBuf::from(&entry.dir);
     if !target.is_dir() {
         return Err(Error::Install(format!(
@@ -571,14 +889,9 @@ pub fn update(name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Er
         )));
     }
 
-    let origin = match entry.source.strip_prefix("git:") {
-        Some(rest) => Origin::Git {
-            url: expand(rest.split('@').next().unwrap_or(rest)),
-            reference: entry.reference.clone(),
-        },
-        None => Origin::Path(PathBuf::from(&entry.source)),
-    };
+    let origin = origin_of(&entry)?;
     let checkout = fetch(&origin)?;
+    ensure_within(&checkout.dir, Limits::default())?;
     // The same name has to be found again in the source: a directory named for the skill, else the
     // source root (a `Pick::Root` install).
     let from = if checkout.dir.join(name).is_dir() {
@@ -649,23 +962,38 @@ pub fn update(name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Er
 
     let stage = dest.join(format!(".{name}.updating"));
     let _ = std::fs::remove_dir_all(&stage);
-    copy_tree(&from, &stage)?;
+    if let Err(e) = copy_tree(&from, &stage) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
     if let Err(e) = verify(&stage, entry.kind) {
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
     }
     let backup = dest.join(format!(".{name}.previous"));
     let _ = std::fs::remove_dir_all(&backup);
-    std::fs::rename(&target, &backup).map_err(|e| Error::io_write(&target, e))?;
-    std::fs::rename(&stage, &target).map_err(|e| Error::io_write(&target, e))?;
-    let _ = std::fs::remove_dir_all(&backup);
+    swap_in(&target, &stage, &backup)?;
 
     let mut entry = entry;
     entry.digest = digest_dir(&target)?;
     entry.commit = checkout.commit.clone();
     entry.installed_ms = now_ms();
     ledger.record(entry);
-    ledger.save(ledger_path)?;
+    if let Err(e) = ledger.save(ledger_path) {
+        // The new copy is on disk and the ledger still holds the old digest, which the dirty check
+        // would then report as a local edit forever (`#1297`): put the installed copy back.
+        let _ = std::fs::remove_dir_all(&target);
+        let restored = std::fs::rename(&backup, &target);
+        return Err(if restored.is_ok() {
+            e
+        } else {
+            Error::Install(format!(
+                "the ledger could not be saved ({e}) and the previous copy is at {}",
+                backup.display()
+            ))
+        });
+    }
+    let _ = std::fs::remove_dir_all(&backup);
     Ok(Changed::Replaced {
         added,
         changed,
@@ -738,7 +1066,7 @@ mod tests {
         assert!(dest.join("my-skill/SKILL.md").is_file());
 
         let saved = Ledger::load(&ledger).unwrap();
-        let entry = saved.find("my-skill").expect("recorded");
+        let entry = saved.find(Kind::Skill, "my-skill").expect("recorded");
         assert_eq!(entry.digest, digest_dir(&dest.join("my-skill")).unwrap());
         assert_eq!(
             entry.source,
@@ -782,12 +1110,16 @@ mod tests {
         commit(&repo, "two");
         let saved = Ledger::load(&ledger).unwrap();
         assert_eq!(
-            saved.find("my-skill").unwrap().commit.as_deref(),
+            saved
+                .find(Kind::Skill, "my-skill")
+                .unwrap()
+                .commit
+                .as_deref(),
             Some(pinned.as_str())
         );
         // The tag still names the commit it named, so an update at `v1` finds nothing to do: that
         // is the pinning property, and it is why the commit is recorded rather than the tag alone.
-        let changed = update("my-skill", &dest, &ledger).unwrap();
+        let changed = update(Kind::Skill, "my-skill", &dest, &ledger).unwrap();
         assert!(matches!(changed, Changed::Same), "{changed:?}");
     }
 
@@ -809,7 +1141,7 @@ mod tests {
         .unwrap();
 
         std::fs::write(dest.join("my-skill/notes.txt"), "edited\n").unwrap();
-        let err = update("my-skill", &dest, &ledger).unwrap_err();
+        let err = update(Kind::Skill, "my-skill", &dest, &ledger).unwrap_err();
         assert!(err.to_string().contains("was edited"), "{err}");
         assert!(
             err.to_string().contains("notes.txt"),
@@ -838,11 +1170,14 @@ mod tests {
             &ledger,
         )
         .unwrap();
-        assert_eq!(update("my-skill", &dest, &ledger).unwrap(), Changed::Same);
+        assert_eq!(
+            update(Kind::Skill, "my-skill", &dest, &ledger).unwrap(),
+            Changed::Same
+        );
 
         std::fs::write(source.join("notes.txt"), "two\n").unwrap();
         std::fs::write(source.join("extra.md"), "new\n").unwrap();
-        match update("my-skill", &dest, &ledger).unwrap() {
+        match update(Kind::Skill, "my-skill", &dest, &ledger).unwrap() {
             Changed::Replaced {
                 added,
                 changed,
@@ -998,6 +1333,380 @@ mod tests {
                 "{bad}: {text}"
             );
         }
+    }
+
+    /// `#1273`: a ref reaches `git fetch` as an argument, and git parses `--upload-pack=sh` there
+    /// as an option — `/bin/echo`-proved remote execution from one pasted `skills install`
+    /// argument. The refusal is in the parser, before any process exists.
+    #[test]
+    fn a_ref_that_looks_like_an_option_is_refused() {
+        for bad in [
+            "git:github.com/u/r@--upload-pack=sh",
+            "git:github.com/u/r@-c",
+            "git:https://host/u/r.git@--depth=0",
+            "git:ext::sh -c touch /tmp/pwned",
+            "git:file::/tmp/repo",
+            "git:github.com/u/r@",
+        ] {
+            let err = parse_origin(bad).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("option")
+                    || text.contains("`::`")
+                    || text.contains("empty")
+                    || text.contains("transport"),
+                "{bad}: {text}"
+            );
+        }
+        // The backstop as well: an origin built by hand — a ledger written by an older version —
+        // is refused before `git init` runs, not after git has parsed the ref.
+        let err = fetch(&Origin::Git {
+            url: "/nonexistent/repository".to_string(),
+            reference: Some("--upload-pack=/bin/echo".to_string()),
+        })
+        .map(|_| ())
+        .unwrap_err();
+        assert!(err.to_string().contains("option"), "{err}");
+        // A ref that is a name still parses.
+        assert!(parse_origin("git:github.com/u/r@v1.2.3").is_ok());
+        assert!(parse_origin("git:github.com/u/r@main").is_ok());
+    }
+
+    /// `#1285`: the ledger stores `Origin::describe()`, so parsing it back has to give the same
+    /// origin — for an SSH spelling, a URL with a user, and one with a ref.
+    #[test]
+    fn the_origin_a_ledger_records_parses_back_to_itself() {
+        for text in [
+            "git:git@github.com:u/r",
+            "git:https://user@host/r.git",
+            "git:https://host/r.git@v1",
+        ] {
+            let parsed = parse_origin(text).unwrap();
+            assert_eq!(parsed.describe(), text, "{text}");
+            assert_eq!(origin_of(&entry_from(text)).unwrap(), parsed, "{text}");
+        }
+        // The defect itself: a first-`@` split turned this into `https://git`.
+        let ssh = entry_from("git:git@github.com:u/r@v2");
+        match origin_of(&ssh).unwrap() {
+            Origin::Git { url, reference } => {
+                assert_eq!(url, "git@github.com:u/r");
+                assert_eq!(reference.as_deref(), Some("v2"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The ledger row `text` would have produced, for the round-trip test above.
+    fn entry_from(source: &str) -> Installed {
+        Installed {
+            kind: Kind::Skill,
+            name: "r".to_string(),
+            dir: "/skills/r".to_string(),
+            source: source.to_string(),
+            reference: None,
+            commit: None,
+            installed_ms: 0,
+            digest: String::new(),
+        }
+    }
+
+    /// `#1283`: a checkout that ships a symlink is not installed. `is_dir()`/`fs::copy` followed
+    /// the link, so `ssh -> ~/.ssh` put key material in the skill and `loop -> ..` recursed; the
+    /// entry's own type is what decides now, and the refusal names the path.
+    #[test]
+    fn a_checkout_that_ships_a_symlink_is_refused() {
+        let root = temp();
+        let dest = root.0.join("skills");
+        let ledger = root.0.join("state/installed.json");
+        let outside = root.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("id_ed25519"), "PRIVATE KEY\n").unwrap();
+
+        // A directory link that leaves the checkout.
+        let source = root.0.join("library/escape");
+        skill(&source, "escape");
+        std::os::unix::fs::symlink(&outside, source.join("keys")).unwrap();
+        let err = install(
+            &Origin::Path(source),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("keys"), "{err}");
+        assert!(
+            !dest.join("escape").exists() && !dest.join(".escape.installing").exists(),
+            "nothing was installed and no staging was left"
+        );
+
+        // A link to a file, and a link that loops: both are refused rather than followed or
+        // recursed into.
+        for (name, target) in [
+            ("alias", PathBuf::from("notes.txt")),
+            ("loop", PathBuf::from(".")),
+        ] {
+            let source = root.0.join(format!("library/{name}-skill"));
+            skill(&source, name);
+            std::os::unix::fs::symlink(&target, source.join(name)).unwrap();
+            let err = install(
+                &Origin::Path(source),
+                Pick::Root,
+                Kind::Skill,
+                &dest,
+                &ledger,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(name), "{name}: {err}");
+        }
+    }
+
+    /// `#1284`: a `skills.json` names `escape`, a symlink out of the checkout — every lexical
+    /// check passes and the resolved path is what catches it. A nested real directory still works.
+    #[test]
+    fn a_name_that_resolves_through_a_symlink_is_refused() {
+        let root = temp();
+        let base = root.0.join("repo");
+        std::fs::create_dir_all(base.join("nested/deeper")).unwrap();
+        std::fs::create_dir_all(root.0.join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.0.join("outside"), base.join("escape")).unwrap();
+
+        let err = safe_join(&base, "escape").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("outside the source"), "{text}");
+        assert!(
+            text.contains(&root.0.join("outside").display().to_string()),
+            "names the resolved path: {text}"
+        );
+        assert_eq!(
+            safe_join(&base, "nested/deeper").unwrap(),
+            base.join("nested/deeper").canonicalize().unwrap()
+        );
+    }
+
+    /// `#1286`: the ledger is keyed on `(kind, name)`. A skill and a plugin called `x` are two
+    /// installs, in two directories, and recording the second must not evict the first — that left
+    /// its files on disk with nothing that knew where they came from.
+    #[test]
+    fn a_skill_and_a_plugin_of_one_name_are_two_entries() {
+        let root = temp();
+        let skills = root.0.join("skills");
+        let plugins = root.0.join("plugins");
+        let ledger = root.0.join("state/installed.json");
+
+        let as_skill = root.0.join("src/skill/x");
+        skill(&as_skill, "x");
+        let as_plugin = root.0.join("src/plugin/x");
+        std::fs::create_dir_all(&as_plugin).unwrap();
+        std::fs::write(
+            as_plugin.join("plugin.toml"),
+            "name = \"x\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        install(
+            &Origin::Path(as_skill),
+            Pick::Root,
+            Kind::Skill,
+            &skills,
+            &ledger,
+        )
+        .unwrap();
+        install(
+            &Origin::Path(as_plugin),
+            Pick::Root,
+            Kind::Plugin,
+            &plugins,
+            &ledger,
+        )
+        .unwrap();
+
+        let saved = Ledger::load(&ledger).unwrap();
+        assert_eq!(saved.installed.len(), 2, "{:?}", saved.installed);
+        assert!(saved.find(Kind::Skill, "x").is_some());
+        assert!(saved.find(Kind::Plugin, "x").is_some());
+        assert_eq!(
+            saved.find(Kind::Skill, "x").unwrap().dir,
+            skills.join("x").display().to_string()
+        );
+        assert_eq!(
+            saved.find(Kind::Plugin, "x").unwrap().dir,
+            plugins.join("x").display().to_string()
+        );
+
+        // `update` stays in its lane too: the skill is found under its own kind, and an entry that
+        // is only a plugin is not reachable as a skill.
+        assert_eq!(
+            update(Kind::Skill, "x", &skills, &ledger).unwrap(),
+            Changed::Same
+        );
+        let only_plugin = root.0.join("src/plugin/only-plugin");
+        std::fs::create_dir_all(&only_plugin).unwrap();
+        std::fs::write(
+            only_plugin.join("plugin.toml"),
+            "name = \"only-plugin\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        install(
+            &Origin::Path(only_plugin),
+            Pick::Root,
+            Kind::Plugin,
+            &plugins,
+            &ledger,
+        )
+        .unwrap();
+        let err = update(Kind::Skill, "only-plugin", &skills, &ledger).unwrap_err();
+        assert!(
+            err.to_string().contains("not installed as a skill"),
+            "{err}"
+        );
+    }
+
+    /// `#1297`: the second rename fails and the installed copy is put back. Proven directly on the
+    /// swap, because the failure a person hits — a stage that vanished, a full disk — is not
+    /// something a test can arrange through a public entry point.
+    #[test]
+    fn a_second_rename_that_fails_puts_the_installed_copy_back() {
+        let root = temp();
+        let dest = root.0.join("skills");
+        let target = dest.join("my-skill");
+        skill(&target, "my-skill");
+        let stage = dest.join(".my-skill.updating");
+        let backup = dest.join(".my-skill.previous");
+        // No stage on disk: the rename into place fails with ENOENT.
+        let err = swap_in(&target, &stage, &backup).unwrap_err();
+        assert!(err.to_string().contains("unchanged"), "{err}");
+        assert!(
+            target.join("SKILL.md").is_file(),
+            "the installed copy is back where it was"
+        );
+        assert!(!backup.exists(), "and nothing is left in `.previous`");
+    }
+
+    /// `#1297`: the ledger's read-modify-write is exclusive, so two installs that overlap both
+    /// survive in it instead of the second reading a ledger the first has not written yet.
+    #[test]
+    fn the_ledger_is_locked_across_the_read_modify_write() {
+        let root = temp();
+        let ledger = root.0.join("state/installed.json");
+        let held = LedgerLock::take(&ledger).unwrap();
+        assert!(
+            ledger.with_file_name("installed.json.lock").exists(),
+            "the lock lives beside the ledger"
+        );
+
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (added, added_rx) = std::sync::mpsc::channel();
+        let path = ledger.clone();
+        let skills = root.0.join("skills");
+        let source = root.0.join("src/late");
+        skill(&source, "late");
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let done = install(
+                &Origin::Path(source),
+                Pick::Root,
+                Kind::Skill,
+                &skills,
+                &path,
+            );
+            added.send(()).unwrap();
+            done
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            added_rx
+                .recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "the install must wait for the ledger, not write past it"
+        );
+        drop(held);
+        added_rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(Ledger::load(&ledger).unwrap().installed.len(), 1);
+    }
+
+    /// `#1297`: `http://` and `git://` are unauthenticated, so nothing is installed over them.
+    #[test]
+    fn only_authenticated_transports_are_accepted() {
+        for bad in [
+            "git:http://host/u/r",
+            "git:git://host/u/r",
+            "git:ftp://host/u/r",
+        ] {
+            let err = parse_origin(bad).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("unauthenticated") || text.contains("https://"),
+                "{bad}: {text}"
+            );
+        }
+        for good in [
+            "git:https://host/u/r",
+            "git:ssh://git@host/u/r",
+            "git:git@github.com:u/r",
+            "git:host/u/r",
+        ] {
+            assert!(parse_origin(good).is_ok(), "{good}");
+        }
+    }
+
+    /// `#1297`: a copy stops at its ceiling. The limit is injected small, so the test proves the
+    /// refusal without writing a huge file anywhere.
+    #[test]
+    fn a_copy_past_its_ceiling_is_refused() {
+        let root = temp();
+        let from = root.0.join("src/plain");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("five.txt"), "12345").unwrap();
+
+        let to = root.0.join("out");
+        let tiny = Limits {
+            file_bytes: 4,
+            ..Limits::default()
+        };
+        let err = copy_tree_with(&from, &to, tiny).unwrap_err();
+        assert!(err.to_string().contains("five.txt"), "{err}");
+        assert!(!to.join("five.txt").exists(), "nothing was copied");
+
+        // The same ceiling holds for the digest, which used to read every file whole.
+        let err = digest_dir_with(&from, tiny).unwrap_err();
+        assert!(err.to_string().contains("five.txt"), "{err}");
+    }
+
+    /// `#1297`: file count and depth are ceilings too — a tree that is not a skill is refused
+    /// instead of walked, copied and digested.
+    #[test]
+    fn a_tree_past_its_count_or_depth_ceiling_is_refused() {
+        let root = temp();
+        let flat = root.0.join("src/flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(flat.join(name), "x").unwrap();
+        }
+        let one_file = Limits {
+            files: 1,
+            ..Limits::default()
+        };
+        let err = walk_with(&flat, one_file).unwrap_err();
+        assert!(err.to_string().contains("more than 1 files"), "{err}");
+
+        let deep = root.0.join("src/deep/one/two");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), "x").unwrap();
+        let shallow = Limits {
+            depth: 1,
+            ..Limits::default()
+        };
+        // The checkout is held to the same depth: `install` refuses where it fetched from.
+        let err = ensure_within(&root.0.join("src/deep"), shallow).unwrap_err();
+        assert!(err.to_string().contains("nested deeper"), "{err}");
+        let err = walk_with(&root.0.join("src/deep"), shallow).unwrap_err();
+        assert!(err.to_string().contains("nested deeper"), "{err}");
     }
 
     /// `#1199`: the spelling a person types round-trips, including a URL that carries a user.
