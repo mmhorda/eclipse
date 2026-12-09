@@ -47,6 +47,20 @@ const TICK: Duration = Duration::from_millis(50);
 /// Lines of a worker's stderr kept for the failure sentence.
 const STDERR_LINES: usize = 40;
 
+/// The most bytes one line of a worker's output may hold (`#1280`).
+///
+/// `BufReader::lines()` allocated for whatever it found before a newline, so one line with no
+/// newline in it was a whole resident heap, and the stderr tail grew the same way. `mcp.rs` learned
+/// this lesson first (`#418`, `MAX_LINE`); this is the same ceiling for the same reason.
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How many of a worker's lines may wait between its reader thread and [`Worker::drive`] (`#1280`).
+///
+/// The queue was unbounded, so a worker that flooded lines while `drive` sat in `gate.ask()` queued
+/// every one of them. A full queue now stops the reader, and a stopped reader stops the worker on
+/// its next write: back-pressure instead of growth.
+const LINE_QUEUE: usize = 64;
+
 /// Where a worker's events go: the same sink a turn's own events ride (`#1188`).
 ///
 /// A newtype only because [`crate::tools::RunScope`] carries it and a bare `Arc<dyn Fn>` is the
@@ -440,11 +454,23 @@ impl Acp {
             .map(|id| id.to_string().trim_matches('"').to_string())
             .unwrap_or_default();
         let call = params.get("toolCall").cloned().unwrap_or(Value::Null);
+        let allow = select_option(params, "allow");
+        if allow.is_none() {
+            // `#1296`: the agent offered no way to say yes, so a card could only be answered
+            // `cancelled` whatever the person pressed. Refuse here, in the protocol's own words,
+            // and never put the question to anybody.
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": value.get("id").cloned().unwrap_or(Value::Null),
+                "result": {"outcome": {"outcome": "cancelled"}},
+            });
+            return vec![Out::Write(reply.to_string())];
+        }
         self.options.insert(
             id.clone(),
             Permission {
                 reply_to: value.get("id").cloned().unwrap_or(Value::Null),
-                allow: select_option(params, "allow"),
+                allow,
             },
         );
         vec![Out::Event(Event::Permission {
@@ -606,18 +632,35 @@ impl Adapter for Acp {
 }
 
 /// The option id an allow should select, if the agent offered one.
+///
+/// `#1296`: `allow_once` wins over `allow_always`. An approval a person gave once must not become a
+/// standing one because the agent happened to list its standing option first — the order of the
+/// agent's list is not a statement about what the person agreed to. Any other `allow*` comes next,
+/// in the agent's own order.
 fn select_option(params: &Value, family: &str) -> Option<String> {
-    params
-        .get("options")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|option| {
-            option
-                .get("kind")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.starts_with(family))
-        })
-        .and_then(|option| option.get("optionId"))
+    let options = params.get("options").and_then(Value::as_array)?;
+    let mut best: Option<(u8, &Value)> = None;
+    for option in options {
+        let Some(kind) = option.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        if !kind.starts_with(family) {
+            continue;
+        }
+        let rank = match kind {
+            "allow_once" => 0,
+            "allow_always" => 2,
+            _ => 1,
+        };
+        let better = match best {
+            Some((kept, _)) => rank < kept,
+            None => true,
+        };
+        if better {
+            best = Some((rank, option));
+        }
+    }
+    best.and_then(|(_, option)| option.get("optionId"))
         .and_then(Value::as_str)
         .map(str::to_string)
 }
@@ -711,6 +754,56 @@ fn text_of(value: &Value, key: &str) -> String {
         .to_string()
 }
 
+/// One line off a pipe, or the fact that it was too long to keep.
+enum Line {
+    Text(String),
+    TooLong(usize),
+}
+
+/// Read one `\n`-terminated line without ever holding more than `max` bytes of it.
+///
+/// `read_until` and `lines()` both grow a `Vec` to whatever the writer sent; this consumes the
+/// buffer as it goes and keeps counting past the cap, so a worker that writes a gigabyte without a
+/// newline costs a counter rather than the machine's memory (`#1280`).
+fn read_line_capped<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<Line>> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut seen = 0usize;
+    let mut over = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if seen == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = avail.iter().position(|b| *b == b'\n');
+        let take = newline.unwrap_or(avail.len());
+        seen += take;
+        if !over {
+            if kept.len() + take > max {
+                over = true;
+                kept.clear();
+            } else {
+                kept.extend_from_slice(&avail[..take]);
+            }
+        }
+        match newline {
+            Some(_) => {
+                reader.consume(take + 1);
+                break;
+            }
+            None => reader.consume(take),
+        }
+    }
+    if over {
+        return Ok(Some(Line::TooLong(seen)));
+    }
+    Ok(Some(Line::Text(
+        String::from_utf8_lossy(&kept).into_owned(),
+    )))
+}
+
 /// Why a worker run ended badly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -736,12 +829,16 @@ pub struct Worker {
     /// `None` once the worker has been told to stop: closing it is the end of the session for a
     /// line protocol, and a worker that only ends on EOF (most of them) needs it.
     stdin: Option<ChildStdin>,
-    lines: Receiver<std::io::Result<String>>,
+    /// What the reader thread sends: a line, or the sentence that says why there will be no more.
+    lines: Receiver<Result<String, String>>,
     stderr: Arc<Mutex<Vec<String>>>,
     adapter: Box<dyn Adapter>,
     /// `toolCallId` → name, so a result the protocol left unnamed still draws as the call did.
     names: HashMap<String, String>,
     timeout: Duration,
+    /// `#1278`: what this entry says a permission request may do without asking, carried from the
+    /// `[[worker]]` it was started from so the card is not always the answer.
+    policy: Policy,
     stopped: bool,
 }
 
@@ -785,26 +882,55 @@ impl Worker {
             .take()
             .ok_or_else(|| format!("worker `{}` has no stdout", spec.name))?;
         let stderr = Arc::new(Mutex::new(Vec::new()));
-        let (tx, lines) = std::sync::mpsc::channel();
+        let (tx, lines) = std::sync::mpsc::sync_channel(LINE_QUEUE);
+        let who = spec.name.clone();
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let ended = line.is_err();
-                if tx.send(line).is_err() || ended {
-                    break;
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+                    Ok(Some(Line::Text(line))) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    // `#1280`: a line this build cannot hold is a run it cannot finish. Saying so
+                    // names the ceiling instead of the heap that would have held the line.
+                    Ok(Some(Line::TooLong(bytes))) => {
+                        let _ = tx.send(Err(format!(
+                            "worker `{who}` printed {bytes} bytes with no newline in one line; \
+                             the ceiling is {MAX_LINE_BYTES} bytes, so the run was stopped"
+                        )));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("could not read from worker `{who}`: {e}")));
+                        break;
+                    }
                 }
             }
         });
         if let Some(mut err) = child.stderr.take() {
             let tail = Arc::clone(&stderr);
             std::thread::spawn(move || {
-                let reader = BufReader::new(&mut err);
-                for line in reader.lines().map_while(Result::ok) {
+                let mut reader = BufReader::new(&mut err);
+                let keep = |line: String| {
                     if let Ok(mut held) = tail.lock() {
                         held.push(line);
                         if held.len() > STDERR_LINES {
                             held.remove(0);
                         }
+                    }
+                };
+                loop {
+                    match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+                        Ok(Some(Line::Text(line))) => keep(line),
+                        // The tail is a failure sentence, not a log: a line this build cannot hold
+                        // is dropped in place rather than buffered (`#1280`).
+                        Ok(Some(Line::TooLong(bytes))) => {
+                            keep(format!("[{bytes} bytes of stderr on one line, dropped]"))
+                        }
+                        Ok(None) | Err(_) => break,
                     }
                 }
             });
@@ -822,6 +948,7 @@ impl Worker {
             adapter,
             names: HashMap::new(),
             timeout: spec.timeout(),
+            policy: spec.policy,
             stopped: false,
         })
     }
@@ -880,12 +1007,7 @@ impl Worker {
             }
             match self.lines.recv_timeout(left.min(TICK)) {
                 Ok(Ok(line)) => return Ok(Some(line)),
-                Ok(Err(e)) => {
-                    return Err(Failure {
-                        why: format!("could not read from worker `{}`: {e}", self.name),
-                        exit: None,
-                    })
-                }
+                Ok(Err(why)) => return Err(Failure { why, exit: None }),
                 Err(RecvTimeoutError::Timeout) => continue,
                 // The reader thread is gone: stdout closed.
                 Err(RecvTimeoutError::Disconnected) => return Ok(None),
@@ -1003,8 +1125,29 @@ impl Worker {
                 summary,
                 arguments,
             } => {
-                let pending = Pending::new(id.clone(), tool, summary, arguments.to_string());
-                let decision = gate.ask(pending);
+                // `#1279`: the identity a card shows is this build's, not the worker's. The
+                // protocol's own id is kept for `answer` — a reply has to name the request the
+                // worker made — while the card names the program that is asking, and its id
+                // cannot collide with a builtin's when `approvals::Recorded` replays it.
+                let summary = format!("worker `{}`: {summary}", self.name);
+                let pending = Pending::new(
+                    format!("{}:{}", self.name, id),
+                    tool,
+                    summary,
+                    arguments.to_string(),
+                );
+                // `#1278`: what the entry says happens before the gate is consulted. `ask` is the
+                // default because a worker being a different program is not a reason to stop
+                // asking; `deny` and `allow` are the operator having answered already.
+                let decision = match self.policy {
+                    Policy::Deny => Decision::Deny(format!(
+                        "worker `{}` is declared with `policy = \"deny\"`, so its requests are \
+                         refused without asking anybody",
+                        self.name
+                    )),
+                    Policy::Allow => Decision::Allow,
+                    Policy::Ask => gate.ask(pending),
+                };
                 let line = self.adapter.answer(&id, &decision);
                 if let Some(line) = line {
                     if let Err(why) = self.write(&line) {
@@ -1034,6 +1177,11 @@ impl Worker {
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
+                // `#1296`: the child is gone, but a worker that backgrounded a daemon left it in
+                // the group this worker owned, and the group outlives its leader. This is the one
+                // call that ends it — returning here left the daemon running with the pipe.
+                #[cfg(unix)]
+                crate::tools::pgroup::kill_now(self.child.id());
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1133,10 +1281,19 @@ pub async fn run(
     let gate = Gate { tx };
     let sink = sink.cloned();
     let prompt = prompt.to_string();
-    let cancel = cancel.clone();
+    // Two clones: one for the thread that drives the worker, one for the gate below, which has to
+    // see `/stop` while it is waiting for an answer (`#1296`).
+    let worker_cancel = cancel.clone();
     let handle = tokio::task::spawn_blocking(move || {
         let mut calls = 0usize;
-        let ending = worker.drive(&prompt, deadline, &cancel, &gate, sink.as_ref(), &mut calls);
+        let ending = worker.drive(
+            &prompt,
+            deadline,
+            &worker_cancel,
+            &gate,
+            sink.as_ref(),
+            &mut calls,
+        );
         // Ended first — a `done` leaves the worker waiting for a prompt that will never come —
         // then reaped, so the status is this worker's own and not a group's.
         worker.stop();
@@ -1158,15 +1315,43 @@ pub async fn run(
 
     // The gate is awaited here, on the run's own thread — the one place allowed to block on a
     // person — while the worker waits on its own thread for the answer.
+    //
+    // `#1296`: a question is raced against `/stop` and against the deadline rather than awaited
+    // inside the branch that receives it. Awaiting it there meant neither could reach a person who
+    // had walked away from the card until they came back and pressed something — the worker held
+    // its thread, and the turn held the run.
     let mut handle = handle;
     let mut gate_closed = false;
+    let answer_deadline = tokio::time::Instant::from_std(deadline);
+    let mut asking: Option<Pending> = None;
+    let mut reply: Option<std::sync::mpsc::Sender<Decision>> = None;
     let finished = loop {
+        if let Some(pending) = asking.take() {
+            let decision = tokio::select! {
+                decision = approver.decide(&pending) => decision,
+                // Nobody answered: the worker is told no, and the run ends the way a cancel always
+                // does — with the request refused rather than hanging on a card nobody is reading.
+                _ = cancel.cancelled() => Decision::Deny(
+                    format!("the run was cancelled before anyone answered worker `{name}`"),
+                ),
+                _ = tokio::time::sleep_until(answer_deadline) => Decision::Deny(format!(
+                    "worker `{name}` asked for permission and nobody answered within its {} s \
+                     window, so the request was refused",
+                    spec.timeout().as_secs()
+                )),
+                joined = &mut handle => break joined,
+            };
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(decision);
+            }
+            continue;
+        }
         tokio::select! {
-            asked = rx.recv(), if !gate_closed => {
-                match asked {
+            next = rx.recv(), if !gate_closed => {
+                match next {
                     Some(asked) => {
-                        let decision = approver.decide(&asked.pending).await;
-                        let _ = asked.reply.send(decision);
+                        asking = Some(asked.pending);
+                        reply = Some(asked.reply);
                     }
                     None => gate_closed = true,
                 }
@@ -1548,7 +1733,7 @@ for line in sys.stdin:
             asked[0].tool, "patch",
             "an edit is drawn as the builtin patch"
         );
-        assert_eq!(asked[0].summary, "Edit src/main.rs");
+        assert_eq!(asked[0].summary, "worker `acp`: Edit src/main.rs");
 
         // The deny reached the worker, in the protocol's own words: `cancelled`, not a yes.
         let reply: Value =
@@ -1569,6 +1754,405 @@ for line in sys.stdin:
             .iter()
             .any(|event| matches!(event, AgentEvent::ToolResult { is_error: true, .. }));
         assert!(failed, "the refused call is drawn as a failure");
+    }
+
+    /// `#1278` and `#1279`: the entry's policy decides before anybody is asked, the card names the
+    /// program that is asking, and the protocol's own id is still what the worker is answered on.
+    #[tokio::test]
+    async fn a_workers_policy_decides_and_the_card_names_the_worker() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+
+        // `ask` — the default — still puts one card, and that card says whose request it is.
+        let answer_file = tmp.path().join("asked.json");
+        let mut spec = fake(tmp.path(), "acp-asked", ACP_WORKER, Protocol::Acp);
+        spec.command.push(answer_file.display().to_string());
+        let gate = Recorder::new(Decision::Deny("that file is not ours".to_string()));
+        let outcome = run(
+            &spec,
+            "edit the file",
+            tmp.path(),
+            &gate,
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.answer.as_deref(), Ok("I could not edit the file"));
+        let asked = gate.asked();
+        assert_eq!(asked.len(), 1, "one request, one card: {asked:#?}");
+        assert_eq!(
+            asked[0].call_id, "acp-asked:99",
+            "the id a card carries names the worker, so a replay cannot answer a builtin's call"
+        );
+        assert_eq!(
+            asked[0].summary, "worker `acp-asked`: Edit src/main.rs",
+            "the card says which program is asking"
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&answer_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["id"], 99,
+            "the raw protocol id is still what the adapter answers: {reply:#?}"
+        );
+
+        // `allow`: answered without a card, and the worker gets its own protocol's yes.
+        let allowed_file = tmp.path().join("allowed.json");
+        let mut spec = fake(tmp.path(), "acp-allowed", ACP_WORKER, Protocol::Acp);
+        spec.command.push(allowed_file.display().to_string());
+        spec.policy = Policy::Allow;
+        let gate = Recorder::new(Decision::Deny("this answer is never asked for".to_string()));
+        let outcome = run(
+            &spec,
+            "edit the file",
+            tmp.path(),
+            &gate,
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.answer.as_deref(), Ok("I could not edit the file"));
+        assert!(
+            gate.asked().is_empty(),
+            "`policy = \"allow\"` answers without a card: {:#?}",
+            gate.asked()
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&allowed_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["optionId"], "yes",
+            "an allow selects the protocol's own option: {reply:#?}"
+        );
+
+        // `deny`: refused without a card, with a sentence that names the entry.
+        let denied_file = tmp.path().join("denied.json");
+        let mut spec = fake(tmp.path(), "acp-denied", ACP_WORKER, Protocol::Acp);
+        spec.command.push(denied_file.display().to_string());
+        spec.policy = Policy::Deny;
+        let gate = Recorder::new(Decision::Allow);
+        let outcome = run(
+            &spec,
+            "edit the file",
+            tmp.path(),
+            &gate,
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.answer.as_deref(), Ok("I could not edit the file"));
+        assert!(
+            gate.asked().is_empty(),
+            "`policy = \"deny\"` refuses without a card: {:#?}",
+            gate.asked()
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&denied_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["outcome"], "cancelled",
+            "a refusal is the protocol's `cancelled`, never a yes: {reply:#?}"
+        );
+    }
+
+    /// `#1280`: one line with no newline in it is not a line this build can hold.
+    const ONE_LONG_LINE: &str = r#"#!/usr/bin/env python3
+import sys
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    chunk = b"x" * (1024 * 1024)
+    for _ in range(9):
+        sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+"#;
+
+    #[tokio::test]
+    async fn an_over_long_line_fails_the_worker() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fake(tmp.path(), "longline", ONE_LONG_LINE, Protocol::Jsonl);
+        let outcome = run(
+            &spec,
+            "do the job",
+            tmp.path(),
+            &Recorder::new(Decision::Allow),
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        let why = outcome
+            .answer
+            .expect_err("a worker that printed nine megabytes without a newline must fail");
+        assert!(
+            why.contains("the ceiling is 8388608 bytes"),
+            "the sentence names the ceiling: {why}"
+        );
+    }
+
+    /// `#1280`: a worker that floods while nobody is reading must be stopped by the queue, not by
+    /// the heap. The counter file is the proof: with an unbounded channel the reader drains every
+    /// line into memory and the worker runs to its end.
+    const FLOODER: &str = r#"#!/usr/bin/env python3
+import sys
+
+counter = sys.argv[1]
+line = "y" * 400 + "\n"
+for _ in range(20000):
+    sys.stdout.write(line)
+    sys.stdout.flush()
+with open(counter, "a") as f:
+    f.write("END\n")
+"#;
+
+    #[test]
+    fn a_flooding_worker_blocks_on_the_queue() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join("counter");
+        let mut spec = fake(tmp.path(), "flood", FLOODER, Protocol::Jsonl);
+        spec.command.push(counter.display().to_string());
+        let mut worker = Worker::start(&spec, tmp.path()).unwrap();
+        // Nobody drains: `drive()` would be parked in `gate.ask()` here.
+        std::thread::sleep(Duration::from_secs(2));
+        let written = std::fs::read_to_string(&counter).unwrap_or_default();
+        worker.stop();
+        assert!(
+            !written.contains("END"),
+            "the worker wrote all eight megabytes while nobody was reading, so the queue grew \
+             with it: {written:?}"
+        );
+    }
+
+    /// `#1296`: an approval the person gave once must not become a standing one because the agent
+    /// listed `allow_always` first, and a request with no way to say yes must not put a card in
+    /// front of somebody only to answer `cancelled` whatever they press.
+    const ACP_ALLOW_ALWAYS_FIRST: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+session = None
+prompt_id = None
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sess-1"}})
+    elif method == "session/prompt":
+        session, prompt_id = msg["params"]["sessionId"], msg["id"]
+        send({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission",
+              "params": {"sessionId": session,
+                         "toolCall": {"toolCallId": "t1", "title": "Run the tests",
+                                      "kind": "execute", "status": "pending"},
+                         "options": OPTIONS}})
+    elif msg.get("id") == 77:
+        with open(sys.argv[1], "w") as f:
+            f.write(json.dumps(msg))
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "ran the tests"}}}})
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+
+    fn acp_with_options(options: &str) -> String {
+        ACP_ALLOW_ALWAYS_FIRST.replace("OPTIONS", options)
+    }
+
+    #[tokio::test]
+    async fn an_allow_once_is_preferred_over_a_standing_allow() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let body = acp_with_options(
+            r#"[{"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+                {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"}]"#,
+        );
+        let reply_file = tmp.path().join("reply.json");
+        let mut spec = fake(tmp.path(), "acp-always", &body, Protocol::Acp);
+        spec.command.push(reply_file.display().to_string());
+        let gate = Recorder::new(Decision::Allow);
+        let outcome = run(&spec, "run them", tmp.path(), &gate, &Cancel::new(), None).await;
+        assert_eq!(
+            outcome.answer.as_deref(),
+            Ok("ran the tests"),
+            "{outcome:?}"
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["optionId"], "once",
+            "one approval is `allow_once`, whatever order the agent listed its options in: \
+             {reply:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_way_to_allow_is_refused_without_a_card() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let body =
+            acp_with_options(r#"[{"optionId": "no", "name": "Reject", "kind": "reject_once"}]"#);
+        let reply_file = tmp.path().join("reply.json");
+        let mut spec = fake(tmp.path(), "acp-noallow", &body, Protocol::Acp);
+        spec.command.push(reply_file.display().to_string());
+        let gate = Recorder::new(Decision::Allow);
+        let outcome = run(&spec, "run them", tmp.path(), &gate, &Cancel::new(), None).await;
+        assert!(
+            gate.asked().is_empty(),
+            "there was nothing a person could approve, so nobody was asked: {:#?}",
+            gate.asked()
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&reply_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["outcome"], "cancelled",
+            "{reply:#?}"
+        );
+        assert_eq!(outcome.answer.as_deref(), Ok("ran the tests"));
+    }
+
+    /// `#1296`: a worker that backgrounds something and exits inside the grace still leaves the
+    /// process group behind when `stop` takes the fast path.
+    const BACKGROUNDS_A_SLEEPER: &str = r#"#!/usr/bin/env python3
+import json, subprocess, sys
+
+sleeper = subprocess.Popen(["sleep", "293.7"])
+with open(sys.argv[1], "w") as f:
+    f.write(str(sleeper.pid))
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "prompt":
+        continue
+    sys.stdout.write(json.dumps({"type": "done", "text": "started it"}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+"#;
+
+    #[tokio::test]
+    async fn a_worker_that_backgrounds_a_daemon_and_exits_leaves_nothing() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("sleeper");
+        let mut spec = fake(
+            tmp.path(),
+            "backgrounds",
+            BACKGROUNDS_A_SLEEPER,
+            Protocol::Jsonl,
+        );
+        spec.command.push(pid_file.display().to_string());
+        let outcome = run(
+            &spec,
+            "do the job",
+            tmp.path(),
+            &Recorder::new(Decision::Allow),
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.answer.as_deref(), Ok("started it"), "{outcome:?}");
+        let pid = std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        assert!(!pid.is_empty(), "the fake never started its daemon");
+        let pid: i32 = pid.parse().unwrap();
+        let mut gone = false;
+        for _ in 0..100 {
+            // SAFETY: signal 0 only asks whether the pid exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !gone {
+            // Do not leave a sleeper behind if this is the run that proved the bug.
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .status();
+        }
+        assert!(
+            gone,
+            "pid {pid} outlived the group the worker that owned it left behind"
+        );
+    }
+
+    /// A worker that asks for permission and then waits for the answer.
+    const ASKS_PERMISSION: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def say(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "prompt":
+        say({"type": "permission", "id": "p1", "tool": "patch",
+             "summary": "Edit src/main.rs", "arguments": {"path": "src/main.rs"}})
+    elif msg.get("type") == "decision":
+        say({"type": "done", "text": "answered"})
+"#;
+
+    /// A person who takes their time: the shape of a card nobody has looked at yet.
+    struct Slow(u64);
+
+    #[async_trait]
+    impl Approver for Slow {
+        async fn decide(&self, _call: &Pending) -> Decision {
+            tokio::time::sleep(Duration::from_millis(self.0)).await;
+            Decision::Allow
+        }
+    }
+
+    /// `#1296`: `/stop` and the deadline have to reach a question nobody has answered yet.
+    #[tokio::test]
+    async fn a_cancel_reaches_a_pending_approval() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fake(tmp.path(), "asks", ASKS_PERMISSION, Protocol::Jsonl);
+        let cancel = Cancel::new();
+        let fire = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            fire.cancel();
+        });
+        let started = Instant::now();
+        let outcome = run(&spec, "do the job", tmp.path(), &Slow(5_000), &cancel, None).await;
+        let took = started.elapsed();
+        assert!(
+            outcome.answer.is_err(),
+            "a cancelled run cannot report the answer the worker would have given: {outcome:?}"
+        );
+        assert!(
+            took < Duration::from_millis(2_500),
+            "the cancel waited out the approval instead of reaching it: {took:?}"
+        );
     }
 
     /// A worker that would sit forever if nobody killed it, and that says where it lives.

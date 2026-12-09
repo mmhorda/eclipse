@@ -5169,10 +5169,14 @@
     const rows = document.createElement('div');
     rows.className = 'actions';
     const picked = new Set();
-    let line = null;
+    // `#1301`: what the card knows about its own end. `question_resolved` carries the id and
+    // nothing else, so which way it went is what this card remembers — the answer it sent, the
+    // decline it sent, or its own fuse running out.
+    const pending = { note, clock, line: null, stop: () => {}, outcome: null };
     const settle = async payload => {
+      pending.outcome = payload.decline ? 'declined' : 'answered';
       for (const b of el.querySelectorAll('button')) b.disabled = true;
-      if (line) line.disabled = true;
+      if (pending.line) pending.line.disabled = true;
       try {
         const r = await post('/api/questions/' + encodeURIComponent(d.id), payload);
         if (r.status === 401) location.reload();
@@ -5194,13 +5198,14 @@
     }
     const typing = document.createElement('div');
     typing.className = 'actions';
-    line = document.createElement('input');
+    const line = document.createElement('input');
     line.type = 'text';
     line.placeholder = 'or type an answer';
     line.addEventListener('keydown', ev => {
       if (ev.key === 'Enter' && line.value.trim()) { ev.preventDefault(); settle({ answer: line.value }); }
     });
     typing.appendChild(line);
+    pending.line = line;
     if (d.multi) {
       const send = document.createElement('button');
       send.type = 'button'; send.className = 'yes'; send.textContent = 'Send';
@@ -5211,13 +5216,17 @@
     decline.type = 'button'; decline.className = 'no'; decline.textContent = 'Decline';
     decline.addEventListener('click', () => settle({ decline: 'declined in the dashboard' }));
     typing.appendChild(decline);
-    const stop = countdown(clock, d.timeout_secs, () => {
+    pending.stop = countdown(clock, d.timeout_secs, () => {
+      // `#1301`: a fuse that ran out is not an answer, and the clock has to stop on that word —
+      // it used to freeze on "expires in 1s" under a note saying the question was over.
+      pending.outcome = 'expired';
       for (const b of el.querySelectorAll('button')) b.disabled = true;
-      if (line) line.disabled = true;
-      clock.textContent = 'expired — declined without an answer; the run continued';
+      if (pending.line) pending.line.disabled = true;
+      clock.textContent = 'expired';
+      note.textContent = 'expired — declined without an answer; the run continued';
     });
     el.append(text, note, clock, rows, typing);
-    pendingQuestions.set(d.id, { note, stop });
+    pendingQuestions.set(d.id, pending);
     log.appendChild(el);
     status.textContent = 'waiting for your answer…';
     follow();
@@ -5229,8 +5238,18 @@
     pendingQuestions.delete(d.id);
     p.stop();
     const card = p.note.parentElement;
-    for (const b of card ? card.querySelectorAll('button') : []) b.disabled = true;
-    p.note.textContent = 'Answered.';
+    // `#1301`: every way into the card closes. The buttons were disabled and the text input was
+    // not, so an answer typed after the server had resolved the question posted to a route that
+    // answers 404 — a field that looked live and could only fail.
+    for (const el of card ? card.querySelectorAll('button, input') : []) el.disabled = true;
+    // And the note says which of the two happened: a lapse is not an answer. The clock stops on
+    // the same word rather than counting down beside a decision that is already made.
+    p.note.textContent = {
+      answered: 'Answered.',
+      declined: 'Declined.',
+      expired: 'Expired — the run carried on without an answer.',
+    }[p.outcome] || 'Resolved.';
+    p.clock.textContent = p.outcome === 'expired' ? 'expired' : '';
     status.textContent = 'thinking…';
   }
 

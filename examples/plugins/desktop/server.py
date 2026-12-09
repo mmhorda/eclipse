@@ -61,8 +61,10 @@ def screenshot(args):
     if why:
         raise RuntimeError(why)
     window = args.get("window")
-    target = f"-window {window}" if window else "-window root"
-    png = run([path, *target.split(), "png:-"])
+    # `#1298`: the window name is data, not ImageMagick flags. One argv element, so a name with a
+    # space stays a name and `-write /tmp/x.png` cannot smuggle in extra options.
+    target = str(window) if window else "root"
+    png = run([path, "-window", target, "png:-"])
     if len(png) > MAX_PICTURE_BYTES:
         raise RuntimeError(
             f"the screenshot is {len(png) // 1024} KiB, past the {MAX_PICTURE_BYTES // 1024} KiB a "

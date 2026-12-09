@@ -100,7 +100,7 @@ pub fn update(
     let mut failures = 0usize;
     let mut rows = Vec::new();
     for name in &names {
-        match skills_install::update(name, &dir, &path) {
+        match skills_install::update(Kind::Plugin, name, &dir, &path) {
             Ok(Changed::Same) => {
                 if !as_json {
                     println!(
@@ -136,6 +136,11 @@ pub fn update(
             Err(e) => {
                 failures += 1;
                 eprintln!("{} {name}: {e}", style.red("failed:"));
+                // `#1297`: a plugin that was not updated is a failure row, not an absent one — a
+                // `--json` caller must be able to tell "checked, same" from "did not run".
+                rows.push(serde_json::json!({
+                    "name": name, "failed": true, "error": e.to_string()
+                }));
             }
         }
     }

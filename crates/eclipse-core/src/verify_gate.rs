@@ -22,10 +22,27 @@
 //! nothing was proven, and there is nothing for the model to fix until the project declares a test
 //! command. It is still *stated*, because a silent `unverified` is exactly the "it's verified"
 //! sentence `#1229` was filed about.
+//!
+//! ## Two rules about *running* things (`#1272`)
+//!
+//! Part B ran a declared recipe as `/bin/sh -c` with no approval, whatever `tools.shell` said, and
+//! it ran it *before* asking whether this run had written it — so a run could write
+//! `.eclipse/environment.json` and have the gate execute whatever it named. Both are fixed here,
+//! and the fixes are why [`gate`] is `async` and takes an [`Approver`]:
+//!
+//! - **Nothing the run wrote is executed.** A recipe whose file this run wrote is reported, never
+//!   run: the guard used to downgrade the verdict *after* `verify::run` had already spawned the
+//!   command, which is a report about a hole rather than a gate on it.
+//! - **Nothing runs without the permission a typed command needs.** [`Consent`] is what the
+//!   runtime read from the registry: `tools.shell = allow` runs the recipe unattended, `ask` puts
+//!   the commands on the run's own approval card, and `deny` leaves the recipe for a person and
+//!   says nothing was proven. A new execution path is wired into the rule that already exists, not
+//!   beside it.
 
+use crate::tools::Approver;
 use crate::verify::{self, Report, Verdict};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 /// How many times a blocking gate may hand a failing phase back to the model.
@@ -34,6 +51,21 @@ use std::time::SystemTime;
 /// getting a chance after a partial fix. Past that, the loop is the model failing to converge and
 /// the honest output is the failure, stated, rather than a budget spent rediscovering it.
 pub const MAX_ATTEMPTS: usize = 2;
+
+/// Whether this run may execute a shell command it did not type.
+///
+/// The runtime reads it from the registry's `shell` policy, once, before the gate: `allow` is the
+/// one value that means "run it without asking", and everything else has to pass the same gate a
+/// typed command passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent {
+    /// `tools.shell` is `allow`: the recipe runs unattended, as a `cargo test` in a loop must.
+    Granted,
+    /// `tools.shell` is `ask`: the card names the commands, and a refusal runs nothing.
+    Ask,
+    /// `tools.shell` is `deny`, or there is no `shell` tool at all: nothing runs.
+    Refused,
+}
 
 /// `[agent] verify_gate`: what a run does when the workspace recipe does not pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -65,8 +97,12 @@ pub enum Decision {
     Silent,
     /// Add this sentence to the answer the run is about to give.
     Notify(String),
-    /// Not finished: hand this back to the model as a user message and let it work.
-    Retry(String),
+    /// Not finished: hand `note` back to the model as a user message and let it work.
+    ///
+    /// `sentence` is the same failure in the words a person reads, kept because the retry may be
+    /// the run's last turn: the loop then has no request left to spend, and reporting the iteration
+    /// budget instead of the phase that failed is a report about the wrong thing (`#1277`).
+    Retry { note: String, sentence: String },
 }
 
 /// Policy: a report and a mode become a decision.
@@ -82,7 +118,7 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
     // the shape of a model grading its own homework - so it is said, it is never a pass, and it is
     // never sent back for a fix: there is nothing to fix, the next run is held to it.
     if report.written_this_run {
-        return Decision::Notify(fresh_recipe_sentence(report));
+        return Decision::Notify(fresh_recipe_sentence(&report.recipe));
     }
     match report.verdict {
         Verdict::Pass => Decision::Silent,
@@ -98,7 +134,10 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
         Verdict::Unverified => Decision::Silent,
         Verdict::Fail => {
             if gate == Gate::Block && report.source.may_block() && attempts < MAX_ATTEMPTS {
-                Decision::Retry(retry_note(report))
+                Decision::Retry {
+                    note: retry_note(report),
+                    sentence: failure_sentence(report),
+                }
             } else {
                 Decision::Notify(failure_sentence(report))
             }
@@ -110,12 +149,17 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
 ///
 /// `Off` and a run that wrote nothing cost one comparison each. A workspace with no recipe is
 /// silent — a project that has not said how it is checked is not being failed by this.
-pub fn gate(
+///
+/// `consent` is what the runtime read from `tools.shell`, and `approver` is the run's own gate: the
+/// only two things that decide whether a command the model did not type may run (`#1272`).
+pub async fn gate(
     mode: Gate,
     wrote: &[PathBuf],
     workspace: &Path,
     run_started: SystemTime,
     attempts: &mut usize,
+    consent: Consent,
+    approver: &dyn Approver,
 ) -> Decision {
     if mode == Gate::Off || wrote.is_empty() {
         return Decision::Silent;
@@ -126,17 +170,10 @@ pub fn gate(
     let Some(root) = project_root(wrote, workspace) else {
         return Decision::Silent;
     };
-    match inspect_nearest(&root, workspace, run_started) {
+    let (at, loaded) = match nearest(&root, workspace) {
         // A recipe that cannot be read is a finding in itself, and worth saying once. It does not
         // retry: the model cannot fix a file it was not asked to write.
-        Err(why) => Decision::Notify(format!("verification: {why}")),
-        Ok(Some(report)) => {
-            let decision = decide(mode, &report, *attempts);
-            if matches!(decision, Decision::Retry(_)) {
-                *attempts += 1;
-            }
-            decision
-        }
+        Err(why) => return Decision::Notify(format!("verification: {why}")),
         // Nothing declared anywhere up to the workspace: said once, because a project nobody
         // declared a way to check is the reason this gate exists. Silence here was the whole
         // failure - a 33 KB game, no recipe, and nothing said.
@@ -147,20 +184,50 @@ pub fn gate(
         // is asked, never in whether the reader is told.
         Ok(None) => {
             let sentence = no_recipe_sentence(&root, workspace);
-            if mode == Gate::Block && *attempts < MAX_ATTEMPTS {
+            return if mode == Gate::Block && *attempts < MAX_ATTEMPTS {
                 *attempts += 1;
-                Decision::Retry(format!(
+                let note = format!(
                     "{sentence}\n\nBefore you finish: declare how this project is checked. Run \
                      `eclipse verify --save` in {} - it proposes only what it can prove, and refuses \
                      to invent a test - or write {} by hand, then say what the verdict was.",
                     root.display(),
                     root.join(verify::RECIPE_FILE).display()
-                ))
+                );
+                Decision::Retry { note, sentence }
             } else {
                 Decision::Notify(sentence)
-            }
+            };
         }
+        Ok(Some(found)) => found,
+    };
+    // The run wrote the recipe: it is not run at all, and the sentence says so. Deciding this
+    // *before* `verify::run` is the difference between a gate and a report about one.
+    if written_by_this_run(&loaded.path, wrote, run_started) {
+        return Decision::Notify(fresh_recipe_sentence(&loaded.recipe.name));
     }
+    // And nothing else runs unattended either. `ask` puts the commands on the run's own card, and
+    // a refusal is a refusal: the recipe is left for a person, and the report says nothing was
+    // proven. Refusing is not a failure to retry — there is nothing the model can do about it.
+    let may_run = match consent {
+        Consent::Granted => Ok(()),
+        Consent::Ask => match approved(approver, &loaded.recipe, &at).await {
+            true => Ok(()),
+            false => Err("the command was not approved"),
+        },
+        Consent::Refused => Err(
+            "this run may not execute shell commands (`tools.shell` is not `allow`), so it was \
+             left for you: run `eclipse verify` in that directory",
+        ),
+    };
+    let report = match may_run {
+        Ok(()) => inspect(&at, &loaded, wrote, run_started),
+        Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, why)),
+    };
+    let decision = decide(mode, &report, *attempts);
+    if matches!(decision, Decision::Retry { .. }) {
+        *attempts += 1;
+    }
+    decision
 }
 
 /// The project directory a run's writes belong to: the deepest common ancestor of the files it
@@ -169,49 +236,71 @@ pub fn gate(
 /// One file in `workspace/game/` is the project `workspace/game`. Two files in `game/` and one in
 /// the workspace root resolve to the workspace, because there is no narrower answer that is true.
 fn project_root(wrote: &[std::path::PathBuf], workspace: &Path) -> Option<std::path::PathBuf> {
+    // `#1272`: `.` and `..` are resolved before the filter runs. `Path::starts_with` compares
+    // components, so a write to `workspace/../outside/x` kept its `..` and passed a filter meant to
+    // keep it out — and the gate then went looking for a recipe outside the workspace, on a write
+    // that may itself have been refused.
+    let workspace = normalise(workspace);
     let mut dirs = wrote
         .iter()
-        .filter(|path| path.starts_with(workspace))
-        .map(|path| path.parent().unwrap_or(workspace).to_path_buf());
+        .map(|path| normalise(path))
+        .filter(|path| path.starts_with(&workspace))
+        .map(|path| path.parent().unwrap_or(workspace.as_path()).to_path_buf());
     let mut common = dirs.next()?;
     for dir in dirs {
         while !dir.starts_with(&common) {
             match common.parent() {
                 Some(parent) => common = parent.to_path_buf(),
-                None => return Some(workspace.to_path_buf()),
+                None => return Some(workspace.clone()),
             }
         }
     }
-    if common.starts_with(workspace) {
+    if common.starts_with(&workspace) {
         Some(common)
     } else {
-        Some(workspace.to_path_buf())
+        Some(workspace)
     }
 }
 
-/// The nearest declared recipe for `root`: itself first, then each parent up to the workspace.
+/// A path with `.` dropped and `..` applied lexically — no filesystem, so a path that does not
+/// exist yet is still comparable, which is exactly the case a write is about.
+fn normalise(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The nearest declared recipe for `root`, and the directory it was declared in.
 ///
 /// Nearest wins, so a subproject's own promise beats one its parent made, and a recipe in the
 /// parent still covers a nested directory - which is what a repository-level recipe is for. The
 /// report carries the directory it ran in, so "verified against something" can always be read as
-/// "verified against that".
-fn inspect_nearest(
-    root: &Path,
-    workspace: &Path,
-    run_started: SystemTime,
-) -> Result<Option<Report>, String> {
-    let mut at = Some(root);
+/// "verified against that" - which is why the directory comes back here and not from `root`.
+///
+/// Two halves on purpose: finding a recipe is one question, running it another, and the gate has to
+/// answer the second one (did this run write it, may this run run it) before it does.
+fn nearest(root: &Path, workspace: &Path) -> Result<Option<(PathBuf, verify::Loaded)>, String> {
+    let workspace = normalise(workspace);
+    let mut at = Some(normalise(root));
     while let Some(dir) = at {
-        if !dir.starts_with(workspace) {
+        if !dir.starts_with(&workspace) {
             break;
         }
-        if let Some(report) = inspect(dir, run_started)? {
-            return Ok(Some(report));
+        if let Some(loaded) = verify::resolve(&dir).map_err(|e| format!("{e}"))? {
+            return Ok(Some((dir, loaded)));
         }
         if dir == workspace {
             break;
         }
-        at = dir.parent();
+        at = dir.parent().map(Path::to_path_buf);
     }
     Ok(None)
 }
@@ -232,33 +321,70 @@ fn no_recipe_sentence(root: &Path, workspace: &Path) -> String {
     )
 }
 
-/// Run what the workspace declares, or what this build proposes for its shape.
+/// Run a declared recipe in `at` and stamp its provenance.
 ///
-/// `run_started` is the provenance key: a recipe whose file is newer than the run began was
-/// written *by* that run, and its report can never be a pass.
-pub fn inspect(root: &Path, run_started: SystemTime) -> Result<Option<Report>, String> {
-    // Only a declared recipe is run here. Detection belongs to `eclipse verify` and `--save`, where
-    // a person asked for it: a *guess* run inside the loop can be expensive and can have side
-    // effects, and `cargo test --workspace` proposed for a tree that happens to hold a
-    // `Cargo.toml` re-enters the suite that is already running (which is how this gate once ate a
-    // box at load 478).
-    let Some(loaded) = verify::resolve(root).map_err(|e| format!("{e}"))? else {
-        return Ok(None);
-    };
-    let recipe = loaded.recipe;
-    let declared = true;
-    let written_this_run = declared && written_at_or_after(&loaded.path, run_started);
-    let mut report = if declared {
-        verify::run(root, &recipe, &verify::Options::default())
-    } else {
-        verify::run_detected(root, &recipe, &verify::Options::default())
-    };
-    if written_this_run {
+/// Only a declared recipe is run here. Detection belongs to `eclipse verify` and `--save`, where a
+/// person asked for it: a *guess* run inside the loop can be expensive and can have side effects,
+/// and `cargo test --workspace` proposed for a tree that happens to hold a `Cargo.toml` re-enters
+/// the suite that is already running (which is how this gate once ate a box at load 478).
+///
+/// `wrote` is authoritative provenance (`#1295`, item 4): the paths this run's own tools reported
+/// writing, so a recipe among them is known — not inferred from a timestamp that a failed
+/// `metadata` call silently answered "no" to.
+pub fn inspect(
+    at: &Path,
+    loaded: &verify::Loaded,
+    wrote: &[PathBuf],
+    run_started: SystemTime,
+) -> Report {
+    let mut report = verify::run(at, &loaded.recipe, &verify::Options::default());
+    if written_by_this_run(&loaded.path, wrote, run_started) {
         report.written_this_run = true;
         // A pass cannot survive this: the run that wrote the exam does not get to sit it.
         report.verdict = report.verdict.max(verify::Verdict::Unverified);
     }
-    Ok(Some(report))
+    report
+}
+
+/// Whether the recipe file was written by this run: by a tool that said so, or (for a file a
+/// `shell` wrote, which no tool names) by being newer than the moment the run began.
+fn written_by_this_run(recipe: &Path, wrote: &[PathBuf], run_started: SystemTime) -> bool {
+    let key = normalise(recipe);
+    wrote.iter().any(|path| normalise(path) == key) || written_at_or_after(recipe, run_started)
+}
+
+/// Put the recipe on the run's own approval gate, once, naming every command it would run.
+///
+/// One card rather than one per phase: a person answering "may this run build and test itself" is
+/// answering one question, and four prompts in a row is how that question stops being read.
+async fn approved(approver: &dyn Approver, recipe: &verify::Recipe, at: &Path) -> bool {
+    let mut commands = Vec::new();
+    for phase in verify::Phase::all() {
+        for command in recipe.commands(phase) {
+            commands.push(format!("{}: {command}", phase.name()));
+        }
+    }
+    let listing: String = commands.join("\n").chars().take(600).collect();
+    let pending = crate::approvals::Pending::new(
+        "verify-gate",
+        "shell",
+        format!(
+            "run the recipe `{}` in {}:\n{listing}",
+            recipe.name,
+            at.display()
+        ),
+        serde_json::json!({ "recipe": at.join(verify::RECIPE_FILE), "commands": commands })
+            .to_string(),
+    );
+    matches!(
+        approver.decide(&pending).await,
+        crate::approvals::Decision::Allow
+    )
+}
+
+/// The sentence a person reads when the recipe was not run, and why.
+fn not_run_sentence(recipe: &str, why: &str) -> String {
+    format!("verification: `{recipe}` was not run — nothing here has been proven. {why}.")
 }
 
 /// Whether the recipe file that was read was modified at or after `since`.
@@ -269,13 +395,12 @@ fn written_at_or_after(path: &Path, since: SystemTime) -> bool {
         .unwrap_or(false)
 }
 
-/// The sentence a person reads when the run wrote the recipe it is being judged by.
-fn fresh_recipe_sentence(report: &Report) -> String {
+/// The sentence a person reads when the run wrote the recipe it would be judged by.
+fn fresh_recipe_sentence(recipe: &str) -> String {
     format!(
-        "verification: `{}` was written by this run, so it cannot certify it - the recipe states \
-         nothing before the work and everything after. The build was run and is reported above; \
-         from the next run in this directory it counts.",
-        report.recipe
+        "verification: `{recipe}` was written by this run, so it cannot certify it - the recipe \
+         states nothing before the work and everything after. It was not run either: the run that \
+         writes the exam does not sit it. From the next run in this directory it counts."
     )
 }
 
@@ -366,6 +491,7 @@ fn retry_note(report: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::{AllowAll, DenyAll};
 
     fn scratch(name: &str) -> PathBuf {
         let dir =
@@ -391,8 +517,8 @@ mod tests {
         (root, report)
     }
 
-    #[test]
-    fn no_recipe_in_block_hands_the_model_one_turn() {
+    #[tokio::test]
+    async fn no_recipe_in_block_hands_the_model_one_turn() {
         // The whole point of `block`: the model is asked to declare the project, not merely told
         // afterwards that nobody did (#1244).
         let root = scratch("block-no-recipe");
@@ -400,9 +526,18 @@ mod tests {
         std::fs::create_dir_all(root.join("game")).unwrap();
         std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
         let mut attempts = 0;
-        let decision = gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts);
+        let decision = gate(
+            Gate::Block,
+            &wrote,
+            &root,
+            SystemTime::now(),
+            &mut attempts,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await;
         match decision {
-            Decision::Retry(note) => {
+            Decision::Retry { note, .. } => {
                 assert!(
                     note.contains("declares no way"),
                     "names the finding: {note}"
@@ -415,58 +550,96 @@ mod tests {
         assert_eq!(attempts, 1, "the retry spends one attempt");
     }
 
-    #[test]
-    fn no_recipe_in_warn_is_still_said() {
+    #[tokio::test]
+    async fn no_recipe_in_warn_is_still_said() {
         let root = scratch("warn-no-recipe");
         std::fs::create_dir_all(root.join("game")).unwrap();
         std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
         let wrote = vec![root.join("game/index.html")];
         let mut attempts = 0;
-        match gate(Gate::Warn, &wrote, &root, SystemTime::now(), &mut attempts) {
+        match gate(
+            Gate::Warn,
+            &wrote,
+            &root,
+            SystemTime::now(),
+            &mut attempts,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await
+        {
             Decision::Notify(sentence) => assert!(sentence.contains("declares no way")),
             other => panic!("warn says it and stops: {other:?}"),
         }
         assert_eq!(attempts, 0, "warn never asks");
     }
 
-    #[test]
-    fn block_stops_asking_once_the_budget_is_spent() {
+    #[tokio::test]
+    async fn block_stops_asking_once_the_budget_is_spent() {
         let root = scratch("block-budget");
         std::fs::create_dir_all(root.join("game")).unwrap();
         std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
         let wrote = vec![root.join("game/index.html")];
         let mut attempts = MAX_ATTEMPTS;
-        match gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts) {
+        match gate(
+            Gate::Block,
+            &wrote,
+            &root,
+            SystemTime::now(),
+            &mut attempts,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await
+        {
             Decision::Notify(sentence) => assert!(sentence.contains("declares no way")),
             other => panic!("a spent budget must not loop: {other:?}"),
         }
         assert_eq!(attempts, MAX_ATTEMPTS, "and must not spend another");
     }
 
-    #[test]
-    fn off_says_nothing_even_when_the_recipe_fails() {
+    #[tokio::test]
+    async fn off_says_nothing_even_when_the_recipe_fails() {
         let (root, report) = report_for("off", Some("echo broken && exit 1"));
         let mut attempts = 0;
         let wrote = vec![root.join("bad.py")];
         assert_eq!(
-            gate(Gate::Off, &wrote, &root, SystemTime::now(), &mut attempts),
+            gate(
+                Gate::Off,
+                &wrote,
+                &root,
+                SystemTime::now(),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
             Decision::Silent
         );
         assert_eq!(decide(Gate::Off, &report, 0), Decision::Silent);
     }
 
-    #[test]
-    fn a_run_that_wrote_nothing_is_not_gated() {
+    #[tokio::test]
+    async fn a_run_that_wrote_nothing_is_not_gated() {
         let (root, _) = report_for("nowrite", Some("exit 1"));
         let mut attempts = 0;
         assert_eq!(
-            gate(Gate::Block, &[], &root, SystemTime::now(), &mut attempts),
+            gate(
+                Gate::Block,
+                &[],
+                &root,
+                SystemTime::now(),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
             Decision::Silent
         );
     }
 
-    #[test]
-    fn a_write_outside_the_workspace_is_not_a_reason_to_gate_it() {
+    #[tokio::test]
+    async fn a_write_outside_the_workspace_is_not_a_reason_to_gate_it() {
         let (root, _) = report_for("outside", Some("exit 1"));
         let mut attempts = 0;
         let elsewhere = vec![std::path::PathBuf::from("/tmp/not-here/file.txt")];
@@ -476,14 +649,17 @@ mod tests {
                 &elsewhere,
                 &root,
                 SystemTime::now(),
-                &mut attempts
-            ),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
             Decision::Silent
         );
     }
 
-    #[test]
-    fn a_project_with_no_recipe_is_said_not_failed() {
+    #[tokio::test]
+    async fn a_project_with_no_recipe_is_said_not_failed() {
         let root = scratch("norecipe");
         std::fs::write(root.join("index.html"), "x").unwrap();
         let mut attempts = 0;
@@ -491,8 +667,16 @@ mod tests {
         // Not a failure - there is nothing to fix and nothing to retry - but no longer silent. A
         // project that declares no way to be checked is the thing this gate exists to say, and the
         // 0.25.0 run that wrote 33 KB of game and heard nothing is why.
-        let Decision::Notify(sentence) =
-            gate(Gate::Warn, &wrote, &root, SystemTime::now(), &mut attempts)
+        let Decision::Notify(sentence) = gate(
+            Gate::Warn,
+            &wrote,
+            &root,
+            SystemTime::now(),
+            &mut attempts,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await
         else {
             panic!("a missing recipe is said once, not failed and not ignored");
         };
@@ -534,11 +718,16 @@ mod tests {
     fn block_hands_a_failing_phase_back_twice_and_then_states_it() {
         let (_root, report) = report_for("blockfail", Some("echo broken && exit 1"));
         let first = decide(Gate::Block, &report, 0);
-        assert!(matches!(first, Decision::Retry(_)), "{first:?}");
-        let Decision::Retry(note) = first else {
+        assert!(matches!(first, Decision::Retry { .. }), "{first:?}");
+        let Decision::Retry { note, sentence } = first else {
             unreachable!()
         };
         assert!(note.contains("do not pass the recipe"), "{note}");
+        // The sentence the reader gets if this retry turns out to be the last turn names the phase
+        // and its output — that is the whole of `#1277`.
+        assert!(sentence.contains("does not pass"), "{sentence}");
+        assert!(sentence.contains("`test` phase"), "{sentence}");
+        assert!(sentence.contains("broken"), "{sentence}");
         assert!(
             note.contains("broken"),
             "the model gets the actual output: {note}"
@@ -546,7 +735,7 @@ mod tests {
 
         let second = decide(Gate::Block, &report, 1);
         assert!(
-            matches!(second, Decision::Retry(_)),
+            matches!(second, Decision::Retry { .. }),
             "a second chance: {second:?}"
         );
 
@@ -572,23 +761,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_gate_counts_its_own_attempts() {
+    #[tokio::test]
+    async fn the_gate_counts_its_own_attempts() {
         let (root, _) = report_for("counting", Some("exit 1"));
         let wrote = vec![root.join("a.html")];
         let mut attempts = 0;
         assert!(matches!(
-            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
-            Decision::Retry(_)
+            gate(
+                Gate::Block,
+                &wrote,
+                &root,
+                SystemTime::now(),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
+            Decision::Retry { .. }
         ));
         assert_eq!(attempts, 1);
         assert!(matches!(
-            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
-            Decision::Retry(_)
+            gate(
+                Gate::Block,
+                &wrote,
+                &root,
+                SystemTime::now(),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
+            Decision::Retry { .. }
         ));
         assert_eq!(attempts, 2);
         assert!(matches!(
-            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
+            gate(
+                Gate::Block,
+                &wrote,
+                &root,
+                SystemTime::now(),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
             Decision::Notify(_)
         ));
         assert_eq!(
@@ -597,14 +813,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_unreadable_recipe_is_stated_once_and_never_retried() {
+    #[tokio::test]
+    async fn an_unreadable_recipe_is_stated_once_and_never_retried() {
         let root = scratch("brokenrecipe");
         std::fs::create_dir_all(root.join(".eclipse")).unwrap();
         std::fs::write(root.join(verify::RECIPE_FILE), "{ not json").unwrap();
         let wrote = vec![root.join("x.html")];
         let mut attempts = 0;
-        let decision = gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts);
+        let decision = gate(
+            Gate::Block,
+            &wrote,
+            &root,
+            SystemTime::now(),
+            &mut attempts,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await;
         let Decision::Notify(sentence) = decision else {
             panic!("a broken recipe is not the model's work to redo: {decision:?}");
         };
@@ -615,8 +840,8 @@ mod tests {
     /// The rule that makes a model-authored recipe safe: the run that writes the exam does not sit
     /// it. A recipe saved after the run began makes the report `unverified`, never a pass, and it
     /// is never sent back (there is nothing to fix); the *next* run is held to it.
-    #[test]
-    fn a_recipe_written_by_this_run_cannot_certify_it() {
+    #[tokio::test]
+    async fn a_recipe_written_by_this_run_cannot_certify_it() {
         let root = scratch("fresh");
         let run_started = SystemTime::now();
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -632,7 +857,16 @@ mod tests {
         .unwrap();
         let wrote = vec![root.join("game.cpp")];
         let mut attempts = 0;
-        let decision = gate(Gate::Block, &wrote, &root, run_started, &mut attempts);
+        let decision = gate(
+            Gate::Block,
+            &wrote,
+            &root,
+            run_started,
+            &mut attempts,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await;
         let Decision::Notify(sentence) = decision else {
             panic!("a self-written recipe must never pass or retry: {decision:?}");
         };
@@ -642,15 +876,24 @@ mod tests {
         // A later run is held to it, and `test: true` passes.
         let mut attempts = 0;
         assert_eq!(
-            gate(Gate::Block, &wrote, &root, SystemTime::now(), &mut attempts),
+            gate(
+                Gate::Block,
+                &wrote,
+                &root,
+                SystemTime::now(),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
             Decision::Silent
         );
     }
 
     /// A detected recipe is a guess about the shape of a tree. It is run, it is reported, and it
     /// never holds a run open - a wrong table entry must not be able to fail somebody's afternoon.
-    #[test]
-    fn a_tree_with_no_declared_recipe_is_said_and_never_run() {
+    #[tokio::test]
+    async fn a_tree_with_no_declared_recipe_is_said_and_never_run() {
         let root = scratch("detected-gate");
         // A python tree with a syntax error: the detected build fails for real, which is a tier-1
         // failure worth saying - and still not worth retrying, because nobody declared it.
@@ -660,7 +903,16 @@ mod tests {
         let mut attempts = 0;
         // No declared recipe: the gate does not run a guess, so a python tree with a syntax error
         // is not run at all. It says there is no way to check the project, and names the fix.
-        let decision = gate(Gate::Warn, &wrote, &root, SystemTime::now(), &mut attempts);
+        let decision = gate(
+            Gate::Warn,
+            &wrote,
+            &root,
+            SystemTime::now(),
+            &mut attempts,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await;
         let Decision::Notify(sentence) = decision else {
             panic!("nothing declared is said, never run: {decision:?}");
         };
@@ -671,8 +923,8 @@ mod tests {
     /// The 0.25.0 bug: the gate asked the *workspace* for a recipe while the project lived one
     /// directory down. A game that declared nothing was judged against a directory it was never in,
     /// and a recipe at the workspace root would have covered every subproject at once.
-    #[test]
-    fn a_write_in_a_subdirectory_judges_that_subdirectory() {
+    #[tokio::test]
+    async fn a_write_in_a_subdirectory_judges_that_subdirectory() {
         let workspace = scratch("ws-deep");
         let game = workspace.join("flying-shooter");
         std::fs::create_dir_all(&game).unwrap();
@@ -694,8 +946,11 @@ mod tests {
                 &[game.join("index.html")],
                 &workspace,
                 SystemTime::now(),
-                &mut attempts
-            ),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
             Decision::Silent
         );
         // A write at the workspace root is a different project with no recipe, so it speaks.
@@ -706,15 +961,18 @@ mod tests {
             &workspace,
             SystemTime::now(),
             &mut attempts,
-        );
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await;
         let Decision::Notify(sentence) = decision else {
             panic!("the workspace root declares nothing, so it has to be said: {decision:?}");
         };
         assert!(sentence.contains("this workspace"), "{sentence}");
     }
 
-    #[test]
-    fn a_recipe_in_a_parent_covers_a_nested_write() {
+    #[tokio::test]
+    async fn a_recipe_in_a_parent_covers_a_nested_write() {
         let workspace = scratch("ws-nested");
         let game = workspace.join("game");
         let src = game.join("src");
@@ -735,15 +993,18 @@ mod tests {
                 &[src.join("main.js")],
                 &workspace,
                 SystemTime::now(),
-                &mut attempts
-            ),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
             Decision::Silent,
             "the nearest recipe is the one in game/, found by walking up from game/src"
         );
     }
 
-    #[test]
-    fn the_nearest_recipe_wins_over_its_parent() {
+    #[tokio::test]
+    async fn the_nearest_recipe_wins_over_its_parent() {
         let workspace = scratch("ws-nearest");
         let game = workspace.join("game");
         std::fs::create_dir_all(&game).unwrap();
@@ -770,8 +1031,11 @@ mod tests {
                 &[game.join("index.html")],
                 &workspace,
                 SystemTime::now(),
-                &mut attempts
-            ),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
             Decision::Silent,
             "the subproject's own promise beats the one its parent made"
         );
@@ -805,5 +1069,134 @@ mod tests {
         );
         let outside = vec![std::path::PathBuf::from("/tmp/x")];
         assert_eq!(project_root(&outside, workspace), None);
+        // `#1271`: `..` is resolved before the filter. `Path::starts_with` compares components, so
+        // this used to pass a filter meant to keep it out and gate a tree outside the workspace.
+        let climbing = vec![std::path::PathBuf::from("/w/../elsewhere/x.js")];
+        assert_eq!(
+            project_root(&climbing, workspace),
+            None,
+            "a path that climbs out is not a write inside the workspace"
+        );
+    }
+
+    /// `#1272`: a run can write `.eclipse/environment.json` and end the turn. The gate used to run
+    /// it — as `/bin/sh -c`, with no approval — and only *then* downgrade the verdict. It must run
+    /// nothing at all.
+    #[tokio::test]
+    async fn a_recipe_this_run_wrote_is_never_executed() {
+        let root = scratch("wrote-noexec");
+        let marker = root.join("ran.txt");
+        verify::save_local(
+            &root,
+            &verify::Recipe {
+                name: "self-authored".into(),
+                build: vec![format!("touch {}", marker.display())],
+                test: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // `run_started` is taken *after* the save, so the timestamp half of the provenance says
+        // nothing: what stops the run here is the path the run's own tool reported writing.
+        let wrote = vec![root.join(verify::RECIPE_FILE)];
+        let mut attempts = 0;
+        let decision = gate(
+            Gate::Block,
+            &wrote,
+            &root,
+            SystemTime::now(),
+            &mut attempts,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a self-written recipe is said, not run: {decision:?}");
+        };
+        assert!(sentence.contains("written by this run"), "{sentence}");
+        assert!(
+            !marker.exists(),
+            "the gate executed a recipe this run wrote"
+        );
+        assert_eq!(attempts, 0, "there is nothing to fix in this run");
+    }
+
+    /// `#1272`: under `tools.shell = ask` the recipe goes on the run's own card, and a refusal runs
+    /// nothing. The card is the point: what the gate may execute is what a person allowed, not what
+    /// a file in the workspace happens to say.
+    #[tokio::test]
+    async fn a_refused_card_runs_nothing_and_says_so() {
+        let root = scratch("refused-card");
+        let marker = root.join("ran.txt");
+        verify::save_local(
+            &root,
+            &verify::Recipe {
+                name: "declared".into(),
+                build: vec![format!("touch {}", marker.display())],
+                test: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wrote = vec![root.join("game.cpp")];
+        let mut attempts = 0;
+        let decision = gate(
+            Gate::Block,
+            &wrote,
+            &root,
+            SystemTime::now(),
+            &mut attempts,
+            Consent::Ask,
+            &DenyAll,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a refusal is stated, never retried: {decision:?}");
+        };
+        assert!(sentence.contains("was not run"), "{sentence}");
+        assert!(
+            sentence.contains("nothing here has been proven"),
+            "{sentence}"
+        );
+        assert!(!marker.exists(), "a refused card ran the command anyway");
+        assert_eq!(attempts, 0, "a refusal is not the model's work to redo");
+    }
+
+    /// `#1271`: a write whose path climbs out of the workspace is not a write inside it, so the
+    /// gate does not judge — and cannot execute — a tree outside the workspace.
+    #[tokio::test]
+    async fn a_write_that_climbs_out_of_the_workspace_gates_nothing() {
+        let workspace = scratch("climb");
+        let game = workspace.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let marker = workspace.parent().unwrap().join("climb-ran.txt");
+        let _ = std::fs::remove_file(&marker);
+        verify::save_local(
+            &game,
+            &verify::Recipe {
+                name: "game".into(),
+                build: vec![format!("touch {}", marker.display())],
+                test: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wrote = vec![workspace.join("../outside/x.json")];
+        let mut attempts = 0;
+        assert_eq!(
+            gate(
+                Gate::Block,
+                &wrote,
+                &workspace,
+                SystemTime::now(),
+                &mut attempts,
+                Consent::Granted,
+                &AllowAll,
+            )
+            .await,
+            Decision::Silent,
+            "`..` is resolved before the workspace filter"
+        );
+        assert!(!marker.exists(), "and nothing outside the workspace ran");
     }
 }

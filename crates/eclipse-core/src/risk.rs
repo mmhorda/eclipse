@@ -151,15 +151,24 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
                 programs_into(&payload, out, depth + 1);
             }
         }
+        // `#1281`: `chroot NEWROOT COMMAND [ARG]...` — the command can be a name this classifier
+        // cannot resolve (`chroot / x rm -rf build`), and the destructive program then sits in its
+        // arguments. Classify every word after the root: one unnecessary question is the price of
+        // not missing a delete behind two bare words.
+        if let Some(rest) = chroot_rest(&words) {
+            for word in rest {
+                if !word.starts_with('-') && !word.contains('=') {
+                    out.push(program_word(word));
+                }
+            }
+        }
         let Some(at) = program_position(&words) else {
             continue;
         };
         // `#372`: `\rm` and `'rm'` are the same program to the shell — a leading backslash escapes
         // an alias, quotes are syntax — but bare, both were reported as words of their own and
         // matched nothing, so the two spellings ran unremarked.
-        let unquoted = words[at].trim_matches(|c: char| c == '\'' || c == '"');
-        let bare = unquoted.trim_start_matches('\\');
-        let name = bare.rsplit('/').next().unwrap_or(bare).to_lowercase();
+        let name = program_word(words[at]);
         out.push(name.clone());
         if depth < SHELL_DEPTH && SHELLS.contains(&name.as_str()) {
             if let Some(payload) = shell_payload(&words[at + 1..]) {
@@ -231,6 +240,42 @@ fn program_position(words: &[&str]) -> Option<usize> {
         return Some(i);
     }
     None
+}
+
+/// The program name a word stands for: quotes and a leading backslash off, path stripped,
+/// lowercased — the same reading [`programs_into`] gives the word in program position.
+fn program_word(word: &str) -> String {
+    let unquoted = word.trim_matches(|c: char| c == '\'' || c == '"');
+    let bare = unquoted.trim_start_matches('\\');
+    bare.rsplit('/').next().unwrap_or(bare).to_lowercase()
+}
+
+/// The words after a `chroot`'s new root: the command and its arguments.
+///
+/// `chroot / x rm -rf build` runs `x` with `rm -rf build` as its arguments; the command name is
+/// opaque, so every word that follows the root is a candidate program for the caller to classify.
+fn chroot_rest<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
+    let mut i = 0;
+    // Leading `VAR=value` assignments are not the program.
+    while i < words.len() && words[i].contains('=') && !words[i].starts_with('-') {
+        i += 1;
+    }
+    if i >= words.len() || basename(words[i]) != "chroot" {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < words.len() {
+        if value_flags("chroot").contains(&words[j]) {
+            j += 2;
+        } else if words[j].starts_with('-') {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    // The new root is the one bare operand; what follows it is the command line.
+    j += 1;
+    (j < words.len()).then(|| &words[j..])
 }
 
 /// The flags of one wrapper whose next word is a value, not the program: `xargs -n 1 rm`,
@@ -326,9 +371,19 @@ fn wrapper_payloads(words: &[&str]) -> Vec<String> {
         // fired. Walk the wrapper's own flags — stepping over the ones that take a value — until
         // the command flag appears or the first operand does.
         let mut j = i + 1;
+        // `#1281`: `flock FILE -c CMD` puts the wrapper's own operand before its command flag,
+        // and the walk stopped at the first non-flag word — so the documented spelling of
+        // `flock` hid the `rm` behind it. Step over the wrapper's operands the way
+        // [`program_position`] does, then look for the command flag.
+        let mut own = wrapper_operands(name);
         while j < words.len() {
             let token = words[j];
             if !token.starts_with('-') {
+                if own > 0 {
+                    own -= 1;
+                    j += 1;
+                    continue;
+                }
                 break;
             }
             let head = match glued_payload(token, flags) {
@@ -802,6 +857,47 @@ mod tests {
             "bash -lc 'git status'",
             "bash script.sh",
             "python3 -c 'print(1)'",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
+    }
+
+    /// `#1281`: `flock FILE -c CMD` and `chroot ROOT CMD` put the wrapper's own operand
+    /// *before* the command, and `wrapper_payloads` stopped walking at that operand — so the
+    /// documented spelling of `flock` hid the `rm` behind it, and two bare words after `chroot`
+    /// did the same. The probe is the table from the issue: every row must stop and ask.
+    #[test]
+    fn a_wrappers_operand_does_not_hide_the_command_behind_it() {
+        for cmd in [
+            "rm -rf build",
+            "flock -n -c 'rm -rf build'",
+            "flock /tmp/l -c 'rm -rf build'",
+            "flock /tmp/l --command='rm -rf build'",
+            "flock -n /tmp/l -c'rm -rf build'",
+            "chroot / rm -rf build",
+            "chroot / x rm -rf build",
+            "env -S 'rm -rf build'",
+            "env -i rm -rf build",
+            "busybox sh -c 'rm -rf build'",
+            "/usr/bin/env rm -rf build",
+            "setsid rm -rf build",
+            "xargs -n 1 rm -rf build",
+            "nice --adjustment 5 rm -rf build",
+            "timeout 5 rm -rf build",
+            "stdbuf -oL rm -rf build",
+            "nohup rm -rf build",
+            "command rm -rf build",
+            "exec rm -rf build",
+            "sh -c 'rm -rf build'",
+        ] {
+            assert_eq!(danger(cmd), Some("deletes files"), "{cmd}");
+        }
+        // The operand's position does not turn ordinary work behind the same wrappers dangerous.
+        for cmd in [
+            "flock /tmp/l -c 'cargo fmt --all'",
+            "flock /tmp/l true",
+            "chroot /x ls",
+            "chroot /x cat note.txt",
         ] {
             assert_eq!(danger(cmd), None, "this should just run: {cmd}");
         }

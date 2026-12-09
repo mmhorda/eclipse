@@ -782,20 +782,10 @@ fn run_lane_thread(
                             }
                         }
                     }
-                    let chunks: Vec<String> = match &answer {
-                        LaneAnswer::Text(text) => {
-                            let shown = eclipse_core::deliver::strip(text);
-                            if shown.trim().is_empty() {
-                                return;
-                            }
-                            split_telegram_chunks(&shown, TELEGRAM_MAX_MESSAGE_CHARS)
-                                .into_iter()
-                                .map(str::to_string)
-                                .collect()
-                        }
-                        // A card is one message: its chunks would each need the buttons.
-                        LaneAnswer::Card { text, .. } => vec![text.clone()],
-                    };
+                    let chunks = answer_messages(&answer);
+                    if chunks.is_empty() {
+                        return;
+                    }
                     // `#1095`: a picker takes the place of the picker before it. `/model` run
                     // twice used to leave two cards in the chat and two live tokens behind them;
                     // one prompt that is redrawn is what a shell does, and what a chat should.
@@ -2370,6 +2360,53 @@ fn split_telegram_chunks(text: &str, max_units: usize) -> Vec<&str> {
     chunks
 }
 
+/// The messages one answer becomes (`#1293`): text is split, a card is clipped.
+///
+/// A card cannot be split — every chunk would need the buttons, and a press resolves by the
+/// message it sits on — so it goes out as one message under the ceiling. It used to go out
+/// *whole*: a card over 4096 UTF-16 units was `400 message is too long`, the retry policy does
+/// not retry a 400, and the card never appeared at all.
+fn answer_messages(answer: &LaneAnswer) -> Vec<String> {
+    match answer {
+        LaneAnswer::Text(text) => {
+            let shown = eclipse_core::deliver::strip(text);
+            if shown.trim().is_empty() {
+                return Vec::new();
+            }
+            split_telegram_chunks(&shown, TELEGRAM_MAX_MESSAGE_CHARS)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        }
+        // A card is one message: its chunks would each need the buttons.
+        LaneAnswer::Card { text, .. } => vec![clip_card(text, TELEGRAM_MAX_MESSAGE_CHARS)],
+    }
+}
+
+/// A card's text, clipped to `max` UTF-16 units with the cut said in the body (`#1293`).
+///
+/// The mark is inside the message on purpose: a body that stops mid-sentence reads as the whole
+/// answer, and a person deciding on a button under it cannot see the part that was dropped.
+fn clip_card(text: &str, max_units: usize) -> String {
+    const MARK: &str = "\n… (clipped)";
+    if text.encode_utf16().count() <= max_units {
+        return text.to_string();
+    }
+    let room = max_units.saturating_sub(MARK.encode_utf16().count());
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if used + width > room {
+            break;
+        }
+        out.push(ch);
+        used += width;
+    }
+    out.push_str(MARK);
+    out
+}
+
 /// The lane's answer to one line: words, or words with buttons attached (`#1095`).
 enum LaneAnswer {
     Text(String),
@@ -3441,22 +3478,27 @@ impl Progress {
         let mut start = 0usize;
         loop {
             let text = self.render_from(start, flavour);
-            if text.encode_utf16().count() <= PROGRESS_BUDGET_UNITS
-                || start + 1 >= self.pieces.len()
-            {
+            if text.encode_utf16().count() <= PROGRESS_BUDGET_UNITS {
+                return text;
+            }
+            if start + 1 >= self.pieces.len() {
                 // `#1210`: dropping the oldest entries is not enough when one entry is over the
-                // budget by itself — a shell command goes into the block unclipped — and a message
-                // past the ceiling is a 400 that mutes the block for the rest of the turn.
-                return Self::clip_units(&text, PROGRESS_BUDGET_UNITS);
+                // budget by itself — a shell command goes into the block unclipped.
+                //
+                // `#1292`: clipping the *finished* string is not enough either. A cut that lands
+                // inside `<pre>` goes out as `<pre>…`, Telegram answers `400 can't parse
+                // entities`, and the block mutes to `Plain` for the rest of the turn. The wrapper
+                // is the part that has to stay whole, so the text inside it is what gets clipped.
+                return self.render_clipped(start, flavour);
             }
             start += 1;
         }
     }
 
-    /// Clip a rendered block to `max` UTF-16 units (`#1210`), never leaving half an HTML entity.
+    /// Clip a run of text to `max` UTF-16 units (`#1210`), never leaving half an HTML entity.
     ///
-    /// What arrives here is the string Telegram will be sent — already escaped for
-    /// [`Flavour::Html`], where `<` has become `&lt;` — so the count is the count that matters.
+    /// What arrives here is text as Telegram will receive it: escaped already where the flavour
+    /// needed it, `<` as `&lt;`, so the count is the count that matters.
     fn clip_units(text: &str, max: usize) -> String {
         if text.encode_utf16().count() <= max {
             return text.to_string();
@@ -3486,78 +3528,153 @@ impl Progress {
     /// read as a rendering glitch, and the reader had no way to tell a quiet turn from a trimmed
     /// block.
     fn render_from(&self, start: usize, flavour: Flavour) -> String {
-        let mut out = String::new();
-        if start > 0 {
-            let noun = if start == 1 { "line" } else { "lines" };
-            out.push_str(&format!("… {start} earlier {noun}\n"));
-        }
+        let mut out = self.earlier(start);
         for piece in &self.pieces[start..] {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
-            match (piece, flavour) {
-                (Piece::Said(text), Flavour::Html) => out.push_str(&escape(text)),
-                (Piece::Said(text), Flavour::Plain) => out.push_str(text),
-                (
-                    Piece::Call {
-                        icon,
-                        words,
-                        block,
-                        header,
-                        count,
-                    },
-                    Flavour::Html,
-                ) => {
+            out.push_str(&self.piece_text(piece, flavour));
+        }
+        out
+    }
+
+    /// The `… N earlier lines` marker a trimmed block opens with.
+    fn earlier(&self, start: usize) -> String {
+        if start == 0 {
+            return String::new();
+        }
+        let noun = if start == 1 { "line" } else { "lines" };
+        format!("… {start} earlier {noun}\n")
+    }
+
+    /// One entry as the chat reads it, whole.
+    fn piece_text(&self, piece: &Piece, flavour: Flavour) -> String {
+        let mut out = String::new();
+        match (piece, flavour) {
+            (Piece::Said(text), Flavour::Html) => out.push_str(&escape(text)),
+            (Piece::Said(text), Flavour::Plain) => out.push_str(text),
+            (
+                Piece::Call {
+                    icon,
+                    words,
+                    block,
+                    header,
+                    count,
+                },
+                Flavour::Html,
+            ) => {
+                if *header {
+                    let head = eclipse_core::present::line(icon, words);
+                    out.push_str(&format!("<b>{}</b>", escape(&head)));
+                    if *count > 1 {
+                        out.push_str(&format!(" ×{count}"));
+                    }
+                    if block.is_some() {
+                        out.push('\n');
+                    }
+                }
+                if let Some(block) = block {
+                    out.push_str(&format!("<pre>{}</pre>", escape(block)));
+                }
+            }
+            (
+                Piece::Call {
+                    icon,
+                    words,
+                    block,
+                    header,
+                    count,
+                },
+                Flavour::Plain,
+            ) => {
+                if *header {
+                    out.push_str(&eclipse_core::present::line(icon, words));
+                    if *count > 1 {
+                        out.push_str(&format!(" ×{count}"));
+                    }
+                }
+                if let Some(block) = block {
                     if *header {
-                        let head = eclipse_core::present::line(icon, words);
-                        out.push_str(&format!("<b>{}</b>", escape(&head)));
-                        if *count > 1 {
-                            out.push_str(&format!(" ×{count}"));
-                        }
-                        if block.is_some() {
-                            out.push('\n');
-                        }
+                        out.push('\n');
                     }
-                    if let Some(block) = block {
-                        out.push_str(&format!("<pre>{}</pre>", escape(block)));
-                    }
+                    out.push_str(block);
                 }
-                (
-                    Piece::Call {
-                        icon,
-                        words,
-                        block,
-                        header,
-                        count,
-                    },
-                    Flavour::Plain,
-                ) => {
-                    if *header {
-                        out.push_str(&eclipse_core::present::line(icon, words));
-                        if *count > 1 {
-                            out.push_str(&format!(" ×{count}"));
-                        }
-                    }
-                    if let Some(block) = block {
-                        if *header {
-                            out.push('\n');
-                        }
-                        out.push_str(block);
-                    }
-                }
-                (Piece::Verdict { ok, text }, Flavour::Html) => {
-                    out.push_str(&format!(
-                        "<blockquote>{} {}</blockquote>",
-                        mark(*ok),
-                        escape(text)
-                    ));
-                }
-                (Piece::Verdict { ok, text }, Flavour::Plain) => {
-                    out.push_str(&format!("   {} {text}", mark(*ok)));
-                }
+            }
+            (Piece::Verdict { ok, text }, Flavour::Html) => {
+                out.push_str(&format!(
+                    "<blockquote>{} {}</blockquote>",
+                    mark(*ok),
+                    escape(text)
+                ));
+            }
+            (Piece::Verdict { ok, text }, Flavour::Plain) => {
+                out.push_str(&format!("   {} {text}", mark(*ok)));
             }
         }
         out
+    }
+
+    /// [`render_from`](Self::render_from) with its one entry's inner text clipped (`#1292`).
+    ///
+    /// Only a single over-budget entry reaches here — [`render`](Self::render) still drops older
+    /// entries first — so there is one piece under the marker and the rest of the budget is its.
+    fn render_clipped(&self, start: usize, flavour: Flavour) -> String {
+        let mut out = self.earlier(start);
+        let piece = &self.pieces[start];
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        let room = PROGRESS_BUDGET_UNITS.saturating_sub(out.encode_utf16().count());
+        out.push_str(&self.piece_clipped(piece, flavour, room));
+        out
+    }
+
+    /// One entry with the text inside its wrapper clipped to `room`, wrapper whole (`#1292`).
+    ///
+    /// The count is of what Telegram receives: `<pre>` and `</pre>` are eleven of the units, the
+    /// blockquote and its mark twenty-seven, and both stay in the string whatever is left for the
+    /// words. Everything else is one plain run of text and is clipped as such.
+    fn piece_clipped(&self, piece: &Piece, flavour: Flavour, room: usize) -> String {
+        match (piece, flavour) {
+            (Piece::Said(text), Flavour::Html) => Self::clip_units(&escape(text), room),
+            (
+                Piece::Call {
+                    icon,
+                    words,
+                    block: Some(block),
+                    header,
+                    count,
+                },
+                Flavour::Html,
+            ) => {
+                let mut out = String::new();
+                let mut room = room;
+                if *header {
+                    let head = eclipse_core::present::line(icon, words);
+                    let mut line = format!("<b>{}</b>", escape(&head));
+                    if *count > 1 {
+                        line.push_str(&format!(" ×{count}"));
+                    }
+                    if line.encode_utf16().count() > room {
+                        return Self::clip_units(&line, room);
+                    }
+                    // The newline under the header is a unit of the message too.
+                    room -= line.encode_utf16().count() + 1;
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                // `<pre>` and `</pre>` are eleven units and neither is ever the part that is cut.
+                let inner = Self::clip_units(&escape(block), room.saturating_sub(11));
+                out.push_str(&format!("<pre>{inner}</pre>"));
+                out
+            }
+            (Piece::Verdict { ok, text }, Flavour::Html) => {
+                // Two blockquote tags and the mark with its space are twenty-seven.
+                let inner = Self::clip_units(&escape(text), room.saturating_sub(27));
+                format!("<blockquote>{} {inner}</blockquote>", mark(*ok))
+            }
+            _ => Self::clip_units(&self.piece_text(piece, flavour), room),
+        }
     }
 }
 
@@ -7395,8 +7512,95 @@ allowed_chats = []
                 "{name} is over its budget: {}",
                 text.encode_utf16().count()
             );
-            assert!(text.ends_with('…'), "the cut is said ({name})");
+            assert!(text.contains('…'), "the cut is said ({name})");
         }
+        // The HTML frame is written whole: a plain `ends_with('…')` here was the bug.
+        assert!(
+            block.render(Flavour::Html).ends_with("</pre>"),
+            "the `<pre>` a command sits in is closed"
+        );
+    }
+
+    /// `#1292`: a 5,000-unit command is one `<pre>`, and the clip that keeps the block under the
+    /// ceiling used to fall *inside* that tag. `<pre>…` is `400 can't parse entities`, which mutes
+    /// the block to `Plain` for the rest of the turn.
+    #[test]
+    fn an_oversized_command_still_renders_as_balanced_html() {
+        let command = "echo ".to_string() + &"y".repeat(5_000);
+        let mut block = Progress::default();
+        block.apply(call_event(
+            "c1",
+            "shell",
+            &format!(r#"{{"command":"{command}"}}"#),
+        ));
+        let html = block.render(Flavour::Html);
+        assert!(
+            html.encode_utf16().count() <= PROGRESS_BUDGET_UNITS,
+            "over the budget: {}",
+            html.encode_utf16().count()
+        );
+        assert!(html.contains("<pre>"), "the command keeps its own frame");
+        assert!(html.ends_with("</pre>"), "and the frame is closed");
+        assert!(html.contains('…'), "the cut is said");
+        assert!(tags_balanced(&html), "{html}");
+    }
+
+    /// Every tag a block opens, closed - what Telegram's parser needs (`#1292`).
+    fn tags_balanced(html: &str) -> bool {
+        let mut open: Vec<&str> = Vec::new();
+        let mut rest = html;
+        while let Some(at) = rest.find('<') {
+            let after = &rest[at..];
+            let Some(end) = after.find('>') else {
+                return false;
+            };
+            let tag = &after[1..end];
+            match tag.strip_prefix('/') {
+                Some(name) => {
+                    if open.pop() != Some(name) {
+                        return false;
+                    }
+                }
+                None => open.push(tag.split_whitespace().next().unwrap_or("")),
+            }
+            rest = &after[end + 1..];
+        }
+        open.is_empty()
+    }
+
+    /// `#1293`: a card is one message, so its text is clipped rather than split — and the text
+    /// says it was, because a body that stops mid-sentence reads as the whole answer.
+    #[test]
+    fn an_over_limit_card_is_clipped_and_says_so() {
+        let long = "model: big\n".to_string() + &"route · ".repeat(700);
+        let clipped = clip_card(&long, TELEGRAM_MAX_MESSAGE_CHARS);
+        assert!(
+            clipped.encode_utf16().count() <= TELEGRAM_MAX_MESSAGE_CHARS,
+            "over the ceiling: {}",
+            clipped.encode_utf16().count()
+        );
+        assert!(clipped.contains("(clipped)"), "the body says it: {clipped}");
+        assert!(clipped.starts_with("model: big"), "the head survives");
+    }
+
+    /// The ceiling is counted the way the Bot API counts it (`#1142`), so the cut has to fall
+    /// between two characters of a pair and not through one (`#1293`).
+    #[test]
+    fn a_card_cut_next_to_an_astral_character_is_still_one_message() {
+        let long = "x".repeat(4_000) + &"𝕏".repeat(64);
+        let clipped = clip_card(&long, TELEGRAM_MAX_MESSAGE_CHARS);
+        assert!(
+            clipped.encode_utf16().count() <= TELEGRAM_MAX_MESSAGE_CHARS,
+            "over the ceiling: {}",
+            clipped.encode_utf16().count()
+        );
+        assert!(clipped.contains('𝕏'), "the pair survived the cut");
+        assert!(clipped.contains("(clipped)"), "the body says it");
+        assert_eq!(
+            clipped.chars().filter(|ch| *ch == 'x').count(),
+            4_000,
+            "the cut fell in the astral run, not through a character of it"
+        );
     }
 
     /// The plain rendering is the fallback a refused parse mode lands on, and it is not the HTML

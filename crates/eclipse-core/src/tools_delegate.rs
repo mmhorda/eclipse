@@ -457,6 +457,11 @@ pub struct DelegateTool {
     hooks: LoopHooks,
     /// `#1188`: the programs a job may name with `worker = "…"`.
     workers: Arc<crate::worker::Set>,
+    /// `#1296`: the verify gate every child agent runs under, and the tree it gates. `None` keeps
+    /// `Agent::new`'s own default, which is what a hand-built tool has always had.
+    gate: (crate::verify_gate::Gate, std::path::PathBuf),
+    /// `#1296`: where a child's tool pictures ride the wire (`[provider] tool_images`).
+    tool_images: crate::config::ToolImages,
     description: String,
 }
 
@@ -467,6 +472,8 @@ impl DelegateTool {
         store: SessionStore,
         settings: DelegateSettings,
         workers: Arc<crate::worker::Set>,
+        gate: (crate::verify_gate::Gate, std::path::PathBuf),
+        tool_images: crate::config::ToolImages,
     ) -> Self {
         let routes = providers.routes();
         let listed: Vec<String> = routes
@@ -504,9 +511,31 @@ impl DelegateTool {
             store,
             settings,
             workers,
+            gate,
+            tool_images,
             hooks: LoopHooks::default(),
             description,
         }
+    }
+
+    /// `#1296`: the verify gate every child runs under, and the tree it gates.
+    ///
+    /// A child built with bare `Agent::new` has the gate off, so a parent that only delegates never
+    /// has its child's writes looked at — the parent's gate has to be the child's.
+    pub fn with_verify_gate(
+        mut self,
+        gate: crate::verify_gate::Gate,
+        workspace: std::path::PathBuf,
+    ) -> Self {
+        self.gate = (gate, workspace);
+        self
+    }
+
+    /// `#1296`: what a child does with a tool's picture. Without this a child uses the wire shape a
+    /// hand-built agent gets, not the operator's `[provider] tool_images`.
+    pub fn with_tool_images(mut self, mode: crate::config::ToolImages) -> Self {
+        self.tool_images = mode;
+        self
     }
 
     /// Give every child these loop hooks. Without this a subagent would be the one place a
@@ -1056,7 +1085,7 @@ impl DelegateTool {
             preamble.push_str("\n\n");
             preamble.push_str(extra.trim());
         }
-        let child = Agent::new(
+        let mut child = Agent::new(
             route.provider,
             tools,
             self.store.clone(),
@@ -1068,6 +1097,13 @@ impl DelegateTool {
         .with_tool_concurrency(self.settings.tool_concurrency)
         .with_lock_wait(self.settings.lock_wait)
         .with_hooks(self.hooks.clone());
+        // `#1296`: a child is not a second kind of run. `Agent::new` is what a hand-built agent
+        // gets — `Gate::Off` and the default wire shape for a tool's picture — so a parent that
+        // only delegates never had its child's writes looked at, and a child ignored
+        // `[provider] tool_images = "native"`. Both come from the tool that built it.
+        child = child
+            .with_verify_gate(self.gate.0, self.gate.1.clone())
+            .with_tool_images(self.tool_images);
 
         let usage = Mutex::new(Usage::default());
         let marked = ChildApprover {
@@ -1255,6 +1291,8 @@ for line in sys.stdin:
                 lock_wait: Duration::from_secs(1),
             },
             workers,
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         );
         let outcome = tool
             .run_child(
@@ -1407,7 +1445,38 @@ for line in sys.stdin:
                 lock_wait: Duration::from_secs(1),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         )
+    }
+
+    /// `#1296`: a delegated child runs under the gate its tool was built with. `Agent::new`'s own
+    /// default is `Gate::Off`, so a parent that only delegates never had its child's writes looked
+    /// at — the parent's gate has to be the child's.
+    #[tokio::test]
+    async fn a_delegated_child_runs_under_the_gate_it_was_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Recording::new(
+            vec![
+                Ok(assistant_calling(
+                    "write_file",
+                    &json!({"path": "notes.txt", "content": "the child wrote this"}).to_string(),
+                )),
+                Ok(Message::assistant("wrote notes.txt")),
+            ],
+            None,
+        );
+        let tool = tool_with(vec![("local", Arc::clone(&provider))], "local", tmp.path())
+            .with_verify_gate(crate::verify_gate::Gate::Warn, tmp.path().to_path_buf());
+        let run = crate::tools::RunScope::new("parent");
+        let answer = call(&tool, &run, &AllowAll, json!({"prompt": "write the note"}))
+            .await
+            .unwrap();
+        assert!(answer.contains("wrote notes.txt"), "{answer}");
+        assert!(
+            answer.contains("declares no way to build or test it"),
+            "the child's write went unverified, so it did not inherit the gate: {answer}"
+        );
     }
 
     /// Runs `args` as the model of a parent run on session `parent` would.
@@ -2145,6 +2214,8 @@ for line in sys.stdin:
                 lock_wait: Duration::from_secs(1),
             },
             Arc::new(crate::worker::Set::default()),
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
         )
     }
 

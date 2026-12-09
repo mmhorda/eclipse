@@ -12031,6 +12031,46 @@ mod tests {
         );
     }
 
+    /// `#1301`: a resolved question closes every way into it — the text input included — and says
+    /// which of the two happened, with the clock stopped on the same word instead of ticking a
+    /// deadline beside a decision that is already made.
+    #[test]
+    fn a_resolved_question_closes_its_input_and_names_its_outcome() {
+        let card = INDEX_HTML
+            .split("function resolveQuestion(d) {")
+            .nth(1)
+            .expect("the question card's resolution");
+        let card = card
+            .split("function handle(event, data) {")
+            .next()
+            .expect("the handler after it");
+        assert!(
+            card.contains("querySelectorAll('button, input')"),
+            "the text input is a way into the card too: {card}"
+        );
+        assert!(
+            card.contains("'Answered.'"),
+            "an answer is still called an answer: {card}"
+        );
+        assert!(
+            card.contains("'Expired — the run carried on without an answer.'"),
+            "a lapse is not an answer: {card}"
+        );
+        assert!(
+            card.contains("p.clock.textContent = p.outcome === 'expired' ? 'expired' : ''"),
+            "the clock stops where the note says it did: {card}"
+        );
+        // The card remembers which way it went, because `question_resolved` carries only the id.
+        assert!(
+            INDEX_HTML.contains("pending.outcome = 'expired';"),
+            "a fuse that ran out is recorded as one"
+        );
+        assert!(
+            INDEX_HTML.contains("pending.outcome = payload.decline ? 'declined' : 'answered';"),
+            "so is a decision the person made"
+        );
+    }
+
     /// `#646`: two controls for two verbs — Send is never the stop control, and Stop exists only
     /// while there is something to stop. The one-button relabelling is what made "I have another
     /// thought while it works" unexpressible.
