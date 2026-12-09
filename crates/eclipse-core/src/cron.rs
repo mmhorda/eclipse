@@ -52,6 +52,11 @@ pub struct Job {
     /// What decides whether this job runs at all (`#1189`). Read every tick, for nothing; the job
     /// only starts when the reading moves.
     pub monitor: Option<Monitor>,
+    /// Jobs whose most recent run this job is given, by name (`#1189`). A chain is two logs, not a
+    /// session that has to be kept warm.
+    pub context_from: Vec<String>,
+    /// Whether this job is given its own previous run (`#1189`).
+    pub continuity: bool,
     pub enabled: bool,
     /// Run this route and no other. `None` follows the config's chain.
     pub route: Option<String>,
@@ -413,6 +418,12 @@ struct RawJob {
     /// `monitor = "https://…"` or `monitor = ["prog", "arg"]`.
     #[serde(default)]
     monitor: Option<Monitor>,
+    /// `context_from = ["digest"]` — job names, defined above this block.
+    #[serde(default)]
+    context_from: Vec<String>,
+    /// `continuity = true` — hand this job its own previous run.
+    #[serde(default)]
+    continuity: bool,
     enabled: Option<bool>,
     route: Option<String>,
     workdir: Option<String>,
@@ -479,6 +490,23 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
             r.name
         )));
     }
+    // A chain that names nothing is a chain that silently hands over no context, and the run looks
+    // exactly like a run whose source was empty (`#1189`). Cheap to catch here, and the message
+    // says which job is missing.
+    for from in &r.context_from {
+        if *from == r.name {
+            return Err(Error::Config(format!(
+                "`{}` asks for its own context; that is `continuity = true`",
+                r.name
+            )));
+        }
+        if !jobs.iter().any(|j| j.name == *from) {
+            return Err(Error::Config(format!(
+                "`{}` wants the context of `{from}`, and no job above it has that name",
+                r.name
+            )));
+        }
+    }
     if !has_prompt && !has_script {
         return Err(Error::Config(format!(
             "`{}` has an empty prompt; a timer with nothing to say is not a job",
@@ -502,6 +530,8 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
         prompt: r.prompt,
         script: r.script,
         monitor: r.monitor,
+        context_from: r.context_from,
+        continuity: r.continuity,
         enabled: r.enabled.unwrap_or(true),
         route: r.route,
         workdir: r.workdir,
@@ -535,6 +565,13 @@ fn block_for(job: &Job) -> String {
     if !job.script.is_empty() {
         let argv: Vec<String> = job.script.iter().map(|a| quote(a)).collect();
         s.push_str(&format!("script = [{}]\n", argv.join(", ")));
+    }
+    if !job.context_from.is_empty() {
+        let list: Vec<String> = job.context_from.iter().map(|s| quote(s)).collect();
+        s.push_str(&format!("context_from = [{}]\n", list.join(", ")));
+    }
+    if job.continuity {
+        s.push_str("continuity = true\n");
     }
     if let Some(monitor) = &job.monitor {
         match monitor {
@@ -1259,6 +1296,13 @@ pub fn write_run(root: &Path, job: &str, started_ms: i64, body: &str) -> Result<
     Ok(path)
 }
 
+/// The newest run of `job`, cut to `max` bytes — what a chained job is handed (`#1189`).
+pub fn last_run_text(root: &Path, job: &str, max: usize) -> Option<String> {
+    let path = recent_runs(root, job, 1).into_iter().next()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(crop(&text, max))
+}
+
 /// The most recent runs of a job, newest first.
 pub fn recent_runs(root: &Path, job: &str, limit: usize) -> Vec<PathBuf> {
     let dir = runs_dir(root, job);
@@ -1306,6 +1350,10 @@ pub struct JobView {
     pub script: Vec<String>,
     /// The monitor as it is written in the file: a URL, or a command line for a display.
     pub monitor: Option<String>,
+    /// Jobs this one is given the last output of.
+    pub context_from: Vec<String>,
+    /// Whether it is given its own.
+    pub continuity: bool,
     pub route: Option<String>,
     pub workdir: Option<String>,
     pub skills: Vec<String>,
@@ -1329,6 +1377,8 @@ pub fn view(job: &Job, state: &State, now_ms: i64) -> JobView {
         prompt: job.prompt.clone(),
         script: job.script.clone(),
         monitor: job.monitor.as_ref().map(Monitor::describe),
+        context_from: job.context_from.clone(),
+        continuity: job.continuity,
         route: job.route.clone(),
         workdir: job.workdir.clone(),
         skills: job.skills.clone(),
@@ -1448,6 +1498,12 @@ pub struct Draft {
     /// A URL or an argv whose output decides whether the job runs (`#1189`).
     #[serde(default)]
     pub monitor: Option<Monitor>,
+    /// Other jobs whose last output this one is given (`#1189`).
+    #[serde(default)]
+    pub context_from: Vec<String>,
+    /// Whether the job is given its own previous output (`#1189`).
+    #[serde(default)]
+    pub continuity: bool,
     #[serde(default)]
     pub deliver: Option<String>,
     #[serde(default)]
@@ -1470,6 +1526,8 @@ impl Default for Draft {
             prompt: String::new(),
             script: Vec::new(),
             monitor: None,
+            context_from: Vec::new(),
+            continuity: false,
             deliver: None,
             route: None,
             workdir: None,
@@ -1515,6 +1573,8 @@ impl Draft {
             prompt: self.prompt.clone(),
             script: self.script.clone(),
             monitor: self.monitor.clone(),
+            context_from: self.context_from.clone(),
+            continuity: self.continuity,
             enabled: self.enabled,
             route: self.route.clone(),
             workdir: self.workdir.clone(),
@@ -1532,6 +1592,8 @@ impl Draft {
             prompt: job.prompt.clone(),
             script: job.script.clone(),
             monitor: job.monitor.clone(),
+            context_from: job.context_from.clone(),
+            continuity: job.continuity,
             deliver: job.deliver.clone(),
             route: job.route.clone(),
             workdir: job.workdir.clone(),
@@ -1581,6 +1643,8 @@ mod tests {
             prompt: "say something".into(),
             script: Vec::new(),
             monitor: None,
+            context_from: Vec::new(),
+            continuity: false,
             enabled: true,
             route: None,
             workdir: None,
@@ -1598,6 +1662,51 @@ mod tests {
         // guarantee and removes itself, which the hand-built path did not — one directory per cron
         // test, each with a `cron/jobs.toml`, was left in `$TMPDIR` after every run.
         crate::scratch::Scratch::dir("eclipse-cron-test-")
+    }
+
+    /// `#1189`: a chain that names nothing hands over no context, and the run looks exactly like a
+    /// run whose source was empty — so the name is checked when the file is read.
+    #[test]
+    fn a_chain_names_a_job_that_exists_above_it_and_never_itself() {
+        let digest = job("digest", "every 1h");
+        let consumer = |ctx: &str| {
+            let text = format!(
+                "[[job]]\nname = \"brief\"\nschedule = \"daily 07:30\"\nprompt = \"summarise\"\ncontext_from = [{ctx}]\n"
+            );
+            let file: RawFile = toml::from_str(&text).unwrap();
+            file.jobs.into_iter().next().unwrap()
+        };
+        let selfref = build_job(consumer("\"brief\""), std::slice::from_ref(&digest)).unwrap_err();
+        assert!(
+            selfref.to_string().contains("continuity = true"),
+            "{selfref}"
+        );
+        let missing = build_job(consumer("\"nope\""), std::slice::from_ref(&digest)).unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("no job above it has that name"),
+            "{missing}"
+        );
+        let ok = build_job(consumer("\"digest\""), &[digest]).unwrap();
+        assert_eq!(ok.context_from, ["digest".to_string()]);
+        assert!(!ok.continuity);
+        let reread: RawFile = toml::from_str(&block_for(&ok)).unwrap();
+        assert_eq!(reread.jobs[0].context_from, ok.context_from);
+    }
+
+    /// `#1189`: a chained job is handed the newest run, and a job that never ran is told so rather
+    /// than handed the string of an empty read.
+    #[test]
+    fn a_chained_job_is_handed_the_newest_run() {
+        let root = std::env::temp_dir().join(format!("eclipse-cron-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(last_run_text(&root, "digest", 8 * 1024).is_none());
+        write_run(&root, "digest", 1_000, "first").unwrap();
+        write_run(&root, "digest", 2_000, "second").unwrap();
+        let text = last_run_text(&root, "digest", 8 * 1024).unwrap();
+        assert!(text.starts_with("second"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `#1189`: the gate compares two processes' readings of the same body, so the fingerprint has
@@ -1654,6 +1763,8 @@ mod tests {
             prompt: prompt.into(),
             script: script.into_iter().map(str::to_string).collect(),
             monitor: None,
+            context_from: Vec::new(),
+            continuity: false,
             enabled: None,
             route: None,
             workdir: None,

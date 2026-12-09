@@ -161,6 +161,18 @@ just this conversation."
                     "items": { "type": "string" },
                     "description": "For add: a command to run instead of a prompt — argv, the program first, no shell. No model and no session are started; its stdout is the answer. Mutually exclusive with `prompt`."
                 },
+                "monitor": {
+                    "description": "For add: only run the job when this has changed since the last run. A URL (GET, the body is compared) or an argv array (no shell; its stdout is compared). Read every tick for nothing — the agent is not started while the reading is identical. The first tick after a job gains a monitor always runs."
+                },
+                "context_from": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For add: job names whose most recent run this job is given as context. Each must already exist — a chain names a job defined above it."
+                },
+                "continuity": {
+                    "type": "boolean",
+                    "description": "For add: give this job its own previous run, so a daily digest can say what changed since the last one."
+                },
                 "deliver": {
                     "type": "string",
                     "description": "For add: also write the reply to this file, inside the workspace, e.g. `reports/brief.md`. Without it the reply goes only to the run log. No `~`, because the timer expands it and the path could not be checked."
@@ -355,6 +367,29 @@ just this conversation."
                             )))
                         }
                     },
+                    context_from: match args.get("context_from") {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .map(|v| {
+                                v.as_str().map(str::to_string).ok_or_else(|| {
+                                    ToolError::InvalidArgs(
+                                        "`context_from` must be an array of job names".to_string(),
+                                    )
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                        Some(other) => {
+                            return Err(ToolError::InvalidArgs(format!(
+                                "`context_from` must be an array of job names, but it is {}",
+                                kind(other)
+                            )))
+                        }
+                    },
+                    continuity: args
+                        .get("continuity")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     enabled: true,
                     route,
                     workdir,
