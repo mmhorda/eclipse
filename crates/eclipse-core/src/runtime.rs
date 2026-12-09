@@ -2104,7 +2104,25 @@ impl Agent {
         env: EnvFn,
         reporting: crate::hooks::Reporting,
     ) -> Result<Self> {
-        Self::from_config_for(cfg, env, reporting, None)
+        Self::from_config_for(
+            cfg,
+            env,
+            reporting,
+            None,
+            crate::plugins::Progress::default(),
+        )
+    }
+
+    /// `#1251`: the same agent, with somewhere to say which MCP server is being started. A front
+    /// end that can draw a line while it waits passes a sink; every other caller uses
+    /// [`Self::from_config_reporting`] and is told nothing.
+    pub fn from_config_progress(
+        cfg: &Config,
+        env: EnvFn,
+        reporting: crate::hooks::Reporting,
+        progress: crate::plugins::Progress,
+    ) -> Result<Self> {
+        Self::from_config_for(cfg, env, reporting, None, progress)
     }
 
     /// `#509`: the agent one bot's conversation runs on.
@@ -2152,6 +2170,7 @@ impl Agent {
             env,
             crate::hooks::Reporting::default(),
             bot.skills.clone(),
+            crate::plugins::Progress::default(),
         )?;
         if let Some(text) = instructions {
             let text = text.trim_end();
@@ -2170,6 +2189,7 @@ impl Agent {
         env: EnvFn,
         reporting: crate::hooks::Reporting,
         skills: Option<Vec<String>>,
+        progress: crate::plugins::Progress,
     ) -> Result<Self> {
         let chain = cfg.chain()?;
         // `#830`: one session, one dial per route. The session carries the two levels that are not
@@ -2182,7 +2202,8 @@ impl Agent {
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env))
             .with_mcp(plugins::McpSettings::from_config(cfg))
-            .with_config_mcp_env(cfg, env);
+            .with_config_mcp_env(cfg, env)
+            .with_progress(progress);
         let mut routes = Vec::with_capacity(chain.routes.len());
         let mut route_dials: Vec<crate::reasoning::Shared> = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {

@@ -5651,9 +5651,19 @@ async fn real_main() -> Result<()> {
             let tui_ok =
                 !cli.plain && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let hook_notes: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            // `#1251`: the pane is printed before the registry is built, and every MCP server names
+            // itself as it starts. The servers still start concurrently — this is what makes the
+            // wait visible instead of a blank terminal.
+            if tui_ok {
+                tui::boot_banner(&cfg, &process_env);
+            }
             let agent = if tui_ok {
                 let sink = std::sync::Arc::clone(&hook_notes);
-                Agent::from_config_reporting(
+                let progress =
+                    eclipse_core::plugins::Progress::to(std::sync::Arc::new(|line: &str| {
+                        println!("  {line}")
+                    }));
+                Agent::from_config_progress(
                     &cfg,
                     &process_env,
                     eclipse_core::hooks::Reporting::to(std::sync::Arc::new(move |line: &str| {
@@ -5661,6 +5671,7 @@ async fn real_main() -> Result<()> {
                             notes.push(line.to_string());
                         }
                     })),
+                    progress,
                 )?
             } else {
                 Agent::from_config(&cfg)?
@@ -5736,6 +5747,7 @@ async fn real_main() -> Result<()> {
                 let read_from = config_target(&cli).ok();
                 let setup = tui::Setup {
                     status,
+                    booted: true,
                     // `/reasoning`: the dial the agent's providers read, and what the route offers
                     // as data — this interface never sees the agent, on purpose. The fifth entry is
                     // the display the file names, so a `/reasoning` that never touched the display
