@@ -1872,7 +1872,12 @@ never fill the queue they were given.
 **On by default, at 85% of the window.** `provider.context_budget_tokens` wins when it is set;
 otherwise the rail is `[context] compact_at` (0.85) times the window the endpoint advertised, or
 `[context] window_tokens` when the endpoint states none. Only two things turn compaction off:
-`compact_at = 0`, or a window nobody stated — a request is never shortened on a guess.
+`compact_at = 0`, or a window nobody stated — a request is never shortened on a guess. The 15% the
+default leaves is not a nicety: `used` is the server's own count while the budget is
+`ceil(chars / 4)`, and tool output tokenizes nearer 3.3 characters per token, so a rail pinned at
+the window has no headroom to absorb that error. The loop still honours such a rail, but no surface
+draws it as a tripwire — the read-out names it at 100% of the window, and `doctor` warns when a
+stated window leaves the rail less than a tenth free.
 
 - **Estimate**: `ceil(chars / 4)` per string plus 4 tokens of per-message overhead; the
   advertised tool specs (JSON, `/4`) count as fixed overhead. This is a heuristic, not a
@@ -4819,6 +4824,16 @@ without an `[plugins] enabled` entry.
 ## Web dashboard internals
 
 Binary `eclipse-web` (library `eclipse_web`), router in `eclipse-web/src/app.rs`.
+
+**The composer's height** (`#1303`) is measured, not set: `sizeComposer` resets `height` to `auto`,
+reads `scrollHeight`, and writes `min(scrollHeight + borders, cap)` on every `input` event and on a
+window resize. The cap is `min(ten rows, 40vh)` in the font's own computed line height, so a larger
+font or a short window cannot turn "ten rows" into half the screen; the stylesheet's `min-height`
+is the floor the first paint uses and `max-height: 40vh` repeats the window cap for a page whose
+script has not run. Below the cap the box grows upward into the transcript's space — the chat column
+keeps its own scroll and the page body does not — so the Send button stays on screen. Emptied by a
+send, or refilled by a refusal, it is re-measured; inserting a paste chip does not re-measure,
+because a chip is a peer of the textarea and must not shrink it.
 
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 32
 characters (trimmed, the same floor Hermes uses for its dashboard session token); resolves
