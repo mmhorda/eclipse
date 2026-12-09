@@ -3666,6 +3666,10 @@ Rules, and an answer that breaks them is thrown away whole:
             store: self.store.clone(),
             session: session_id.clone(),
         };
+        // `#1310`: the judge's own counters for this run, handed in so the turn can say that it
+        // escalated every gated call. Outside the `if` because a run with no judge must still have
+        // something to read after it — an empty tally says nothing, which is right.
+        let judge_tally = std::sync::Arc::new(crate::judge::Tally::default());
         let approver = if self.judge_approvals && logged.can_ask() {
             // Best effort: a bookkeeping failure must never turn an approval into a refusal.
             let store = self.store.clone();
@@ -3685,7 +3689,8 @@ Rules, and an answer that breaks them is thrown away whole:
                 self.judge_timeout,
                 &logged,
             )
-            .with_log(log);
+            .with_log(log)
+            .with_tally(judge_tally.clone());
             &judgement as &dyn Approver
         } else {
             &logged as &dyn Approver
@@ -3716,6 +3721,14 @@ Rules, and an answer that breaks them is thrown away whole:
             "gen_ai.user_prompt" = if self.trace_content { tracing::field::display(prompt) } else { tracing::field::display("<hidden>") },
         );
         let result = tracing::Instrument::instrument(self.drive(&ctx, &mut turns), invoke).await;
+        // `#1310`: a turn the judge escalated whole is said once, on the run's own text channel.
+        // `AgentEvent::Delta` and not a sentence appended to `RunResult.reply`: the CLI drops the
+        // settled message once the answer has streamed, so a sentence on the reply reaches nobody.
+        if result.is_ok() {
+            if let Some(line) = judge_tally.sentence() {
+                on_event(AgentEvent::Delta(line));
+            }
+        }
         // One place reports how the run ended, whichever path got here: a hook that audits or
         // cleans up should not have to be called from five return points.
         let failure = result.as_ref().err().map(|e| e.to_string());
@@ -7951,6 +7964,102 @@ mod tests {
             "the judge handed it to a person"
         );
         assert_eq!(log[2].by, crate::approvals::DECIDED_BY_JUDGE);
+    }
+
+    /// A front that can ask and answers every card with `Allow` — what a person at the terminal
+    /// does when the judge escalated three times in one turn and they let all three through.
+    struct Permissive;
+
+    #[async_trait]
+    impl Approver for Permissive {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            crate::approvals::Decision::Allow
+        }
+
+        fn can_ask(&self) -> bool {
+            true
+        }
+    }
+
+    /// `#1310`: a turn in which the judge escalated **every** gated call says so once, after the
+    /// answer — the person was handed three cards, and nothing used to tell them why.
+    #[tokio::test]
+    async fn a_turn_that_escalated_every_gated_call_says_so_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            write_call("c2", "two.txt"),
+            write_call("c3", "three.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![
+            Ok("escalate: it writes outside the working directory".into()),
+            Ok("escalate: it writes outside the working directory".into()),
+            Ok("escalate: it writes outside the working directory".into()),
+        ]);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+        let seen = std::sync::Mutex::new(Vec::new());
+        a.run(Some("j1"), "write three files", &Permissive, &|event| {
+            if let AgentEvent::Delta(text) = &event {
+                seen.lock().unwrap().push(text.clone());
+            }
+        })
+        .await
+        .expect("the person allowed every card, so the turn finished");
+        let said: Vec<String> = seen
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter(|text| text.contains("escalated all"))
+            .collect();
+        assert_eq!(said.len(), 1, "one sentence, not one per call: {said:?}");
+        assert!(
+            said[0].contains("all 3 gated calls"),
+            "the sentence names the count: {}",
+            said[0]
+        );
+        assert!(
+            said[0].contains("outside the working directory"),
+            "and the judge's first reason: {}",
+            said[0]
+        );
+    }
+
+    /// And the other half: one escalation in a turn is a careful judge, not a route to name.
+    #[tokio::test]
+    async fn a_turn_with_one_escalation_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            write_call("c2", "two.txt"),
+            write_call("c3", "three.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![
+            Ok("allow".into()),
+            Ok("escalate: it writes outside the working directory".into()),
+            Ok("allow".into()),
+        ]);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+        let seen = std::sync::Mutex::new(Vec::new());
+        a.run(Some("j2"), "write three files", &Permissive, &|event| {
+            if let AgentEvent::Delta(text) = &event {
+                seen.lock().unwrap().push(text.clone());
+            }
+        })
+        .await
+        .expect("the run finished");
+        let said: Vec<String> = seen
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter(|text| text.contains("escalated all"))
+            .collect();
+        assert!(said.is_empty(), "one card is not a weak judge: {said:?}");
     }
 
     /// `#831`: a card a person answers is on the record. No `approvals` row is involved — that

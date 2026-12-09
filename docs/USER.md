@@ -900,6 +900,18 @@ system where a timeout must never read as "carry on". After three failures in on
 stops being consulted for the rest of that turn, so a route that is down costs three timeouts and
 then a normal prompt, not one timeout per call.
 
+**A judge that only ever escalates is reported, not silently obeyed.** A route that answers
+`escalate` for everything is a card per call, and until now nothing said so: the failure counter
+above only counts answers in the wrong *form*, and a well-formed `escalate` is not one. Two
+read-outs close that. `eclipse doctor` has a `judge` row: with `approval = "smart"` it reads the
+judge's rulings in the newest sessions' approval log and warns when there are at least three and
+**none** was an `allow`, naming how many and in which sessions — it goes quiet the moment one call
+was allowed, because a careful judge is not a defect, and it stays quiet on an install with no
+rulings to read. And a turn in which every gated call was escalated, three or more of them, ends
+with one sentence on the answer's own channel naming the count and the judge's first reason — one
+line after the answer, instead of the cards and nothing else. Neither read-out changes what the
+judge is allowed to do: quieting a correct-but-timid judge would turn a card into a silent refusal.
+
 Two limits worth knowing:
 
 - It cannot widen a policy. A tool whose policy is `deny` stays denied; the judge only settles

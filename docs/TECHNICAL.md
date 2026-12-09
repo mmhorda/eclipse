@@ -2596,6 +2596,22 @@ Decisions the shape is built around:
   as `policy`: `--yes` and a cron tick are rules, and the sentence a refusal produces says so
   instead of putting words in a person's mouth. A deferral is not logged twice: the waiting row is
   the loop's, and the decision is written when `eclipse approve` answers it.
+- **A judge that escalates everything is visible (`#1310`).** `FAILURES_BEFORE_QUIET` counts
+  answers in the wrong *form*, so a well-formed `escalate` for every call was never quieted and
+  nothing said a turn cost a card per call. Two read-outs over data that already exists:
+  `judge::Tally` (per run, shared with the agent) counts `asked` / `escalated` / `allowed`, and
+  `Agent::run_checked` emits **one** `AgentEvent::Delta` after a successful run when every gated
+  call escalated and there were at least `ESCALATIONS_BEFORE_A_SENTENCE` (3) of them. Delta and not
+  a sentence on `RunResult.reply`: `ui::Printer` drops the settled `Message` once `streamed` is
+  true, so a late reply sentence reaches nobody — the same rule the verify gate follows.
+  `doctor`'s `check_judge` reads `SessionStore::approval_log` across the newest
+  `JUDGE_WINDOW_SESSIONS` (20) sessions by `updated_ms` and warns when the judge has at least
+  `JUDGE_RULINGS_BEFORE_WARNING` (3) rulings and no `allow` among them. **It reads the log rather
+  than sampling the route** because `check` makes no network call: asking the route a question
+  nobody asked for is a second model bill and a second place private content goes, and it would
+  answer a hypothetical where the log answers what the route did to this person. `SessionStore::list`
+  sorts pinned sessions first, so the row re-sorts by activity — a pinned session from last month
+  is not the newest evidence about a route.
 
 ## One route per housekeeping job (#799)
 
