@@ -254,6 +254,23 @@ fn perform(
     if let Err(e) = write_marker(setup, marker, latest) {
         return Err(roll_back(bin_dir, &swapped, e));
     }
+    // Add-only, and after the marker: a release that ships a skill reaches an existing install the
+    // same way it reaches a fresh one. Before this, the tarball carried `skills/<name>/` and the
+    // upgrade copied only binaries, so the skill arrived at fresh installs and nowhere else (#1237).
+    match add_new_skills(&unpacked.join("skills"), &marker.prefix.join("skills")) {
+        Ok(added) if !added.is_empty() => {
+            writeln!(
+                term.out,
+                "{} {}",
+                term.style.green("skills added:"),
+                added.join(", ")
+            )?;
+        }
+        Ok(_) => {}
+        // A skill that cannot be copied does not make the upgrade a failure: the binaries are in.
+        // Saying so beats a silent half-upgrade.
+        Err(e) => writeln!(term.out, "{} {e:#}", term.style.yellow("skills not added:"))?,
+    }
 
     writeln!(
         term.out,
@@ -280,6 +297,47 @@ fn perform(
         latest.version
     )?;
     Ok(Verdict::Upgraded)
+}
+
+/// Add-only: a skill the tarball ships that `to` does not already have is copied in, and one that is
+/// there is the user's and is left exactly as it is. `install.sh` already merges them, so the two
+/// paths now agree, and a release that adds a skill (the documented way to ship conditional
+/// behaviour) reaches every install rather than only a fresh one (`#1237`).
+fn add_new_skills(from: &Path, to: &Path) -> Result<Vec<String>> {
+    if !from.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut added = Vec::new();
+    for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let entry = entry?;
+        let source = entry.path();
+        if !source.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let dest = to.join(&name);
+        if dest.exists() {
+            continue;
+        }
+        copy_tree(&source, &dest).with_context(|| format!("copying {}", source.display()))?;
+        added.push(name.to_string_lossy().to_string());
+    }
+    Ok(added)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let source = entry.path();
+        let dest = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_tree(&source, &dest)?;
+        } else {
+            std::fs::copy(&source, &dest)?;
+        }
+    }
+    Ok(())
 }
 
 /// Ask the releases question. The runtime is short-lived and lives on its own thread so this
@@ -717,6 +775,36 @@ fn major_gate(term: &mut Term, installed: Version, latest: &Release) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upgrade_adds_the_skills_it_does_not_have_and_leaves_the_rest_alone() {
+        let work = std::env::temp_dir().join(format!("eclipse-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let (from, to) = (work.join("tarball/skills"), work.join("prefix/skills"));
+        std::fs::create_dir_all(from.join("verify-recipe")).unwrap();
+        std::fs::write(from.join("verify-recipe/SKILL.md"), "shipped").unwrap();
+        std::fs::create_dir_all(from.join("mine")).unwrap();
+        std::fs::write(from.join("mine/SKILL.md"), "from the tarball").unwrap();
+        // This one the user already has, and edited: the upgrade must not touch it.
+        std::fs::create_dir_all(to.join("mine")).unwrap();
+        std::fs::write(to.join("mine/SKILL.md"), "edited by hand").unwrap();
+
+        let added = add_new_skills(&from, &to).unwrap();
+        assert_eq!(added, vec!["verify-recipe".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(to.join("verify-recipe/SKILL.md")).unwrap(),
+            "shipped"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to.join("mine/SKILL.md")).unwrap(),
+            "edited by hand",
+            "an existing skill is the user's, not the tarball's"
+        );
+        assert!(
+            add_new_skills(&from, &to).unwrap().is_empty(),
+            "a second upgrade has nothing to add"
+        );
+    }
     use crate::ui::Style;
     use crate::upgrade::SystemRunner;
     use std::io::{Read, Write};
