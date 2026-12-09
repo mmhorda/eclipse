@@ -624,9 +624,15 @@
      free, which a click-only handler would not. */
   details.msg { padding:0; }
   /* The folded user turn: the same block as a short one (fill, blue left rule) with a summary row
-     that says how big it is, and the text inside the fold rather than in the page. */
+     that shows the first line, says how big the rest is, and keeps the text inside the fold rather
+     than in the page. `#1339`: the peek is the point — a fold that says only `84 lines · 4200 chars`
+     hides the one thing that tells a reader whether they need to open it. */
   details.msg.user.big { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; }
-  details.msg.user.big > summary { color:var(--dim); font:12px/1.5 ui-monospace, monospace; padding:8px 14px; }
+  details.msg.user.big > summary { display:flex; align-items:baseline; gap:0; color:var(--dim);
+    font:12px/1.5 ui-monospace, monospace; padding:8px 14px; }
+  details.msg.user.big > summary .peek { min-width:0; color:var(--fg); white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; }
+  details.msg.user.big > summary .how { flex:none; }
   details.msg.user.big > summary:hover { color:var(--fg); }
   details.msg.user.big .pasted { padding:0 14px 10px; white-space:pre-wrap; overflow-wrap:anywhere;
     max-height:60vh; overflow-y:auto; }
@@ -740,8 +746,14 @@
   #gwbtn.bad .dot { background:var(--bad); }
   /* The card. Same material as `#models` — panel, line, one radius, one shadow — because two
      popovers that look like two different programs is how a dashboard starts to feel assembled. */
-  #gwpanel { position:absolute; left:20px; top:calc(100% + 6px); z-index:20; min-width:300px;
-    max-width:min(420px, 90vw); background:var(--panel); border:1px solid var(--line);
+  /* `#1336`: it opens *upward*, from the row's top edge, the way the model menu does — this row is
+     the last one above the composer, so a card hung from its bottom edge landed on the composer and
+     the bottom of the window, and the rows past `Up` (restarts, the lanes, the foot) were the ones
+     cut off. `max-height` keeps a box with many lanes inside the window at the top instead: it
+     scrolls, and a scroll is never a clip. */
+  #gwpanel { position:absolute; left:20px; bottom:calc(100% + 6px); z-index:20; min-width:300px;
+    max-width:min(420px, 90vw); max-height:min(60vh, 460px); overflow-y:auto;
+    background:var(--panel); border:1px solid var(--line);
     border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); padding:12px 14px; }
   #gwpanel[hidden] { display:none; }
   #gwpanel h2 { margin:0 0 10px; font:600 13px/1.4 system-ui, sans-serif; color:var(--fg);
@@ -1523,19 +1535,37 @@
   }
 
   // A pasted wall of text is a wall in the transcript too (#220). The bubble stays a `details` when
-  // the message would otherwise take the page — same rule as the composer's chip, same threshold,
-  // because "big" must not mean two things on one screen. It is folded, not truncated: the text is
-  // there, one click away, and the summary says how much of it.
-  const PASTE_FOLD_LINES = 6;
+  // the message would otherwise take the page. It is folded, not truncated: the first line stays on
+  // the summary, the text is there one click away, and the summary says how much of it.
+  //
+  // `#1339`: the fold is for a *wall*, and a message is a wall by height — not by being longer than
+  // the composer's chip rule. It fired at 6 lines or 160 characters, so an ordinary two-sentence
+  // turn, and even a one-line 196-character question, was replaced by `1 lines · 196 chars — click
+  // to read`: the person's own words, hidden behind a summary nobody asked for. Ten lines is the
+  // shape the report asked for, and a single line is never a wall however long it runs — it wraps,
+  // and the reader's eye skips it. The character count is a backstop for a wall made of a few very
+  // long lines, high enough that no paragraph of typing reaches it.
+  const PASTE_FOLD_LINES = 10;
+  const PASTE_FOLD_CHARS = 8000;
 
   function userMessage(text) {
     const lines = text.replace(/\n+$/, '').split('\n').length;
     const chars = Array.from(text).length;
-    if (lines <= PASTE_FOLD_LINES && chars <= PASTE_LIMIT) return add('user', text);
+    if (lines === 1 || (lines <= PASTE_FOLD_LINES && chars <= PASTE_FOLD_CHARS)) {
+      return add('user', text);
+    }
     const d = document.createElement('details');
     d.className = 'msg user big';
     const sum = document.createElement('summary');
-    sum.textContent = lines + ' lines · ' + chars + ' chars — click to read';
+    // The first line, cut by CSS rather than by JavaScript, so a narrow window ellipsises it and a
+    // wide one reads all of it.
+    const peek = document.createElement('span');
+    peek.className = 'peek';
+    peek.textContent = text.split('\n')[0];
+    const how = document.createElement('span');
+    how.className = 'how';
+    how.textContent = ' · ' + lines + ' lines · ' + chars + ' chars — click to read';
+    sum.append(peek, how);
     const body = document.createElement('div');
     body.className = 'pasted';
     body.textContent = text;

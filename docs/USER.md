@@ -3265,8 +3265,12 @@ when one is retrying or has not answered for minutes, red when one has failed. C
 card: the address, how long the gateway has been up, how many times systemd has restarted it, then one
 row per adapter lane with the age of its last successful poll, the endpoints this process serves, and
 the pid and version at the foot. A lane's error is printed in full under the rows, in red, because a
-sentence does not fit a right-hand column. `✕`, `Escape` or a click outside closes it, and the card
-refreshes while it is open and not while it is closed.
+sentence does not fit a right-hand column. The card opens *upward*, over the transcript, the way the
+model menu does: the row it hangs from is the last one above the composer, and a card that dropped
+from it landed on the composer and the bottom of the window — with the restarts, the lanes and the
+foot cut off. A gateway with enough lanes to make a tall card scrolls inside it instead of running
+off the top. `✕`, `Escape` or a click outside closes it, and the card refreshes while it is open and
+not while it is closed.
 
 The count comes from systemd at startup, so a gateway started by hand says `Restarts unknown` rather
 than `0`. There is no `cli` lane: the CLI runs its own agent and talks to the model server directly —
@@ -6182,9 +6186,12 @@ add form ready and its preset picker focused). Everything in the view is backed 
   back in when you press Send, so the model reads what you pasted, not the chip — and the chip's
   numbers are the text's own. The threshold is the terminal's (`eclipse_core::paste`), not a second
   one invented here.
-- **The transcript folds a pasted wall too.** A turn that would take the page is drawn as
-  `9 lines · 314 chars — click to read` with the text inside the fold. Folded, not truncated: click
-  to read it, and nothing about the turn changes for the model.
+- **The transcript folds a pasted wall too.** A turn that would take the page — ten lines or 8 000
+  characters, a wall rather than a paragraph — is drawn as `first line · 84 lines · 4210 chars —
+  click to read`, with the text inside the fold and its first line still on the row. Folded, not
+  truncated: click to read it, and nothing about the turn changes for the model. One line never
+  folds, however long it runs, and neither does an ordinary two-sentence turn: the fold is about
+  height, and the composer's 160-character chip rule is a different question about a different box.
 - **A message too big for one turn is refused by name.** Over 4 MB of body, and the answer says how
   big it was and how far over — write it to a file and send the path instead, which is what the tool
   loop is for. A refused turn costs nothing: the words, the pastes and the attachments go back into
