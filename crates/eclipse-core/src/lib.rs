@@ -71,6 +71,7 @@ pub mod tools_cron;
 pub mod tools_defer;
 pub mod tools_delegate;
 pub mod tools_exec;
+pub mod tools_image;
 pub mod tools_memory;
 pub mod tools_patch;
 pub mod tools_plan;

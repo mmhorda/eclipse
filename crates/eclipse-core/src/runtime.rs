@@ -732,6 +732,9 @@ fn base_registry(
     // is a build with no search, not a tool whose every call fails. A URL that does not parse is a
     // problem for `doctor` and the problems pane, and costs this run only the tool.
     crate::tools_web_search::register(&mut registry, cfg, problems);
+    // `#1190`: a picture the run produced or fetched is something the agent can look at. It reads
+    // a file, confined like `read_file`, and asks wherever reading asks.
+    crate::tools_image::register(&mut registry, workspace, cfg.tools.read_file);
     // `transcribe` and `speak` exist only where `[audio] transcribe` / `[audio] speak` name a
     // route (`#648`).
     crate::tools_audio::register(&mut registry, cfg, workspace, problems);
@@ -2716,7 +2719,7 @@ impl Agent {
                 output: output.clone(),
                 is_error: outcome.is_error,
             });
-            let msg = Message::tool_result(&call.id, output);
+            let msg = Message::tool_result_with(&call.id, output, outcome.images);
             self.store.append(id, &msg)?;
             self.store
                 .set_tool_outcome(id, &call.id, outcome.is_error)?;
@@ -4570,7 +4573,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     output: output.clone(),
                     is_error: outcome.is_error,
                 });
-                let msg = Message::tool_result(&call.id, output);
+                let msg = Message::tool_result_with(&call.id, output, outcome.images);
                 self.store.append(session_id, &msg)?;
                 // `#447`: the verdict goes beside the message. A `tool` message is the model's wire
                 // shape and carries no `is_error`, so a replayed row used to read the mark off the

@@ -1114,6 +1114,23 @@ flares that finished in `State::Done` (failed or dropped flares are discarded):
   staging directory, so completed, failed, panicked or cancelled (`tokio::select!`-dropped) runs
   leave no worktrees or `eclipse/flare/*` branches behind.
 
+## A tool result is Text, and now also pictures
+
+`Tool::call` answers with a `String`, and that is still true of every built-in: `ToolOutput` wraps
+it, and `From<String>` is what keeps eighteen implementations and every plugin unchanged (`#1190`).
+A tool that produces a picture overrides `call_output` instead — `view_image` is the first — and the
+dispatcher carries the parts onto `ToolOutcome`, into `Message::tool_result_with`, and finally into
+`wire_content`, which already knew how to write an array of parts and writes a plain string when
+there are none. So a text-only result is byte-for-byte what it was, which matters because every
+request rebuilds the session history.
+
+Three rules hold this together. A picture a tool produces goes through `ImagePart::from_bytes`,
+which validates with the same function the attach path uses — a tool must not hand the model
+something `eclipse run --image` would have refused. `view_image` is confined to the workspace and
+follows `read_file`'s policy; it judges a file by its bytes, never its extension, and refuses one
+over the wire limit rather than re-encoding it. And the text half still goes through the hooks and
+the output cap, so a redactor sees what the model sees of the words.
+
 ## One description per tool
 
 `ToolRegistry::descriptors()` returns a `ToolDescriptor` per registered tool — name,

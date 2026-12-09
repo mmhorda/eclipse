@@ -35,8 +35,8 @@ repository; where something is approximate or missing, it says so.
 - a client for **any OpenAI-compatible `/chat/completions` endpoint that you
   configure**: a local server or a hosted one. Nothing is baked in: there is no default
   endpoint, model or key;
-- an agent loop with fourteen built-in tools, thirteen of them with a policy you set (`deny`,
-  `ask` or `allow`): `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`,
+- an agent loop with fifteen built-in tools, thirteen of them with a policy you set (`deny`,
+  `ask` or `allow`): `read_file`, `view_image`, `write_file`, `patch`, `shell`, `fetch`, `script`,
   `execute_code`, `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`,
   `cronjob_manage` (the last four appear only when there is something for them to do — `skills`
   when skills exist, the cron tool when `[cron]` is on) — and `plan`, the steps of the job in
