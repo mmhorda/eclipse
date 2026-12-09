@@ -6016,6 +6016,11 @@ add form ready and its preset picker focused). Everything in the view is backed 
   store keeps, read off the row the list already drew, so a rename and a name that lands a few
   seconds after the first turn both appear without a reload. The list gets one more read five
   seconds after a turn ends for exactly that reason: the naming call runs beside the turn.
+- **A session's name is one line.** A title is a sentence and the rail is a list: a long name was
+  allowed to wrap, so one row could be three lines tall while its neighbours were one and the `⋮`
+  drifted away from the name it belonged to. The tail is now hidden behind an ellipsis, and the
+  whole title is on the row as a `title` — hover it, or open `rename`, to read the rest. The find box
+  still matches the whole title, not just what is drawn.
 - **The ⋮ menu on a session.** Each row carries one `⋮` instead of four buttons — at ten sessions
   that was forty controls on screen, with the irreversible one at the same weight as the rest.
   It opens `pin`/`unpin`, `archive`/`unarchive`, `rename`, `copy id` and `delete`, with `delete`

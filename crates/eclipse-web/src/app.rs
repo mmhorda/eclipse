@@ -2082,12 +2082,16 @@ async fn index(
                 .map(|json| escape_html(&json))
                 .unwrap_or_default();
             format!(
-                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\" data-archived=\"{}\" data-cost=\"{}\"><div class=\"name\">{}{}</div></li>",
+                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\" data-archived=\"{}\" data-cost=\"{}\"><div class=\"name\" title=\"{}{}\">{}{}</div></li>",
                 escape_html(&s.id),
                 s.updated_ms,
                 if s.pinned { "1" } else { "0" },
                 if s.archived { "1" } else { "0" },
                 cost,
+                // `#1323`: the row is one line and its tail is cut, so the attribute carries the
+                // whole title — the same string the row draws, escaped once for the attribute.
+                if s.pinned { "\u{2605} " } else { "" },
+                escape_html(&s.tagged_label()),
                 if s.pinned { "\u{2605} " } else { "" },
                 escape_html(&s.tagged_label())
             )
@@ -10938,14 +10942,55 @@ mod tests {
         assert!(html.contains("test-&lt;model&gt;"));
         assert!(html.contains("data-id=\"s1\""));
         assert!(
-            html.contains("class=\"name\">&lt;b&gt;hi&lt;/b&gt;"),
-            "the label is escaped text, not markup"
+            html.contains("class=\"name\" title=\"&lt;b&gt;hi&lt;/b&gt;\">&lt;b&gt;hi&lt;/b&gt;"),
+            "the label is escaped text, not markup — once as the row and once as its title"
         );
         assert!(
             html.contains("data-updated=") && html.contains("class=\"session\""),
             "a row says when it last moved, which is what the page sections by"
         );
         assert!(!html.contains("{{"));
+    }
+
+    /// `#1323`: a session row is one line, whatever its title costs. `.name` was
+    /// `overflow-wrap:anywhere` with no ceiling, so a 120-character title drew three rows while its
+    /// neighbours drew one — the rail became unscannable and the ⋮ drifted away from the name it
+    /// belongs to. The tail is cut now, so the whole title has to ride in `title=`, in the markup
+    /// the server prints **and** in the row the page builds: the first paint and the first refresh
+    /// are the same list and must not disagree about where the rest of a name went.
+    #[tokio::test]
+    async fn a_session_name_is_one_line_and_its_whole_title_is_on_the_row() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains(
+                "#sessions .name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }"
+            ),
+            "the rail's name is one line, and the rule that let it break anywhere is gone"
+        );
+        assert!(
+            page.contains("name.title = label;"),
+            "the row the page builds carries the whole title"
+        );
+
+        let long = "Add one durable fact to your memory bank: Eclipse on mmNUC keeps the gateway \
+                    and the session store in one process";
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        st.store.append("s1", &Message::user(long)).unwrap();
+        // A name a person typed, not the derived first line: `naming::derive` shortens what it
+        // copies, and this test is about a title that *is* long.
+        st.store.rename("s1", long).unwrap();
+        let html = text(
+            router(st)
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            html.contains(&format!("class=\"name\" title=\"{long}\">")),
+            "the server's own row carries the whole title in the attribute"
+        );
     }
 
     /// The palette is the table's, not the page's. `:root` is generated from `eclipse_core::palette`
@@ -13727,7 +13772,8 @@ mod tests {
         )
         .await;
         assert!(
-            html.contains("data-id=\"s1\"") && html.contains("class=\"name\">Trip &lt;plan&gt;"),
+            html.contains("data-id=\"s1\"")
+                && html.contains("class=\"name\" title=\"Trip &lt;plan&gt;\">Trip &lt;plan&gt;"),
             "{html}"
         );
         let r = app
