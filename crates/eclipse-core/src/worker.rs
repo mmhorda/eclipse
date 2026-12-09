@@ -47,6 +47,20 @@ const TICK: Duration = Duration::from_millis(50);
 /// Lines of a worker's stderr kept for the failure sentence.
 const STDERR_LINES: usize = 40;
 
+/// The most bytes one line of a worker's output may hold (`#1280`).
+///
+/// `BufReader::lines()` allocated for whatever it found before a newline, so one line with no
+/// newline in it was a whole resident heap, and the stderr tail grew the same way. `mcp.rs` learned
+/// this lesson first (`#418`, `MAX_LINE`); this is the same ceiling for the same reason.
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// How many of a worker's lines may wait between its reader thread and [`Worker::drive`] (`#1280`).
+///
+/// The queue was unbounded, so a worker that flooded lines while `drive` sat in `gate.ask()` queued
+/// every one of them. A full queue now stops the reader, and a stopped reader stops the worker on
+/// its next write: back-pressure instead of growth.
+const LINE_QUEUE: usize = 64;
+
 /// Where a worker's events go: the same sink a turn's own events ride (`#1188`).
 ///
 /// A newtype only because [`crate::tools::RunScope`] carries it and a bare `Arc<dyn Fn>` is the
@@ -711,6 +725,56 @@ fn text_of(value: &Value, key: &str) -> String {
         .to_string()
 }
 
+/// One line off a pipe, or the fact that it was too long to keep.
+enum Line {
+    Text(String),
+    TooLong(usize),
+}
+
+/// Read one `\n`-terminated line without ever holding more than `max` bytes of it.
+///
+/// `read_until` and `lines()` both grow a `Vec` to whatever the writer sent; this consumes the
+/// buffer as it goes and keeps counting past the cap, so a worker that writes a gigabyte without a
+/// newline costs a counter rather than the machine's memory (`#1280`).
+fn read_line_capped<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<Line>> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut seen = 0usize;
+    let mut over = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if seen == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = avail.iter().position(|b| *b == b'\n');
+        let take = newline.unwrap_or(avail.len());
+        seen += take;
+        if !over {
+            if kept.len() + take > max {
+                over = true;
+                kept.clear();
+            } else {
+                kept.extend_from_slice(&avail[..take]);
+            }
+        }
+        match newline {
+            Some(_) => {
+                reader.consume(take + 1);
+                break;
+            }
+            None => reader.consume(take),
+        }
+    }
+    if over {
+        return Ok(Some(Line::TooLong(seen)));
+    }
+    Ok(Some(Line::Text(
+        String::from_utf8_lossy(&kept).into_owned(),
+    )))
+}
+
 /// Why a worker run ended badly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -736,7 +800,8 @@ pub struct Worker {
     /// `None` once the worker has been told to stop: closing it is the end of the session for a
     /// line protocol, and a worker that only ends on EOF (most of them) needs it.
     stdin: Option<ChildStdin>,
-    lines: Receiver<std::io::Result<String>>,
+    /// What the reader thread sends: a line, or the sentence that says why there will be no more.
+    lines: Receiver<Result<String, String>>,
     stderr: Arc<Mutex<Vec<String>>>,
     adapter: Box<dyn Adapter>,
     /// `toolCallId` → name, so a result the protocol left unnamed still draws as the call did.
@@ -788,26 +853,55 @@ impl Worker {
             .take()
             .ok_or_else(|| format!("worker `{}` has no stdout", spec.name))?;
         let stderr = Arc::new(Mutex::new(Vec::new()));
-        let (tx, lines) = std::sync::mpsc::channel();
+        let (tx, lines) = std::sync::mpsc::sync_channel(LINE_QUEUE);
+        let who = spec.name.clone();
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let ended = line.is_err();
-                if tx.send(line).is_err() || ended {
-                    break;
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+                    Ok(Some(Line::Text(line))) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    // `#1280`: a line this build cannot hold is a run it cannot finish. Saying so
+                    // names the ceiling instead of the heap that would have held the line.
+                    Ok(Some(Line::TooLong(bytes))) => {
+                        let _ = tx.send(Err(format!(
+                            "worker `{who}` printed {bytes} bytes with no newline in one line; \
+                             the ceiling is {MAX_LINE_BYTES} bytes, so the run was stopped"
+                        )));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("could not read from worker `{who}`: {e}")));
+                        break;
+                    }
                 }
             }
         });
         if let Some(mut err) = child.stderr.take() {
             let tail = Arc::clone(&stderr);
             std::thread::spawn(move || {
-                let reader = BufReader::new(&mut err);
-                for line in reader.lines().map_while(Result::ok) {
+                let mut reader = BufReader::new(&mut err);
+                let keep = |line: String| {
                     if let Ok(mut held) = tail.lock() {
                         held.push(line);
                         if held.len() > STDERR_LINES {
                             held.remove(0);
                         }
+                    }
+                };
+                loop {
+                    match read_line_capped(&mut reader, MAX_LINE_BYTES) {
+                        Ok(Some(Line::Text(line))) => keep(line),
+                        // The tail is a failure sentence, not a log: a line this build cannot hold
+                        // is dropped in place rather than buffered (`#1280`).
+                        Ok(Some(Line::TooLong(bytes))) => {
+                            keep(format!("[{bytes} bytes of stderr on one line, dropped]"))
+                        }
+                        Ok(None) | Err(_) => break,
                     }
                 }
             });
@@ -884,12 +978,7 @@ impl Worker {
             }
             match self.lines.recv_timeout(left.min(TICK)) {
                 Ok(Ok(line)) => return Ok(Some(line)),
-                Ok(Err(e)) => {
-                    return Err(Failure {
-                        why: format!("could not read from worker `{}`: {e}", self.name),
-                        exit: None,
-                    })
-                }
+                Ok(Err(why)) => return Err(Failure { why, exit: None }),
                 Err(RecvTimeoutError::Timeout) => continue,
                 // The reader thread is gone: stdout closed.
                 Err(RecvTimeoutError::Disconnected) => return Ok(None),
@@ -1691,6 +1780,82 @@ for line in sys.stdin:
         assert_eq!(
             reply["result"]["outcome"]["outcome"], "cancelled",
             "a refusal is the protocol's `cancelled`, never a yes: {reply:#?}"
+        );
+    }
+
+    /// `#1280`: one line with no newline in it is not a line this build can hold.
+    const ONE_LONG_LINE: &str = r#"#!/usr/bin/env python3
+import sys
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    chunk = b"x" * (1024 * 1024)
+    for _ in range(9):
+        sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+"#;
+
+    #[tokio::test]
+    async fn an_over_long_line_fails_the_worker() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fake(tmp.path(), "longline", ONE_LONG_LINE, Protocol::Jsonl);
+        let outcome = run(
+            &spec,
+            "do the job",
+            tmp.path(),
+            &Recorder::new(Decision::Allow),
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        let why = outcome
+            .answer
+            .expect_err("a worker that printed nine megabytes without a newline must fail");
+        assert!(
+            why.contains("the ceiling is 8388608 bytes"),
+            "the sentence names the ceiling: {why}"
+        );
+    }
+
+    /// `#1280`: a worker that floods while nobody is reading must be stopped by the queue, not by
+    /// the heap. The counter file is the proof: with an unbounded channel the reader drains every
+    /// line into memory and the worker runs to its end.
+    const FLOODER: &str = r#"#!/usr/bin/env python3
+import sys
+
+counter = sys.argv[1]
+line = "y" * 400 + "\n"
+for _ in range(20000):
+    sys.stdout.write(line)
+    sys.stdout.flush()
+with open(counter, "a") as f:
+    f.write("END\n")
+"#;
+
+    #[test]
+    fn a_flooding_worker_blocks_on_the_queue() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let counter = tmp.path().join("counter");
+        let mut spec = fake(tmp.path(), "flood", FLOODER, Protocol::Jsonl);
+        spec.command.push(counter.display().to_string());
+        let mut worker = Worker::start(&spec, tmp.path()).unwrap();
+        // Nobody drains: `drive()` would be parked in `gate.ask()` here.
+        std::thread::sleep(Duration::from_secs(2));
+        let written = std::fs::read_to_string(&counter).unwrap_or_default();
+        worker.stop();
+        assert!(
+            !written.contains("END"),
+            "the worker wrote all eight megabytes while nobody was reading, so the queue grew \
+             with it: {written:?}"
         );
     }
 
