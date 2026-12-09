@@ -2689,7 +2689,13 @@ the original file — do not conflict, so both are kept.
   loses the original — the file is already on disk by the time the copy is attempted.
 - **Settling happens in `run_checked`**, before the user message is stored, so the stored turn
   carries the copy and the *history* is small too — this is the point of doing it there rather than
-  at request time.
+  at request time. Every front comes through there, the dashboard included: `POST /api/chat` builds
+  its pictures with `ImagePart::from_data_url` and hands them to the run as `RunOptions::images`, so
+  a dashboard attach is settled by the same call as a CLI or gateway one. A picture *under* the
+  target therefore keeps no second file and stays a `data:` URL in the turn it was sent in, which is
+  why `<state_dir>/attachments` stays empty for a screenshot pasted into the composer — that is the
+  pass-through case, not a front that skipped the store. What the store never does is accept a file
+  over `MAX_UPLOAD_BYTES` (32 MiB); the wire limit is applied to what is sent.
 - **The message says both facts**: one line naming the copy as a copy, the original's path, its
   size in bytes and its pixel dimensions, so `read_file` or `shell` can reach the real thing.
 - **The budget** (`[attachments] max_total_bytes`, 2 GiB) is least-recently-used across sessions:
