@@ -44,7 +44,11 @@ pub fn state_path(root: &Path) -> PathBuf {
 pub struct Job {
     pub name: String,
     pub schedule: Schedule,
+    /// The instructions, for a job that runs an agent. Empty exactly when `script` is not.
     pub prompt: String,
+    /// argv run without a shell, for a job that is only a command (`#1189`): no model, no session,
+    /// and its stdout is the answer. Exactly one of this and `prompt` is non-empty.
+    pub script: Vec<String>,
     pub enabled: bool,
     /// Run this route and no other. `None` follows the config's chain.
     pub route: Option<String>,
@@ -397,7 +401,12 @@ struct RawFile {
 struct RawJob {
     name: String,
     schedule: String,
+    #[serde(default)]
     prompt: String,
+    /// `script = ["./nightly.sh"]` — argv, not a shell line, so quoting is not a thing a job has
+    /// to survive.
+    #[serde(default)]
+    script: Vec<String>,
     enabled: Option<bool>,
     route: Option<String>,
     workdir: Option<String>,
@@ -455,7 +464,16 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
         return Err(Error::Config("it has an empty name".into()));
     }
     validate_job_name(&r.name)?;
-    if r.prompt.trim().is_empty() {
+    let has_prompt = !r.prompt.trim().is_empty();
+    let has_script = !r.script.is_empty();
+    if has_prompt && has_script {
+        return Err(Error::Config(format!(
+            "`{}` has both a prompt and a script; a job runs an agent or a command, not both — \
+             delete one of the two",
+            r.name
+        )));
+    }
+    if !has_prompt && !has_script {
         return Err(Error::Config(format!(
             "`{}` has an empty prompt; a timer with nothing to say is not a job",
             r.name
@@ -476,6 +494,7 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
         name: r.name,
         schedule,
         prompt: r.prompt,
+        script: r.script,
         enabled: r.enabled.unwrap_or(true),
         route: r.route,
         workdir: r.workdir,
@@ -506,6 +525,10 @@ fn block_for(job: &Job) -> String {
     let mut s = String::from("[[job]]\n");
     s.push_str(&format!("name = {}\n", quote(&job.name)));
     s.push_str(&format!("schedule = {}\n", quote(&job.schedule.describe())));
+    if !job.script.is_empty() {
+        let argv: Vec<String> = job.script.iter().map(|a| quote(a)).collect();
+        s.push_str(&format!("script = [{}]\n", argv.join(", ")));
+    }
     if !job.enabled {
         s.push_str("enabled = false\n");
     }
@@ -525,7 +548,9 @@ fn block_for(job: &Job) -> String {
     if let Some(schema) = &job.schema {
         s.push_str(&format!("schema = {}\n", quote(schema)));
     }
-    s.push_str(&format!("prompt = {}\n", quote(&job.prompt)));
+    if job.script.is_empty() {
+        s.push_str(&format!("prompt = {}\n", quote(&job.prompt)));
+    }
     s
 }
 
@@ -1158,6 +1183,8 @@ pub struct JobView {
     pub schedule: String,
     pub enabled: bool,
     pub prompt: String,
+    /// The argv of a `script` job; empty for one that runs an agent.
+    pub script: Vec<String>,
     pub route: Option<String>,
     pub workdir: Option<String>,
     pub skills: Vec<String>,
@@ -1179,6 +1206,7 @@ pub fn view(job: &Job, state: &State, now_ms: i64) -> JobView {
         schedule: job.schedule.describe(),
         enabled: job.enabled,
         prompt: job.prompt.clone(),
+        script: job.script.clone(),
         route: job.route.clone(),
         workdir: job.workdir.clone(),
         skills: job.skills.clone(),
@@ -1290,7 +1318,11 @@ fn yes() -> bool {
 pub struct Draft {
     pub name: String,
     pub schedule: String,
+    #[serde(default)]
     pub prompt: String,
+    /// argv for a job that is a command rather than a prompt (`#1189`).
+    #[serde(default)]
+    pub script: Vec<String>,
     #[serde(default)]
     pub deliver: Option<String>,
     #[serde(default)]
@@ -1311,6 +1343,7 @@ impl Default for Draft {
             name: String::new(),
             schedule: String::new(),
             prompt: String::new(),
+            script: Vec::new(),
             deliver: None,
             route: None,
             workdir: None,
@@ -1329,8 +1362,17 @@ impl Draft {
     /// typo is a job whose files land somewhere else, or nowhere.
     pub fn to_job(&self) -> Result<Job> {
         validate_job_name(&self.name)?;
-        if self.prompt.trim().is_empty() {
-            return Err(Error::Config("a job needs a prompt".to_string()));
+        let has_prompt = !self.prompt.trim().is_empty();
+        if has_prompt && !self.script.is_empty() {
+            return Err(Error::Config(
+                "a job runs an agent or a command, not both: give it a prompt or a `script`"
+                    .to_string(),
+            ));
+        }
+        if !has_prompt && self.script.is_empty() {
+            return Err(Error::Config(
+                "a job needs a prompt or a `script`".to_string(),
+            ));
         }
         let schedule = Schedule::parse(&self.schedule)?;
         if let Some(dir) = &self.workdir {
@@ -1345,6 +1387,7 @@ impl Draft {
             name: self.name.clone(),
             schedule,
             prompt: self.prompt.clone(),
+            script: self.script.clone(),
             enabled: self.enabled,
             route: self.route.clone(),
             workdir: self.workdir.clone(),
@@ -1360,6 +1403,7 @@ impl Draft {
             name: job.name.clone(),
             schedule: job.schedule.describe(),
             prompt: job.prompt.clone(),
+            script: job.script.clone(),
             deliver: job.deliver.clone(),
             route: job.route.clone(),
             workdir: job.workdir.clone(),
@@ -1407,6 +1451,7 @@ mod tests {
             name: name.into(),
             schedule: Schedule::parse(schedule).unwrap(),
             prompt: "say something".into(),
+            script: Vec::new(),
             enabled: true,
             route: None,
             workdir: None,
@@ -1424,6 +1469,36 @@ mod tests {
         // guarantee and removes itself, which the hand-built path did not — one directory per cron
         // test, each with a `cron/jobs.toml`, was left in `$TMPDIR` after every run.
         crate::scratch::Scratch::dir("eclipse-cron-test-")
+    }
+
+    /// `#1189`: a job is an agent or a command — never both, never neither — and the block written
+    /// back is one this build can read again.
+    #[test]
+    fn a_job_runs_a_prompt_or_a_script_and_never_both() {
+        let raw = |prompt: &str, script: Vec<&str>| RawJob {
+            name: "mix".into(),
+            schedule: "every 1h".into(),
+            prompt: prompt.into(),
+            script: script.into_iter().map(str::to_string).collect(),
+            enabled: None,
+            route: None,
+            workdir: None,
+            skills: Vec::new(),
+            deliver: None,
+            schema: None,
+        };
+        let both = build_job(raw("say it", vec!["true"]), &[]).unwrap_err();
+        assert!(
+            both.to_string().contains("both a prompt and a script"),
+            "{both}"
+        );
+        let neither = build_job(raw("", vec![]), &[]).unwrap_err();
+        assert!(neither.to_string().contains("empty prompt"), "{neither}");
+        let only = build_job(raw("", vec!["/bin/echo", "hi"]), &[]).unwrap();
+        assert_eq!(only.script, ["/bin/echo".to_string(), "hi".to_string()]);
+        let reread: RawFile = toml::from_str(&block_for(&only)).unwrap();
+        assert_eq!(reread.jobs[0].script, only.script);
+        assert!(reread.jobs[0].prompt.trim().is_empty());
     }
 
     /// `#1189`: `once` is a moment, so it must round-trip through the file, refuse a day that does

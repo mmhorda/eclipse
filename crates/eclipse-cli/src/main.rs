@@ -599,8 +599,13 @@ enum CronCmd {
         /// `every 30m`, `hourly`, `daily 07:30`, `weekly mon 09:00` or `once 2026-12-09T07:30`
         #[arg(long)]
         schedule: String,
+        /// What the job says. Omit it when the job is a `--script`.
         #[arg(long)]
-        prompt: String,
+        prompt: Option<String>,
+        /// A command this job runs instead of a prompt: argv, no shell, no model, no session.
+        /// Its stdout is the answer. The first argument is the program.
+        #[arg(long = "script", value_name = "ARGV", num_args = 1.., allow_hyphen_values = true)]
+        script: Vec<String>,
         /// Also write the reply to this file (`~/notes/brief.md`)
         #[arg(long)]
         deliver: Option<String>,
@@ -4060,6 +4065,7 @@ async fn real_main() -> Result<()> {
                     name,
                     schedule,
                     prompt,
+                    script,
                     deliver,
                     route,
                     workdir,
@@ -4069,7 +4075,8 @@ async fn real_main() -> Result<()> {
                     &root,
                     name,
                     schedule,
-                    prompt,
+                    prompt.as_deref(),
+                    script.clone(),
                     deliver.as_deref(),
                     route.as_deref(),
                     workdir.as_deref(),

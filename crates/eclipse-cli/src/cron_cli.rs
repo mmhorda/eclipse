@@ -70,7 +70,11 @@ pub fn table(root: &Path, style: &Style) -> Result<(String, Vec<String>)> {
         out.push_str(&format!(
             "\n{:<name_w$}  {:<18}  {:<20}  {}",
             job.name,
-            job.schedule.describe(),
+            if job.script.is_empty() {
+                job.schedule.describe()
+            } else {
+                format!("{} · script", job.schedule.describe())
+            },
             next,
             last,
             name_w = name_w
@@ -463,6 +467,12 @@ fn job_config(cfg: &Config, job: &Job) -> Result<Config> {
 /// Run one job and return its reply. The hop line is what the run said about fallback, if any.
 async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
     let job_cfg = job_config(cfg, job)?;
+    // `#1189`: a job that is a command is not a prompt with a different cost. No agent, no
+    // session, no provider request — which is what makes a "check the disk at 03:00" job free and
+    // what lets it run on a machine with no endpoint configured at all.
+    if !job.script.is_empty() {
+        return run_script(&job_cfg, job).await;
+    }
     let agent = Agent::from_config(&job_cfg)?;
 
     // A job may demand a shape, exactly as `run --schema` does: its own field wins, then the
@@ -522,13 +532,65 @@ async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
     Ok((text, hops))
 }
 
+/// Run a `script` job: argv, no shell, its working directory the job's workspace.
+///
+/// The cap is the same one the agent's `shell` tool answers with, so a job that prints a megabyte
+/// does not turn into a megabyte in the state directory and in every `cron list --json`.
+async fn run_script(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
+    let (program, args) = job
+        .script
+        .split_first()
+        .expect("a script job has a program; `to_job` refuses an empty one");
+    let cwd = cfg.workspace_root(&process_env);
+    let out = tokio::process::Command::new(program)
+        .args(args)
+        .current_dir(&cwd)
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("`{program}`: {e}"))?;
+    let mut text = String::new();
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    if !out.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    let cap = cfg.tools.max_output_bytes;
+    if text.len() > cap {
+        let mut cut = cap;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n[output truncated]");
+    }
+    if !out.status.success() {
+        // The output is part of the failure: a script that says why it failed on stderr has said
+        // it in the only place a scheduled job can say anything.
+        return Err(anyhow::anyhow!(
+            "`{program}` exited {}{}",
+            out.status
+                .code()
+                .map_or("by a signal".to_string(), |c| format!("{c}")),
+            if text.trim().is_empty() {
+                String::new()
+            } else {
+                format!(":\n{}", text.trim_end())
+            }
+        ));
+    }
+    Ok((text, None))
+}
+
 /// `eclipse cron add …` — one `[[job]]` block, appended.
 #[allow(clippy::too_many_arguments)]
 pub fn add(
     root: &Path,
     name: &str,
     schedule: &str,
-    prompt: &str,
+    prompt: Option<&str>,
+    script: Vec<String>,
     deliver: Option<&str>,
     route: Option<&str>,
     workdir: Option<&str>,
@@ -536,6 +598,8 @@ pub fn add(
     schema: Option<&str>,
     style: &Style,
 ) -> Result<()> {
+    // The prompt-side refusals belong to an agent job; a script job has no prompt to refuse.
+    let prompt = prompt.unwrap_or_default();
     // Two checks the page does not make, because they are about this surface: `!command` is a
     // composer gesture, and `--schema` here is a path or an inline document that has to resolve
     // now rather than at 07:30 into a log nobody reads. Everything else is `Draft`'s rule, shared
@@ -563,6 +627,7 @@ pub fn add(
         name: name.to_string(),
         schedule: schedule.to_string(),
         prompt: prompt.to_string(),
+        script,
         deliver: deliver.map(|s| s.to_string()),
         route: route.map(|s| s.to_string()),
         workdir: workdir.map(|s| s.to_string()),
@@ -1151,6 +1216,7 @@ mod tests {
             name: "brief".into(),
             schedule: Schedule::parse("every 1h").unwrap(),
             prompt: "summarise".into(),
+            script: Vec::new(),
             enabled: true,
             route: None,
             workdir: workdir.map(|s| s.to_string()),

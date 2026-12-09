@@ -150,11 +150,16 @@ just this conversation."
                 },
                 "schedule": {
                     "type": "string",
-                    "description": "For add: `every 30m`, `hourly`, `daily 07:30` or `weekly mon 09:00`, in local time."
+                    "description": "For add: `every 30m`, `hourly`, `daily 07:30`, `weekly mon 09:00` or `once 2026-12-09T07:30`, in local time."
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "For add: the instructions the job runs. It starts a fresh conversation each time, so it must stand alone — say where any context comes from."
+                    "description": "For add: the instructions the job runs. It starts a fresh conversation each time, so it must stand alone — say where any context comes from. Omit when `script` is given."
+                },
+                "script": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For add: a command to run instead of a prompt — argv, the program first, no shell. No model and no session are started; its stdout is the answer. Mutually exclusive with `prompt`."
                 },
                 "deliver": {
                     "type": "string",
@@ -263,7 +268,35 @@ just this conversation."
             "add" => {
                 let name = str_arg(&args, "name")?;
                 let schedule = str_arg(&args, "schedule")?;
-                let prompt = str_arg(&args, "prompt")?;
+                let prompt = match args.get("prompt") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => {
+                        return Err(ToolError::InvalidArgs(format!(
+                            "`prompt` must be a string, but it is {}",
+                            kind(other)
+                        )))
+                    }
+                };
+                let script = match args.get("script") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|v| {
+                            v.as_str().map(str::to_string).ok_or_else(|| {
+                                ToolError::InvalidArgs(
+                                    "`script` must be an array of strings".to_string(),
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(other) => {
+                        return Err(ToolError::InvalidArgs(format!(
+                            "`script` must be an array of strings, but it is {}",
+                            kind(other)
+                        )))
+                    }
+                };
                 // A field sent with the wrong type is refused rather than dropped. A job whose
                 // `deliver` was silently ignored writes nowhere, and the person who approved it
                 // was told that it would.
@@ -297,7 +330,8 @@ just this conversation."
                 let job = cron::Draft {
                     name: name.to_string(),
                     schedule: schedule.to_string(),
-                    prompt: prompt.to_string(),
+                    prompt,
+                    script,
                     enabled: true,
                     route,
                     workdir,

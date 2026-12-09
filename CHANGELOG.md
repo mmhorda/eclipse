@@ -7,6 +7,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 ### Agent
 
+- A cron job can be a command: `script = ["prog", "arg"]` (or `cron add --script …`) runs argv with
+  no shell, no model and no session, and delivers its stdout. A block with both a prompt and a
+  script is refused (`#1189`).
+
 - A tool result can carry pictures: `ToolOutput` wraps the text, the dispatcher carries the parts
   onto `ToolOutcome`, and the request body sends them in order. Every existing tool compiles
   unchanged through `From<String>` (`#1190`).
