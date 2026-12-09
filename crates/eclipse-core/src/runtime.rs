@@ -6966,6 +6966,186 @@ mod tests {
         first.await.unwrap().unwrap();
     }
 
+    /// `#1190`: `native` puts a tool's picture inside the `tool` message. A 400 that names
+    /// `image_url` says the backend will not read that shape — not that it cannot see — so the turn
+    /// is retried once with the picture moved into a message of its own after the call. Asserted on
+    /// the bodies the server received: "the retry happened" is a fact about a request.
+    #[tokio::test]
+    async fn a_route_that_refuses_tool_images_gets_the_followup() {
+        use crate::config::Policy;
+        use crate::config::ToolImages;
+        use crate::tools::ToolOutput;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Shot;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for Shot {
+            fn name(&self) -> &str {
+                "shot"
+            }
+            fn description(&self) -> &str {
+                "take a picture"
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn call(
+                &self,
+                _args: serde_json::Value,
+            ) -> std::result::Result<String, crate::tools::ToolError> {
+                // Never reached: a picture cannot ride in a `String`, so `call_output` is the door.
+                Ok(String::new())
+            }
+            async fn call_output(
+                &self,
+                _args: serde_json::Value,
+                _scope: &crate::tools::CallScope<'_>,
+            ) -> std::result::Result<ToolOutput, crate::tools::ToolError> {
+                Ok(ToolOutput {
+                    text: "a shot".into(),
+                    images: vec![crate::message::ImagePart::new(
+                        "shot.png",
+                        "image/png",
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+                    )],
+                })
+            }
+        }
+
+        const ASK: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"shot","arguments":"{}"}}]}}]}"#;
+        const ANSWERED: &str =
+            r#"{"choices":[{"message":{"role":"assistant","content":"answered"}}]}"#;
+        // The shape a backend sends when it will not take a part inside a `tool` message. The text
+        // names `image_url`, which is what `vision::refuses_images` matches on.
+        const REFUSAL: &str = r#"{"error":{"message":"Invalid value for 'content': unknown variant `image_url`, expected `text`","type":"invalid_request_error"}}"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let mut n = 0usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let request = loop {
+                    let mut chunk = [0u8; 4096];
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(idx) = text.find("\r\n\r\n") else {
+                        if read == 0 {
+                            return;
+                        }
+                        continue;
+                    };
+                    let len = text[..idx]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if buf.len() >= idx + 4 + len {
+                        break text[idx + 4..].to_string();
+                    }
+                };
+                seen.lock().unwrap().push(request);
+                let (status, body) = match n {
+                    0 => (200, ASK),
+                    1 => (400, REFUSAL),
+                    _ => (200, ANSWERED),
+                };
+                n += 1;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        std::fs::create_dir_all(home.join("ws")).unwrap();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let cfg = crate::config::Config::from_toml_str(&format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"stub\"\napi_key = \"none\"\ntool_images = \"native\"\nvision = true\n"
+        ))
+        .unwrap();
+
+        let mut reg = ToolRegistry::from_config(&cfg.tools, home.join("ws"));
+        reg.register(Arc::new(Shot), Policy::Allow);
+
+        let a = Agent::new(
+            Arc::new(crate::provider::OpenAiProvider::new(&cfg.provider).unwrap()),
+            Arc::new(reg),
+            SessionStore::new(home.join("sessions")),
+            "sys".into(),
+            6,
+        )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
+        .with_tool_images(ToolImages::Native);
+
+        let id = a.store().new_id();
+        let run = a
+            .run_with(
+                Some(&id),
+                "take a picture",
+                &AllowAll,
+                &|_| {},
+                &Default::default(),
+            )
+            .await
+            .expect("the turn completes after the retry");
+        assert!(run.reply.contains("answered"), "{}", run.reply);
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3, "ask, refusal, retry: {bodies:#?}");
+
+        // The second request is the shape that was refused: the picture is inside the `tool` role.
+        let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        let roles: Vec<&str> = second["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or(""))
+            .collect();
+        let tool_at = roles
+            .iter()
+            .position(|r| *r == "tool")
+            .expect("a tool result");
+        assert!(
+            second["messages"][tool_at]
+                .to_string()
+                .contains("image_url"),
+            "the refused request carried the picture in the tool message: {}",
+            second["messages"][tool_at]
+        );
+
+        // The retry keeps the picture but moves it out of the tool message, where a backend that
+        // only reads words still reads it as a picture.
+        let third: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        let messages = third["messages"].as_array().unwrap();
+        let tool_at = messages
+            .iter()
+            .position(|m| m["role"] == "tool")
+            .expect("the tool result survives the retry");
+        assert!(
+            !messages[tool_at].to_string().contains("image_url"),
+            "the retried tool message still carried the picture: {}",
+            messages[tool_at]
+        );
+        assert!(
+            messages
+                .iter()
+                .skip(tool_at)
+                .any(|m| m.to_string().contains("image_url")),
+            "the picture was dropped instead of moved: {third}"
+        );
+    }
+
     /// `#979`: the settled retain awaited the bank with no cancel token, so a person who pressed
     /// Stop after the answer had landed waited for the bank's whole timeout. The endpoint here
     /// never answers; the run must come back on the cancel, and the retain it interrupted is
