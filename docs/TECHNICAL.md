@@ -4820,6 +4820,16 @@ without an `[plugins] enabled` entry.
 
 Binary `eclipse-web` (library `eclipse_web`), router in `eclipse-web/src/app.rs`.
 
+**The composer's height** (`#1303`) is measured, not set: `sizeComposer` resets `height` to `auto`,
+reads `scrollHeight`, and writes `min(scrollHeight + borders, cap)` on every `input` event and on a
+window resize. The cap is `min(ten rows, 40vh)` in the font's own computed line height, so a larger
+font or a short window cannot turn "ten rows" into half the screen; the stylesheet's `min-height`
+is the floor the first paint uses and `max-height: 40vh` repeats the window cap for a page whose
+script has not run. Below the cap the box grows upward into the transcript's space — the chat column
+keeps its own scroll and the page body does not — so the Send button stays on screen. Emptied by a
+send, or refilled by a refusal, it is re-measured; inserting a paste chip does not re-measure,
+because a chip is a peer of the textarea and must not shrink it.
+
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 32
 characters (trimmed, the same floor Hermes uses for its dashboard session token); resolves
 `Credentials` from the environment and `.env` and refuses to start on a hash it cannot parse;

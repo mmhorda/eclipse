@@ -701,6 +701,10 @@
   .paste:hover { color:var(--fg); border-color:var(--bad); }
   .paste .x { color:var(--faint); }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
+  /* `#1303`: the composer's floor is what it always was — `rows="2"` plus the padding — and the
+     script grows it from there. `max-height` repeats the script's window cap, so a page whose
+     script has not run cannot grow the box past the screen either. */
+  #input { min-height: calc(2 * 1.4em + 22px); max-height: 40vh; }
   /* Two controls now (#646). Send always sends — while a run is in flight it queues the words for
      that run instead of cancelling it — and Stop is its own button, shown only while there is
      something to stop. The one-button relabelling was what made "I have another thought"
@@ -5847,6 +5851,7 @@
     input.value = '';
     pastes.length = 0;
     renderPastes();
+    sizeComposer();
     status.textContent = 'queued for this run — it reads the message at its next step';
     try {
       const resp = await post('/api/runs/' + encodeURIComponent(runId) + '/steer',
@@ -5952,6 +5957,8 @@
       attached.length = 0;
       attached.push(...attachedBefore);
       renderAttached();
+      // `#1303`: the words come back with the height they need.
+      sizeComposer();
     };
     // `#1156`: the line about to go owns the pane from here, so a session read still in flight is
     // disowned rather than left to paint a stored transcript over this turn.
@@ -5967,6 +5974,9 @@
     renderPastes();
     attached.length = 0;
     renderAttached();
+    // `#1303`: emptied, the box goes back to its floor rather than keeping the height the long
+    // message needed.
+    sizeComposer();
     input.dataset.last = text.slice(0, 50);
     // A line that starts with `/` is a command the server answers, not a turn (#254), so the echo
     // waits for the answer: a refused command must not look like something the model was asked.
@@ -6035,6 +6045,7 @@
       // `session` event — go back into the composer. Nothing was queued, so nothing is lost.
       if (held) {
         input.value = held.typed;
+        sizeComposer();
         held = null;
         status.textContent = 'the run never started — your message is back in the composer';
       }
@@ -6206,7 +6217,31 @@
   }
   loadCommands();
 
+  // `#1303`: the composer grows with its text and stops at ten rows, then scrolls inside itself
+  // with the caret kept in view. The height is measured, not guessed: `scrollHeight` after a reset
+  // to `auto`, capped by the font's own line height and by 40% of the window — a larger font or a
+  // phone in landscape must not turn "ten rows" into half the screen. The stylesheet's
+  // `min-height` is the floor the first paint uses, so an empty box does not start tall.
+  function sizeComposer() {
+    const style = getComputedStyle(input);
+    const line = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) || 14) * 1.4;
+    const pad = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    const border = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+    const cap = Math.min(line * 10 + pad + border, window.innerHeight * 0.4);
+    // Setting the height drops the inner scroll, and a box that jumps back to its top on every
+    // keystroke hides the caret the person is typing at. Typing at the end keeps the view at the
+    // end; editing higher up keeps the place it had.
+    const atEnd = input.selectionStart === input.value.length;
+    const keep = input.scrollTop;
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight + border, cap) + 'px';
+    input.style.overflowY = input.scrollHeight + border > cap ? 'auto' : 'hidden';
+    input.scrollTop = atEnd ? input.scrollHeight : keep;
+  }
+  // The cap is a share of the window, so a resize re-measures rather than leaving a stale ceiling.
+  window.addEventListener('resize', sizeComposer);
   input.addEventListener('input', () => {
+    sizeComposer();
     const word = commandWord();
     if (word === null) return closeCmdMenu();
     if (commands === null) { loadCommands(); return; }

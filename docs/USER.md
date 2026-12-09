@@ -5568,6 +5568,14 @@ in the transcript you were reading rather than on a blank pane. A link whose ses
 deleted opens the newest one and says so once, instead of drawing an empty conversation under an id
 that no longer exists.
 
+### The composer grows with the message
+
+**Shift+Enter** adds a line and **Enter** sends, and the box follows what you type: it starts at
+three lines' worth of height, grows to ten, and then scrolls inside itself with the caret in view.
+The cap is ten lines or 40% of the window, whichever is smaller, so a phone in landscape does not
+give the prompt half the screen. Sending empties it and puts the height back; a refusal that returns
+the words brings the height with them, and a paste that becomes a chip never shrinks it.
+
 ### Typing while a run is in progress
 
 The composer does not lock while a turn runs. Type, press **Send**, and the message joins the run

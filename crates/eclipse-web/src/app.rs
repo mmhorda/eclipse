@@ -11725,6 +11725,38 @@ mod tests {
         );
     }
 
+    /// `#1303`: the dashboard's prompt grows with what is typed — `rows="2"` plus its padding is the
+    /// floor, ten lines (or 40% of a short window) is the ceiling, and past that it scrolls inside
+    /// itself. The page's tests are string assertions, so this pins the two ends a string can carry:
+    /// the stylesheet's floor and ceiling, and that the `input` event is what measures. The "it
+    /// grows" half was proved in a browser at 375x667 and 1440x900 and is recorded in the PR — a
+    /// served-page assertion cannot run a layout.
+    #[test]
+    fn the_composer_grows_to_ten_rows_and_then_scrolls_inside_itself() {
+        assert!(
+            INDEX_HTML.contains("#input { min-height:") && INDEX_HTML.contains("max-height: 40vh"),
+            "the first paint's floor and the window's ceiling are the stylesheet's"
+        );
+        assert!(
+            INDEX_HTML.contains("input.addEventListener('input', () => {\n    sizeComposer();"),
+            "the box is measured on the event that changes its text"
+        );
+        assert!(
+            INDEX_HTML.contains("Math.min(input.scrollHeight + border, cap)"),
+            "the height is measured, never guessed"
+        );
+        assert!(
+            INDEX_HTML.contains("line * 10 + pad + border"),
+            "ten rows, in the font's own line height rather than a pixel count"
+        );
+        // A box emptied by a send, or refilled by a refusal, is re-measured rather than left at a
+        // height that belonged to the last message.
+        assert!(
+            INDEX_HTML.matches("sizeComposer();").count() >= 5,
+            "every path that changes the text re-measures"
+        );
+    }
+
     /// `#389`, `#390`, `#391`: the composer's failure paths. There is no JavaScript runtime here, so
     /// these are assertions about the served page, over the region between two markers. Each one
     /// fails if the guard it names is removed; each guard was removed once to prove that.
