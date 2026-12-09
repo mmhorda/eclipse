@@ -8438,7 +8438,11 @@ model = \"cm\"
         );
         assert_eq!(c.judge_timeout_secs, 20, "and it cannot hang the turn");
         assert_eq!(c.compact_at, 0.85);
-        assert_eq!(c.protect_last_n, 20, "the tail keeps twenty turns");
+        assert_eq!(
+            c.protect_last_n, 6,
+            "the tail keeps six turns: twenty left a tool-heavy session at 87% after a manual \
+             compaction"
+        );
         assert_eq!(c.window_tokens, 0, "no window is invented");
         assert_eq!(c.budget_for(0), 0, "no window, no rail");
         assert_eq!(c.budget_for(327_680), 278_528);

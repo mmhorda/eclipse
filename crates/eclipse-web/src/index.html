@@ -719,6 +719,11 @@
   #openname { font-weight:600; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
   #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* The read-out's tripwire, in the two colours the terminal gives it: `│` is the column where
+     compaction begins and `▓` is a fill that has already reached it. Both characters come from
+     `eclipse_core::contextbar`; the page's whole share is this colour (#264). */
+  #stats .trip { color:var(--bad); }
+  #stats .past { color:var(--warn); }
   /* A row describing a turn nobody is watching (#344): the suffix says so in words, and the
      dimming says it before the words are read. Opacity, not a colour — the palette owns colour. */
   #stats.last { opacity:.72; }
@@ -2182,7 +2187,7 @@
     return Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') + 'm';
   }
 
-  function statsLine(d) {
+  function statsParts(d) {
     // The context field is the server's, character for character: `eclipse_core::contextbar`
     // builds `ctx 12.3K/328K ██░░░░░░│░░ 4%` and the CLI prints the same call's answer, so the two
     // surfaces cannot disagree about a denominator or a percentage (#264).
@@ -2191,6 +2196,9 @@
     // into the HTML when the page was served, which is a fact about a model that may not be the
     // one that ran, printed as though it were the one about to run. Nothing is measured until a
     // turn finishes, so nothing is drawn: `ctx --` is the honest row.
+    // Two characters of that string are painted apart from the rest — `│` where compaction
+    // begins, `▓` where the fill has passed it (`ctxNodes` below). The denominator, the share and
+    // the bar itself stay the server's; the page is only allowed to colour them.
     const ctx = d.ctx || 'ctx --';
     const cache = (typeof d.cached_tokens !== 'number')
       ? '⚡' + UNKNOWN
@@ -2205,7 +2213,34 @@
       'wall ' + duration(d.latency_ms),
       '↑' + speed + ' t/s',
       cache,
-    ].join(' · ');
+    ];
+  }
+
+  // The context cell as nodes: every character is text except the bar's own tripwire and the
+  /// fill past it, which become spans. A text node cannot carry a colour, and the alternative —
+  /// recomputing the bar here — is the second arithmetic `#264` removed.
+  function ctxNodes(text) {
+    const out = [];
+    let buf = '';
+    for (const ch of String(text)) {
+      const cls = ch === '│' ? 'trip' : (ch === '▓' ? 'past' : '');
+      if (!cls) { buf += ch; continue; }
+      if (buf) { out.push(document.createTextNode(buf)); buf = ''; }
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = ch;
+      out.push(span);
+    }
+    if (buf) out.push(document.createTextNode(buf));
+    return out;
+  }
+
+  // Paint the row: the context cell in spans, everything after it as the one line it always was.
+  function paintStats(parts, age) {
+    const nodes = ctxNodes(parts[0]);
+    const rest = parts.slice(1).join(' · ') + (age ? ' · ' + age : '');
+    if (rest) nodes.push(document.createTextNode(' · ' + rest));
+    stats.replaceChildren(...nodes);
   }
 
   function setEffort(label, detail, session) {
@@ -2238,9 +2273,7 @@
     stats.title = cost
       ? 'the last turn in this session, ' + ago(cost.at_ms) + ' — send a message for the current one'
       : LIVE_TITLE;
-    stats.textContent = cost
-      ? statsLine(cost) + ' · ' + ago(cost.at_ms)
-      : statsLine({});
+    paintStats(statsParts(cost || {}), cost ? ago(cost.at_ms) : '');
   }
 
   // The one row that is about now. Separate from `paintCost` because a live turn has no age to
@@ -2248,7 +2281,7 @@
   function paintLive(d) {
     stats.classList.remove('last');
     stats.title = LIVE_TITLE;
-    stats.textContent = statsLine(d);
+    paintStats(statsParts(d), '');
   }
 
   // What the store says this session's last turn cost, read off the row it was opened from. The

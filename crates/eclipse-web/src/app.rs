@@ -11789,6 +11789,29 @@ mod tests {
         );
     }
 
+    /// `#264`: the read-out's tripwire is a character, so a page that prints the string as one
+    /// text node shows it in the same dim grey as the numbers and nobody sees it. The characters
+    /// and their positions stay the server's; this page's whole share is two colours.
+    #[test]
+    fn the_stats_row_colours_the_tripwire_and_the_fill_past_it() {
+        assert!(
+            INDEX_HTML.contains("#stats .trip { color:var(--bad); }"),
+            "the column where compaction begins is red, as the terminal paints it"
+        );
+        assert!(
+            INDEX_HTML.contains("#stats .past { color:var(--warn); }"),
+            "and a fill that has reached it is amber"
+        );
+        assert!(
+            INDEX_HTML.contains("const cls = ch === '│' ? 'trip' : (ch === '▓' ? 'past' : '');"),
+            "the split is on the bar's own two characters, never on a second arithmetic"
+        );
+        assert!(
+            !INDEX_HTML.contains("stats.textContent = statsLine"),
+            "the row is nodes now: a text node cannot carry a coloured cell"
+        );
+    }
+
     /// `#238`: the model is a control in the stats row, not a footnote under the wordmark.
     #[tokio::test]
     async fn the_model_picker_lives_in_the_stats_row() {
