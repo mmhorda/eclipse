@@ -993,7 +993,14 @@ impl Plugins {
             let (session, tools) = match started {
                 Ok(started) => started,
                 Err(why) => {
-                    self.progress.say(&why);
+                    // `#1269`: a server this process already started — or already failed — is not
+                    // announced again. What the *caller* is told is a separate matter and is one
+                    // record per registry: `from_config_on` takes the union of this build's findings
+                    // with what the registry already held, so `#1325`'s shared registry does not grow
+                    // one copy of the sentence per agent built on it.
+                    if *fresh {
+                        self.progress.say(&why);
+                    }
                     problems.push(why);
                     continue;
                 }

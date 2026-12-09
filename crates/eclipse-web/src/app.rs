@@ -870,7 +870,14 @@ impl AppState {
         cfg: &eclipse_core::config::Config,
         env: eclipse_core::config::EnvFn,
     ) -> Self {
-        self.set_bots(crate::bots::Bots::build(cfg, env));
+        // `#1325`: one registry for the process. Every bot agent is handed the registry the human's
+        // agent built, so it reaches those `[[mcp]]` servers instead of starting a second fleet of
+        // them — which is what a gateway with one declared bot used to run, twice.
+        let bots = match self.agent() {
+            Some(agent) => crate::bots::Bots::build(cfg, env, Some(agent.plugins())),
+            None => crate::bots::Bots::build(cfg, env, None),
+        };
+        self.set_bots(bots);
         self
     }
 
@@ -1964,7 +1971,9 @@ async fn reload_runtime(st: &AppState, cfg: eclipse_core::config::Config) -> Res
             model = first.model;
         }
         let approval_timeout = agent.approval_timeout();
-        let bots = Arc::new(crate::bots::Bots::build(&cfg, env));
+        // `#1325`: the rebuild hands the bots the registry it just built, so a settings write
+        // restarts one fleet rather than one per declared bot.
+        let bots = Arc::new(crate::bots::Bots::build(&cfg, env, Some(agent.plugins())));
         Ok(Runtime {
             agent: Some(Arc::new(agent)),
             bots,
