@@ -1624,6 +1624,70 @@ fn profile_in_the_repl_names_the_file_the_home_and_the_store() {
 /// `#1189`: a moment fires once and the tick writes the retirement, so the next tick has nothing
 /// to do and the file says what happened. The model call cannot connect on purpose — a failed run
 /// still spent the moment, which is exactly the case a crash-then-repeat would get wrong.
+/// `#1189`: the gate. The endpoint is dead on purpose — the first run fails, and that is fine: what
+/// this proves is that a second tick with the same reading does not start anything at all, and a
+/// changed reading does. `--force` is the way past the gate, so the anchor is rewound by hand
+/// instead of forcing.
+#[cfg(unix)]
+#[test]
+fn a_monitor_that_has_not_moved_skips_the_run() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\nmax_retries = 0\n",
+    );
+    let root = home.path().join(".eclipse");
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    let watch = home.path().join("watch.txt");
+    std::fs::write(&watch, "a").unwrap();
+    std::fs::write(
+        root.join("cron/jobs.toml"),
+        format!(
+            "[[job]]\nname = \"watch\"\nschedule = \"every 1h\"\nprompt = \"say it\"\n\
+             monitor = [\"/bin/cat\", \"{}\"]\n",
+            watch.display()
+        ),
+    )
+    .unwrap();
+
+    // The first reading always runs: "unchanged" against nothing would swallow a change that was
+    // already there.
+    let first = run(home.path(), &["cron", "run", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(doc["ran"], 1, "{doc}");
+
+    // Rewind the anchor: an hour passed, so the job is due again — and the reading has not moved.
+    let state = root.join("state/cron.json");
+    let rewind = || {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+        doc["jobs"]["watch"]["last_started_ms"] = serde_json::json!(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                - 7_200_000
+        );
+        std::fs::write(&state, serde_json::to_string(&doc).unwrap()).unwrap();
+    };
+
+    rewind();
+    let second = run(home.path(), &["cron", "run", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(doc["skipped"], 1, "{doc}");
+    assert_eq!(doc["ran"], 0, "{doc}");
+
+    // The body moves: the next tick runs, and the prompt carries what moved.
+    std::fs::write(&watch, "b").unwrap();
+    rewind();
+    let third = run(home.path(), &["cron", "run", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&third)).unwrap();
+    // The run starts again; its log is the failure, because the endpoint is dead. That the prompt
+    // carried the reading is `prompt_with_note`'s unit test, one layer in.
+    assert_eq!(doc["ran"], 1, "{doc}");
+    assert_eq!(doc["skipped"], 0, "{doc}");
+}
+
 /// `#1189`: a `script` job starts no agent. The endpoint here cannot be reached on purpose, so a
 /// model call would fail the run — and the run has to pass.
 #[cfg(unix)]

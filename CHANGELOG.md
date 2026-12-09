@@ -7,6 +7,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 ### Agent
 
+- A cron job can be gated by a `monitor`: a URL or an argv read every tick, hashed (FNV-1a, stable
+  across processes); an unchanged reading skips the run entirely and says `skipped, unchanged` in
+  the state, a changed one carries the before/after into the prompt, and a monitor that fails is a
+  run rather than silence (`#1189`).
+
 - A cron job can be a command: `script = ["prog", "arg"]` (or `cron add --script …`) runs argv with
   no shell, no model and no session, and delivers its stdout. A block with both a prompt and a
   script is refused (`#1189`).

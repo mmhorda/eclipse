@@ -35,6 +35,11 @@ pub enum Error {
     /// reason is the point, and a caller that retries a cancelled run should not retry this.
     #[error("stopped by a hook: {0}")]
     Stopped(String),
+    /// A `monitor` could not be read (`#1189`). Distinct from a failed run: the job has not
+    /// started, and a tick that treated this as "nothing changed" would go quiet exactly when the
+    /// thing it was watching broke.
+    #[error("monitor: {0}")]
+    Monitor(String),
     /// The turn was not started because it could not carry its pictures (`#346`). The sentence is
     /// the refusal itself — what cannot be done and what to change — because every surface prints
     /// it as it is, and two surfaces wording it differently is how a bug gets reported twice.

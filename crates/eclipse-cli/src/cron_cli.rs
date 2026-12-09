@@ -269,6 +269,7 @@ pub async fn run(
     }
 
     let mut failures = 0usize;
+    let mut skipped = 0usize;
     let mut records: Vec<serde_json::Value> = Vec::new();
     for job in &selected {
         // Proof of life between jobs: a tick that legitimately runs longer than the stale mark is
@@ -283,6 +284,69 @@ pub async fn run(
             // the process says so — an exit 0 here told a timer the minute was handled.
             failures += 1;
             break;
+        }
+        // `#1189`: a monitor is the cheap half of a job, checked before anything expensive. An
+        // unchanged reading means the agent is never started — no turn, no tokens, no delivered
+        // message. The first reading always runs: "unchanged" against nothing would swallow the
+        // change that was there before the job learned to look. A monitor that cannot answer is a
+        // run, not a skip, because silence from a broken check reads exactly like silence from a
+        // quiet one.
+        let mut note: Option<String> = None;
+        if let Some(monitor) = &job.monitor {
+            let previous = state.jobs.get(&job.name).cloned().unwrap_or_default();
+            let cwd = job_config(cfg, job)?.workspace_root(&process_env);
+            match cron::monitor_text(monitor, &cwd).await {
+                Ok(text) => {
+                    let hash = cron::fingerprint(&text);
+                    let seen = cron::crop(&text, 8 * 1024);
+                    if !force && previous.monitor_hash.as_deref() == Some(hash.as_str()) {
+                        let at = now_ms() as i64;
+                        {
+                            let entry = state.jobs.entry(job.name.clone()).or_default();
+                            // It did work — it looked — so the schedule stays anchored and the
+                            // listing says why nothing arrived.
+                            entry.last_started_ms = Some(at);
+                            entry.last_finished_ms = Some(at);
+                            entry.last_outcome = Some("skipped, unchanged".to_string());
+                            entry.monitor_text = Some(seen);
+                        }
+                        cron::put_job_state(
+                            root,
+                            &job.name,
+                            &state.jobs.get(&job.name).cloned().unwrap_or_default(),
+                        )?;
+                        skipped += 1;
+                        if !json {
+                            println!(
+                                "{} {} {}",
+                                style.dim("skipped"),
+                                job.name,
+                                style.dim("monitor unchanged")
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(before) = previous.monitor_text.as_deref() {
+                        note = Some(format!(
+                            "The monitor for this job changed since the last run.\n\nBefore:\n{}\n\nNow:\n{}",
+                            before.trim(),
+                            seen.trim()
+                        ));
+                    }
+                    // Written before the run: a run that fails still saw this body, and turning a
+                    // broken agent into a job that re-runs every minute is not a gate.
+                    {
+                        let entry = state.jobs.entry(job.name.clone()).or_default();
+                        entry.monitor_hash = Some(hash);
+                        entry.monitor_text = Some(seen);
+                    }
+                }
+                Err(e) => {
+                    note = Some(format!(
+                        "The monitor for this job could not be read: {e}. Answer from what you can see, and say in your reply that the check failed."
+                    ));
+                }
+            }
         }
         let started = now_ms() as i64;
         {
@@ -300,7 +364,7 @@ pub async fn run(
             &state.jobs.get(&job.name).cloned().unwrap_or_default(),
         )?;
 
-        let outcome = run_one(cfg, job).await;
+        let outcome = run_one(cfg, job, note.as_deref()).await;
         let (body, failed) = match outcome {
             Ok((text, hops)) => {
                 let mut body = format!(
@@ -439,6 +503,7 @@ pub async fn run(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "ran": records.len(),
+                "skipped": skipped,
                 "failed": failures,
                 "jobs": records,
             }))?
@@ -464,8 +529,22 @@ fn job_config(cfg: &Config, job: &Job) -> Result<Config> {
     Ok(job_cfg)
 }
 
+/// The prompt a run actually sends: the job's own words, then what the gate saw (`#1189`).
+///
+/// The agent is told what moved rather than asked to go and look again — the monitor has already
+/// paid for the look. A job whose prompt is empty (a `script`) gets nothing appended, because there
+/// is no agent to tell.
+fn prompt_with_note(job: &Job, note: Option<&str>) -> String {
+    match note {
+        Some(note) if !job.prompt.trim().is_empty() => {
+            format!("{}\n\n---\n\n{note}", job.prompt.trim_end())
+        }
+        _ => job.prompt.clone(),
+    }
+}
+
 /// Run one job and return its reply. The hop line is what the run said about fallback, if any.
-async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
+async fn run_one(cfg: &Config, job: &Job, note: Option<&str>) -> Result<(String, Option<String>)> {
     let job_cfg = job_config(cfg, job)?;
     // `#1189`: a job that is a command is not a prompt with a different cost. No agent, no
     // session, no provider request — which is what makes a "check the disk at 03:00" job free and
@@ -473,6 +552,11 @@ async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
     if !job.script.is_empty() {
         return run_script(&job_cfg, job).await;
     }
+    let job = {
+        let mut with = job.clone();
+        with.prompt = prompt_with_note(job, note);
+        with
+    };
     let agent = Agent::from_config(&job_cfg)?;
 
     // A job may demand a shape, exactly as `run --schema` does: its own field wins, then the
@@ -591,6 +675,7 @@ pub fn add(
     schedule: &str,
     prompt: Option<&str>,
     script: Vec<String>,
+    monitor: Option<cron::Monitor>,
     deliver: Option<&str>,
     route: Option<&str>,
     workdir: Option<&str>,
@@ -628,6 +713,7 @@ pub fn add(
         schedule: schedule.to_string(),
         prompt: prompt.to_string(),
         script,
+        monitor,
         deliver: deliver.map(|s| s.to_string()),
         route: route.map(|s| s.to_string()),
         workdir: workdir.map(|s| s.to_string()),
@@ -1217,6 +1303,7 @@ mod tests {
             schedule: Schedule::parse("every 1h").unwrap(),
             prompt: "summarise".into(),
             script: Vec::new(),
+            monitor: None,
             enabled: true,
             route: None,
             workdir: workdir.map(|s| s.to_string()),
@@ -1224,6 +1311,18 @@ mod tests {
             deliver: None,
             schema: None,
         }
+    }
+
+    /// `#1189`: what the gate saw travels with the prompt, under one rule rather than a `format!`
+    /// buried in the run.
+    #[test]
+    fn a_note_is_appended_to_the_prompt_and_never_to_a_script_job() {
+        let mut job = job(None);
+        assert_eq!(prompt_with_note(&job, None), "summarise");
+        let told = prompt_with_note(&job, Some("Before: a\n\nNow: b"));
+        assert_eq!(told, "summarise\n\n---\n\nBefore: a\n\nNow: b");
+        job.prompt = String::new();
+        assert_eq!(prompt_with_note(&job, Some("anything")), "");
     }
 
     /// The flag was stored and never read, so a job scoped to a directory wrote into the default

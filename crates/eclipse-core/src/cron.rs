@@ -49,6 +49,9 @@ pub struct Job {
     /// argv run without a shell, for a job that is only a command (`#1189`): no model, no session,
     /// and its stdout is the answer. Exactly one of this and `prompt` is non-empty.
     pub script: Vec<String>,
+    /// What decides whether this job runs at all (`#1189`). Read every tick, for nothing; the job
+    /// only starts when the reading moves.
+    pub monitor: Option<Monitor>,
     pub enabled: bool,
     /// Run this route and no other. `None` follows the config's chain.
     pub route: Option<String>,
@@ -407,6 +410,9 @@ struct RawJob {
     /// to survive.
     #[serde(default)]
     script: Vec<String>,
+    /// `monitor = "https://…"` or `monitor = ["prog", "arg"]`.
+    #[serde(default)]
+    monitor: Option<Monitor>,
     enabled: Option<bool>,
     route: Option<String>,
     workdir: Option<String>,
@@ -495,6 +501,7 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
         schedule,
         prompt: r.prompt,
         script: r.script,
+        monitor: r.monitor,
         enabled: r.enabled.unwrap_or(true),
         route: r.route,
         workdir: r.workdir,
@@ -528,6 +535,15 @@ fn block_for(job: &Job) -> String {
     if !job.script.is_empty() {
         let argv: Vec<String> = job.script.iter().map(|a| quote(a)).collect();
         s.push_str(&format!("script = [{}]\n", argv.join(", ")));
+    }
+    if let Some(monitor) = &job.monitor {
+        match monitor {
+            Monitor::Url(url) => s.push_str(&format!("monitor = {}\n", quote(url))),
+            Monitor::Script(argv) => {
+                let args: Vec<String> = argv.iter().map(|a| quote(a)).collect();
+                s.push_str(&format!("monitor = [{}]\n", args.join(", ")));
+            }
+        }
     }
     if !job.enabled {
         s.push_str("enabled = false\n");
@@ -809,10 +825,113 @@ fn drop_block(text: &str, name: &str) -> Option<String> {
 // What ran
 // ---------------------------------------------------------------------------------------------
 
+/// What tells a `monitor` job whether anything moved (`#1189`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Monitor {
+    /// A URL, fetched with GET; the body is what is compared.
+    Url(String),
+    /// argv, no shell — the same rule a `script` job lives by, so a check is a command rather than
+    /// a line somebody has to quote correctly.
+    Script(Vec<String>),
+}
+
+impl Monitor {
+    pub fn describe(&self) -> String {
+        match self {
+            Monitor::Url(url) => url.clone(),
+            Monitor::Script(argv) => argv.join(" "),
+        }
+    }
+}
+
+/// A stable fingerprint of a monitor's output.
+///
+/// FNV-1a rather than `DefaultHasher`: the standard hasher is seeded per process, so the same body
+/// hashes differently in the tick that reads it and the tick that compares it. A gate that always
+/// says "changed" is worse than no gate — it costs every token a run costs and looks like it works.
+pub fn fingerprint(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// `text`, cut to at most `max` bytes on a character boundary, with a line saying it was cut.
+pub fn crop(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n[cut at {max} bytes]", &text[..cut])
+}
+
+/// Read the thing a monitor watches: a URL's body, or a command's stdout.
+pub async fn monitor_text(monitor: &Monitor, cwd: &std::path::Path) -> Result<String> {
+    match monitor {
+        Monitor::Url(url) => {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
+            let response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .map_err(|e| Error::Monitor(format!("`{url}`: {e}")))?;
+            if !status.is_success() {
+                return Err(Error::Monitor(format!("`{url}` answered {status}")));
+            }
+            Ok(crop(&body, 256 * 1024))
+        }
+        Monitor::Script(argv) => {
+            let (program, args) = argv
+                .split_first()
+                .ok_or_else(|| Error::Monitor("an empty `monitor` command".to_string()))?;
+            let out = tokio::process::Command::new(program)
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .await
+                .map_err(|e| Error::Monitor(format!("`{program}`: {e}")))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(Error::Monitor(format!(
+                    "`{program}` exited {}: {}",
+                    out.status
+                        .code()
+                        .map_or("by a signal".to_string(), |c| format!("{c}")),
+                    err.trim()
+                )));
+            }
+            Ok(crop(&String::from_utf8_lossy(&out.stdout), 256 * 1024))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JobState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_started_ms: Option<i64>,
+    /// The fingerprint of the monitor's last reading (`#1189`). `None` is "never read", which is
+    /// why the first tick after a job gains a monitor always runs: comparing against nothing would
+    /// swallow the change that was there before the job learned to look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_hash: Option<String>,
+    /// The body that fingerprint was taken over, so a run that follows a change can say what moved
+    /// without reading the monitor twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_finished_ms: Option<i64>,
     /// `ok`, or the first line of what went wrong.
@@ -1185,6 +1304,8 @@ pub struct JobView {
     pub prompt: String,
     /// The argv of a `script` job; empty for one that runs an agent.
     pub script: Vec<String>,
+    /// The monitor as it is written in the file: a URL, or a command line for a display.
+    pub monitor: Option<String>,
     pub route: Option<String>,
     pub workdir: Option<String>,
     pub skills: Vec<String>,
@@ -1207,6 +1328,7 @@ pub fn view(job: &Job, state: &State, now_ms: i64) -> JobView {
         enabled: job.enabled,
         prompt: job.prompt.clone(),
         script: job.script.clone(),
+        monitor: job.monitor.as_ref().map(Monitor::describe),
         route: job.route.clone(),
         workdir: job.workdir.clone(),
         skills: job.skills.clone(),
@@ -1323,6 +1445,9 @@ pub struct Draft {
     /// argv for a job that is a command rather than a prompt (`#1189`).
     #[serde(default)]
     pub script: Vec<String>,
+    /// A URL or an argv whose output decides whether the job runs (`#1189`).
+    #[serde(default)]
+    pub monitor: Option<Monitor>,
     #[serde(default)]
     pub deliver: Option<String>,
     #[serde(default)]
@@ -1344,6 +1469,7 @@ impl Default for Draft {
             schedule: String::new(),
             prompt: String::new(),
             script: Vec::new(),
+            monitor: None,
             deliver: None,
             route: None,
             workdir: None,
@@ -1388,6 +1514,7 @@ impl Draft {
             schedule,
             prompt: self.prompt.clone(),
             script: self.script.clone(),
+            monitor: self.monitor.clone(),
             enabled: self.enabled,
             route: self.route.clone(),
             workdir: self.workdir.clone(),
@@ -1404,6 +1531,7 @@ impl Draft {
             schedule: job.schedule.describe(),
             prompt: job.prompt.clone(),
             script: job.script.clone(),
+            monitor: job.monitor.clone(),
             deliver: job.deliver.clone(),
             route: job.route.clone(),
             workdir: job.workdir.clone(),
@@ -1452,6 +1580,7 @@ mod tests {
             schedule: Schedule::parse(schedule).unwrap(),
             prompt: "say something".into(),
             script: Vec::new(),
+            monitor: None,
             enabled: true,
             route: None,
             workdir: None,
@@ -1471,6 +1600,50 @@ mod tests {
         crate::scratch::Scratch::dir("eclipse-cron-test-")
     }
 
+    /// `#1189`: the gate compares two processes' readings of the same body, so the fingerprint has
+    /// to be stable across processes. `DefaultHasher` is seeded per process and would pass an
+    /// in-process test while making every tick say "changed"; the constant is the proof.
+    #[test]
+    fn a_fingerprint_is_stable_and_moves_only_with_the_body() {
+        assert_eq!(fingerprint("hello"), "a430d84680aabd0b");
+        assert_eq!(fingerprint(""), "cbf29ce484222325");
+        assert_eq!(fingerprint("a"), fingerprint("a"));
+        assert_ne!(fingerprint("a"), fingerprint("b"));
+        assert_ne!(fingerprint("a"), fingerprint("a "));
+    }
+
+    /// `#1189`: a monitor is a URL or an argv, told apart by the shape of the TOML value, and
+    /// written back in the shape it was read.
+    #[test]
+    fn a_monitor_is_a_url_or_an_argv_and_round_trips() {
+        let raw = |monitor: &str| {
+            let text = format!(
+                "[[job]]\nname = \"m\"\nschedule = \"every 1h\"\nprompt = \"look\"\n{monitor}\n"
+            );
+            let file: RawFile = toml::from_str(&text).unwrap();
+            build_job(file.jobs.into_iter().next().unwrap(), &[]).unwrap()
+        };
+        let url = raw("monitor = \"https://example.com/feed\"");
+        assert_eq!(
+            url.monitor,
+            Some(Monitor::Url("https://example.com/feed".to_string()))
+        );
+        let cmd = raw("monitor = [\"/bin/cat\", \"watch.txt\"]");
+        assert_eq!(
+            cmd.monitor,
+            Some(Monitor::Script(vec![
+                "/bin/cat".to_string(),
+                "watch.txt".to_string()
+            ]))
+        );
+        assert_eq!(
+            cmd.monitor.as_ref().unwrap().describe(),
+            "/bin/cat watch.txt"
+        );
+        let reread: RawFile = toml::from_str(&block_for(&cmd)).unwrap();
+        assert_eq!(reread.jobs[0].monitor, cmd.monitor);
+    }
+
     /// `#1189`: a job is an agent or a command — never both, never neither — and the block written
     /// back is one this build can read again.
     #[test]
@@ -1480,6 +1653,7 @@ mod tests {
             schedule: "every 1h".into(),
             prompt: prompt.into(),
             script: script.into_iter().map(str::to_string).collect(),
+            monitor: None,
             enabled: None,
             route: None,
             workdir: None,
@@ -1872,6 +2046,7 @@ mod tests {
                 last_finished_ms: Some(6),
                 last_outcome: Some("ok".into()),
                 runs: 1,
+                ..Default::default()
             },
         );
         save_state(&root, &state).unwrap();
