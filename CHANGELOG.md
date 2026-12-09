@@ -7,6 +7,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 ### Agent
 
+- Cron jobs chain: `context_from = ["digest"]` hands a job another job's most recent run, and
+  `continuity = true` hands it its own previous one. A name that is not a job above it — including
+  its own — is refused at load (`#1189`).
+
 - A cron job can be gated by a `monitor`: a URL or an argv read every tick, hashed (FNV-1a, stable
   across processes); an unchanged reading skips the run entirely and says `skipped, unchanged` in
   the state, a changed one carries the before/after into the prompt, and a monitor that fails is a

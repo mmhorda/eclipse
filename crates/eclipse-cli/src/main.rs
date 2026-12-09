@@ -618,6 +618,13 @@ enum CronCmd {
         /// not delivered.
         #[arg(long = "monitor-script", value_name = "ARGV", num_args = 1.., allow_hyphen_values = true)]
         monitor_script: Vec<String>,
+        /// Give this job the most recent output of another job. Repeat for several; the job has to
+        /// appear above this one in the file.
+        #[arg(long = "context-from", value_name = "JOB")]
+        context_from: Vec<String>,
+        /// Give this job its own previous output.
+        #[arg(long)]
+        continuity: bool,
         /// Also write the reply to this file (`~/notes/brief.md`)
         #[arg(long)]
         deliver: Option<String>,
@@ -4080,6 +4087,8 @@ async fn real_main() -> Result<()> {
                     script,
                     monitor_url,
                     monitor_script,
+                    context_from,
+                    continuity,
                     deliver,
                     route,
                     workdir,
@@ -4101,6 +4110,8 @@ async fn real_main() -> Result<()> {
                             ))
                         }
                     },
+                    context_from.clone(),
+                    *continuity,
                     deliver.as_deref(),
                     route.as_deref(),
                     workdir.as_deref(),

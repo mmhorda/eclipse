@@ -364,7 +364,7 @@ pub async fn run(
             &state.jobs.get(&job.name).cloned().unwrap_or_default(),
         )?;
 
-        let outcome = run_one(cfg, job, note.as_deref()).await;
+        let outcome = run_one(root, cfg, job, note.as_deref()).await;
         let (body, failed) = match outcome {
             Ok((text, hops)) => {
                 let mut body = format!(
@@ -534,17 +534,31 @@ fn job_config(cfg: &Config, job: &Job) -> Result<Config> {
 /// The agent is told what moved rather than asked to go and look again — the monitor has already
 /// paid for the look. A job whose prompt is empty (a `script`) gets nothing appended, because there
 /// is no agent to tell.
-fn prompt_with_note(job: &Job, note: Option<&str>) -> String {
-    match note {
-        Some(note) if !job.prompt.trim().is_empty() => {
-            format!("{}\n\n---\n\n{note}", job.prompt.trim_end())
-        }
-        _ => job.prompt.clone(),
+fn prompt_with(job: &Job, context: &[(String, String)], note: Option<&str>) -> String {
+    let mut text = job.prompt.trim_end().to_string();
+    if text.is_empty() {
+        // A `script` job has no agent to tell.
+        return text;
     }
+    for (name, body) in context {
+        text.push_str(&format!(
+            "\n\n---\n\n## The most recent run of `{name}`\n\n{}",
+            body.trim()
+        ));
+    }
+    if let Some(note) = note {
+        text.push_str(&format!("\n\n---\n\n{note}"));
+    }
+    text
 }
 
 /// Run one job and return its reply. The hop line is what the run said about fallback, if any.
-async fn run_one(cfg: &Config, job: &Job, note: Option<&str>) -> Result<(String, Option<String>)> {
+async fn run_one(
+    root: &Path,
+    cfg: &Config,
+    job: &Job,
+    note: Option<&str>,
+) -> Result<(String, Option<String>)> {
     let job_cfg = job_config(cfg, job)?;
     // `#1189`: a job that is a command is not a prompt with a different cost. No agent, no
     // session, no provider request — which is what makes a "check the disk at 03:00" job free and
@@ -552,9 +566,22 @@ async fn run_one(cfg: &Config, job: &Job, note: Option<&str>) -> Result<(String,
     if !job.script.is_empty() {
         return run_script(&job_cfg, job).await;
     }
+    // `#1189`: a chain is two logs, not a session kept warm. The tick has already written what the
+    // other job last said, so this is a read and nothing else.
+    let mut context: Vec<(String, String)> = Vec::new();
+    for from in &job.context_from {
+        let body = cron::last_run_text(root, from, 8 * 1024)
+            .unwrap_or_else(|| format!("`{from}` has not run yet."));
+        context.push((from.clone(), body));
+    }
+    if job.continuity {
+        if let Some(body) = cron::last_run_text(root, &job.name, 8 * 1024) {
+            context.push((job.name.clone(), body));
+        }
+    }
     let job = {
         let mut with = job.clone();
-        with.prompt = prompt_with_note(job, note);
+        with.prompt = prompt_with(job, &context, note);
         with
     };
     let agent = Agent::from_config(&job_cfg)?;
@@ -676,6 +703,8 @@ pub fn add(
     prompt: Option<&str>,
     script: Vec<String>,
     monitor: Option<cron::Monitor>,
+    context_from: Vec<String>,
+    continuity: bool,
     deliver: Option<&str>,
     route: Option<&str>,
     workdir: Option<&str>,
@@ -714,6 +743,8 @@ pub fn add(
         prompt: prompt.to_string(),
         script,
         monitor,
+        context_from,
+        continuity,
         deliver: deliver.map(|s| s.to_string()),
         route: route.map(|s| s.to_string()),
         workdir: workdir.map(|s| s.to_string()),
@@ -1304,6 +1335,8 @@ mod tests {
             prompt: "summarise".into(),
             script: Vec::new(),
             monitor: None,
+            context_from: Vec::new(),
+            continuity: false,
             enabled: true,
             route: None,
             workdir: workdir.map(|s| s.to_string()),
@@ -1318,11 +1351,25 @@ mod tests {
     #[test]
     fn a_note_is_appended_to_the_prompt_and_never_to_a_script_job() {
         let mut job = job(None);
-        assert_eq!(prompt_with_note(&job, None), "summarise");
-        let told = prompt_with_note(&job, Some("Before: a\n\nNow: b"));
+        assert_eq!(prompt_with(&job, &[], None), "summarise");
+        let told = prompt_with(&job, &[], Some("Before: a\n\nNow: b"));
         assert_eq!(told, "summarise\n\n---\n\nBefore: a\n\nNow: b");
+
+        // `#1189`: the chain comes first and the gate's reading last, so the newest fact is the
+        // thing the model reads immediately before its instructions end.
+        let context = vec![(
+            "digest".to_string(),
+            "# digest — ok\n\nthree things".to_string(),
+        )];
+        let with = prompt_with(&job, &context, None);
+        assert!(
+            with.starts_with("summarise\n\n---\n\n## The most recent run of `digest`"),
+            "{with}"
+        );
+        assert!(with.ends_with("three things"), "{with}");
+
         job.prompt = String::new();
-        assert_eq!(prompt_with_note(&job, Some("anything")), "");
+        assert_eq!(prompt_with(&job, &context, Some("anything")), "");
     }
 
     /// The flag was stored and never read, so a job scoped to a directory wrote into the default

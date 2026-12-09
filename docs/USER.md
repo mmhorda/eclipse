@@ -2150,6 +2150,13 @@ Schedules, in **local** time:
 | `weekly mon 09:00` | every week on that weekday (three-letter name) at that time |
 | `once 2026-12-09T07:30` | a single moment; the job runs once and writes itself disabled (`#1189`) |
 
+**A job can read another job's last run.** `context_from = ["digest"]` (or
+`cron add --context-from digest`) puts the most recent run of `digest` into this job's prompt, under
+a heading, so a "write the weekly" job does not have to redo the daily one. The named job must appear
+above it in the file — a chain names its source, and a typo is refused rather than silently handing
+over nothing. `continuity = true` does the same for the job's own previous run, which is how a
+digest says what changed since yesterday.
+
 **A job can wait for something to change.** `monitor = "https://example.com/feed"` (or
 `monitor = ["/bin/cat", "watch.txt"]` — argv, no shell) is read every tick and costs nothing; the
 agent is only started when the reading differs from the last one, and its prompt says what moved.
