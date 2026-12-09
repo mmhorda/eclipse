@@ -482,17 +482,43 @@ type StartedServer = Result<(Arc<crate::mcp::Server>, Vec<crate::mcp::RemoteTool
 #[derive(Clone, Default)]
 pub struct Progress(Option<Sink>);
 
-/// The boxed sink [`Progress`] holds: one line, from any thread that is starting a server.
-pub type Sink = Arc<dyn Fn(&str) + Send + Sync>;
+/// What one line of a registry build is about.
+///
+/// `#1322`: the sink used to be handed a finished sentence, which left a front end unable to say
+/// *less* without parsing its own text. `[cli] mcp_startup = "off"` has to drop the routine lines and
+/// keep a failure, and that distinction only the emitter knows — so it travels with the note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Note<'a> {
+    /// A server is being started.
+    Starting(&'a str),
+    /// A server settled, with the number of tools it published.
+    Settled(&'a str, usize),
+    /// A server did not start, or a tool's name had to change. Said in every mode.
+    Failure(String),
+}
+
+/// The sentence each note draws, which is what every surface before `#1322` printed.
+impl std::fmt::Display for Note<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Note::Starting(name) => write!(f, "starting mcp `{name}`"),
+            Note::Settled(name, tools) => write!(f, "mcp `{name}`: {tools} tools"),
+            Note::Failure(text) => f.write_str(text),
+        }
+    }
+}
+
+/// The boxed sink [`Progress`] holds: one note, from any thread that is starting a server.
+pub type Sink = Arc<dyn Fn(Note<'_>) + Send + Sync>;
 
 impl Progress {
     pub fn to(sink: Sink) -> Self {
         Self(Some(sink))
     }
 
-    fn say(&self, line: &str) {
+    fn say(&self, note: Note<'_>) {
         if let Some(sink) = &self.0 {
-            sink(line);
+            sink(note);
         }
     }
 }
@@ -972,8 +998,7 @@ impl Plugins {
                 .zip(&fresh)
                 .map(|(server, fresh)| {
                     if *fresh {
-                        self.progress
-                            .say(&format!("starting mcp `{}`", server.spec.name));
+                        self.progress.say(Note::Starting(server.spec.name.as_str()));
                     }
                     let spec = server.spec.clone();
                     let base = server.base.clone();
@@ -999,18 +1024,15 @@ impl Plugins {
                     // with what the registry already held, so `#1325`'s shared registry does not grow
                     // one copy of the sentence per agent built on it.
                     if *fresh {
-                        self.progress.say(&why);
+                        self.progress.say(Note::Failure(why.clone()));
                     }
                     problems.push(why);
                     continue;
                 }
             };
             if *fresh {
-                self.progress.say(&format!(
-                    "mcp `{}`: {} tools",
-                    server.spec.name,
-                    tools.len()
-                ));
+                self.progress
+                    .say(Note::Settled(server.spec.name.as_str(), tools.len()));
             }
             for remote in tools {
                 let tool = crate::mcp::McpTool::new(Arc::clone(&session), &remote);
@@ -2462,7 +2484,7 @@ policy = "allow"
         let said = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&said);
         let loaded = load(&[dir], &["fs".into()]).with_progress(Progress::to(Arc::new(
-            move |line: &str| {
+            move |line: Note<'_>| {
                 if let Ok(mut lines) = sink.lock() {
                     lines.push(line.to_string());
                 }
@@ -2495,7 +2517,7 @@ policy = "allow"
         let said = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&said);
         let loaded = load(std::slice::from_ref(&dir), &["fs".into()]).with_progress(Progress::to(
-            Arc::new(move |line: &str| {
+            Arc::new(move |line: Note<'_>| {
                 if let Ok(mut lines) = sink.lock() {
                     lines.push(line.to_string());
                 }
@@ -2523,7 +2545,7 @@ policy = "allow"
         let again = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&again);
         let fresh = load(&[dir], &["fs".into()]).with_progress(Progress::to(Arc::new(
-            move |line: &str| {
+            move |line: Note<'_>| {
                 if let Ok(mut lines) = sink.lock() {
                     lines.push(line.to_string());
                 }
