@@ -12,6 +12,9 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   unchanged through `From<String>` (`#1190`).
 - `view_image` reads a PNG, JPEG, WebP or GIF inside the workspace and hands it back with the
   result, so the agent can look at a screenshot or a render it just made (`#1190`).
+- `[provider] tool_images` says where a tool's picture goes on the wire: `followup` (the default)
+  keeps the `tool` message text-only and puts the picture in a `user` message after it, which every
+  OpenAI-compatible endpoint accepts; `native` puts it inside the `tool` message (`#1190`).
 
 - MCP servers start concurrently, so a registry with four of them waits for the slowest instead of
   the sum. Tool registration keeps declaration order, and the per-process cache waits on a shared

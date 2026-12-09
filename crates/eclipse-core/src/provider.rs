@@ -134,6 +134,8 @@ pub struct OpenAiProvider {
     /// `[provider] reasoning_effort`. Shared, so setting it does not rebuild the client.
     dial: crate::reasoning::Shared,
     stream: bool,
+    /// Where a tool's picture goes (`#1190`); see [`crate::config::ToolImages`].
+    tool_images: crate::config::ToolImages,
     max_retries: u32,
     /// Repeat a request that failed after it went out. See `ProviderConfig::retry_after_send`.
     retry_after_send: bool,
@@ -611,6 +613,7 @@ impl OpenAiProvider {
             profile,
             can_see,
             stream: cfg.stream,
+            tool_images: cfg.tool_images,
             max_retries: cfg.max_retries,
             retry_after_send: cfg.retry_after_send,
             retry_base_delay: Duration::from_millis(cfg.retry_base_delay_ms),
@@ -627,6 +630,25 @@ impl OpenAiProvider {
     /// What this request will ask for: the session's override, else `[provider] reasoning_effort`.
     pub fn reasoning_effort(&self) -> Option<String> {
         self.dial.effort()
+    }
+
+    /// The `user` message that carries a tool result's pictures in `followup` mode (`#1190`).
+    ///
+    /// The sentence says where the picture came from, because it is read out of order by a model that
+    /// never saw the call's `tool` message as anything but text.
+    fn followup_pictures(result: &Message) -> Value {
+        let mut parts = Vec::with_capacity(result.images.len() + 1);
+        parts.push(json!({
+            "type": "text",
+            "text": "the picture that call produced:",
+        }));
+        for image in &result.images {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": {"url": image.url},
+            }));
+        }
+        json!({"role": "user", "content": parts})
     }
 
     /// The control this backend offers, for a report that has to say whether the level will do
@@ -659,18 +681,34 @@ impl OpenAiProvider {
             .iter()
             .rposition(|m| m.role == Role::User)
             .unwrap_or(0);
-        let wire_messages: Vec<Value> = messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let mut v = serde_json::to_value(m).expect("a message serializes");
-                if let Some(obj) = v.as_object_mut() {
-                    // `#346`: a picture is a content part on the wire, never a key of its own.
-                    // A message without pictures takes no branch here and serialises to exactly
-                    // the bytes it did before this existed — the whole history passes through
-                    // this loop, so one changed byte throws away every warm prefix cache.
-                    if !m.images.is_empty() {
-                        obj.remove("images");
+        // `#1190`: a tool's picture is placed, not merely attached. `followup` keeps the `tool`
+        // message text-only and puts the picture in a `user` message right after it, which is the
+        // one shape every OpenAI-compatible wire accepts; `native` puts it inside the `tool`
+        // message. The default is `followup` because a shape that works everywhere is worth one
+        // extra message, and the failure it avoids is a 400 nobody can act on.
+        let place = patch.tool_images.unwrap_or(self.tool_images);
+        let mut wire_messages: Vec<Value> = Vec::with_capacity(messages.len());
+        for (i, m) in messages.iter().enumerate() {
+            let mut v = serde_json::to_value(m).expect("a message serializes");
+            if let Some(obj) = v.as_object_mut() {
+                // `#346`: a picture is a content part on the wire, never a key of its own.
+                // A message without pictures takes no branch here and serialises to exactly
+                // the bytes it did before this existed — the whole history passes through
+                // this loop, so one changed byte throws away every warm prefix cache.
+                if !m.images.is_empty() {
+                    obj.remove("images");
+                    let followup =
+                        place == crate::config::ToolImages::Followup && m.role == Role::Tool;
+                    if followup {
+                        match m.content.as_ref().filter(|text| !text.is_empty()) {
+                            Some(text) => {
+                                obj.insert("content".to_string(), json!(text));
+                            }
+                            None => {
+                                obj.remove("content");
+                            }
+                        }
+                    } else {
                         match m.wire_content() {
                             Some(content) => {
                                 obj.insert("content".to_string(), content);
@@ -680,13 +718,19 @@ impl OpenAiProvider {
                             }
                         }
                     }
-                    if !self.profile.send_reasoning || i < live_from {
-                        obj.remove("reasoning_content");
-                    }
                 }
-                v
-            })
-            .collect();
+                if !self.profile.send_reasoning || i < live_from {
+                    obj.remove("reasoning_content");
+                }
+            }
+            wire_messages.push(v);
+            if place == crate::config::ToolImages::Followup
+                && m.role == Role::Tool
+                && !m.images.is_empty()
+            {
+                wire_messages.push(Self::followup_pictures(m));
+            }
+        }
         let mut body = json!({"model": self.model, "messages": wire_messages});
         if self.profile.supports_tools && !tools.is_empty() {
             body["tools"] = json!(tools);
@@ -2366,6 +2410,66 @@ mod tests {
             NON_STREAMED_REPLY_BUDGET
         );
         assert!(NON_STREAMED_REPLY_BUDGET > Duration::from_secs(120));
+    }
+
+    /// `#1190`: a tool result with a picture is two messages by default, and the picture is in the
+    /// second one — the `tool` message keeps its text and its `tool_call_id`, so the history still
+    /// answers the call.
+    #[test]
+    fn a_tool_picture_rides_in_a_user_message_after_the_call() {
+        let p = OpenAiProvider::new(&cfg("http://127.0.0.1:9/v1")).unwrap();
+        let png = crate::message::decode_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        let image = crate::message::ImagePart::from_bytes("shot.png", "image/png", &png).unwrap();
+        let tool = Message::tool_result_with("c1", "here it is", vec![image]);
+        let body = p.request_body(&[Message::user("look"), tool], &[]);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{body}");
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "c1");
+        assert_eq!(msgs[1]["content"], "here it is");
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"][0]["type"], "text");
+        assert_eq!(msgs[2]["content"][1]["type"], "image_url");
+    }
+
+    /// `native` is the shape some backends want: the picture inside the `tool` message itself.
+    #[test]
+    fn native_puts_the_picture_inside_the_tool_message() {
+        let mut c = cfg("http://127.0.0.1:9/v1");
+        c.tool_images = crate::config::ToolImages::Native;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let png = crate::message::decode_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        let image = crate::message::ImagePart::from_bytes("shot.png", "image/png", &png).unwrap();
+        let tool = Message::tool_result_with("c1", "here it is", vec![image]);
+        let body = p.request_body(&[Message::user("look"), tool], &[]);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "{body}");
+        assert_eq!(msgs[1]["content"][0]["text"], "here it is");
+        assert_eq!(msgs[1]["content"][1]["type"], "image_url");
+    }
+
+    /// A *user* picture is untouched by this key: `[vision]` decides what happens to it, and the
+    /// default must not turn one attachment into two messages.
+    #[test]
+    fn a_users_picture_is_not_moved_by_the_tool_setting() {
+        let p = OpenAiProvider::new(&cfg("http://127.0.0.1:9/v1")).unwrap();
+        let png = crate::message::decode_base64(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        let image = crate::message::ImagePart::from_bytes("cat.png", "image/png", &png).unwrap();
+        let mut asked = Message::user("what is this");
+        asked.images.push(image);
+        let body = p.request_body(&[asked], &[]);
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "{body}");
+        assert_eq!(msgs[0]["content"][1]["type"], "image_url");
     }
 
     #[test]

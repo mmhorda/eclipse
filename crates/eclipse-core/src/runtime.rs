@@ -325,6 +325,9 @@ pub struct Agent {
     /// `[vision]`: what happens to a picture on a turn (`#346`). Defaulted, so an agent built by
     /// hand keeps its old behaviour exactly — pictures pass through untouched.
     vision: crate::config::VisionConfig,
+    /// `[provider] tool_images` (`#1190`): where a tool's picture goes on the wire. The retry after
+    /// a refused `native` shape turns this into `Followup` for the second attempt.
+    tool_images: crate::config::ToolImages,
     /// The route that describes pictures, when `[vision] route` names one. Built once, here, so a
     /// turn never constructs a provider mid-run and a misconfigured route is a startup error
     /// rather than something found by attaching a screenshot.
@@ -937,6 +940,7 @@ impl Agent {
             judge_aux: None,
             judge_name: None,
             vision: crate::config::VisionConfig::default(),
+            tool_images: crate::config::ToolImages::default(),
             sight: None,
             sight_describe: None,
             sight_refused: std::sync::atomic::AtomicBool::new(false),
@@ -1616,6 +1620,12 @@ impl Agent {
     ///
     /// The route arrives with the [`crate::vision::Describe`] the planner reads, so "is it on this
     /// machine" is answered by whoever resolved the route and never re-guessed here (`#356`).
+    /// Where a tool's picture goes on the wire (`#1190`).
+    pub fn with_tool_images(mut self, mode: crate::config::ToolImages) -> Self {
+        self.tool_images = mode;
+        self
+    }
+
     pub fn with_sight(
         mut self,
         vision: crate::config::VisionConfig,
@@ -2432,7 +2442,8 @@ impl Agent {
             cfg.memory.bank_retain,
             cfg.state_dir(env).ok(),
         )
-        .with_sight(cfg.vision.clone(), sight);
+        .with_sight(cfg.vision.clone(), sight)
+        .with_tool_images(cfg.provider.tool_images);
         // `#1001`: the child tools read the cell the agent writes, so a `/route` set at runtime
         // reaches every subagent and flare — and a pin bounds them the way `--route` does.
         let agent = agent.with_route_override(Arc::clone(&route_cell));
@@ -4150,6 +4161,25 @@ Rules, and an answer that breaks them is thrown away whole:
                 // uploads?") answers a 400 that names `image`, `image_url` or `multimodal`. The
                 // retry then re-sent the identical request, because `sight` finds no picture to
                 // describe, and the user saw the retry's error instead of the real one.
+                // `#1190`: `native` puts a tool's picture inside the `tool` message. A backend
+                // that refuses that shape is not necessarily blind — the same picture in a `user`
+                // message often works — so the retry moves the picture instead of paying for a
+                // description. One attempt, like the description fallback below.
+                let place = patch.tool_images.unwrap_or(self.tool_images);
+                let misplaced = place == crate::config::ToolImages::Native
+                    && messages
+                        .iter()
+                        .any(|m| m.role == crate::message::Role::Tool && !m.images.is_empty())
+                    && reply
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.provider_failure())
+                        .map(crate::vision::refuses_images)
+                        .unwrap_or(false);
+                if misplaced && attempt == 1 {
+                    patch.tool_images = Some(crate::config::ToolImages::Followup);
+                    continue;
+                }
                 let refusable = self.vision.mode == crate::config::VisionMode::Auto
                     && self.sight_describe.is_some()
                     && self.turn_sees(provider)

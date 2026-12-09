@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 13;
+pub const CONFIG_VERSION: u32 = 14;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -432,6 +432,11 @@ pub struct ProviderConfig {
     /// Ask the endpoint for a token-by-token (SSE) reply. Endpoints that ignore the
     /// request and answer with plain JSON still work; set `false` to never ask.
     pub stream: bool,
+    /// Where a tool's picture goes on the wire (`#1190`): `followup` (the default) keeps the
+    /// `tool` message text-only and puts the picture in a `user` message after it; `native` puts
+    /// it inside the `tool` message. See [`ToolImages`].
+    #[serde(default)]
+    pub tool_images: ToolImages,
     /// Extra attempts after a request fails with HTTP 408, 429 or 5xx, or could not be sent at all —
     /// refused, DNS, TLS (0 = never retry).
     ///
@@ -812,6 +817,7 @@ impl Default for ProviderConfig {
             api_key_env: None,
             model: String::new(),
             temperature: None,
+            tool_images: ToolImages::default(),
             timeout_secs: 120,
             stream: true,
             max_retries: 3,
@@ -2171,6 +2177,23 @@ pub struct VisionConfig {
     /// thing this agent touches, and "it went to an API once" cannot be undone by reading a log.
     #[serde(default)]
     pub allow_cloud: bool,
+}
+
+/// Where a tool's picture goes on the wire (`#1190`).
+///
+/// This is about *placement*, not about whether the model can see: `[vision] mode` answers that.
+/// A backend can be good at pictures and still refuse an `image_url` part inside a `tool` message,
+/// which is the failure this key exists to avoid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolImages {
+    /// The picture rides inside the `tool` message. Fewer messages, and only some backends.
+    Native,
+    /// The `tool` message carries the text and a `user` message right after it carries the
+    /// picture — the shape every OpenAI-compatible wire accepts. The default, because a startup
+    /// that works everywhere is worth one extra message.
+    #[default]
+    Followup,
 }
 
 /// The three modes, spelled in the file the way a person would say them.
