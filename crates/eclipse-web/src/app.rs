@@ -11092,6 +11092,54 @@ mod tests {
         assert!(!html.contains("{{"));
     }
 
+    /// `#1332`: the gateway's health is a dot beside the rail toggle and a card behind it, not a
+    /// sentence over the composer. The sentence fought the readout for its row, could not wrap, and
+    /// was ellipsised exactly where the interesting half lives — and it was grey on grey, so "polling
+    /// 4 s ago" and "retrying, getUpdates timed out" read the same. The colour does the scanning now
+    /// and every dot sits beside the word that says the same thing.
+    #[tokio::test]
+    async fn the_gateway_health_is_a_dot_and_a_card_not_a_line_over_the_composer() {
+        let page = include_str!("index.html");
+        assert!(
+            !page.contains("id=\"gateway\""),
+            "the status line over the composer is gone, not merely hidden"
+        );
+        assert!(
+            page.contains("id=\"gwbtn\"") && page.contains("<span class=\"dot\""),
+            "a button in the stats row carries the health"
+        );
+        assert!(
+            page.contains("id=\"gwpanel\"") && page.contains("id=\"gwrows\""),
+            "and the detail is a card it opens"
+        );
+        for (rule, why) in [
+            (
+                "#gwbtn.ok .dot { background:var(--ok); }",
+                "green: attached",
+            ),
+            (
+                "#gwbtn.warn .dot { background:var(--warn); }",
+                "amber: retrying",
+            ),
+            ("#gwbtn.bad .dot { background:var(--bad); }", "red: failed"),
+            ("#gwrows dd .ok { color:var(--ok); }", "the row says it too"),
+        ] {
+            assert!(page.contains(rule), "{why} — missing `{rule}`");
+        }
+        assert!(
+            page.contains("function laneHealth("),
+            "one place decides a lane's colour, so the dot and the row cannot disagree"
+        );
+        assert!(
+            page.contains("fetch('/api/status')"),
+            "the card reads the endpoint `#1324` added; this issue adds no new one"
+        );
+        assert!(
+            page.contains("if (!gwpanel.hidden) gwRefresh();"),
+            "a closed card does not refresh: one request per tab per tick for a number nobody reads"
+        );
+    }
+
     /// `#1323`: a session row is one line, whatever its title costs. `.name` was
     /// `overflow-wrap:anywhere` with no ceiling, so a 120-character title drew three rows while its
     /// neighbours drew one — the rail became unscannable and the ⋮ drifted away from the name it

@@ -3258,15 +3258,19 @@ when I asked" is the question a background run makes people ask, so the answer c
 that waits for you to poke it. With no tasks at all the line is not drawn — an install that has
 never used `/bg` gains nothing above its prompt.
 
-**What the page tells you about the gateway.** One quiet line above the composer, under the numbers
-the turn cost: `gateway up 37m · 3 restarts · telegram polling 4s ago · dashboard live`. It comes from
-`GET /api/status`, which answers what the process already knows — its own uptime, the restart count
-systemd reported when it started, the address it serves, and one row per adapter lane with the age of
-its last successful poll. A lane that is retrying or has not answered for minutes is amber and names
-its error, so a wedged Telegram poller is visible without a terminal. A gateway started by hand has no
-unit to ask, and then the line says `restarts unknown` rather than `0`. There is no `cli` lane: the CLI
-runs its own agent and talks to the model server directly — it only ever asks the gateway to
-`install`, report `status` or `restart`.
+**What the page tells you about the gateway.** A dot on a drawn box in the row above the composer,
+beside the session list's toggle. It is filled before anybody clicks — one quiet read of
+`GET /api/status` at load — and the colour is the answer: green when every lane is attached, amber
+when one is retrying or has not answered for minutes, red when one has failed. Clicking it opens a
+card: the address, how long the gateway has been up, how many times systemd has restarted it, then one
+row per adapter lane with the age of its last successful poll, the endpoints this process serves, and
+the pid and version at the foot. A lane's error is printed in full under the rows, in red, because a
+sentence does not fit a right-hand column. `✕`, `Escape` or a click outside closes it, and the card
+refreshes while it is open and not while it is closed.
+
+The count comes from systemd at startup, so a gateway started by hand says `Restarts unknown` rather
+than `0`. There is no `cli` lane: the CLI runs its own agent and talks to the model server directly —
+it only ever asks the gateway to `install`, report `status` or `restart`.
 
 **In the browser.** The dashboard has the same list as a section in the sidebar, under
 `background`, with the count of live runs and the state, age, prompt and last line of each. It is
