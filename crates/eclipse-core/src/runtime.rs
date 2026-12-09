@@ -2191,6 +2191,26 @@ impl Agent {
     /// alongside the human's own `MEMORY.md` name — never the human's file, which is the one thing
     /// a bot must not be able to write.
     pub fn for_bot(cfg: &Config, env: EnvFn, name: &str) -> Result<Self> {
+        Self::for_bot_on(cfg, env, name, None)
+    }
+
+    /// `#1325`: the same bot, on a registry that already exists.
+    ///
+    /// A registry belongs to the **process**, not to the agent: `Plugins::clone` shares the map of
+    /// started servers, so a bot handed the human's registry reaches those children instead of
+    /// starting a second copy of every `[[mcp]]` entry. A gateway with one declared bot used to run
+    /// two full sets of every server, each with its own initialize, its own schema in memory and
+    /// its own `docker exec` into whatever container it fronts — because `for_bot` went through
+    /// the ordinary constructor, which builds a registry.
+    ///
+    /// `None` keeps the old behaviour for a caller with no registry to lend (a test, a
+    /// one-shot build): it builds its own.
+    pub fn for_bot_on(
+        cfg: &Config,
+        env: EnvFn,
+        name: &str,
+        shared: Option<&crate::plugins::Plugins>,
+    ) -> Result<Self> {
         let Some(bot) = cfg.bots.get(name) else {
             return Err(Error::Config(format!(
                 "no bot `{name}` is declared in `[bots]`"
@@ -2218,12 +2238,13 @@ impl Agent {
         // An absolute path wins over the join in `memory_dir`, which is how one field carries
         // both spellings: `MEMORY.md` beside the human's, or `~/.eclipse/bots/<name>/MEMORY.md`.
         over.user.memory_file = memory.to_string_lossy().into_owned();
-        let mut agent = Self::from_config_for(
+        let mut agent = Self::from_config_on(
             &over,
             env,
             crate::hooks::Reporting::default(),
             bot.skills.clone(),
             crate::plugins::Progress::default(),
+            shared.cloned(),
         )?;
         if let Some(text) = instructions {
             let text = text.trim_end();
@@ -2244,6 +2265,23 @@ impl Agent {
         skills: Option<Vec<String>>,
         progress: crate::plugins::Progress,
     ) -> Result<Self> {
+        Self::from_config_on(cfg, env, reporting, skills, progress, None)
+    }
+
+    /// [`from_config_for`](Self::from_config_on) with a registry this process already built.
+    ///
+    /// `#1325`: `plugins::load` starts every `[[mcp]]` server, and it ran once per agent — so the
+    /// gateway's own agent plus one per declared bot meant N+1 full fleets of the same children.
+    /// A caller that already holds a registry hands it in here; [`Plugins::clone`] shares the
+    /// started-server map, so the second agent reaches the same processes.
+    fn from_config_on(
+        cfg: &Config,
+        env: EnvFn,
+        reporting: crate::hooks::Reporting,
+        skills: Option<Vec<String>>,
+        progress: crate::plugins::Progress,
+        shared: Option<Plugins>,
+    ) -> Result<Self> {
         let chain = cfg.chain()?;
         // `#830`: one session, one dial per route. The session carries the two levels that are not
         // per route — the file's default and `/reasoning`'s override — so an override still reaches
@@ -2252,11 +2290,17 @@ impl Agent {
         // that says `off` must send `off` even when `[provider]` says `high`.
         let reasoning_session =
             crate::reasoning::Session::new(cfg.provider.reasoning_effort.clone());
-        let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
-            .with_scripts_dir(cfg.scripts_dir(env))
-            .with_mcp(plugins::McpSettings::from_config(cfg))
-            .with_config_mcp_env(cfg, env)
-            .with_progress(progress);
+        let mut loaded = match shared {
+            Some(reused) => reused,
+            // The one place a `[[mcp]]` server is ever started. `#1325`: every second agent on the
+            // same process hands its own registry in above rather than arriving here, because a
+            // fleet per agent is a fleet too many.
+            None => plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
+                .with_scripts_dir(cfg.scripts_dir(env))
+                .with_mcp(plugins::McpSettings::from_config(cfg))
+                .with_config_mcp_env(cfg, env)
+                .with_progress(progress),
+        };
         let mut routes = Vec::with_capacity(chain.routes.len());
         let mut route_dials: Vec<crate::reasoning::Shared> = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {
@@ -2337,6 +2381,14 @@ impl Agent {
             skills.clone(),
         );
         loaded.problems = problems;
+        // `#1325`: a registry handed in from another agent arrives with its problems already
+        // recorded, and the build above pushes them again — `tools()` reports what it found, not
+        // what the record holds. One sentence per problem is what `doctor` and the problems pane
+        // list, so the union is taken here, in the order the registry found them.
+        let mut seen = std::collections::HashSet::new();
+        loaded
+            .problems
+            .retain(|problem| seen.insert(problem.clone()));
         let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
         registry = registry.with_hooks(hooks);
 

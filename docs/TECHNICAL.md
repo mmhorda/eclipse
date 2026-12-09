@@ -4475,6 +4475,16 @@ The Telegram adapter runs inside `eclipse-gateway` alongside the dashboard and `
 session store: every matched message runs on the bot's existing `Arc<Agent>` from `AppState::bots`
 and reuses `SessionStore::bot_session(<name>)` (`origin = "bot:<name>"`).
 
+**One registry per process, N+1 agents (`#1325`).** A bot agent is a second `Agent`, and the ordinary
+constructor builds a plugin registry — so `Agent::for_bot` used to start every `[[mcp]]` server a
+second time, one fleet per declared bot, each with its own initialize, its own schema in memory and
+its own `docker exec` into whatever container it fronts. A registry belongs to the **process**:
+`Plugins::clone` shares the map of started servers, so `Agent::for_bot_on` hands the bot the
+registry the human's agent already built, `Bots::build` takes it as `Some(&Plugins)`, and
+`with_bots`/`reload_runtime` pass `agent.plugins()`. `None` is the old behaviour, kept for a caller
+with no registry to lend. The consequence to hold on to: one `reload_runtime` restarts one fleet,
+however many bots the config declares.
+
 **What is connected, and what is not (`#1324`).** The dashboard is served by the gateway, so the two
 endpoints it can honestly report are itself: the page (`http://<addr>/`) and `POST /v1/chat/completions`
 behind the bearer token. The **CLI is not an endpoint**: `eclipse` builds its own agent in-process and
