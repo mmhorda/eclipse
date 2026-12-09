@@ -356,7 +356,11 @@
   #sessions li.group, #sessions li.session { border-bottom:0; }
   #sessions li:hover, #sessions li.active { background:var(--hover); }
   #sessions .meta { color:var(--dim); font-size:11px; }
-  #sessions .name { overflow-wrap:anywhere; }
+  /* `#1323`: one line per session, always. A title is a sentence and a session list is a list: a
+     row three lines tall while its neighbours are one makes the rail unscannable, and pushes the
+     ⋮ three rows away from the name it belongs to. The tail is hidden; `title=` carries the whole
+     title, on the first paint and after every refresh, so nothing is lost. */
+  #sessions .name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   /* One control per row. The four buttons this replaces were forty controls on screen at ten
      sessions, with the irreversible one at the same weight as the rest. The menu exists in the DOM
      whether or not it is open — a node built on hover cannot be reached by Tab — and the ⋮ stays
@@ -2493,7 +2497,11 @@
     li.dataset.cost = s.cost ? JSON.stringify(s.cost) : '';
     const name = document.createElement('div');
     name.className = 'name';
-    name.textContent = (s.pinned ? '★ ' : '') + labelOf(s);
+    // `#1323`: the row is one line and the tail is cut, so the whole title lives here — the same
+    // text the row draws, prefix included, and not a second call to the API.
+    const label = (s.pinned ? '★ ' : '') + labelOf(s);
+    name.textContent = label;
+    name.title = label;
 
     // One control per row. The menu is in the DOM whether it is open or not, because a control
     // built on hover is a control the keyboard cannot reach; `data-act` is what the click handler

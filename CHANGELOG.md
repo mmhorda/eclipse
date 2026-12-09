@@ -6,6 +6,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Dashboard
+
+- A session's row in the rail is one line, whatever its title costs: the name is ellipsised and the
+  whole title travels in `title=`, in the markup the server prints and in the row the page rebuilds
+  (`#1323`). A long name used to wrap to three rows, which made the list unscannable and left the
+  `⋮` sitting beside a paragraph instead of a name.
+
 ## [0.28.0] — 2026-12-09
 
 ### Context
