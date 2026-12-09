@@ -2561,6 +2561,60 @@ except Exception:
         assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
+    /// A server that accepts the connection and then never answers (`#1251`): `initialize` is read
+    /// and dropped, so the client can only wait out its own window.
+    const DEAF_FIXTURE: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    if json.loads(line).get("method") == "initialize":
+        time.sleep(600)
+"#;
+
+    /// `#1251`: a server that accepts the connection and says nothing costs *one* timeout window for
+    /// the whole set, not one window per declared server.
+    ///
+    /// The bound is loose on purpose. Four servers at `timeout_secs = 2` settle together in about two
+    /// seconds; started one after another they cannot settle in under eight. Five seconds sits
+    /// between the two, so a loaded runner may lose a second to process spawns and still not make a
+    /// serial registry pass.
+    #[test]
+    fn a_server_that_never_answers_costs_one_window_not_one_per_server() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        let script = dir.join("deaf").join("server.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, DEAF_FIXTURE).unwrap();
+        let mut manifest = String::from("name = \"deaf\"\n\n");
+        for name in ["one", "two", "three", "four"] {
+            let at = script.display();
+            manifest.push_str(&format!(
+                "[[mcp]]\nname = \"{name}\"\ncommand = \"python3\"\nargs = [\"{at}\"]\ncwd = \"plugin\"\ntimeout_secs = 2\n\n"
+            ));
+        }
+        write(&dir.join("deaf"), "plugin.toml", &manifest);
+        let loaded = load(&[dir], &["deaf".into()]);
+        let began = std::time::Instant::now();
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        let took = began.elapsed();
+        assert!(tools.is_empty(), "a server that never answered gave tools");
+        assert_eq!(problems.len(), 4, "every server says why: {problems:?}");
+        assert!(
+            took < Duration::from_secs(5),
+            "four servers with one two-second window each took {took:?}: they were started one after another, so the first frame waits for their sum"
+        );
+    }
+
     /// A server that offers two tools and answers one of them, so a manifest can be tested end to
     /// end: what `tools()` returns, what `source` says, and what each tool may do without asking.
     const MCP_FIXTURE: &str = r#"#!/usr/bin/env python3

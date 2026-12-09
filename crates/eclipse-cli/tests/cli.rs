@@ -9004,3 +9004,137 @@ fn a_route_pin_that_does_not_resolve_is_refused_under_a_profile_too() {
         );
     }
 }
+
+/// A server that accepts the connection and then never answers `initialize` (`#1251`).
+const DEAF_MCP: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    if json.loads(line).get("method") == "initialize":
+        time.sleep(600)
+"#;
+
+/// The two ends of a fresh pty (`#1251`). The terminal attributes and the window size are left to
+/// whatever this process inherits, which is all a test needs.
+#[cfg(unix)]
+fn pty() -> (std::os::unix::io::RawFd, std::os::unix::io::RawFd) {
+    let mut master = -1;
+    let mut slave = -1;
+    // SAFETY: `openpty` writes the two descriptors and reads nothing this process owns.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "could not open a pty: {}",
+        std::io::Error::last_os_error()
+    );
+    (master, slave)
+}
+
+/// `#1251`: opening the terminal must not be a blank wait while the MCP servers start.
+///
+/// The one server here never answers, so the registry cannot settle for thirty seconds. The screen
+/// is read through a pty — the only way the binary takes its interactive path — and it has to show,
+/// well inside that window, both that servers are starting and which one is in flight. A first frame
+/// that waited for the registry would show nothing at all until the window expired.
+#[cfg(unix)]
+#[test]
+fn the_first_frame_does_not_wait_for_mcp() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join(".eclipse/plugins/deaf/server.py");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, DEAF_MCP).unwrap();
+    write_plugin(
+        home.path(),
+        "deaf",
+        &format!(
+            "name = \"deaf\"\n\n[[mcp]]\nname = \"slow\"\ncommand = \"python3\"\nargs = [\"{}\"]\ntimeout_secs = 30\n",
+            script.display()
+        ),
+    );
+    write_config(home.path(), "[plugins]\nenabled = [\"deaf\"]\n");
+
+    let (master, slave) = pty();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        // A route that answers nothing: the registry is built before the first request, so this
+        // test never reaches a model.
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                if let Ok(mut text) = screen.lock() {
+                    text.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) };
+        });
+    }
+
+    let began = std::time::Instant::now();
+    let mut text = String::new();
+    while began.elapsed() < Duration::from_secs(5) {
+        text = screen.lock().unwrap().clone();
+        if text.contains("starting mcp servers") && text.contains("starting mcp `slow`") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let took = began.elapsed();
+    let alive = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        text.contains("starting mcp servers"),
+        "the pane said nothing while the registry was building: {text:?}"
+    );
+    assert!(
+        text.contains("starting mcp `slow`"),
+        "the screen did not name the server in flight: {text:?}"
+    );
+    assert!(
+        took < Duration::from_secs(5),
+        "the first content took {took:?}, against a server whose own window is thirty seconds"
+    );
+    assert!(alive, "the process exited instead of waiting: {text:?}");
+    assert!(
+        !text.contains("mcp `slow`:"),
+        "the server never answered, so it cannot have settled: {text:?}"
+    );
+}
