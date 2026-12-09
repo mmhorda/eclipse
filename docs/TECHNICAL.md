@@ -1949,9 +1949,22 @@ stated window leaves the rail less than a tenth free.
   dropped last of everything, because it is the only part no reader can re-derive, and the status
   becomes `Rejected("the handoff had no room for the section")` with no judgement stored: nothing
   reports bullets a document does not carry.
+- **The tail has a size, not only a count (`#1315`)**: `plan` fills the tail newest-first while
+  **both** hold — at most `protect_last_n` turns, and at most `tail_budget_tokens` of them. The
+  budget comes from `[context] protect_last_tokens`: unset is a quarter of the window in force,
+  `0` is no budget (the 0.27.0 behaviour, down to sending a huge tool result whole), and the newest
+  turn is kept whatever it costs. `Windows::tail_tokens` and `Windows::tail_budget_tokens` carry
+  what the plan spent and against what, so `eclipse context show`, `compact verify|compare` and
+  the `/compress` report name the same numbers the loop used instead of recomputing them. Inside
+  the tail, `assemble` sends a tool result over `TAIL_RESULT_CEILING_TOKENS` (2 000 estimated
+  tokens) as its head and its tail with a marker naming the omission: the marker is paid for out
+  of the same ceiling, and a message carrying pictures is never demoted (the pictures are the
+  cost, and cutting the text would not buy them back).
 - **Manual compaction**: `/compress` (alias `/compact`) sets a process-wide flag, and from the
-  next request on `plan_trim` plans the head plus `protect_last_n` turns verbatim and the middle
-  as the handoff, whatever the budget says. It changes what is *sent*, never the transcript.
+  next request on `plan_trim` plans the head plus `protect_last_n` turns verbatim — still inside
+  `protect_last_tokens`, because the tail is what a person is trying to shrink — and the middle
+  as the handoff, whatever *rail* the budget says. It changes what is *sent*, never the
+  transcript.
 - **Measuring it (`compact::verify`, `eclipse compact verify|compare`)**: the compiler's claims
   are checked mechanically, with no provider call and no write to the session.
   `verify::measure` compiles the middle once (`--determinism`: twice, from a fresh `Options` each

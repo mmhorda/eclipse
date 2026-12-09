@@ -390,6 +390,9 @@ pub struct Agent {
     /// Turns kept verbatim at the tail when a request no longer fits; the first turn is kept
     /// whole as well when what is left can pay for it.
     protect_last_n: usize,
+    /// How much those turns may cost, in estimated tokens (`#1315`): unset means a quarter of the
+    /// window in force, `0` means the turn count is the only bound — the 0.27.0 behaviour.
+    protect_last_tokens: Option<usize>,
     /// Share of the window at which a request is compacted when no explicit budget is set.
     /// 0 turns the threshold off.
     compact_at: f64,
@@ -963,6 +966,7 @@ impl Agent {
             workspace_root: std::path::PathBuf::from("."),
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            protect_last_tokens: None,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
             handoff_chars: 6_000,
@@ -1175,12 +1179,24 @@ impl Agent {
         let policy = crate::config::ContextPolicyConfig {
             compact_at: self.compact_at,
             protect_last_n: self.protect_last_n,
+            protect_last_tokens: self.protect_last_tokens,
             judge: self.judge,
             judge_timeout_secs: self.judge_timeout.as_secs(),
             window_tokens: self.window_tokens,
             handoff_chars: self.handoff_chars,
         };
         policy.budget_for(self.context_window())
+    }
+
+    /// The tokens the protected tail may spend (`#1315`): `context.protect_last_tokens` when a
+    /// number was written, else a quarter of the window in force, else 0 — "no budget" — when no
+    /// window is known, because a budget derived from a window nobody stated would be a guess.
+    pub fn tail_budget(&self) -> usize {
+        match self.protect_last_tokens {
+            None => self.context_window() / 4,
+            Some(0) => 0,
+            Some(tokens) => tokens,
+        }
     }
 
     /// True when a number was written in `provider.context_budget_tokens`, which wins over
@@ -1282,6 +1298,13 @@ impl Agent {
 
     /// `[context]`: the share of the model's window at which a request is compacted, the
     /// turns kept verbatim at the tail, and a window to assume when nobody advertises one.
+    /// The token budget for the verbatim tail (`#1315`). `None` is the key's shipped state —
+    /// a quarter of the window in force — and `Some(0)` turns the budget off.
+    pub fn with_tail_budget(mut self, protect_last_tokens: Option<usize>) -> Self {
+        self.protect_last_tokens = protect_last_tokens;
+        self
+    }
+
     pub fn with_context_policy(
         mut self,
         compact_at: f64,
@@ -2434,6 +2457,9 @@ impl Agent {
             cfg.context.window_tokens,
             cfg.context.handoff_chars,
         )
+        // `#1315`: the tail's size, as well as its turn count. Passed here rather than read in the
+        // loop, so the value the plan used and the value a read-out names are the same one.
+        .with_tail_budget(cfg.context.protect_last_tokens)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
@@ -3993,7 +4019,12 @@ Rules, and an answer that breaks them is thrown away whole:
                 .compact_forced
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                crate::context::plan_forced(&system, &history, self.protect_last_n)
+                crate::context::plan_forced(
+                    &system,
+                    &history,
+                    self.protect_last_n,
+                    self.tail_budget(),
+                )
             } else {
                 crate::context::plan_windows(
                     &system,
@@ -4001,6 +4032,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     self.context_budget(),
                     spec_tokens,
                     self.protect_last_n,
+                    self.tail_budget(),
                 )
             };
             let trimmed = windows.dropped;

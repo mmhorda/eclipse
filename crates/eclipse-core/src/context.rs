@@ -31,6 +31,14 @@ const MESSAGE_OVERHEAD: usize = 4;
 /// compaction before a request is refused.
 const PICTURE_TOKENS: usize = 900;
 
+/// The largest tool result that stays whole inside the protected tail (`#1315`).
+///
+/// A count of turns is not a size: one `verify` run's output is ~90 000 characters (~22 000
+/// estimated tokens) and six of those turns are the whole rail, so the tail is bounded by a token
+/// budget as well. Past this ceiling a result is sent as its head and its tail with a marker
+/// naming what was left out — still readable, and honest about being cut.
+pub const TAIL_RESULT_CEILING_TOKENS: usize = 2_000;
+
 pub fn estimate_text_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
@@ -100,7 +108,8 @@ pub const DEFAULT_PROTECT_LAST_N: usize = 6;
 
 /// Which parts of the history a request keeps once it no longer fits: the first turn
 /// (the ask, verbatim — it is the goal, and a summary of it is a guess), the last
-/// `protect_last_n` turns (the live state), and nothing in between.
+/// `protect_last_n` turns (the live state) and at most `tail_budget_tokens` of them, and
+/// nothing in between.
 ///
 /// `history[..head_end]` and `history[tail_start..]` are sent; `history[head_end..tail_start]`
 /// is what does not fit — dropped by [`trim_to_budget`], compiled by the compaction pass.
@@ -110,6 +119,11 @@ pub const DEFAULT_PROTECT_LAST_N: usize = 6;
 pub struct Windows {
     pub head_end: usize,
     pub tail_start: usize,
+    /// Estimated tokens kept verbatim at the tail, the newest turn included (`#1315`).
+    pub tail_tokens: usize,
+    /// The token budget the tail was planned against: 0 is "no budget", and then the tail is
+    /// bounded by `protect_last_n` alone, exactly as it was before `#1315`.
+    pub tail_budget_tokens: usize,
     pub dropped: Trimmed,
 }
 
@@ -163,13 +177,31 @@ fn turn_cost(history: &[Message], starts: &[usize], n: usize) -> usize {
 /// this replaced. A turn is never split, so a tool call cannot be separated from its result.
 /// The plan a manual compaction asks for: keep the first turn and the newest `protect_last_n`
 /// turns verbatim and replace everything between them with the handoff, whether or not the
-/// request would have fitted. It is the same calculation with the budget taken out of the
+/// request would have fitted. It is the same calculation with the *rail* taken out of the
 /// decision, which is why it cannot drift from [`plan_windows`].
-pub fn plan_forced(system: &Message, history: &[Message], protect_last_n: usize) -> Windows {
-    // No budget at all, rather than an enormous one: the planner answers "drop nothing" when the
+///
+/// `tail_budget_tokens` still applies, and that is deliberate (`#1315`): `/compress` is asked for
+/// when the tail is what does not fit, so a forced compaction that kept every one of
+/// `protect_last_n` turns regardless of what they cost would be the very failure it is called to
+/// fix. The newest turn is always kept, whatever it costs.
+pub fn plan_forced(
+    system: &Message,
+    history: &[Message],
+    protect_last_n: usize,
+    tail_budget_tokens: usize,
+) -> Windows {
+    // No rail at all, rather than an enormous one: the planner answers "drop nothing" when the
     // history fits, and half of `usize::MAX` is a number no real history reaches — which is how a
     // forced compaction came to be a no-op (`#562`).
-    plan(system, history, 0, 0, protect_last_n, true)
+    plan(
+        system,
+        history,
+        0,
+        0,
+        protect_last_n,
+        tail_budget_tokens,
+        true,
+    )
 }
 
 pub fn plan_windows(
@@ -178,6 +210,7 @@ pub fn plan_windows(
     budget_tokens: usize,
     fixed_tokens: usize,
     protect_last_n: usize,
+    tail_budget_tokens: usize,
 ) -> Windows {
     plan(
         system,
@@ -185,6 +218,7 @@ pub fn plan_windows(
         budget_tokens,
         fixed_tokens,
         protect_last_n,
+        tail_budget_tokens,
         false,
     )
 }
@@ -202,6 +236,7 @@ fn plan(
     budget_tokens: usize,
     fixed_tokens: usize,
     protect_last_n: usize,
+    tail_budget_tokens: usize,
     forced: bool,
 ) -> Windows {
     let nothing = Windows::default();
@@ -235,18 +270,25 @@ fn plan(
 
     let mut tail_start = history.len();
     let mut tail_used = used;
+    let mut tail_spend = 0usize;
     let keep = protect_last_n.max(1);
     for n in (0..starts.len()).rev() {
         if starts.len() - n > keep {
             break;
         }
         let cost = turn_cost(history, &starts, n);
-        // The newest turn is kept unconditionally; older ones only while they fit — and all
-        // `protect_last_n` of them when the compaction is a forced one.
-        if !forced && tail_start != history.len() && tail_used + cost + reserve > budget_tokens {
-            break;
+        // The newest turn is kept unconditionally; older ones only while they fit — in the
+        // request's rail, and in the tail's own token budget (`#1315`), whichever ends first.
+        if tail_start != history.len() {
+            if tail_budget_tokens > 0 && tail_spend + cost > tail_budget_tokens {
+                break;
+            }
+            if !forced && tail_used + cost + reserve > budget_tokens {
+                break;
+            }
         }
         tail_used += cost;
+        tail_spend += cost;
         tail_start = starts[n];
     }
 
@@ -264,6 +306,8 @@ fn plan(
     Windows {
         head_end,
         tail_start,
+        tail_tokens: tail_spend,
+        tail_budget_tokens,
         dropped: Trimmed {
             turns: starts
                 .iter()
@@ -294,8 +338,58 @@ pub fn assemble(
     let mut v = Vec::with_capacity(1 + head.len() + tail.len());
     v.push(sys);
     v.extend_from_slice(head);
-    v.extend_from_slice(tail);
+    // `#1315`: inside the protected tail one tool result can be most of the window. Past the
+    // ceiling it is sent as its head and its tail with a marker naming the omission. Only when a
+    // tail budget is in force — `protect_last_tokens = 0` has to mean exactly what 0.27.0 did.
+    let demote = windows.tail_budget_tokens > 0 && windows.drops_anything();
+    for message in tail {
+        if demote && message.role == Role::Tool && message.images.is_empty() {
+            v.push(demoted_tool_result(message));
+        } else {
+            v.push(message.clone());
+        }
+    }
     v
+}
+
+/// One tool result, cut to its head and its tail, with a marker naming what was left out.
+///
+/// The ceiling is charged the way the planner charges, so a result that only just fits is
+/// untouched. The marker is paid for out of the same ceiling: a trim larger than the thing it
+/// trims is not a trim.
+fn demoted_tool_result(message: &Message) -> Message {
+    let Some(text) = message.content.as_deref() else {
+        return message.clone();
+    };
+    if estimate_message_tokens(message) <= TAIL_RESULT_CEILING_TOKENS {
+        return message.clone();
+    }
+    let budget_chars = TAIL_RESULT_CEILING_TOKENS * 4;
+    let total = text.chars().count();
+    // Room for the marker, which names both counts; the head keeps three quarters of what is left.
+    // Generous on purpose: the estimate adds a per-message overhead, and a trim that lands two
+    // tokens over its own ceiling is not a bound.
+    const MARKER_CHARS: usize = 256;
+    let keep_chars = budget_chars.saturating_sub(MARKER_CHARS);
+    let head_len = keep_chars * 3 / 4;
+    let tail_len = keep_chars - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let marker = format!(
+        "\n…[tool result cut to fit the verbatim tail: kept the first {head_len} and the last \
+         {tail_len} of {total} characters; the middle is in the session transcript — re-read it \
+         with read_file or a narrower command]…\n"
+    );
+    let mut out = message.clone();
+    out.content = Some(format!("{head}{marker}{tail}"));
+    out
 }
 
 /// Build the request messages: `system`, then as many of the most recent turns of
@@ -314,6 +408,7 @@ pub fn trim_to_budget(
         budget_tokens,
         fixed_tokens,
         DEFAULT_PROTECT_LAST_N,
+        0,
     );
     let note = windows.drops_anything().then(|| trim_note(windows.dropped));
     (
@@ -371,10 +466,10 @@ mod tests {
         let system = Message::system("sys");
 
         // The ordinary plan on a budget this history fits: nothing to do.
-        assert!(!plan_windows(&system, &history, 1_000_000, 0, 2).drops_anything());
+        assert!(!plan_windows(&system, &history, 1_000_000, 0, 2, 0).drops_anything());
 
         // Forced: the first turn and the newest two are kept, the turn between them goes.
-        let forced = plan_forced(&system, &history, 2);
+        let forced = plan_forced(&system, &history, 2, 0);
         assert!(forced.drops_anything(), "a forced plan drops: {forced:?}");
         assert_eq!(forced.head_end, 4, "the first turn is kept whole");
         assert_eq!(forced.tail_start, 8, "the newest two turns are kept");
@@ -393,7 +488,7 @@ mod tests {
     fn a_forced_plan_of_two_turns_drops_nothing() {
         let history = history(2);
         let system = Message::system("sys");
-        let forced = plan_forced(&system, &history, 2);
+        let forced = plan_forced(&system, &history, 2, 0);
         assert!(!forced.drops_anything(), "{forced:?}");
         assert_eq!(assemble(&system, &history, forced, None).len(), 1 + 8);
     }
@@ -401,7 +496,7 @@ mod tests {
     #[test]
     fn a_forced_plan_of_an_empty_history_is_empty() {
         let system = Message::system("sys");
-        assert!(!plan_forced(&system, &[], 3).drops_anything());
+        assert!(!plan_forced(&system, &[], 3, 0).drops_anything());
     }
 
     #[test]
@@ -513,12 +608,14 @@ mod tests {
         let h = history(6);
         let sys = Message::system("s");
         let budget = estimate_message_tokens(&sys) + total(&h[..4]) * 2 + 5;
-        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N);
+        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N, 0);
         assert_eq!(
             w,
             Windows {
                 head_end: 4,
                 tail_start: 20,
+                tail_tokens: 52,
+                tail_budget_tokens: 0,
                 dropped: Trimmed {
                     turns: 4,
                     messages: 16
@@ -540,7 +637,7 @@ mod tests {
             text.contains("one session_search away"),
             "the note says how to reach what was left out: {text}"
         );
-        let off = plan_windows(&sys, &h, 0, 0, DEFAULT_PROTECT_LAST_N);
+        let off = plan_windows(&sys, &h, 0, 0, DEFAULT_PROTECT_LAST_N, 0);
         assert_eq!(off, Windows::default());
         assert_eq!(assemble(&sys, &h, off, None)[0], sys);
         assert_eq!(assemble(&sys, &h, off, None).len(), h.len() + 1);
@@ -554,7 +651,7 @@ mod tests {
         let sys = Message::system("s");
         // Room for the first turn plus four of the newest.
         let budget = estimate_message_tokens(&sys) + total(&h[..4]) * 5;
-        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N);
+        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N, 0);
         assert_eq!(w.head_end, 4, "the first turn, whole");
         assert_eq!(w.tail_start, 16, "four of the newest turns: {w:?}");
         assert!(w.dropped.turns >= 1 && w.dropped.messages >= 4, "{w:?}");
@@ -573,11 +670,11 @@ mod tests {
         let h = history(10);
         let sys = Message::system("s");
         let budget = estimate_message_tokens(&sys) + total(&h) + 10; // everything fits
-        let w = plan_windows(&sys, &h, budget, 0, 20);
+        let w = plan_windows(&sys, &h, budget, 0, 20, 0);
         assert_eq!(w, Windows::default(), "under budget nothing is dropped");
 
         let budget = estimate_message_tokens(&sys) + total(&h[..4]) * 5;
-        let w = plan_windows(&sys, &h, budget, 0, 2);
+        let w = plan_windows(&sys, &h, budget, 0, 2, 0);
         assert_eq!(
             w.tail_start, 32,
             "two turns, whatever the budget could hold: {w:?}"
@@ -591,7 +688,7 @@ mod tests {
         let h = history(4);
         let sys = Message::system("s");
         let budget = estimate_message_tokens(&sys) + total(&h[..4]) + 1;
-        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N);
+        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N, 0);
         assert_eq!(w.head_end, 0, "{w:?}");
         assert_eq!(w.tail_start, 12, "one turn: the newest is never dropped");
         let calls: Vec<_> = assemble(&sys, &h, w, None)
@@ -647,10 +744,148 @@ mod tests {
             budget,
             0,
             DEFAULT_PROTECT_LAST_N,
+            0,
         );
         assert!(
             w.drops_anything(),
             "16 pictures were counted as free, so nothing was planned to be dropped"
         );
+    }
+
+    /// `turns` turns, each with one tool result of `result_chars` characters: the shape of a run
+    /// that read a file and ran a gate every turn (`#1315`).
+    fn turns_with_results(turns: usize, result_chars: usize) -> Vec<Message> {
+        (0..turns)
+            .flat_map(|i| {
+                [
+                    Message::user(format!("q{i}")),
+                    call(&format!("c{i}")),
+                    Message::tool_result(
+                        format!("c{i}"),
+                        format!("{}{i}", "r".repeat(result_chars)),
+                    ),
+                    Message::assistant(format!("a{i}")),
+                ]
+            })
+            .collect()
+    }
+
+    /// `#1315`: six tool-heavy turns are not a size. Each result here is ~5 000 estimated tokens,
+    /// so a 12 000-token tail budget can pay for two of them and the count of six stops meaning
+    /// anything — which is exactly the case that used to overflow the rail before compaction ran.
+    #[test]
+    fn a_tail_of_heavy_turns_stops_at_its_token_budget() {
+        let h = turns_with_results(8, 20_000);
+        let w = plan_forced(&Message::system("s"), &h, 6, 12_000);
+        assert!(w.drops_anything(), "{w:?}");
+        assert_eq!(w.head_end, 4, "the ask is still kept whole");
+        assert!(
+            w.tail_tokens <= 12_000,
+            "the tail spent {} of a 12 000 budget",
+            w.tail_tokens
+        );
+        assert!(
+            w.dropped.turns >= 3,
+            "six heavy turns were kept regardless of what they cost: {w:?}"
+        );
+    }
+
+    /// The other half: six small turns fit the same budget, so the count is what ends the tail and
+    /// all six are planned — the budget must not shrink a tail that is cheap.
+    #[test]
+    fn a_tail_of_small_turns_keeps_all_six() {
+        let h = turns_with_results(8, 200);
+        let w = plan_forced(&Message::system("s"), &h, 6, 12_000);
+        assert_eq!(w.tail_start, 8, "the newest six turns are the tail: {w:?}");
+        assert_eq!(
+            w.tail_tokens,
+            total(&h[8..]),
+            "the tail's spend is what those six turns cost"
+        );
+    }
+
+    /// `#1315` item 3: inside the tail one result can be most of the window. Past the ceiling it
+    /// is sent as its head and its tail with a marker naming the omission — still readable.
+    #[test]
+    fn a_tool_result_past_the_ceiling_is_demoted_with_a_marker() {
+        let big = format!(
+            "{}{}{}",
+            "A".repeat(8_000),
+            "B".repeat(52_000),
+            "C".repeat(8_000)
+        );
+        let h = vec![
+            Message::user("q0"),
+            call("c0"),
+            Message::tool_result("c0", "r0"),
+            Message::assistant("a0"),
+            Message::user("q1"),
+            call("c1"),
+            Message::tool_result("c1", "r1"),
+            Message::assistant("a1"),
+            Message::user("q2"),
+            call("c2"),
+            Message::tool_result("c2", big),
+            call("c3"),
+            Message::tool_result("c3", "a small result"),
+            Message::assistant("a2"),
+        ];
+        let sys = Message::system("s");
+        let w = plan_forced(&sys, &h, 1, 100_000);
+        assert!(w.drops_anything(), "{w:?}");
+        let sent = assemble(&sys, &h, w, None);
+        let big_sent = sent
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c2"))
+            .expect("the demoted result is still sent");
+        let text = big_sent.content.as_deref().unwrap_or_default();
+        assert!(
+            text.contains("tool result cut to fit the verbatim tail"),
+            "the marker must name the omission: {text:.200}"
+        );
+        assert!(
+            text.contains("of 68000 characters"),
+            "the marker names what was left out: {text:.200}"
+        );
+        assert!(
+            text.starts_with('A') && text.ends_with('C'),
+            "the head and the tail survive, so the result is still readable"
+        );
+        assert!(
+            estimate_message_tokens(big_sent) <= TAIL_RESULT_CEILING_TOKENS + 8,
+            "a demoted result costs {} tokens against a {TAIL_RESULT_CEILING_TOKENS} ceiling",
+            estimate_message_tokens(big_sent)
+        );
+        let small_sent = sent
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c3"))
+            .expect("the small result is sent");
+        assert_eq!(
+            small_sent.content.as_deref(),
+            Some("a small result"),
+            "a result under the ceiling is untouched"
+        );
+    }
+
+    /// `protect_last_tokens = 0` is "no budget", and that has to mean *exactly* what 0.27.0 did:
+    /// the count alone decides, and no result is demoted — an old config cannot get worse by
+    /// being old.
+    #[test]
+    fn a_zero_tail_budget_plans_and_sends_what_the_turn_count_did() {
+        let h = turns_with_results(8, 20_000);
+        let sys = Message::system("s");
+        let w = plan_forced(&sys, &h, 6, 0);
+        assert_eq!(w.tail_start, 8, "six turns, whatever they cost: {w:?}");
+        assert_eq!(w.tail_budget_tokens, 0);
+        let sent = assemble(&sys, &h, w, None);
+        let last = sent.last().expect("a message");
+        assert!(
+            !sent.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("tool result cut to fit"))),
+            "no token budget must mean no demotion"
+        );
+        assert!(last.role == Role::Assistant);
     }
 }

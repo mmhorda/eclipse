@@ -5418,7 +5418,10 @@ fn context_show_names_the_window_policy_and_the_rail() {
         "the window and the share are named: {text}"
     );
     assert!(
-        text.contains("# budget: 65536 estimated tokens (protect_last_n 7 turns verbatim"),
+        text.contains(
+            "# budget: 65536 estimated tokens (protect_last_n 7 turns, at most 32768 tokens \
+             verbatim at the tail)"
+        ),
         "the rail and the tail are named: {text}"
     );
 
@@ -5452,6 +5455,53 @@ fn context_show_does_not_invent_a_window() {
     let text = stdout(&run(home.path(), &["context", "show"]));
     assert!(text.contains("# window: unknown"), "{text}");
     assert!(text.contains("# budget: none"), "{text}");
+}
+
+/// `#1315`: the read-out has to say how much of the tail's budget the plan spent — a tail that
+/// stopped after two of six turns is the budget working, and a count alone cannot explain it.
+#[test]
+fn context_show_names_how_much_of_the_tail_budget_a_session_spends() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [context]\nprotect_last_n = 6\nprotect_last_tokens = 12000\nwindow_tokens = 20000\n",
+    )
+    .unwrap();
+
+    let store = eclipse_core::session::SessionStore::new(dir.join("state/sessions"));
+    for index in 0..8 {
+        store
+            .append(
+                "tail-budget-1",
+                &eclipse_core::message::Message::user(format!("q{index}")),
+            )
+            .unwrap();
+        store
+            .append(
+                "tail-budget-1",
+                &eclipse_core::message::Message::tool_result(
+                    format!("c{index}"),
+                    "r".repeat(20_000),
+                ),
+            )
+            .unwrap();
+    }
+
+    let text = stdout(&run(
+        home.path(),
+        &["-s", "tail-budget-1", "context", "show"],
+    ));
+    assert!(
+        text.contains("# session tail-budget-1:") && text.contains("of 12000 estimated tokens"),
+        "the tail's spend and its budget are named: {text}"
+    );
+    assert!(
+        !text.contains("no token budget"),
+        "a written budget is not reported as absent: {text}"
+    );
 }
 
 /// `eclipse context handoff` prints what a compaction would put in the system prompt: read out
