@@ -210,6 +210,10 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
         // `#713`: the background registry reads the same state directory `/bg` writes to.
         state = state.with_task_root(dir);
     }
+    // `#1324`: the address this process serves, so `/api/status` can name its own endpoints
+    // without a second copy of `bind_addr`'s rule. The dashboard and the gateway both arrive here,
+    // so the row on the page and the banner in the journal cannot disagree about where it is.
+    state.life().set_url(format!("http://{addr}/"));
     Ok(Prepared {
         cfg,
         state: Arc::new(state),
