@@ -7,6 +7,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 ## [Unreleased]
 ### Agent
 
+- `eclipse skills install <path|git:url@ref>` copies a skill (or a whole `skills.json` set),
+  verifies every `SKILL.md` before moving it into place, and records source, ref and resolved
+  commit in `state/installed.json`; `skills update` re-fetches a recorded ref and refuses a
+  locally edited target, naming the file. `plugins install`/`update` are the same two commands, and
+  installing a plugin does not trust it (`#1199`).
+
 - Cron jobs chain: `context_from = ["digest"]` hands a job another job's most recent run, and
   `continuity = true` hands it its own previous one. A name that is not a job above it — including
   its own — is refused at load (`#1189`).

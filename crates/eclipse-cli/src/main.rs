@@ -10,6 +10,7 @@ mod gateway_cli;
 mod gateway_view;
 mod loops_cli;
 mod markdown;
+mod plugins_cli;
 mod profiles_cli;
 mod provider_report;
 mod reasoning_cli;
@@ -389,6 +390,31 @@ enum SkillsCmd {
     View { name: String },
     /// Exit non-zero if any skill is broken, naming each one
     Validate,
+    /// Copy a skill in from a directory or a git ref, and record where it came from
+    Install {
+        /// `git:github.com/user/repo@v1`, or a path to a skill directory
+        source: String,
+        /// Which directory inside the source is the skill. Defaults to the source itself
+        #[arg(long)]
+        name: Option<String>,
+        /// Install whatever the source's `skills.json` names
+        #[arg(long)]
+        set: bool,
+        /// Machine-readable: one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-fetch an installed skill at the ref it was installed at
+    Update {
+        /// The skill to update; omit with `--all`
+        name: Option<String>,
+        /// Every skill this command installed
+        #[arg(long)]
+        all: bool,
+        /// Machine-readable: one JSON object
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `eclipse checkpoints …`: the shadow-git store the runtime snapshots into (`#897`).
@@ -492,6 +518,24 @@ enum ToolsCmd {
 enum PluginsCmd {
     /// List every plugin directory and whether it loads
     List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy a plugin in from a directory or a git ref. Its tools still ask before they run
+    Install {
+        /// `git:github.com/user/repo@v1`, or a path to the plugin directory
+        source: String,
+        /// Which directory inside the source is the plugin. Defaults to the source itself
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-fetch an installed plugin at the ref it was installed at
+    Update {
+        name: Option<String>,
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         json: bool,
     },
@@ -3764,6 +3808,19 @@ async fn real_main() -> Result<()> {
                 let style = Style::for_stdout().with_color_pref(cfg.cli.color);
                 print_plugins(&cfg, &style, *json);
             }
+            // `#1199`: the same two commands, because a plugin is a directory too. Installing one
+            // is not trusting it: `plugins.trust` is what decides that, and a copy does not write
+            // there.
+            PluginsCmd::Install { source, name, json } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                plugins_cli::install(&cfg, &style, source.clone(), name.as_deref(), *json)?;
+            }
+            PluginsCmd::Update { name, all, json } => {
+                let cfg = load_config(&cli)?;
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                plugins_cli::update(&cfg, &style, name.as_deref(), *all, *json)?;
+            }
         },
         Some(Cmd::Mcp { action }) => {
             let cfg = load_config(&cli)?;
@@ -3965,6 +4022,17 @@ async fn real_main() -> Result<()> {
                 SkillsCmd::List { json } => skills_cli::list(&cfg, &style, *json)?,
                 SkillsCmd::View { name } => skills_cli::view(&cfg, &style, name)?,
                 SkillsCmd::Validate => skills_cli::validate(&cfg, &style)?,
+                SkillsCmd::Install {
+                    source,
+                    name,
+                    set,
+                    json,
+                } => {
+                    skills_cli::install(&cfg, &style, source.clone(), name.as_deref(), *set, *json)?
+                }
+                SkillsCmd::Update { name, all, json } => {
+                    skills_cli::update(&cfg, &style, name.as_deref(), *all, *json)?
+                }
             }
         }
         Some(Cmd::Checkpoints { action }) => {

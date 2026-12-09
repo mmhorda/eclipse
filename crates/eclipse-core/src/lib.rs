@@ -60,6 +60,7 @@ pub mod sandbox;
 pub(crate) mod scratch;
 pub mod session;
 pub mod skills;
+pub mod skills_install;
 pub mod steer;
 pub mod stream;
 pub mod tasks;

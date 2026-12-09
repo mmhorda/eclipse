@@ -1836,6 +1836,26 @@ eclipse skills validate        # exit 1, naming each broken skill, if any is bro
 `list` prints where it looked when it finds nothing. `view` refuses a broken skill with the
 reason and an unknown name with the names that exist.
 
+**Installing one.** A skill is a directory; getting one onto this machine is a copy, and the copy
+remembers where it came from:
+
+```sh
+eclipse skills install ./my-skills/git-pr-workflow            # from a path
+eclipse skills install git:github.com/mmhorda/skills@v1 --name git-pr-workflow
+eclipse skills install git:github.com/mmhorda/skills@v1 --set  # whatever its skills.json names
+eclipse skills update git-pr-workflow                          # re-fetch at the ref it recorded
+eclipse skills update --all
+eclipse plugins install git:github.com/mmhorda/eclipse-plugins@v1 --name desktop
+```
+
+The ref is the contract: an install records the source, the ref and the **commit** it resolved to,
+in `state/installed.json`, and `list` shows it as `SOURCE` instead of the bare `shared` the copy
+landed in. Every `SKILL.md` is parsed before the directory is moved into place, so a broken skill
+fails the install instead of silently never appearing. `update` re-fetches the recorded ref and
+refuses a target you have edited, naming the file — your edit is the one thing it cannot
+reconstruct. A plugin installs the same way and is **not** trusted by it: its tools still ask until
+`plugins.trust` names it.
+
 **What the agent can do with skills.** Two tools:
 
 - `skill_view` (`allow`) loads a skill's instructions and lists the files it links, or reads
