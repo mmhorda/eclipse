@@ -65,6 +65,10 @@ impl Origin {
 ///
 /// The ref is split on the **last** `@`, and only when nothing after it looks like a path, so an
 /// `https://user@host/repo` keeps its user and `git@github.com:u/r` has no ref at all.
+///
+/// This is the one parser for that spelling (`#1273`, `#1285`). `update` used to re-derive the
+/// origin from the ledger with a first-`@` split, which turned every `git@github.com:u/r` install
+/// into `https://git` and left it un-updatable; and nothing stopped a `ref` from being an option.
 pub fn parse_origin(text: &str) -> Result<Origin, Error> {
     let Some(rest) = text.strip_prefix("git:") else {
         let path = PathBuf::from(text);
@@ -84,10 +88,44 @@ pub fn parse_origin(text: &str) -> Result<Origin, Error> {
     if url.trim().is_empty() {
         return Err(Error::Install(format!("`{text}` names no repository")));
     }
+    if let Some(reference) = &reference {
+        check_reference(reference)?;
+    }
+    // `ext::sh -c …` and `file::/…` are git's own transports-with-a-command, and neither is a
+    // repository somebody meant to install a skill from (`#1273`).
+    if url.contains("::") {
+        return Err(Error::Install(format!(
+            "`{url}` contains `::`, which git reads as a transport that runs a command; name an `https://` or `ssh://` repository"
+        )));
+    }
     Ok(Origin::Git {
         url: expand(&url),
         reference,
     })
+}
+
+/// A ref is a name git resolves, never an option it parses (`#1273`).
+///
+/// `git fetch … origin --upload-pack=sh` is `/bin/echo`-proved remote execution: git takes the
+/// argument for an option because it comes before any refspec. The `--` in `fetch` is the
+/// backstop; this is the refusal, and it keeps the ledger from recording an option as a ref.
+fn check_reference(reference: &str) -> Result<(), Error> {
+    if reference.is_empty() {
+        return Err(Error::Install(
+            "the ref is empty; name a branch, a tag or a commit after the `@`".to_string(),
+        ));
+    }
+    if reference.starts_with('-') {
+        return Err(Error::Install(format!(
+            "`{reference}` starts with `-`; git would read it as an option, not as a ref — name a branch, a tag or a commit"
+        )));
+    }
+    if reference.contains("::") {
+        return Err(Error::Install(format!(
+            "`{reference}` contains `::`; a ref is a name, not a transport"
+        )));
+    }
+    Ok(())
 }
 
 /// `github.com/u/r` is not a URL git can clone; `https://` is the default every host understands.
@@ -295,14 +333,21 @@ fn fetch(origin: &Origin) -> Result<Checkout, Error> {
             commit: None,
         }),
         Origin::Git { url, reference } => {
+            // `#1273`: a ref that reached a ledger written by an older version must not reach git
+            // as an option either — refuse before `git init` runs.
+            if let Some(reference) = reference {
+                check_reference(reference)?;
+            }
             let guard = TempDir::new("fetch")?;
             git(&["init", "--quiet"], &guard.0)?;
             git(&["remote", "add", "origin", url], &guard.0)?;
             // Fetched by name: `--depth 1` on a branch or a tag is one commit, and a full SHA is
             // fetched directly. Without one, the default branch.
             let refspec = reference.clone().unwrap_or_else(|| "HEAD".to_string());
+            // `--` before the remote (`#1273`): everything after it is a repository and a refspec,
+            // so a ref can never be parsed as an option again, whatever the ledger holds.
             git(
-                &["fetch", "--quiet", "--depth", "1", "origin", &refspec],
+                &["fetch", "--quiet", "--depth", "1", "--", "origin", &refspec],
                 &guard.0,
             )?;
             git(&["checkout", "--quiet", "FETCH_HEAD"], &guard.0)?;
@@ -553,6 +598,23 @@ pub enum Changed {
     },
 }
 
+/// The origin a ledger entry was installed from, read back with the parser that wrote it.
+///
+/// `#1285`: `update` re-derived this by hand and split on the **first** `@`, so a `git@…` origin
+/// became `https://git` and an `https://user@host` one became `https://user` — every such skill
+/// failed to update with a message naming a host that does not exist. The ledger stores
+/// `Origin::describe()`, so `parse_origin` is the exact inverse of what wrote it.
+fn origin_of(entry: &Installed) -> Result<Origin, Error> {
+    if entry.source.starts_with("git:") {
+        parse_origin(&entry.source)
+    } else {
+        // A path origin is recorded as the canonical path it was copied from. It is not a URL,
+        // and `parse_origin`'s "must still exist" rule would turn a removed source into a
+        // grammar error instead of the fetch failure it is.
+        Ok(Origin::Path(PathBuf::from(&entry.source)))
+    }
+}
+
 /// Re-fetch `name` at the ref it was installed at.
 ///
 /// A dirty target is a refusal: the edit is the one thing here that cannot be reconstructed, so it
@@ -571,13 +633,7 @@ pub fn update(name: &str, dest: &Path, ledger_path: &Path) -> Result<Changed, Er
         )));
     }
 
-    let origin = match entry.source.strip_prefix("git:") {
-        Some(rest) => Origin::Git {
-            url: expand(rest.split('@').next().unwrap_or(rest)),
-            reference: entry.reference.clone(),
-        },
-        None => Origin::Path(PathBuf::from(&entry.source)),
-    };
+    let origin = origin_of(&entry)?;
     let checkout = fetch(&origin)?;
     // The same name has to be found again in the source: a directory named for the skill, else the
     // source root (a `Pick::Root` install).
@@ -997,6 +1053,81 @@ mod tests {
                 text.contains("outside the source") || text.contains("is absolute"),
                 "{bad}: {text}"
             );
+        }
+    }
+
+    /// `#1273`: a ref reaches `git fetch` as an argument, and git parses `--upload-pack=sh` there
+    /// as an option — `/bin/echo`-proved remote execution from one pasted `skills install`
+    /// argument. The refusal is in the parser, before any process exists.
+    #[test]
+    fn a_ref_that_looks_like_an_option_is_refused() {
+        for bad in [
+            "git:github.com/u/r@--upload-pack=sh",
+            "git:github.com/u/r@-c",
+            "git:https://host/u/r.git@--depth=0",
+            "git:ext::sh -c touch /tmp/pwned",
+            "git:file::/tmp/repo",
+            "git:github.com/u/r@",
+        ] {
+            let err = parse_origin(bad).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("option")
+                    || text.contains("`::`")
+                    || text.contains("empty")
+                    || text.contains("transport"),
+                "{bad}: {text}"
+            );
+        }
+        // The backstop as well: an origin built by hand — a ledger written by an older version —
+        // is refused before `git init` runs, not after git has parsed the ref.
+        let err = fetch(&Origin::Git {
+            url: "/nonexistent/repository".to_string(),
+            reference: Some("--upload-pack=/bin/echo".to_string()),
+        })
+        .map(|_| ())
+        .unwrap_err();
+        assert!(err.to_string().contains("option"), "{err}");
+        // A ref that is a name still parses.
+        assert!(parse_origin("git:github.com/u/r@v1.2.3").is_ok());
+        assert!(parse_origin("git:github.com/u/r@main").is_ok());
+    }
+
+    /// `#1285`: the ledger stores `Origin::describe()`, so parsing it back has to give the same
+    /// origin — for an SSH spelling, a URL with a user, and one with a ref.
+    #[test]
+    fn the_origin_a_ledger_records_parses_back_to_itself() {
+        for text in [
+            "git:git@github.com:u/r",
+            "git:https://user@host/r.git",
+            "git:https://host/r.git@v1",
+        ] {
+            let parsed = parse_origin(text).unwrap();
+            assert_eq!(parsed.describe(), text, "{text}");
+            assert_eq!(origin_of(&entry_from(text)).unwrap(), parsed, "{text}");
+        }
+        // The defect itself: a first-`@` split turned this into `https://git`.
+        let ssh = entry_from("git:git@github.com:u/r@v2");
+        match origin_of(&ssh).unwrap() {
+            Origin::Git { url, reference } => {
+                assert_eq!(url, "git@github.com:u/r");
+                assert_eq!(reference.as_deref(), Some("v2"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The ledger row `text` would have produced, for the round-trip test above.
+    fn entry_from(source: &str) -> Installed {
+        Installed {
+            kind: Kind::Skill,
+            name: "r".to_string(),
+            dir: "/skills/r".to_string(),
+            source: source.to_string(),
+            reference: None,
+            commit: None,
+            installed_ms: 0,
+            digest: String::new(),
         }
     }
 
