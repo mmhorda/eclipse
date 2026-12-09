@@ -16,6 +16,7 @@ use crate::tools::{confine, path_facts, str_arg, CallScope, Tool, ToolError, Too
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 /// The `view_image` tool, confined to one workspace.
 pub struct ViewImage {
@@ -30,7 +31,35 @@ impl ViewImage {
     async fn answer(&self, args: Value) -> Result<ToolOutput, ToolError> {
         let path = confine(&self.root, str_arg(&args, "path")?)?;
         let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
-        let bytes = tokio::fs::read(&path).await.map_err(fail)?;
+        // `#1288`: the description promises `MAX_PICTURE_BYTES`, while `ImagePart` only enforces
+        // the 32 MiB upload ceiling — so a 20 MiB screenshot was read whole, base64-encoded and
+        // carried in every later request. Refuse before reading, and name both numbers: the model
+        // can act on a number, and it cannot act on a silent downscale.
+        let limit = crate::message::MAX_PICTURE_BYTES;
+        let refuse = |size: u64| {
+            ToolError::Failed(format!(
+                "{}: {size} bytes is past the {limit} bytes ({} MiB) a picture may be; nothing was attached",
+                path.display(),
+                limit / (1024 * 1024)
+            ))
+        };
+        let size = tokio::fs::metadata(&path).await.map_err(fail)?.len();
+        if size > limit as u64 {
+            return Err(refuse(size));
+        }
+        // The file can grow between the check and the read; bound the read itself instead of
+        // trusting the metadata.
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(&path)
+            .await
+            .map_err(fail)?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(fail)?;
+        if bytes.len() > limit {
+            return Err(refuse(bytes.len() as u64));
+        }
         let (mime, _) = crate::attachments::kind("", &bytes).map_err(ToolError::Failed)?;
         let name = path
             .file_name()
@@ -194,5 +223,64 @@ mod tests {
             .await
             .expect_err("the path escapes the workspace");
         assert!(err.to_string().contains("outside the workspace"), "{err}");
+    }
+
+    /// `#1288`: the description promises 2 MiB and `ImagePart` only guards the 32 MiB upload
+    /// ceiling, so a 20 MiB screenshot was read whole, base64-encoded and carried in every later
+    /// request. The refusal names the file's size and the limit: the model can act on a number.
+    #[tokio::test]
+    async fn view_image_refuses_a_picture_past_the_limit_it_advertises() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("huge.png");
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, &png()).unwrap();
+        // Sparse: the file reports the size without a tmpfs ever holding those bytes.
+        file.set_len(3 * 1024 * 1024).unwrap();
+        drop(file);
+        let tool = ViewImage::new(tmp.path().to_path_buf());
+        let err = tool
+            .answer(json!({"path": "huge.png"}))
+            .await
+            .expect_err("the file is past the picture limit");
+        let said = err.to_string();
+        assert!(
+            said.contains(&(3 * 1024 * 1024).to_string()),
+            "the file's size is named: {said}"
+        );
+        assert!(
+            said.contains(&crate::message::MAX_PICTURE_BYTES.to_string()),
+            "the limit is named: {said}"
+        );
+    }
+
+    /// Under the ceiling the picture still attaches: the refusal is a limit, not a downscale.
+    #[tokio::test]
+    async fn a_picture_under_the_limit_still_attaches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shot.png");
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, &png()).unwrap();
+        file.set_len((crate::message::MAX_PICTURE_BYTES / 2) as u64)
+            .unwrap();
+        drop(file);
+        let tool = ViewImage::new(tmp.path().to_path_buf());
+        let out = tool
+            .answer(json!({"path": "shot.png"}))
+            .await
+            .expect("half the limit is a picture the tool may carry");
+        assert_eq!(out.images.len(), 1);
+    }
+
+    /// The number in the description is the number the tool enforces — a prose promise that drifts
+    /// from the constant is a promise the model cannot trust.
+    #[test]
+    fn the_description_names_the_limit_the_tool_enforces() {
+        let tool = ViewImage::new(std::env::temp_dir());
+        let limit = crate::message::MAX_PICTURE_BYTES / (1024 * 1024);
+        assert!(
+            tool.description().contains(&format!("at most {limit} MiB")),
+            "the description must advertise the limit it enforces: {}",
+            tool.description()
+        );
     }
 }
