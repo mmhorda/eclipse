@@ -105,6 +105,13 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
                 None => Call::new(icon, format!("Reading {path}")),
             }
         }
+        // `#1300`: registered beside `read_file`, and it had no arm here — a turn that looked at a
+        // picture drew the bare name and a clip of its JSON, while the tool's own one-liner already
+        // said "look at shot.png".
+        "view_image" => match arg(&args, "path") {
+            Some(path) => Call::new(icon, format!("Looking at {path}")),
+            None => Call::new(icon, "Looking at a picture"),
+        },
         "write_file" => Call::new(
             icon,
             format!("Writing {}", arg(&args, "path").unwrap_or("a file")),
@@ -298,6 +305,8 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
             "" => "answered".to_string(),
             words => format!("answered: \"{}\"", clip(words, 80)),
         },
+        // `shot.png (124000 bytes, image/png, 1920x1080, 121 KiB) - the picture is attached ...`
+        "view_image" => view_image_verdict(output),
         _ => {
             let head = flatten(first_non_empty(output));
             if head.is_empty() {
@@ -430,14 +439,15 @@ fn search_verdict(output: &str) -> String {
         // `#1212`: a content search that found nothing answers prose (`no file name matches …`),
         // and a paginated name search ends with a `[…]` notice. Neither is a file: the prose is
         // passed through, and the notice is not counted — the old count read one line as "1 file".
+        //
+        // `#1294`: what is not a file is the *notice*, not every line that opens with a bracket.
+        // `[id].tsx` is a Next.js route, and `a.rs` beside it is two files, not one.
         (0, _) => {
             let prose = output.trim_start();
             let counted = output
                 .lines()
-                .filter(|line| {
-                    let line = line.trim();
-                    !line.is_empty() && !line.starts_with('[')
-                })
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !is_notice(line))
                 .count();
             match (prose.starts_with("no "), counted) {
                 (true, _) | (false, 0) => clip(flatten(first_non_empty(output)), 140),
@@ -448,6 +458,47 @@ fn search_verdict(output: &str) -> String {
         (1, 1) => "1 match in 1 file".to_string(),
         (n, 1) => format!("{n} matches in 1 file"),
         (n, f) => format!("{n} matches in {f} files"),
+    }
+}
+
+/// Whether a line is one of the trailing notices `search_files` writes in square brackets
+/// (`#1294`).
+///
+/// `#1212` skipped every line starting with `[` to keep a pagination tail out of the count, which
+/// also dropped every path whose first segment is bracketed — `[id].tsx`, `[...slug].ts`. The tool
+/// writes exactly two shapes, `[50 of 300 files — raise `limit` …]` and
+/// `[search stopped after 20000 entries — …]`, and a path is neither: it does not close with a
+/// bracket around an ` of `.
+fn is_notice(line: &str) -> bool {
+    let Some(inner) = line
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    inner.contains(" of ") || inner.starts_with("search stopped")
+}
+
+/// `1920x1080 · 121 KiB`, from `shot.png (124000 bytes, image/png, 1920x1080, 121 KiB) - the
+/// picture is attached to this result.`
+fn view_image_verdict(output: &str) -> String {
+    // The path is the head of the line and the interesting numbers are inside the parentheses:
+    // bytes, type, pixel size, weight. The size is what a person reads a screenshot for.
+    let Some((_, rest)) = output.split_once('(') else {
+        return clip(flatten(first_non_empty(output)), 140);
+    };
+    let parts: Vec<&str> = rest
+        .split(')')
+        .next()
+        .unwrap_or(rest)
+        .split(',')
+        .map(str::trim)
+        .collect();
+    match (parts.get(2), parts.get(3)) {
+        (Some(shape), Some(weight)) if !shape.is_empty() && !weight.is_empty() => {
+            format!("{shape} · {weight}")
+        }
+        _ => clip(flatten(first_non_empty(output)), 140),
     }
 }
 
@@ -620,9 +671,14 @@ mod tests {
             ("skill_view", r#"{"name":"eclipse-dev-lab"}"#),
             ("delegate", r#"{"prompt":"do a thing"}"#),
             ("cronjob_manage", r#"{"action":"list"}"#),
+            ("view_image", r#"{"path":"shot.png"}"#),
         ];
         let cfg = crate::config::ToolsConfig::default();
-        let registry = crate::tools::ToolRegistry::from_config(&cfg, std::path::PathBuf::from("."));
+        let mut registry =
+            crate::tools::ToolRegistry::from_config(&cfg, std::path::PathBuf::from("."));
+        // `#1300`: the runtime registers `view_image` beside `read_file`, not `from_config`, so a
+        // guard that read this registry alone never saw the tool the audit found uncovered.
+        crate::tools_image::register(&mut registry, std::path::Path::new("."), cfg.read_file);
         let known: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
         for name in registry.names() {
             assert!(
@@ -668,6 +724,50 @@ mod tests {
                 false
             ),
             "2 matches in 1 file"
+        );
+    }
+
+    /// `#1294`: the pagination notice is not a file, and a bracketed path is. `[id].tsx` is a
+    /// Next.js route; the filter that skipped every line starting with `[` counted two files as
+    /// one and one file as nothing.
+    #[test]
+    fn a_bracketed_file_name_is_a_file_and_only_the_notice_is_not() {
+        assert_eq!(verdict("search_files", "a.rs\n[id].tsx", false), "2 files");
+        assert_eq!(verdict("search_files", "[id].tsx", false), "1 file");
+        assert_eq!(
+            verdict(
+                "search_files",
+                "a.rs\nb.rs\n[2 of 40 files — raise `limit`]",
+                false
+            ),
+            "2 files"
+        );
+        // A paginated run that matched nothing still says so: the notice is not a file, and the
+        // prose in front of it is what the person needs to read.
+        assert_eq!(
+            verdict(
+                "search_files",
+                "no file name matches `zzz` under /w\n[search stopped after 20000 entries]",
+                false
+            ),
+            "no file name matches `zzz` under /w"
+        );
+    }
+
+    /// `#1300`: a picture's verdict says its shape and weight instead of clamping the tool's own
+    /// sentence, and the call line says what it is looking at.
+    #[test]
+    fn a_picture_verdict_says_its_shape_and_weight() {
+        let said = verdict(
+            "view_image",
+            "shot.png (124000 bytes, image/png, 1920×1080, 121 KiB) — the picture is attached to \
+             this result.",
+            false,
+        );
+        assert_eq!(said, "1920×1080 · 121 KiB");
+        assert_eq!(
+            call("view_image", r#"{"path":"shot.png"}"#, None).words,
+            "Looking at shot.png"
         );
     }
 
