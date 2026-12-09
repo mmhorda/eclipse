@@ -1239,6 +1239,31 @@ is already running — 569 nested cargo processes at load 478 before it was kill
 inside the loop can be both expensive and side-effecting; a declaration is something somebody chose
 and can own.
 
+### Where a recipe lives, and why the key is a hash
+
+Two homes, one precedence rule. `verify::resolve_in` looks at the project's `.eclipse/environment.json`
+first and the store second, because a committed file is a project's own definition — the thing that
+works on a clone, in CI, on another machine — and nothing may shadow it. `save_in` follows the same
+rule in reverse: a project that committed a recipe has that file overwritten rather than silently
+forked into the store.
+
+The store is `$ECLIPSE_HOME/recipes/<key>.json`, and `<key>` is **FNV-1a over the canonical path**.
+FNV-1a rather than `DefaultHasher` because a file name has to outlive a Rust upgrade — `DefaultHasher`
+is explicitly not stable across releases. Canonicalising is what makes `/x/y`, `/x/y/` and a symlink
+one project.
+
+The key is a *path*, which has one honest consequence: delete a workspace and re-use it, and the
+project inherits the recipe the previous one wrote. The mitigations are visibility rather than magic
+— the file records its `workspace` and a mismatch is treated as absent (which covers a collision, a
+copied file, a store carried between machines), the command prints the path it read, and `--save`
+replaces it. There is deliberately no fingerprint of the tree: a heuristic that decides "this doesn't
+look like the same project" would silently discard a recipe that is still right.
+
+Writes are staged beside the target and renamed, so a half-written recipe cannot exist. And `save`
+panics under `#[cfg(test)]`: a unit test that reached it would drop a file in the developer's real
+`$ECLIPSE_HOME`, so tests call `save_in` with a store of their own. That guard is not paranoia — the
+first version of these tests did write into `~/.eclipse/recipes`.
+
 **`Report::source` is `Declared` or `Detected`, and only a declaration may block.** A detected recipe
 is a guess derived from a file name; a wrong guess that could stop a run would turn a bad table entry
 into a broken afternoon. So `verify_gate::decide` gates the retry on `Source::may_block()`, and the
