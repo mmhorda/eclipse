@@ -21,7 +21,7 @@
 //! and the thing being approved is the tool on the other side of it. It refuses to call itself,
 //! which is the one target that would nest without bound.
 
-use crate::tools::{str_arg, CallScope, Tool, ToolError};
+use crate::tools::{str_arg, CallScope, Tool, ToolError, ToolOutput};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -352,7 +352,36 @@ impl Tool for ToolCall {
         ))
     }
 
+    /// `#1261`: a call routed through the funnel carries the pictures the inner tool produced. The
+    /// default `call_output` would flatten them into the text, which is exactly how a picture
+    /// disappears between a plugin and the model — the model then answers "I cannot see the
+    /// screenshot" about a screenshot it was handed.
+    async fn call_output(
+        &self,
+        args: Value,
+        scope: &CallScope<'_>,
+    ) -> Result<ToolOutput, ToolError> {
+        let outcome = self.route(args, scope).await?;
+        Ok(ToolOutput {
+            text: outcome.output,
+            images: outcome.images,
+        })
+    }
+
     async fn call_scoped(&self, args: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
+        let outcome = self.route(args, scope).await?;
+        Ok(outcome.output)
+    }
+}
+
+impl ToolCall {
+    /// The funnel itself, once: the policy, disabled list, hooks, approval prompt, output cap and
+    /// malformed accounting of a direct call, applied to one made by name.
+    async fn route(
+        &self,
+        args: Value,
+        scope: &CallScope<'_>,
+    ) -> Result<crate::tools::ToolOutcome, ToolError> {
         let name = str_arg(&args, "name")?.to_string();
         if name == CALL {
             return Err(ToolError::Failed(
@@ -393,7 +422,7 @@ impl Tool for ToolCall {
         if outcome.is_error {
             return Err(ToolError::Failed(outcome.output));
         }
-        Ok(outcome.output)
+        Ok(outcome)
     }
 }
 
@@ -466,6 +495,55 @@ mod tests {
         approver: &dyn crate::tools::Approver,
     ) -> crate::tools::ToolOutcome {
         r.dispatch(name, &args.to_string(), approver).await
+    }
+
+    /// `#1261`: a picture that comes back through the funnel is still a picture. The default
+    /// `call_output` flattened it into the tool's text, so a plugin's screenshot reached the model
+    /// as a byte count and the model answered "I cannot see the screenshot" about the screenshot it
+    /// had just been handed.
+    #[tokio::test]
+    async fn a_picture_survives_the_tool_call_funnel() {
+        struct Shot;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for Shot {
+            fn name(&self) -> &str {
+                "shot"
+            }
+            fn description(&self) -> &str {
+                "Take a picture"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object"})
+            }
+            async fn call(&self, _args: Value) -> Result<String, ToolError> {
+                Ok(String::new())
+            }
+            async fn call_output(
+                &self,
+                _args: Value,
+                _scope: &CallScope<'_>,
+            ) -> Result<ToolOutput, ToolError> {
+                Ok(ToolOutput {
+                    text: "a shot".into(),
+                    images: vec![crate::message::ImagePart::new(
+                        "shot.png",
+                        "image/png",
+                        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+                    )],
+                })
+            }
+        }
+        let mut r = ToolRegistry::new(4096);
+        r.register(Arc::new(Shot), Policy::Allow);
+        // `defer` is what puts the three bridge tools in the registry at all, and it only runs
+        // when a pattern matched something.
+        assert!(r.defer(&["shot".to_string()]).is_empty());
+        let outcome = r
+            .dispatch("tool_call", &json!({"name": "shot"}).to_string(), &AllowAll)
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert_eq!(outcome.output, "a shot");
+        assert_eq!(outcome.images.len(), 1, "the picture made it through");
     }
 
     /// `#369`: with `--approvals-out`, a gated call made *through* `tool_call` came back as a plain

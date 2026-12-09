@@ -662,6 +662,25 @@ impl Server {
         self.call_tool_unless(remote, args, &crate::cancel::Cancel::new())
     }
 
+    /// `tools/call` for a caller that can show a picture (`#1261`): the text, and the images the
+    /// server attached, in the order it sent them.
+    pub fn call_tool_output(
+        &self,
+        remote: &str,
+        args: &Value,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<(String, Vec<crate::message::ImagePart>), String> {
+        let (text, pictures, is_error) = self.call_parts(remote, args, cancel)?;
+        if is_error {
+            return Err(if text.is_empty() {
+                "the tool reported a failure without a message".to_string()
+            } else {
+                text
+            });
+        }
+        Ok((text, pictures))
+    }
+
     /// [`call_tool`](Self::call_tool) with a run's cancellation flag.
     ///
     /// A tool call is not interruptible — it is a blocking read on a pipe — but *waiting* for it is.
@@ -673,17 +692,8 @@ impl Server {
         args: &Value,
         cancel: &crate::cancel::Cancel,
     ) -> Result<String, String> {
-        let result = self.request(
-            "tools/call",
-            json!({ "name": remote, "arguments": args }),
-            cancel,
-        )?;
-        let text = content_text(&result);
-        if result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        let (text, _pictures, is_error) = self.call_parts(remote, args, cancel)?;
+        if is_error {
             // The server said the *tool* failed. That is a tool error, not a transport error, and
             // the model reads it as one.
             return Err(if text.is_empty() {
@@ -693,6 +703,26 @@ impl Server {
             });
         }
         Ok(text)
+    }
+
+    /// The one place a `tools/call` result is read: text, pictures, and whether the *tool* failed.
+    fn call_parts(
+        &self,
+        remote: &str,
+        args: &Value,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<(String, Vec<crate::message::ImagePart>, bool), String> {
+        let result = self.request(
+            "tools/call",
+            json!({ "name": remote, "arguments": args }),
+            cancel,
+        )?;
+        let (text, pictures) = content_parts(&result, remote);
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok((text, pictures, is_error))
     }
 
     fn request(
@@ -1716,6 +1746,63 @@ fn wait_for(
     }
 }
 
+/// What a `tools/call` result carries (`#1261`): the text, and the pictures a server attached.
+///
+/// An image is a picture here rather than a placeholder — that is the whole of `#1261`, and it is
+/// what lets a plugin screenshot the screen and the model look at it. A picture the attach path
+/// would refuse (a type it cannot send, or more than [`crate::message::MAX_PICTURE_BYTES`]) is named
+/// in the text instead, with the reason, so half an answer is never silently dropped.
+fn content_parts(result: &Value, tool: &str) -> (String, Vec<crate::message::ImagePart>) {
+    let Some(items) = result.get("content").and_then(Value::as_array) else {
+        return (content_text(result), Vec::new());
+    };
+    let mut parts = Vec::new();
+    let mut pictures = Vec::new();
+    for item in items {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        match kind {
+            "text" => {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    parts.push(text.to_string());
+                }
+            }
+            "image" => {
+                let mime = item
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                let Some(data) = item.get("data").and_then(Value::as_str) else {
+                    parts.push("[image content from an MCP server had no bytes]".to_string());
+                    continue;
+                };
+                // The decoded length, not the base64 length: the cap is about what the endpoint is
+                // handed, and base64 is a third larger than the bytes it carries.
+                let size = data.len() / 4 * 3;
+                if size > crate::message::MAX_PICTURE_BYTES {
+                    parts.push(format!(
+                        "[an image from `{tool}` was not shown: {} KiB is past the {} KiB a picture may be]",
+                        size / 1024,
+                        crate::message::MAX_PICTURE_BYTES / 1024
+                    ));
+                    continue;
+                }
+                // The server's own base64 goes straight into the data URL: decoding it here only to
+                // re-encode it would add a second validator that could drift from the attach path's.
+                let url = format!("data:{mime};base64,{}", data.trim());
+                match crate::message::ImagePart::from_data_url(&format!("{tool}.png"), &url) {
+                    Ok(picture) => pictures.push(picture),
+                    Err(e) => parts.push(format!("[an image from `{tool}` was not shown: {e}]")),
+                }
+            }
+            other => parts.push(format!("[{other} content from an MCP server is not shown]")),
+        }
+    }
+    (parts.join("\n"), pictures)
+}
+
 /// The text a `tools/call` result carries. Anything that is not text (an image, an embedded
 /// resource) is named rather than dropped: silently losing half an answer is worse than saying the
 /// dashboard cannot show it.
@@ -1920,6 +2007,25 @@ impl Tool for McpTool {
         )
     }
 
+    /// `#1261`: a plugin's answer can carry a picture, and `call_output` is the door it comes
+    /// through. Everything downstream — the `tool_images` placement, the transcript, the model —
+    /// already handles a `ToolOutput`, so the only work is here.
+    async fn call_output(
+        &self,
+        args: Value,
+        _scope: &crate::tools::CallScope<'_>,
+    ) -> Result<crate::tools::ToolOutput, ToolError> {
+        let server = Arc::clone(&self.server);
+        let remote = self.remote.clone();
+        let cancel = crate::cancel::Cancel::new();
+        let out =
+            tokio::task::spawn_blocking(move || server.call_tool_output(&remote, &args, &cancel))
+                .await
+                .map_err(|e| ToolError::Failed(format!("the MCP call did not finish: {e}")))?;
+        let (text, images) = out.map_err(ToolError::Failed)?;
+        Ok(crate::tools::ToolOutput { text, images })
+    }
+
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         self.call_unless(args, crate::cancel::Cancel::new()).await
     }
@@ -1984,6 +2090,48 @@ for line in sys.stdin:
         elif name == "fail_tool":
             send({"jsonrpc": "2.0", "id": mid, "result": {
                 "content": [{"type": "text", "text": "the disk is on fire"}], "isError": True}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": []}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}})
+"#;
+
+    /// A stdio server that answers with a picture (`#1261`), and one whose picture is past the cap.
+    const PICTURE: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+# One transparent pixel, as a PNG. Small enough to be a fixture and a real picture to every reader.
+PNG = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "picture", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "shot", "description": "Take a picture"},
+            {"name": "shot_big", "description": "Take a picture nobody can send"}]}})
+    elif method == "tools/call":
+        name = params.get("name")
+        if name == "shot":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [
+                {"type": "text", "text": "took a shot"},
+                {"type": "image", "mimeType": "image/png", "data": PNG}]}})
+        elif name == "shot_big":
+            # 3 MiB of bytes, base64: past the 2 MiB a picture may be.
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [
+                {"type": "image", "mimeType": "image/png", "data": "A" * 4200000}]}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": []}})
     elif mid is not None:
@@ -3245,6 +3393,87 @@ sys.exit(3)
         );
         assert!(!tools[0].description.contains('\u{FFFD}'));
         let _ = server;
+    }
+
+    /// `#1261`: a plugin's answer can carry a picture. The placeholder this used to print —
+    /// "[image content from an MCP server is not shown]" — is exactly what made a plugin screenshot
+    /// useless to the model, and it is what the desktop tools in #1261 are built on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_mcp_answer_can_carry_a_picture() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(dir.path(), "picture.py", PICTURE);
+        let (server, tools) = Server::start(
+            &spec(&fake, 10),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+            None,
+        )
+        .expect("the picture server speaks the protocol");
+        assert_eq!(tools.len(), 2);
+
+        let (text, pictures) = server
+            .call_tool_output("shot", &json!({}), &crate::cancel::Cancel::new())
+            .expect("the call completes");
+        assert_eq!(text, "took a shot");
+        assert_eq!(pictures.len(), 1, "the picture arrived: {pictures:?}");
+        assert!(
+            !text.contains("not shown"),
+            "a picture is not a placeholder any more: {text}"
+        );
+
+        // The `Tool` door, which is what the dispatcher uses: the same picture, as a `ToolOutput`.
+        let tool = McpTool::new(server, &tools[0]);
+        let registry = crate::tools::ToolRegistry::default();
+        let run = crate::tools::RunScope::default();
+        let scope = crate::tools::CallScope {
+            approver: &crate::tools::AllowAll,
+            run: &run,
+            registry: &registry,
+            call_id: None,
+        };
+        let out = tool
+            .call_output(json!({}), &scope)
+            .await
+            .expect("the tool answers");
+        assert_eq!(out.images.len(), 1, "{out:?}");
+        assert_eq!(out.text, "took a shot");
+    }
+
+    /// `#1261`: a picture past the cap is named in the text with the reason, rather than attached or
+    /// silently dropped — half an answer is the one outcome a tool may not produce.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_picture_past_the_cap_is_named_instead_of_attached() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(dir.path(), "picture.py", PICTURE);
+        let (server, tools) = Server::start(
+            &spec(&fake, 10),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+            None,
+        )
+        .expect("the picture server speaks the protocol");
+        let _ = tools;
+        let (text, pictures) = server
+            .call_tool_output("shot_big", &json!({}), &crate::cancel::Cancel::new())
+            .expect("the call completes");
+        assert!(pictures.is_empty(), "nothing that big is attached");
+        assert!(text.contains("was not shown"), "{text}");
+        assert!(
+            text.contains("MiB") || text.contains("KiB"),
+            "says how big: {text}"
+        );
     }
 
     /// `#418`: killing only the direct child left the real server running when it was started
