@@ -2065,6 +2065,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 match ch {
                     'a' => app.home(),
                     'e' => app.end(),
+                    // `#1302`: the byte some terminals send for `⌃Backspace` is `^H`, and it used to
+                    // fall through to `_ => {}` — the key deleted nothing at all.
+                    'h' => app.delete_word_left(),
                     'u' => app.kill_line(),
                     'k' => {
                         let keep: String = app.input.chars().take(app.cursor).collect();
@@ -2115,16 +2118,26 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             Action::None
         }
         KeyCode::Backspace => {
-            app.backspace();
+            if ctrl {
+                app.delete_word_left();
+            } else {
+                app.backspace();
+            }
             Action::None
         }
         KeyCode::Delete => {
-            app.delete();
+            if ctrl {
+                app.delete_word_right();
+            } else {
+                app.delete();
+            }
             Action::None
         }
+        // `#1302`: `⌃←`/`⌃→` are word motions, not the ends of the message. They cross one run of
+        // one class and land on the boundary; a paste chip is one unit.
         KeyCode::Left => {
             if ctrl {
-                app.home()
+                app.move_word_left()
             } else {
                 app.move_left()
             }
@@ -2132,29 +2145,39 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
         }
         KeyCode::Right => {
             if ctrl {
-                app.end()
+                app.move_word_right()
             } else {
                 app.move_right()
             }
             Action::None
         }
-        // Home and End belong to the line under the cursor. The transcript above has no viewport
-        // to jump around in any more: it is the terminal's scrollback, and the terminal's own keys
-        // move through it.
+        // Home and End belong to the drawn row under the cursor — the composer wraps now, so the
+        // row is not the whole message; `⌃A`/`⌃E` are. The transcript above has no viewport to jump
+        // around in any more: it is the terminal's scrollback, and the terminal's own keys move
+        // through it.
         KeyCode::Home => {
-            app.home();
+            app.home_row();
             Action::None
         }
         KeyCode::End => {
-            app.end();
+            app.end_row();
             Action::None
         }
+        // `#1302`: `⌃↑`/`⌃↓` walk the rows the prompt wraps onto; plain `↑`/`↓` stay history.
         KeyCode::Up => {
-            app.earlier();
+            if ctrl {
+                app.move_row_up();
+            } else {
+                app.earlier();
+            }
             Action::None
         }
         KeyCode::Down => {
-            app.later();
+            if ctrl {
+                app.move_row_down();
+            } else {
+                app.later();
+            }
             Action::None
         }
         _ => Action::None,
@@ -2177,6 +2200,9 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     // same frame it reaches the dial, and there is no other place every path goes through.
     app.refresh_effort();
     let width = terminal.size()?.width as usize;
+    // `#1302`: the composer wraps to the pane, and `⌃↑`/`⌃↓`/`Home`/`End` need the same width the
+    // painter uses. The painter is the only thing that knows it.
+    app.prompt_room = width.saturating_sub(view::PROMPT_GUTTER as usize);
     // What the pane may occupy above the window, with one row for the header printed under it. A
     // pane that asked for more would still be printed, and its top would scroll off the screen.
     // `#870`: a terminal shorter than the live window clips it, so the rows that are really there
@@ -5298,6 +5324,180 @@ mod wheel_and_paste_tests {
         assert_eq!(app.cursor, 0);
         act(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         assert_eq!(app.cursor, 5);
+    }
+
+    /// `#1302`: `⌃←` and `⌃→` are word motions, not the ends of the message. From the end of
+    /// `one two three` left lands on the start of `three` and then of `two`; from the very start
+    /// right crosses `one` and the space after it and stops at the start of `two`. A run of
+    /// punctuation is its own class, so a bracket is a boundary too.
+    #[test]
+    fn ctrl_left_and_ctrl_right_move_by_word_and_land_on_the_boundary() {
+        let mut a = app();
+        a.input = "one two three".into();
+        a.cursor = 13;
+        act(&mut a, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(
+            a.cursor, 8,
+            "the start of `three`, not the start of the message"
+        );
+        act(&mut a, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 4, "then the start of `two`");
+
+        a.cursor = 0;
+        act(&mut a, KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(
+            a.cursor, 4,
+            "from the start, right stops at the start of `two`"
+        );
+        act(&mut a, KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 8, "then at the start of `three`");
+
+        a.input = "one(two".into();
+        a.cursor = 0;
+        act(&mut a, KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 3, "the bracket is a boundary of its own");
+        act(&mut a, KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 4, "and so is the word after it");
+    }
+
+    /// `#1302`: `⌃Backspace` deletes to the boundary — exactly `three` from the end of the line —
+    /// and `⌃Delete` does the same forward. `^H` is the byte some terminals send for
+    /// `⌃Backspace`, and it used to type nothing at all.
+    #[test]
+    fn ctrl_backspace_and_ctrl_delete_remove_to_the_word_boundary() {
+        let mut a = app();
+        a.input = "one two three".into();
+        a.cursor = 13;
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+        );
+        assert_eq!(a.input, "one two ", "exactly `three` went, and only it");
+        assert_eq!(a.cursor, 8);
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+        );
+        assert_eq!(a.input, "one ", "then `two` with the space it sat after");
+        assert_eq!(a.cursor, 4);
+
+        // Forward, to the boundary a `⌃→` would land on.
+        a.input = "one two".into();
+        a.cursor = 0;
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+        );
+        assert_eq!(a.input, "two");
+        assert_eq!(a.cursor, 0);
+        // `^H`: a terminal's own spelling of `⌃Backspace`.
+        a.input = "one two".into();
+        a.cursor = 7;
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(a.input, "one ");
+    }
+
+    /// `#1302`: a paste chip is one unit. No word motion lands inside its label, and
+    /// `⌃Backspace` beside one removes it whole, exactly as `Backspace` does — the paste behind
+    /// it goes with it, and `Enter` still sends the text rather than the label.
+    #[test]
+    fn a_paste_chip_is_one_unit_for_ctrl_backspace_and_word_motion() {
+        let mut a = app();
+        a.insert_str("fix ");
+        a.take_paste("one\ntwo\nthree\nfour");
+        let chip = a.input.chars().count();
+        assert_eq!(chip, 4 + a.pastes[0].chip.chars().count());
+        a.insert_str(" please");
+        act(&mut a, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, chip + 1, "the start of `please`");
+        act(&mut a, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 4, "the start of the chip, never inside its label");
+        act(&mut a, KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(
+            a.cursor, chip,
+            "and right crosses the whole label in one step, not into it"
+        );
+
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+        );
+        assert_eq!(
+            a.input, "fix  please",
+            "the chip and its text are one thing"
+        );
+        assert!(a.pastes.is_empty(), "and the paste is gone with it");
+        assert_eq!(a.cursor, 4);
+
+        // `Enter` on a chip still submits the text behind it, wrapped rows or not.
+        a.take_paste("one\ntwo\nthree\nfour");
+        match act(&mut a, key(KeyCode::Enter)) {
+            Action::Submit { text, .. } => {
+                assert!(text.contains("one\ntwo\nthree\nfour"), "{text:?}");
+                assert!(
+                    !text.contains("[Pasted"),
+                    "the label never reaches the model: {text:?}"
+                );
+            }
+            other => panic!("enter must submit, got {other:?}"),
+        }
+    }
+
+    /// `#1302`: `⌃↑`/`⌃↓` walk the drawn rows and keep the column where the row is long enough;
+    /// plain `↑`/`↓` are still the prompt history. The width is the one the last frame gave.
+    #[test]
+    fn ctrl_up_and_down_move_between_drawn_rows_while_plain_arrows_keep_history() {
+        let mut a = app();
+        a.prompt_room = 10;
+        a.input = "abcdefghijklmnopqrstuvwxyz".into();
+        a.end();
+        act(&mut a, KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 16, "one row up, six cells into it");
+        act(&mut a, KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 6);
+        act(&mut a, KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 6, "the first row has nothing above it");
+        act(&mut a, KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(a.cursor, 16);
+        act(&mut a, KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL));
+        assert_eq!(
+            a.cursor, 26,
+            "the last row is six cells long, so the column goes as far as it can"
+        );
+
+        // Plain `↑` is the history, even though the line is three rows tall.
+        a.history.push("an older line");
+        act(&mut a, key(KeyCode::Up));
+        assert_eq!(a.input, "an older line");
+        act(&mut a, key(KeyCode::Down));
+        assert_eq!(a.input, "abcdefghijklmnopqrstuvwxyz");
+    }
+
+    /// `#1302`: `Home`/`End` act on the drawn row the cursor is on; `⌃A`/`⌃E` keep meaning the
+    /// whole message, which is what the key table has always said.
+    #[test]
+    fn home_and_end_act_on_the_drawn_row_and_ctrl_a_and_e_on_the_whole_message() {
+        let mut a = app();
+        a.prompt_room = 10;
+        a.input = "abcdefghijklmnopqrstuvwxyz".into();
+        a.cursor = 16;
+        act(&mut a, key(KeyCode::Home));
+        assert_eq!(a.cursor, 10, "the start of the row under the cursor");
+        act(&mut a, key(KeyCode::End));
+        assert_eq!(a.cursor, 20, "and its end");
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(a.cursor, 0, "⌃A is still the whole message");
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(a.cursor, 26);
     }
 
     #[test]

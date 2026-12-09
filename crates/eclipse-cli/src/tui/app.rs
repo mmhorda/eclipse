@@ -490,6 +490,11 @@ pub struct App {
     /// The next frame clears the terminal first: `/clear` and `^L` drop what is in the scrollback,
     /// not just the blocks that produced it (`#870`).
     pub wipe: bool,
+    /// How many cells the composer has to wrap into, written by each frame (`#1302`). `0` means
+    /// no frame has told us yet: the line is one row, which is what it was before the wrap
+    /// existed. `act` needs it for `⌃↑`/`⌃↓` and for `Home`/`End`, and it is called from tests
+    /// with no terminal at all, so the width is a field the painter writes and nothing else does.
+    pub prompt_room: usize,
     /// The number the next paste's chip carries. `#870`: never reused, so two chips in one line
     /// cannot share a label after a paste is removed.
     next_paste: usize,
@@ -524,6 +529,19 @@ pub struct App {
     /// built — and the other four cost one line until something opens them, or until they have
     /// news of their own.
     pub panel_open: [bool; 5],
+}
+
+/// Which class a character belongs to for a word motion (`#1302`): a run of letters, digits and
+/// `_` is a word, a run of whitespace is a space, and everything else is punctuation. A motion
+/// crosses one run and lands on the boundary between two.
+fn char_class(ch: char) -> u8 {
+    if ch.is_alphanumeric() || ch == '_' {
+        0
+    } else if ch.is_whitespace() {
+        1
+    } else {
+        2
+    }
 }
 
 /// A paste held aside. `chip` is what the composer shows, and is what the line is searched for
@@ -974,6 +992,7 @@ impl App {
             pastes: Vec::new(),
             pending_approvals: std::collections::VecDeque::new(),
             pending_questions: std::collections::VecDeque::new(),
+            prompt_room: 0,
             next_paste: 1,
             wipe: false,
             update: None,
@@ -1986,6 +2005,188 @@ impl App {
         let end = self.byte_at(self.cursor + 1);
         self.input.replace_range(start..end, "");
         self.history.reset();
+    }
+
+    /// `⌃Backspace`: remove to the boundary `⌃←` would land on (`#1302`). A chip immediately
+    /// before the cursor goes whole, exactly as `Backspace` removes it.
+    pub fn delete_word_left(&mut self) {
+        if self.chip_before_cursor().is_some() {
+            self.backspace();
+            return;
+        }
+        let start = self.word_left_of(self.cursor);
+        if start == self.cursor {
+            return;
+        }
+        let from = self.byte_at(start);
+        let to = self.byte_at(self.cursor);
+        self.input.replace_range(from..to, "");
+        self.cursor = start;
+        self.history.reset();
+    }
+
+    /// `⌃Delete`: remove to the boundary `⌃→` would land on.
+    pub fn delete_word_right(&mut self) {
+        let end = self.word_right_of(self.cursor);
+        if end == self.cursor {
+            return;
+        }
+        let from = self.byte_at(self.cursor);
+        let to = self.byte_at(end);
+        self.input.replace_range(from..to, "");
+        self.history.reset();
+    }
+
+    /// `⌃←`: the start of the previous word (`#1302`).
+    pub fn move_word_left(&mut self) {
+        self.cursor = self.word_left_of(self.cursor);
+    }
+
+    /// `⌃→`: the start of the next word.
+    pub fn move_word_right(&mut self) {
+        self.cursor = self.word_right_of(self.cursor);
+    }
+
+    /// Where a word motion to the left stops: past any spaces, then across a run of one class.
+    /// Never inside a paste chip — its label is one thing a person put there.
+    fn word_left_of(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut at = from.min(chars.len());
+        while at > 0 && chars[at - 1].is_whitespace() {
+            at -= 1;
+        }
+        if at > 0 {
+            let class = char_class(chars[at - 1]);
+            while at > 0 && char_class(chars[at - 1]) == class {
+                at -= 1;
+            }
+        }
+        self.out_of_chips(at, true)
+    }
+
+    /// Where a word motion to the right stops: the end of a run of one class and the spaces after
+    /// it, which is the start of the next word or punctuation run — never a space.
+    fn word_right_of(&self, from: usize) -> usize {
+        let chars: Vec<char> = self.input.chars().collect();
+        let len = chars.len();
+        let mut at = from.min(len);
+        if at < len {
+            let class = char_class(chars[at]);
+            while at < len && char_class(chars[at]) == class {
+                at += 1;
+            }
+        }
+        while at < len && chars[at].is_whitespace() {
+            at += 1;
+        }
+        self.out_of_chips(at, false)
+    }
+
+    /// Move `at` out of the inside of a paste chip: to its start when the motion came from the
+    /// right, to its end when it came from the left.
+    fn out_of_chips(&self, at: usize, to_start: bool) -> usize {
+        for (start, end) in self.chip_spans() {
+            if start < at && at < end {
+                return if to_start { start } else { end };
+            }
+        }
+        at
+    }
+
+    /// The character range each paste chip occupies in the line, so a motion can treat a chip as
+    /// one unit rather than as its label's characters (`#1302`).
+    fn chip_spans(&self) -> Vec<(usize, usize)> {
+        let mut spans: Vec<(usize, usize)> = self
+            .pastes
+            .iter()
+            .filter_map(|paste| {
+                let at = self.input.find(&paste.chip)?;
+                let start = self.input[..at].chars().count();
+                Some((start, start + paste.chip.chars().count()))
+            })
+            .collect();
+        spans.sort_unstable();
+        spans
+    }
+
+    /// Where each drawn row of the composer begins (`#1302`). `prompt_room` is the width the last
+    /// frame gave; before any frame has run there is one row, which is what the line was.
+    fn row_starts(&self) -> Vec<usize> {
+        if self.prompt_room == 0 {
+            return vec![0];
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        crate::tui::view::prompt_rows(&chars, self.prompt_room)
+    }
+
+    /// The index of the row `cursor` is drawn on; a cursor at a row's end belongs to the next one.
+    fn row_of(starts: &[usize], cursor: usize) -> usize {
+        starts.partition_point(|&s| s <= cursor).saturating_sub(1)
+    }
+
+    /// The cells between a row's start and `at`, the same arithmetic the drawing uses.
+    fn cells_from(chars: &[char], starts: &[usize], row: usize, at: usize) -> usize {
+        chars[starts[row]..at.min(chars.len())]
+            .iter()
+            .map(|ch| unicode_width::UnicodeWidthChar::width(*ch).unwrap_or(0))
+            .sum()
+    }
+
+    /// The character `col` cells into `row`, or the row's end when it is shorter than that.
+    fn at_column(chars: &[char], starts: &[usize], row: usize, col: usize) -> usize {
+        let end = starts.get(row + 1).copied().unwrap_or(chars.len());
+        let mut used = 0usize;
+        let mut at = starts[row];
+        while at < end {
+            let w = unicode_width::UnicodeWidthChar::width(chars[at]).unwrap_or(0);
+            if used + w > col {
+                break;
+            }
+            used += w;
+            at += 1;
+        }
+        at
+    }
+
+    /// `⌃↑`: the drawn row above, at the same column where that row is long enough (`#1302`).
+    pub fn move_row_up(&mut self) {
+        let starts = self.row_starts();
+        let row = Self::row_of(&starts, self.cursor);
+        if row == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let col = Self::cells_from(&chars, &starts, row, self.cursor);
+        self.cursor = Self::at_column(&chars, &starts, row - 1, col);
+    }
+
+    /// `⌃↓`: the drawn row below, at the same column where that row is long enough.
+    pub fn move_row_down(&mut self) {
+        let starts = self.row_starts();
+        let row = Self::row_of(&starts, self.cursor);
+        if row + 1 >= starts.len() {
+            return;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let col = Self::cells_from(&chars, &starts, row, self.cursor);
+        self.cursor = Self::at_column(&chars, &starts, row + 1, col);
+    }
+
+    /// `Home`: the start of the drawn row the cursor is on (`#1302`). `⌃A` is still [`App::home`],
+    /// the start of the whole message.
+    pub fn home_row(&mut self) {
+        let starts = self.row_starts();
+        self.cursor = starts[Self::row_of(&starts, self.cursor)];
+    }
+
+    /// `End`: the end of the drawn row the cursor is on. `⌃E` is still [`App::end`].
+    pub fn end_row(&mut self) {
+        let starts = self.row_starts();
+        let row = Self::row_of(&starts, self.cursor);
+        self.cursor = starts
+            .get(row + 1)
+            .copied()
+            .unwrap_or_else(|| self.input.chars().count());
     }
 
     pub fn move_left(&mut self) {

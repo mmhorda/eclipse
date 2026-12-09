@@ -5288,9 +5288,20 @@ stops the run.
 | `esc`, `⌃C` | stop the run in flight; while an approval is on screen, `esc` denies that one call instead (the run goes on); on an empty line, clear what you typed |
 | `⌃D` | quit (deletes forward if the line is not empty) |
 | `↑` `↓` | previous/next prompt from history |
+| `⌃←` `⌃→` | back/forward a word — across a run of letters, spaces or punctuation, landing on the boundary |
+| `⌃Backspace` `⌃Delete` | delete back/forward to that boundary; a paste chip goes whole |
+| `⌃↑` `⌃↓` | up/down a row of the prompt, keeping the column where that row is long enough |
 | the wheel, `⇧PageUp` `⇧PageDown` | scroll the transcript — it is the terminal's own scrollback, not a viewport this program draws |
-| `⌃A` `⌃E` `⌃U` `⌃K` | start/end of line, clear line, cut to end |
+| `Home` `End` | start/end of the drawn row the cursor is on |
+| `⌃A` `⌃E` `⌃U` `⌃K` | start/end of the whole message, clear line, cut to end |
 | `⌃L` | clear the transcript |
+
+A line wider than the pane wraps onto the next drawn row: no newline is inserted, so `Enter` still
+sends exactly what was typed and nothing is added to the message. The prompt grows to **ten rows**,
+or a third of the screen when that is smaller, and past that it scrolls inside itself with the
+cursor's row always in view — the transcript above gives up those rows, so a long prompt shortens
+the conversation on screen rather than pushing it off. The height is counted in cells, so a line of
+wide characters wraps where the terminal would wrap it.
 
 The composer refuses a second prompt while a run is in flight (the session is being written
 to); `esc` stops the run and your text stays. A prompt interrupted with `esc` stays in the
@@ -5459,7 +5470,8 @@ says so.
 
 Scroll back with your **wheel**, your terminal's scroll keys, or whatever else your terminal binds —
 the transcript is in its scrollback, so it moves like any other output. `↑`/`↓` walk the **prompt
-history**; `Home`/`End` stay on the line under the cursor. The interface keeps no view of its own to
+history**; `⌃↑`/`⌃↓` walk the rows the prompt itself wraps onto, and `Home`/`End` stay on the drawn
+row under the cursor while `⌃A`/`⌃E` are still the whole message. The interface keeps no view of its own to
 scroll, and holds no selection: highlighting, `Ctrl+Shift+C`, `Ctrl+Shift+V`, `Ctrl+Shift+Insert` and
 the right-click menu are the terminal's.
 
@@ -5471,8 +5483,10 @@ becomes a chip:
 ```
 
 The text is kept aside and put back when you press enter, so the model receives what you pasted
-while the composer stays one line. `backspace` immediately after a chip deletes the whole thing and
-the text with it. Short single-line pastes — a path, a model name, a word — go straight into the
+while the composer shows a single chip — the chip wraps with the rest of the line now, so the prompt
+no longer scrolls sideways to keep it in view, and the text behind it never lands in the prompt.
+`backspace` or `⌃Backspace` immediately after a chip deletes the whole thing and the text with it,
+and the word keys never stop inside its label. Short single-line pastes — a path, a model name, a word — go straight into the
 line, because that is what a person pasting those means.
 
 ## What the CLI shows you

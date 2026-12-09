@@ -3494,6 +3494,18 @@ with the next frame — and `paint` prints everything between `line_offset_of(pr
 there are no scroll keys left: the transcript above the composer is the terminal's, and its own keys
 move through it. ↑/↓ are the **prompt history** again, which is what they were before any of this.
 
+**The composer's height is the wrap, not a constant** (`#1302`). The line is soft-wrapped at the
+pane width in cells — `prompt_rows`, the same cell arithmetic as `prompt_window`, because counting
+`char`s is what put the cursor in the wrong place on wide characters (`#409`) — and the layout is
+asked for that many rows (`Constraint::Length`), with the transcript above it holding `Min(0)`, so
+the rows come out of the conversation on screen instead of off the bottom of it. The cap is
+`min(10, frame / 3)`: ten is the largest share of a screen a prompt should ever have (a third of
+thirty rows), and a third is the most it may take of a short one — in the thirteen-row inline
+region that third is four rows, so the ten only binds on a taller frame. Past the cap the composer
+scrolls inside itself (`top = cursor_row + 1 - visible`), which is why the cursor's row is the one
+always kept, and why no newline is ever inserted: `Enter` still submits exactly what was typed. No
+character is dropped or duplicated by the wrap, so the drawn rows and the line are the same text.
+
 **A long answer is handed over while it streams** (`#837`). A reply is the one block that can grow
 past the region: reasoning is folded to a preview and a count, and a tool call is a handful of lines.
 It used to stay whole in the region until it finished, which meant a thirty-line answer was cropped to
