@@ -9138,3 +9138,166 @@ fn the_first_frame_does_not_wait_for_mcp() {
         "the server never answered, so it cannot have settled: {text:?}"
     );
 }
+
+/// A server that writes its pid down as soon as it is spawned, then answers the handshake.
+///
+/// `#1268`: the opening pane used to build its own registry, and a fresh `Plugins` owns a fresh
+/// server cache, so every `[[mcp]]` entry was started a second time and kept running beside the
+/// first for the whole session. Counting spawns is the one thing that can tell one registry from
+/// two — the second one is silent, because its `Plugins` carries no progress sink.
+const COUNTING_MCP: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+with open(sys.argv[1], "a") as f:
+    f.write("%d\n" % os.getpid())
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}},
+              "serverInfo": {"name": "counting", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "count_me", "description": "Fixture tool",
+             "inputSchema": {"type": "object", "properties": {}}}]}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+"#;
+
+/// `#1268`: one registry per process means one process per stdio server. The stub appends its pid
+/// to a marker file when it is spawned; the interface is driven through a pty until its welcome
+/// pane is on screen, and the marker must hold exactly one line.
+#[cfg(unix)]
+#[test]
+fn the_opening_pane_starts_no_second_registry() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    let marker = home.path().join("spawned");
+    let script = home.path().join(".eclipse/plugins/counting/server.py");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, COUNTING_MCP).unwrap();
+    write_plugin(
+        home.path(),
+        "counting",
+        &format!(
+            "name = \"counting\"\n\n[[mcp]]\nname = \"counting\"\ncommand = \"python3\"\n\
+             args = [\"{}\", \"{}\"]\ntimeout_secs = 15\n",
+            script.display(),
+            marker.display()
+        ),
+    );
+    write_config(home.path(), "[plugins]\nenabled = [\"counting\"]\n");
+
+    let (master, slave) = pty();
+    // A fresh pty has no window, and ratatui draws nothing into a 0x0 area: give it the size a
+    // terminal would have.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    size.ws_row = 45;
+    size.ws_col = 120;
+    // SAFETY: `TIOCSWINSZ` reads one `winsize` from this process for the descriptor we own.
+    let rc = unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &size) };
+    assert_eq!(
+        rc,
+        0,
+        "could not size the pty: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+
+    let screen = Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let screen = Arc::clone(&screen);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut answered = 0usize;
+            loop {
+                // SAFETY: one read into a buffer of the length given, on the master side this
+                // thread owns.
+                let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+                let mut full = screen.lock().unwrap();
+                full.push_str(&chunk);
+                // ratatui asks where the cursor is at init (`ESC[6n`) and refuses to start
+                // without an answer. A pty is not a terminal, so this test has to be one.
+                let queries = full.matches("\u{1b}[6n").count();
+                let asking = queries > answered;
+                if asking {
+                    answered = queries;
+                }
+                drop(full);
+                if asking {
+                    let reply = "\u{1b}[1;1R";
+                    let reply = reply.as_bytes();
+                    // SAFETY: one write of a fixed buffer to a descriptor this thread owns.
+                    unsafe { libc::write(master, reply.as_ptr() as *const _, reply.len()) };
+                }
+            }
+            // SAFETY: the reader owns the master side for its whole life.
+            unsafe { libc::close(master) }
+        });
+    }
+
+    // Wait for the welcome pane, then for the spawn count to stop moving: a second registry is
+    // built on the same path, milliseconds after the first, and the pane is drawn after both.
+    let began = std::time::Instant::now();
+    let mut last = 0usize;
+    let mut stable = std::time::Instant::now();
+    let mut text = String::new();
+    while began.elapsed() < Duration::from_secs(30) {
+        text = screen.lock().unwrap().clone();
+        let count = std::fs::read_to_string(&marker)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+        if count != last {
+            last = count;
+            stable = std::time::Instant::now();
+        } else if (text.contains("/ commands") || text.contains("new session"))
+            && count > 0
+            && stable.elapsed() > Duration::from_millis(700)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        text.contains("/ commands") || text.contains("new session"),
+        "the pane never drew, so nothing was proved: {text:?}"
+    );
+    assert_eq!(
+        last,
+        1,
+        "the stub was spawned {last} times; one registry is one process (pane seen: {})",
+        text.contains("counting")
+    );
+}
