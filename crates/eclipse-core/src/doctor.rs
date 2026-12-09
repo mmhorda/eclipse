@@ -191,7 +191,100 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_dashboard_auth(cfg, env, &mut found);
     check_config_version(cfg, env, &mut found);
     check_context_rail(cfg, &mut found);
+    check_judge(cfg, env, &mut found);
     found
+}
+
+/// How many of the newest sessions the judge row reads (`#1310`). The count is evidence about a
+/// route, not about a session: one turn's ruling says nothing, and a whole install's history says
+/// what the route did a month ago and may not do now.
+const JUDGE_WINDOW_SESSIONS: usize = 20;
+
+/// How many judge rulings must exist before "it never allowed one" is a finding rather than a
+/// small sample.
+const JUDGE_RULINGS_BEFORE_WARNING: usize = 3;
+
+/// A judge route that only ever escalates (`#1310`).
+///
+/// `FAILURES_BEFORE_QUIET` counts answers in the wrong *form* — a timeout, a dead route — so a
+/// judge that returns a well-formed `escalate` for every gated call is never quieted and no
+/// surface says a turn cost the person a card per call. The evidence already exists: every ruling
+/// is a row in `approval_log` with `by = judge`, and `SessionStore::approval_log` reads it.
+///
+/// **Why the log and not the route.** `doctor` makes no network call — asking the route a question
+/// nobody asked for would be a second model bill and a second place private content goes, and it
+/// would answer a hypothetical rather than report what happened. What the route already did to
+/// this person is the honest evidence.
+///
+/// Silent when the judge allowed something in its window (a working judge asked to be careful is
+/// not a defect), and silent on an install with no judge history.
+fn check_judge(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    if cfg.cli.approval != crate::config::Approval::Smart {
+        // No judge is consulted, so a row about one would be about nothing.
+        return;
+    }
+    let Ok(dir) = cfg.sessions_dir(env) else {
+        return;
+    };
+    let store = crate::session::SessionStore::new(dir);
+    let Ok(mut sessions) = store.list() else {
+        return;
+    };
+    // `list` puts pinned rows first; a pinned session from last month is not the newest evidence
+    // of what the route does today.
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+    sessions.truncate(JUDGE_WINDOW_SESSIONS);
+
+    let (mut ruled, mut escalated, mut allowed) = (0usize, 0usize, 0usize);
+    let mut named: Vec<String> = Vec::new();
+    for session in &sessions {
+        let Ok(rows) = store.approval_log(&session.id) else {
+            continue;
+        };
+        let judge_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.by == crate::approvals::DECIDED_BY_JUDGE)
+            .collect();
+        if judge_rows.is_empty() {
+            continue;
+        }
+        named.push(session.id.clone());
+        for row in judge_rows {
+            ruled += 1;
+            match row.decision {
+                crate::approvals::Decision::Allow => allowed += 1,
+                crate::approvals::Decision::Defer => escalated += 1,
+                crate::approvals::Decision::Deny(_) => {}
+            }
+        }
+    }
+    if allowed > 0 || ruled < JUDGE_RULINGS_BEFORE_WARNING {
+        return;
+    }
+    let where_ = match named.len() {
+        0 => "no session".to_string(),
+        1 => format!("session {}", named[0]),
+        n => {
+            let first: Vec<&str> = named.iter().take(3).map(String::as_str).collect();
+            format!("{n} sessions ({})", first.join(", "))
+        }
+    };
+    found.push(
+        Finding::new(
+            Level::Warn,
+            "judge",
+            format!(
+                "`[cli] approval = \"smart\"` and the judge escalated {escalated} of {ruled} gated \
+                 call(s) in the newest {where_} and allowed none — a route that answers \
+                 `escalate` for everything is a card per call, and no reading of the log can \
+                 tell it from a careful judge except by this count"
+            ),
+        )
+        .fix(
+            "point `provider.approver` at a route that can rule on a call, or set \
+             `cli.approval = \"ask\"` until it can",
+        ),
+    );
 }
 
 /// A compaction rail with no headroom (`#1304`).
@@ -1813,6 +1906,106 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 
 #[cfg(test)]
 mod tests {
+    /// `#1310`: fill a store with judge rulings under one `HOME`, so the row reads a real log.
+    fn judge_rows(home: &std::path::Path, rows: &[(&str, usize, &str)]) -> crate::config::Config {
+        let mut cfg = crate::config::Config::default();
+        cfg.cli.approval = crate::config::Approval::Smart;
+        let env = |key: &str| (key == "HOME").then(|| home.display().to_string());
+        let dir = cfg.sessions_dir(&env).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::session::SessionStore::new(dir);
+        for (id, count, decision) in rows {
+            store
+                .append(id, &crate::message::Message::user("write a file"))
+                .unwrap();
+            for i in 0..*count {
+                let answer = match *decision {
+                    "allow" => crate::approvals::Decision::Allow,
+                    _ => crate::approvals::Decision::Defer,
+                };
+                store
+                    .log_decision(
+                        id,
+                        &crate::approvals::Pending::new(
+                            format!("c{i}"),
+                            "write_file",
+                            "write x.txt".into(),
+                            r#"{"path":"x.txt"}"#.into(),
+                        ),
+                        &answer,
+                        Some("it writes outside the working directory"),
+                        crate::approvals::DECIDED_BY_JUDGE,
+                    )
+                    .unwrap();
+            }
+        }
+        cfg
+    }
+
+    fn judge_findings(cfg: &crate::config::Config, home: &std::path::Path) -> Vec<Finding> {
+        let env = |key: &str| (key == "HOME").then(|| home.display().to_string());
+        let mut found = Vec::new();
+        check_judge(cfg, &env, &mut found);
+        found
+    }
+
+    /// `#1310`: a route that answers `escalate` for everything is named, by count and by the
+    /// sessions it did it in — and the row only exists because the log is read, since `check` makes
+    /// no network call and nothing else records this.
+    #[test]
+    fn a_judge_that_only_escalates_is_named_with_its_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = judge_rows(
+            home.path(),
+            &[("111-1", 2, "escalate"), ("222-2", 1, "escalate")],
+        );
+        let found = judge_findings(&cfg, home.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            matches!(found[0].level, Level::Warn),
+            "{:?}",
+            found[0].level
+        );
+        let said = &found[0].detail;
+        assert!(said.contains("3 of 3"), "{said}");
+        assert!(said.contains("111-1") && said.contains("222-2"), "{said}");
+        assert!(
+            found[0]
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("provider.approver"),
+            "a finding carries the thing to change: {:?}",
+            found[0].fix
+        );
+    }
+
+    /// The other half: one `allow` in the window means the judge is ruling, and a careful judge is
+    /// not a defect — the row must stay silent, as it must on an install with no history at all.
+    #[test]
+    fn a_judge_that_allowed_something_is_silent() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = judge_rows(
+            home.path(),
+            &[("111-1", 2, "escalate"), ("222-2", 1, "allow")],
+        );
+        assert!(
+            judge_findings(&cfg, home.path()).is_empty(),
+            "one allow is a working judge"
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        let no_history = judge_rows(empty.path(), &[]);
+        assert!(
+            judge_findings(&no_history, empty.path()).is_empty(),
+            "no rulings is not a weak judge"
+        );
+        // And no judge is consulted without `smart`, so there is nothing to report.
+        let mut off = crate::config::Config::default();
+        off.cli.approval = crate::config::Approval::Ask;
+        assert!(judge_findings(&off, empty.path()).is_empty());
+    }
+
     /// `#1304`: a rail at the window is named by both numbers, and a rail that leaves a tenth of
     /// the window free is not a finding at all — doctor is an audit surface, and a warning on a
     /// working config is noise.

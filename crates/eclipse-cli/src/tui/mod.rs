@@ -1178,10 +1178,15 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 l.agent.compress_now();
                                 app.note(
                                     NoteKind::Info,
-                                    "compacted: the next request keeps the first turn and the \
-                                     newest turns and replaces the middle with the compiled \
-                                     handoff; the transcript is unchanged"
-                                        .to_string(),
+                                    format!(
+                                        "compacted: the next request keeps the first turn and the \
+                                         newest turn(s) ({}), and replaces the middle with the \
+                                         compiled handoff; the transcript is unchanged",
+                                        match l.agent.tail_budget() {
+                                            0 => "no token budget".to_string(),
+                                            n => format!("at most {n} estimated tokens"),
+                                        }
+                                    ),
                                 );
                             }
                             Command::New => {

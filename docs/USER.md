@@ -900,6 +900,18 @@ system where a timeout must never read as "carry on". After three failures in on
 stops being consulted for the rest of that turn, so a route that is down costs three timeouts and
 then a normal prompt, not one timeout per call.
 
+**A judge that only ever escalates is reported, not silently obeyed.** A route that answers
+`escalate` for everything is a card per call, and until now nothing said so: the failure counter
+above only counts answers in the wrong *form*, and a well-formed `escalate` is not one. Two
+read-outs close that. `eclipse doctor` has a `judge` row: with `approval = "smart"` it reads the
+judge's rulings in the newest sessions' approval log and warns when there are at least three and
+**none** was an `allow`, naming how many and in which sessions — it goes quiet the moment one call
+was allowed, because a careful judge is not a defect, and it stays quiet on an install with no
+rulings to read. And a turn in which every gated call was escalated, three or more of them, ends
+with one sentence on the answer's own channel naming the count and the judge's first reason — one
+line after the answer, instead of the cards and nothing else. Neither read-out changes what the
+judge is allowed to do: quieting a correct-but-timid judge would turn a card into a silent refusal.
+
 Two limits worth knowing:
 
 - It cannot widen a policy. A tool whose policy is `deny` stays denied; the judge only settles
@@ -4704,10 +4716,22 @@ windows instead of whole: the **head** (the system prompt and the opening turns)
 them — a **compiled handoff**. The transcript on disk is never changed, and the model is told, in
 its system prompt, that earlier conversation is only in the handoff.
 
+The tail is bounded by **size** as well as by that count. `[context] protect_last_tokens` is the
+token budget those turns may spend, newest turn included; left out, it is a quarter of the window
+in force, and `0` means no budget at all — which is exactly what 0.27.0 did before the key existed,
+so an older config never gets worse by being old. A count of turns is not a size: six turns that
+each read a large file and ran a gate can be the whole window on their own, and then the rail is
+already exceeded before compaction is planned. Inside the tail a tool result larger than 2 000
+estimated tokens is sent as its head and its last lines with a `[tool result cut ...]` marker naming
+what was left out — readable, and honest about being cut; the whole result is still in the
+transcript. `eclipse context show` names what the tail spent against its budget, and with `-s
+<id>` what the next request for that session would spend.
+
 That tail is kept **verbatim**, so it is the floor under any compaction: a compaction can drop
 every turn between the first one and the tail, and nothing else. Raise `protect_last_n` for more
 live state; lower it when `/compress` leaves you near the rail, because a turn that ran a dozen
-tools can be most of the window on its own.
+tools can be most of the window on its own — or leave the count alone and set
+`protect_last_tokens`, which stops the tail at a size instead of a number of turns.
 
 The handoff is deterministic, local, no provider request: the user's own asks, the assistant lines
 that carried decision language, files and commands touched, and a log of `[#N]` rows pointing back

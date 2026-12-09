@@ -1949,9 +1949,22 @@ stated window leaves the rail less than a tenth free.
   dropped last of everything, because it is the only part no reader can re-derive, and the status
   becomes `Rejected("the handoff had no room for the section")` with no judgement stored: nothing
   reports bullets a document does not carry.
+- **The tail has a size, not only a count (`#1315`)**: `plan` fills the tail newest-first while
+  **both** hold — at most `protect_last_n` turns, and at most `tail_budget_tokens` of them. The
+  budget comes from `[context] protect_last_tokens`: unset is a quarter of the window in force,
+  `0` is no budget (the 0.27.0 behaviour, down to sending a huge tool result whole), and the newest
+  turn is kept whatever it costs. `Windows::tail_tokens` and `Windows::tail_budget_tokens` carry
+  what the plan spent and against what, so `eclipse context show`, `compact verify|compare` and
+  the `/compress` report name the same numbers the loop used instead of recomputing them. Inside
+  the tail, `assemble` sends a tool result over `TAIL_RESULT_CEILING_TOKENS` (2 000 estimated
+  tokens) as its head and its tail with a marker naming the omission: the marker is paid for out
+  of the same ceiling, and a message carrying pictures is never demoted (the pictures are the
+  cost, and cutting the text would not buy them back).
 - **Manual compaction**: `/compress` (alias `/compact`) sets a process-wide flag, and from the
-  next request on `plan_trim` plans the head plus `protect_last_n` turns verbatim and the middle
-  as the handoff, whatever the budget says. It changes what is *sent*, never the transcript.
+  next request on `plan_trim` plans the head plus `protect_last_n` turns verbatim — still inside
+  `protect_last_tokens`, because the tail is what a person is trying to shrink — and the middle
+  as the handoff, whatever *rail* the budget says. It changes what is *sent*, never the
+  transcript.
 - **Measuring it (`compact::verify`, `eclipse compact verify|compare`)**: the compiler's claims
   are checked mechanically, with no provider call and no write to the session.
   `verify::measure` compiles the middle once (`--determinism`: twice, from a fresh `Options` each
@@ -2583,6 +2596,22 @@ Decisions the shape is built around:
   as `policy`: `--yes` and a cron tick are rules, and the sentence a refusal produces says so
   instead of putting words in a person's mouth. A deferral is not logged twice: the waiting row is
   the loop's, and the decision is written when `eclipse approve` answers it.
+- **A judge that escalates everything is visible (`#1310`).** `FAILURES_BEFORE_QUIET` counts
+  answers in the wrong *form*, so a well-formed `escalate` for every call was never quieted and
+  nothing said a turn cost a card per call. Two read-outs over data that already exists:
+  `judge::Tally` (per run, shared with the agent) counts `asked` / `escalated` / `allowed`, and
+  `Agent::run_checked` emits **one** `AgentEvent::Delta` after a successful run when every gated
+  call escalated and there were at least `ESCALATIONS_BEFORE_A_SENTENCE` (3) of them. Delta and not
+  a sentence on `RunResult.reply`: `ui::Printer` drops the settled `Message` once `streamed` is
+  true, so a late reply sentence reaches nobody — the same rule the verify gate follows.
+  `doctor`'s `check_judge` reads `SessionStore::approval_log` across the newest
+  `JUDGE_WINDOW_SESSIONS` (20) sessions by `updated_ms` and warns when the judge has at least
+  `JUDGE_RULINGS_BEFORE_WARNING` (3) rulings and no `allow` among them. **It reads the log rather
+  than sampling the route** because `check` makes no network call: asking the route a question
+  nobody asked for is a second model bill and a second place private content goes, and it would
+  answer a hypothetical where the log answers what the route did to this person. `SessionStore::list`
+  sorts pinned sessions first, so the row re-sorts by activity — a pinned session from last month
+  is not the newest evidence about a route.
 
 ## One route per housekeeping job (#799)
 

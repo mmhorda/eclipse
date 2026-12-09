@@ -51,6 +51,9 @@ pub fn window(cfg: &Config, session: &str, chars: Option<usize>) -> Result<Windo
         agent.context_budget(),
         agent.tool_spec_tokens(),
         cfg.context.protect_last_n.max(1),
+        // `#1315`: the harness plans against the same tail budget the loop does, or the numbers
+        // it reports are about a request nobody sends.
+        agent.tail_budget(),
     );
     let plan = store.plan(session)?;
     let budget = chars.unwrap_or_else(|| agent.handoff_budget());

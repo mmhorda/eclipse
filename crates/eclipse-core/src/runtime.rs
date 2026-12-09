@@ -390,6 +390,9 @@ pub struct Agent {
     /// Turns kept verbatim at the tail when a request no longer fits; the first turn is kept
     /// whole as well when what is left can pay for it.
     protect_last_n: usize,
+    /// How much those turns may cost, in estimated tokens (`#1315`): unset means a quarter of the
+    /// window in force, `0` means the turn count is the only bound — the 0.27.0 behaviour.
+    protect_last_tokens: Option<usize>,
     /// Share of the window at which a request is compacted when no explicit budget is set.
     /// 0 turns the threshold off.
     compact_at: f64,
@@ -963,6 +966,7 @@ impl Agent {
             workspace_root: std::path::PathBuf::from("."),
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            protect_last_tokens: None,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
             handoff_chars: 6_000,
@@ -1175,12 +1179,24 @@ impl Agent {
         let policy = crate::config::ContextPolicyConfig {
             compact_at: self.compact_at,
             protect_last_n: self.protect_last_n,
+            protect_last_tokens: self.protect_last_tokens,
             judge: self.judge,
             judge_timeout_secs: self.judge_timeout.as_secs(),
             window_tokens: self.window_tokens,
             handoff_chars: self.handoff_chars,
         };
         policy.budget_for(self.context_window())
+    }
+
+    /// The tokens the protected tail may spend (`#1315`): `context.protect_last_tokens` when a
+    /// number was written, else a quarter of the window in force, else 0 — "no budget" — when no
+    /// window is known, because a budget derived from a window nobody stated would be a guess.
+    pub fn tail_budget(&self) -> usize {
+        match self.protect_last_tokens {
+            None => self.context_window() / 4,
+            Some(0) => 0,
+            Some(tokens) => tokens,
+        }
     }
 
     /// True when a number was written in `provider.context_budget_tokens`, which wins over
@@ -1282,6 +1298,13 @@ impl Agent {
 
     /// `[context]`: the share of the model's window at which a request is compacted, the
     /// turns kept verbatim at the tail, and a window to assume when nobody advertises one.
+    /// The token budget for the verbatim tail (`#1315`). `None` is the key's shipped state —
+    /// a quarter of the window in force — and `Some(0)` turns the budget off.
+    pub fn with_tail_budget(mut self, protect_last_tokens: Option<usize>) -> Self {
+        self.protect_last_tokens = protect_last_tokens;
+        self
+    }
+
     pub fn with_context_policy(
         mut self,
         compact_at: f64,
@@ -2434,6 +2457,9 @@ impl Agent {
             cfg.context.window_tokens,
             cfg.context.handoff_chars,
         )
+        // `#1315`: the tail's size, as well as its turn count. Passed here rather than read in the
+        // loop, so the value the plan used and the value a read-out names are the same one.
+        .with_tail_budget(cfg.context.protect_last_tokens)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_autotitle(cfg.sessions.autotitle)
         .with_verify_gate(cfg.agent.verify_gate, cfg.workspace_root(env))
@@ -3640,6 +3666,10 @@ Rules, and an answer that breaks them is thrown away whole:
             store: self.store.clone(),
             session: session_id.clone(),
         };
+        // `#1310`: the judge's own counters for this run, handed in so the turn can say that it
+        // escalated every gated call. Outside the `if` because a run with no judge must still have
+        // something to read after it — an empty tally says nothing, which is right.
+        let judge_tally = std::sync::Arc::new(crate::judge::Tally::default());
         let approver = if self.judge_approvals && logged.can_ask() {
             // Best effort: a bookkeeping failure must never turn an approval into a refusal.
             let store = self.store.clone();
@@ -3659,7 +3689,8 @@ Rules, and an answer that breaks them is thrown away whole:
                 self.judge_timeout,
                 &logged,
             )
-            .with_log(log);
+            .with_log(log)
+            .with_tally(judge_tally.clone());
             &judgement as &dyn Approver
         } else {
             &logged as &dyn Approver
@@ -3690,6 +3721,14 @@ Rules, and an answer that breaks them is thrown away whole:
             "gen_ai.user_prompt" = if self.trace_content { tracing::field::display(prompt) } else { tracing::field::display("<hidden>") },
         );
         let result = tracing::Instrument::instrument(self.drive(&ctx, &mut turns), invoke).await;
+        // `#1310`: a turn the judge escalated whole is said once, on the run's own text channel.
+        // `AgentEvent::Delta` and not a sentence appended to `RunResult.reply`: the CLI drops the
+        // settled message once the answer has streamed, so a sentence on the reply reaches nobody.
+        if result.is_ok() {
+            if let Some(line) = judge_tally.sentence() {
+                on_event(AgentEvent::Delta(line));
+            }
+        }
         // One place reports how the run ended, whichever path got here: a hook that audits or
         // cleans up should not have to be called from five return points.
         let failure = result.as_ref().err().map(|e| e.to_string());
@@ -3993,7 +4032,12 @@ Rules, and an answer that breaks them is thrown away whole:
                 .compact_forced
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                crate::context::plan_forced(&system, &history, self.protect_last_n)
+                crate::context::plan_forced(
+                    &system,
+                    &history,
+                    self.protect_last_n,
+                    self.tail_budget(),
+                )
             } else {
                 crate::context::plan_windows(
                     &system,
@@ -4001,6 +4045,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     self.context_budget(),
                     spec_tokens,
                     self.protect_last_n,
+                    self.tail_budget(),
                 )
             };
             let trimmed = windows.dropped;
@@ -7919,6 +7964,102 @@ mod tests {
             "the judge handed it to a person"
         );
         assert_eq!(log[2].by, crate::approvals::DECIDED_BY_JUDGE);
+    }
+
+    /// A front that can ask and answers every card with `Allow` — what a person at the terminal
+    /// does when the judge escalated three times in one turn and they let all three through.
+    struct Permissive;
+
+    #[async_trait]
+    impl Approver for Permissive {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            crate::approvals::Decision::Allow
+        }
+
+        fn can_ask(&self) -> bool {
+            true
+        }
+    }
+
+    /// `#1310`: a turn in which the judge escalated **every** gated call says so once, after the
+    /// answer — the person was handed three cards, and nothing used to tell them why.
+    #[tokio::test]
+    async fn a_turn_that_escalated_every_gated_call_says_so_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            write_call("c2", "two.txt"),
+            write_call("c3", "three.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![
+            Ok("escalate: it writes outside the working directory".into()),
+            Ok("escalate: it writes outside the working directory".into()),
+            Ok("escalate: it writes outside the working directory".into()),
+        ]);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+        let seen = std::sync::Mutex::new(Vec::new());
+        a.run(Some("j1"), "write three files", &Permissive, &|event| {
+            if let AgentEvent::Delta(text) = &event {
+                seen.lock().unwrap().push(text.clone());
+            }
+        })
+        .await
+        .expect("the person allowed every card, so the turn finished");
+        let said: Vec<String> = seen
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter(|text| text.contains("escalated all"))
+            .collect();
+        assert_eq!(said.len(), 1, "one sentence, not one per call: {said:?}");
+        assert!(
+            said[0].contains("all 3 gated calls"),
+            "the sentence names the count: {}",
+            said[0]
+        );
+        assert!(
+            said[0].contains("outside the working directory"),
+            "and the judge's first reason: {}",
+            said[0]
+        );
+    }
+
+    /// And the other half: one escalation in a turn is a careful judge, not a route to name.
+    #[tokio::test]
+    async fn a_turn_with_one_escalation_says_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            write_call("c2", "two.txt"),
+            write_call("c3", "three.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![
+            Ok("allow".into()),
+            Ok("escalate: it writes outside the working directory".into()),
+            Ok("allow".into()),
+        ]);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+        let seen = std::sync::Mutex::new(Vec::new());
+        a.run(Some("j2"), "write three files", &Permissive, &|event| {
+            if let AgentEvent::Delta(text) = &event {
+                seen.lock().unwrap().push(text.clone());
+            }
+        })
+        .await
+        .expect("the run finished");
+        let said: Vec<String> = seen
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter(|text| text.contains("escalated all"))
+            .collect();
+        assert!(said.is_empty(), "one card is not a weak judge: {said:?}");
     }
 
     /// `#831`: a card a person answers is on the record. No `approvals` row is involved — that

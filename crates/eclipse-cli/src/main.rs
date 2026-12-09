@@ -1889,11 +1889,15 @@ async fn repl(
                 agent.compress_now();
                 println!(
                     "{}",
-                    out.dim(
+                    out.dim(&format!(
                         "compacted: from the next request on, the first turn and the newest turns \
-                         stay verbatim and everything between them is the compiled handoff. The \
-                         transcript on disk is unchanged"
-                    )
+                         stay verbatim ({}), and everything between them is the compiled \
+                         handoff. The transcript on disk is unchanged",
+                        match agent.tail_budget() {
+                            0 => "no token budget".to_string(),
+                            n => format!("at most {n} estimated tokens"),
+                        }
+                    ))
                 );
                 continue;
             }
@@ -2143,12 +2147,15 @@ fn windows_for(
     let fixed = Agent::from_config(cfg)
         .map(|a| a.tool_spec_tokens())
         .unwrap_or(0);
+    // `#1315`: what the tail may spend, from the same config the request will be planned with.
+    let tail_budget = cfg.context.tail_budget_for(cfg.context.window_tokens);
     let w = eclipse_core::context::plan_windows(
         &system,
         &history,
         budget,
         fixed,
         cfg.context.protect_last_n.max(1),
+        tail_budget,
     );
     let total: usize = history
         .iter()
@@ -2156,19 +2163,32 @@ fn windows_for(
         .sum();
     if !w.drops_anything() {
         return Ok(format!(
-            "{} message(s), ~{} estimated tokens: everything fits",
+            "{} message(s), ~{} estimated tokens: everything fits (tail budget {})",
             history.len(),
-            total + fixed + eclipse_core::context::estimate_message_tokens(&system)
+            total + fixed + eclipse_core::context::estimate_message_tokens(&system),
+            match tail_budget {
+                0 => "none: only the turn count bounds the tail".to_string(),
+                n => format!("{n} estimated tokens"),
+            }
         ));
     }
     Ok(format!(
         "{} message(s); head {} verbatim, middle {} turn(s) / {} message(s) dropped, \
-         tail {} verbatim",
+         tail {} verbatim ({})",
         history.len(),
         w.head_end,
         w.dropped.turns,
         w.dropped.messages,
-        history.len() - w.tail_start
+        history.len() - w.tail_start,
+        // `#1315`: this is the read-out that answers "why did the tail stop" — a count of turns
+        // alone cannot say, and the budget can be 0 (a stated window with the key at `0`).
+        match w.tail_budget_tokens {
+            0 => format!(
+                "{} estimated tokens, no token budget: only the turn count bounds it",
+                w.tail_tokens
+            ),
+            budget => format!("{} of {budget} estimated tokens", w.tail_tokens),
+        }
     ))
 }
 
@@ -4799,8 +4819,11 @@ async fn real_main() -> Result<()> {
                         ),
                     }
                 );
+                // `#1315`: the budget can end the tail before the turn count does, so the line
+                // names both — otherwise a short tail reads as a bug in the count.
+                let tail_budget = cfg.context.tail_budget_for(window);
                 println!(
-                    "# budget: {} (protect_last_n {} turns verbatim at the tail)",
+                    "# budget: {} (protect_last_n {} turns, {} verbatim at the tail)",
                     match (budget, pinned) {
                         (0, _) => "none: a request is never shortened".to_string(),
                         (b, 0) => format!("{b} estimated tokens"),
@@ -4816,7 +4839,11 @@ async fn real_main() -> Result<()> {
                             cfg.context.compact_at
                         ),
                     },
-                    cfg.context.protect_last_n.max(1)
+                    cfg.context.protect_last_n.max(1),
+                    match tail_budget {
+                        0 => "no token budget".to_string(),
+                        n => format!("at most {n} tokens"),
+                    }
                 );
                 println!(
                     "# judgement: {}",
