@@ -2007,6 +2007,14 @@ per-process cache is a `OnceLock`, so a second caller waits for the first start 
 beginning another one. `mcp list` is unchanged: it *asks* each server in turn, and its table is a
 report, not the registry.
 
+**The pane is painted before the registry exists** (`#1251`). `tui::boot_banner` writes the version,
+the workspace and `starting mcp servers…` while the process is still an ordinary program, so a
+terminal shows its first lines in milliseconds. The registry is built behind them, and
+`Plugins::with_progress` names each server as it starts and each result as it settles — the same
+sentence the Telegram lane already prints for a tool call. `Terminal::enter` then takes a `clear`
+flag: with a banner already on screen it leaves the scrollback alone and draws the live region under
+those lines.
+
 **Why one entry per server.** The manifest has `[[tool]]`, one tool per block, and `[[mcp]]`, one
 *server* per block, because a filesystem server lists fourteen tools and nobody wants fourteen
 blocks that each have to agree on one command line. `kind = "mcp"` on a `[[tool]]` is refused with a

@@ -10,6 +10,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - MCP servers start concurrently, so a registry with four of them waits for the slowest instead of
   the sum. Tool registration keeps declaration order, and the per-process cache waits on a shared
   start instead of holding the map lock through it (`#1251`).
+- The terminal pane is printed before the registry is built, and each MCP server is named as it
+  starts and settles, so the startup wait reads as work instead of a blank screen (`#1251`).
 
 ## [0.25.4] — 2026-12-09
 ### Agent

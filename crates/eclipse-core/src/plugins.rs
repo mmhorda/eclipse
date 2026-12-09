@@ -474,6 +474,39 @@ fn describe_command(spec: &mcp::Spec) -> String {
 /// manifest is reported once rather than retried behind every command.
 type StartedServer = Result<(Arc<crate::mcp::Server>, Vec<crate::mcp::RemoteTool>), String>;
 
+/// Where a server start is named while it is in flight (`#1251`).
+///
+/// A front end that can draw a line passes one; a one-shot run, cron and the gateway pass nothing
+/// and are told nothing. It is a newtype only because the struct it lives on derives `Debug`, which
+/// a boxed closure does not.
+#[derive(Clone, Default)]
+pub struct Progress(Option<Sink>);
+
+/// The boxed sink [`Progress`] holds: one line, from any thread that is starting a server.
+pub type Sink = Arc<dyn Fn(&str) + Send + Sync>;
+
+impl Progress {
+    pub fn to(sink: Sink) -> Self {
+        Self(Some(sink))
+    }
+
+    fn say(&self, line: &str) {
+        if let Some(sink) = &self.0 {
+            sink(line);
+        }
+    }
+}
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Progress(sink)"
+        } else {
+            "Progress(none)"
+        })
+    }
+}
+
 /// Everything that loaded, and everything that did not (with the reason).
 #[derive(Debug, Clone, Default)]
 pub struct Plugins {
@@ -508,6 +541,8 @@ pub struct Plugins {
     /// have queued on this mutex and cost the same sum of wall clock. The `OnceLock` in the slot is
     /// what makes a second caller wait for the first start instead of beginning another one.
     servers: Arc<Mutex<BTreeMap<String, Arc<std::sync::OnceLock<StartedServer>>>>>,
+    /// Where a start in progress is named (`#1251`), or nothing when the caller cannot draw one.
+    progress: Progress,
 }
 
 impl Plugins {
@@ -515,6 +550,12 @@ impl Plugins {
     /// [`load`], before [`Self::tools`] and [`Self::hooks`] copy it into what they build.
     pub fn with_scripts_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.scripts_dir = dir;
+        self
+    }
+
+    /// Where to name a server while it starts (`#1251`). Set before [`Self::tools`].
+    pub fn with_progress(mut self, progress: Progress) -> Self {
+        self.progress = progress;
         self
     }
 
@@ -921,6 +962,8 @@ impl Plugins {
             let handles: Vec<_> = ready
                 .iter()
                 .map(|server| {
+                    self.progress
+                        .say(&format!("starting mcp `{}`", server.spec.name));
                     let spec = server.spec.clone();
                     let base = server.base.clone();
                     scope.spawn(move || self.start(&spec, &base, workspace))
@@ -939,10 +982,16 @@ impl Plugins {
             let (session, tools) = match started {
                 Ok(started) => started,
                 Err(why) => {
+                    self.progress.say(&why);
                     problems.push(why);
                     continue;
                 }
             };
+            self.progress.say(&format!(
+                "mcp `{}`: {} tools",
+                server.spec.name,
+                tools.len()
+            ));
             for remote in tools {
                 let tool = crate::mcp::McpTool::new(Arc::clone(&session), &remote);
                 let name = tool.name().to_string();
@@ -2362,6 +2411,37 @@ policy = "allow"
             problems[1].contains("belongs on a `[[mcp]]` section"),
             "{problems:?}"
         );
+    }
+
+    /// `#1251`: the pane has to be able to say what it is waiting for — every start names itself,
+    /// and every settled start says what it produced.
+    #[test]
+    fn a_start_in_progress_is_named_to_the_sink() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = mcp_plugin(tmp.path(), "");
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&said);
+        let loaded = load(&[dir], &["fs".into()]).with_progress(Progress::to(Arc::new(
+            move |line: &str| {
+                if let Ok(mut lines) = sink.lock() {
+                    lines.push(line.to_string());
+                }
+            },
+        )));
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(tools.len(), 2);
+        let lines = said.lock().unwrap().join("\n");
+        assert!(lines.contains("starting mcp `files`"), "{lines}");
+        assert!(lines.contains("mcp `files`: 2 tools"), "{lines}");
     }
 
     /// A server that will not say hello until another one has started (`#1251`). `ROLE` and `GATE`
