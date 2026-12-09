@@ -474,6 +474,32 @@ pub fn load_reporting(root: &Path) -> Result<(Vec<Job>, Vec<String>)> {
     Ok((jobs, problems))
 }
 
+/// Every name in `context_from` must be a job defined above this one.
+///
+/// A chain that names nothing is a chain that silently hands over no context, and the run looks
+/// exactly like a run whose source was empty (`#1189`). The message says which name is missing.
+///
+/// `#1290`: the rule used to run only when the file was read, so a writer could append a block no
+/// later load could read — and `#405`'s "one malformed block is skipped" then quietly stopped the
+/// whole chain from loading while the file still looked fine. Requiring "exists above me" also
+/// makes a cycle unrepresentable: a job may only name blocks that precede it, so the chain always
+/// walks backwards.
+fn check_context_from(name: &str, context_from: &[String], jobs: &[Job]) -> Result<()> {
+    for from in context_from {
+        if from == name {
+            return Err(Error::Config(format!(
+                "`{name}` asks for its own context; that is `continuity = true`"
+            )));
+        }
+        if !jobs.iter().any(|j| &j.name == from) {
+            return Err(Error::Config(format!(
+                "`{name}` wants the context of `{from}`, and no job above it has that name"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// One `[[job]]` block, or the reason it cannot be run. Split out so a bad block can be skipped
 /// with its own message instead of failing the file (`#405`).
 fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
@@ -497,23 +523,7 @@ fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
             r.name
         )));
     }
-    // A chain that names nothing is a chain that silently hands over no context, and the run looks
-    // exactly like a run whose source was empty (`#1189`). Cheap to catch here, and the message
-    // says which job is missing.
-    for from in &r.context_from {
-        if *from == r.name {
-            return Err(Error::Config(format!(
-                "`{}` asks for its own context; that is `continuity = true`",
-                r.name
-            )));
-        }
-        if !jobs.iter().any(|j| j.name == *from) {
-            return Err(Error::Config(format!(
-                "`{}` wants the context of `{from}`, and no job above it has that name",
-                r.name
-            )));
-        }
-    }
+    check_context_from(&r.name, &r.context_from, jobs)?;
     if !has_prompt && !has_script {
         return Err(Error::Config(format!(
             "`{}` has an empty prompt; a timer with nothing to say is not a job",
@@ -663,6 +673,11 @@ pub fn append_job(root: &Path, job: &Job) -> Result<()> {
             job.name
         )));
     }
+    // `#1290`: the block being appended sits below every job already in the file, so "exists
+    // above me" is exactly this list. Checked here as well as in `to_job_in` because this is the
+    // function that writes: a surface that only knows the shape cannot leave a file no later
+    // `load` can read.
+    check_context_from(&job.name, &job.context_from, &existing)?;
     let path = jobs_path(root);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| Error::io_write(dir, e))?;
@@ -1600,6 +1615,17 @@ impl Draft {
             deliver: self.deliver.clone(),
             schema: self.schema.clone(),
         })
+    }
+
+    /// The same job, with `context_from` proved against the jobs already on disk (`#1290`).
+    ///
+    /// [`to_job`](Self::to_job) is the shape check a surface can make with no root at hand. This
+    /// is the half that needs one, and every writer that has a root calls it before
+    /// [`append_job`], so `add` cannot write a block that makes the next `load` fail.
+    pub fn to_job_in(&self, root: &Path) -> Result<Job> {
+        let job = self.to_job()?;
+        check_context_from(&job.name, &job.context_from, &load(root)?)?;
+        Ok(job)
     }
 
     /// The same job as [`Draft`], for editing: what an editor loads into its form.
@@ -2763,5 +2789,63 @@ mod tests {
             err.contains("a `monitor` needs a URL or a command"),
             "{err}"
         );
+    }
+    /// `#1290`: `add` copied `context_from` through and the reference rule ran only on load, so the
+    /// write produced a file whose every later load failed — and the only way out was editing
+    /// `jobs.toml` by hand while the tick and the dashboard were both broken.
+    #[test]
+    fn a_context_reference_that_names_nothing_is_refused_before_it_is_written() {
+        let root = temp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        append_job(&root, &job("digest", "every 1h")).unwrap();
+
+        let draft = Draft {
+            name: "brief".into(),
+            schedule: "every 2h".into(),
+            prompt: "summarise".into(),
+            context_from: vec!["digest".into()],
+            ..Default::default()
+        };
+        // A valid upstream job still writes and loads.
+        let ok = draft.to_job_in(&root).unwrap();
+        append_job(&root, &ok).unwrap();
+        assert_eq!(load(&root).unwrap().len(), 2);
+        let written = std::fs::read_to_string(jobs_path(&root)).unwrap();
+        assert!(written.contains("context_from = [\"digest\"]"), "{written}");
+
+        // A missing name is named, and nothing is written.
+        let missing = Draft {
+            name: "other".into(),
+            context_from: vec!["nope".into()],
+            ..draft.clone()
+        };
+        let err = missing.to_job_in(&root).unwrap_err().to_string();
+        assert!(err.contains("`nope`"), "{err}");
+        assert!(err.contains("no job above it has that name"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(jobs_path(&root)).unwrap(),
+            written,
+            "a refused add touched the file"
+        );
+
+        // A job that names itself is the same mistake as `continuity = true`.
+        let itself = Draft {
+            name: "brief".into(),
+            context_from: vec!["brief".into()],
+            ..draft.clone()
+        };
+        assert!(itself.to_job_in(&root).is_err());
+
+        // The page builds a `Draft` with no root and calls the shape check only: the write still
+        // refuses, because `append_job` is the last gate before the file.
+        let bypass = Draft {
+            name: "page".into(),
+            context_from: vec!["ghost".into()],
+            ..draft
+        };
+        let shaped = bypass.to_job().expect("shape-only passes");
+        let err = append_job(&root, &shaped).unwrap_err().to_string();
+        assert!(err.contains("`ghost`"), "{err}");
+        assert_eq!(load(&root).unwrap().len(), 2);
     }
 }

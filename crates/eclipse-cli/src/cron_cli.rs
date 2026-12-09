@@ -753,7 +753,9 @@ pub fn add(
         enabled: true,
     }
     // One rule for both front ends: the page submits the same `Draft` and gets the same sentences.
-    .to_job()?;
+    // `#1290`: with the root, so a `context_from` naming a job that is not above this one is
+    // refused here instead of being written into a file the next load cannot read.
+    .to_job_in(root)?;
     // The file's parse is proved inside `append_job` before the write (`ensure_parses`), so a
     // broken block can never replace a file that works. What is left to prove here is that the job
     // reads back as a job: a block that parses but is not a valid entry is skipped by the loader

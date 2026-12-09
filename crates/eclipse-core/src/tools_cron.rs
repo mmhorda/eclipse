@@ -443,7 +443,7 @@ just this conversation."
                     deliver,
                     schema,
                 }
-                .to_job()
+                .to_job_in(&self.root)
                 .map_err(fail)?;
                 cron::append_job(&self.root, &job).map_err(fail)?;
                 // Read it back before claiming it: a file this tool wrote is a file `list` must
