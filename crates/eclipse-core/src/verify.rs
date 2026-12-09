@@ -178,6 +178,10 @@ impl Source {
 /// it is a phase whose result would have been evidence — see [`Phase::is_evidence`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipe {
+    /// What the report calls this project. Absent is allowed: a recipe written by hand, or by a
+    /// model following `skills/verify-recipe/SKILL.md`, is about commands, and a missing name used to
+    /// fail the whole load with `missing field name` (`#1295`).
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub kind: String,
@@ -1907,5 +1911,44 @@ mod tests {
             "the cut landed mid-character: {tail:?}"
         );
         assert!(std::str::from_utf8(tail.as_bytes()).is_ok());
+    }
+
+    /// `#1295`: a recipe with no `name` used to fail the whole load with `missing field name`, which
+    /// is the field the shipped skill's description did not mention.
+    #[test]
+    fn a_recipe_without_a_name_still_loads() {
+        let root = scratch("nameless");
+        std::fs::create_dir_all(root.join(".eclipse")).unwrap();
+        std::fs::write(
+            root.join(RECIPE_FILE),
+            r#"{"version":1,"recipe":{"build":["true"],"test":["true"]}}"#,
+        )
+        .unwrap();
+        let loaded = load(&root)
+            .expect("a nameless recipe is not a parse error")
+            .expect("and it is a recipe");
+        assert_eq!(loaded.name, "", "absent, not invented");
+        assert_eq!(loaded.test, vec!["true".to_string()]);
+    }
+
+    /// `#1295`: the example the skill tells a model to write is a recipe this build loads. It is read
+    /// from the document rather than copied here, so the prose and the parser cannot drift apart
+    /// again — the last drift cost a run its whole recipe.
+    #[test]
+    fn the_skills_example_recipe_parses() {
+        let skill = include_str!("../../../skills/verify-recipe/SKILL.md");
+        let open = skill
+            .find("```json")
+            .expect("the skill shows a recipe as a json block");
+        let body = &skill[open + "```json".len()..];
+        let close = body.find("```").expect("and the block ends");
+        let file: RecipeFile =
+            serde_json::from_str(body[..close].trim()).expect("the example is a recipe");
+        assert_eq!(file.version, 1);
+        assert_eq!(file.recipe.name, "snake");
+        assert!(
+            !file.recipe.test.is_empty(),
+            "the point of the example is a test command"
+        );
     }
 }
