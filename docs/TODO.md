@@ -25,10 +25,12 @@ milestone below carries the design decisions already made so they are not re-lit
   gateway carrying the OpenAI-compatible `/v1/chat/completions` endpoint, the dashboard and the
   scheduled upgrade check on one pid, with both upgrade channels and four crates on crates.io.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**. Every
-  tag from `v0.1.0` to `v0.24.0` is a GitHub release carrying an x86_64 Linux tarball and
-  `SHA256SUMS`. All four crates are on crates.io from **0.13.2** onward, but the newest published
-  set is **0.22.1**: publishing is a separate step, done when it is worth it, not on every
-  release (`#241`). The repository is the only remote copy, so a push is the backup, and the
+  tag from `v0.1.0` to `v0.28.0` is a GitHub release carrying an x86_64 Linux tarball and
+  `SHA256SUMS`. All four crates are on crates.io from **0.13.2** onward and the set is current
+  through **0.28.0**, published bottom-up — `eclipse-core` → `eclipse-web` → `eclipse-cli` →
+  `eclipse-gateway` — from the tag (`#241`). The CLI's *package* is `eclipse-cli` and its binary
+  is `eclipse`: the bare `eclipse` name on crates.io belongs to an unrelated project, so
+  `cargo install eclipse-cli` is what a stranger types. The repository is the only remote copy, so a push is the backup, and the
   update notice works because the release API answers without a token.
 - **What the work is now:** not milestones. The `agy` audit turned the loop, the surfaces and the
   docs over line by line and filed **228 issues**; every one of them is closed, and so is the rest
@@ -1043,7 +1045,7 @@ belonged.
 recurring prompt accumulates context instead of starting cold each time), and per-job `[agent]
 max_iterations`. Neither is in the file format yet. macOS and Windows
 binaries, and `[update]`'s release-channel check, follow the repository going public. Deferred:
-crates.io (needs a registry decision), distro packaging.
+distro packaging.
 
 Done when: a clean machine can `git clone` → `./install.sh` → `eclipse --version`; uninstall
 leaves nothing behind but config; a tag produces a release with binaries.
