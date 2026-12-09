@@ -3924,6 +3924,10 @@ Rules, and an answer that breaks them is thrown away whole:
         // the retry can happen: the run then reports the parse error rather than a budget error it
         // did not really hit.
         let mut schema_miss: Option<(String, String)> = None;
+        // `#1277`: the sentence of the last failing gate, held for the same reason — a retry that
+        // asks for a turn the budget does not have would otherwise be reported as a budget error,
+        // and the phase that failed is what went wrong.
+        let mut gate_miss: Option<String> = None;
         // `#1229` part B: the paths this run wrote, and how many times the verify gate has handed
         // a failure back. Both outlive a turn, because a retry *is* another turn.
         let mut wrote: Vec<std::path::PathBuf> = Vec::new();
@@ -4367,7 +4371,8 @@ Rules, and an answer that breaks them is thrown away whole:
                         self.store
                             .append(session_id, &Message::assistant(sentence.clone()))?;
                     }
-                    crate::verify_gate::Decision::Retry(note) => {
+                    crate::verify_gate::Decision::Retry { note, sentence } => {
+                        gate_miss = Some(sentence);
                         let note = Message::user(note);
                         self.store.append(session_id, &note)?;
                         history.push(note);
@@ -4645,6 +4650,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 retrying: false,
             });
             return Err(Error::Unparsed { error, reply });
+        }
+        // `#1277`: the gate handed the model a failure and asked for a turn; the run had none left.
+        // The failure is the result — naming the phase and its tail — not the count it ran into.
+        if let Some(sentence) = gate_miss {
+            return Err(Error::Stopped(sentence));
         }
         Err(Error::MaxIterations(budget))
     }
@@ -9979,5 +9989,88 @@ memory = {memory:?}
         );
         assert_eq!(written_path("write_file", "refused: nope"), None);
         assert_eq!(written_path("shell", "wrote 12 bytes to /w/x"), None);
+    }
+
+    /// `#1277`: a `block` gate that spends its last turn hands the model a failure and then has no
+    /// request left to read the answer. The run used to end on `MaxIterations`, which is the one
+    /// thing that was not wrong: the recipe failed, and the phase that failed is what the person
+    /// has to be told.
+    #[tokio::test]
+    async fn a_block_gate_that_spent_its_last_turn_reports_the_failing_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse/environment.json"),
+            r#"{"version":1,"recipe":{"name":"fixture","build":["true"],
+                "test":["echo broken-assertion && exit 1"]}}"#,
+        )
+        .unwrap();
+        let args = serde_json::json!({ "path": "index.html", "content": "<p>x</p>" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            2,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Block, ws.clone());
+        let err = a
+            .run(None, "build it", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("does not pass"),
+            "the failure is the result: {message}"
+        );
+        assert!(
+            message.contains("`test` phase"),
+            "and it names the phase: {message}"
+        );
+        assert!(
+            message.contains("broken-assertion"),
+            "and the line that failed: {message}"
+        );
+        assert!(
+            !message.contains("iterations"),
+            "the budget is not what went wrong: {message}"
+        );
+        assert!(!matches!(err, Error::MaxIterations(_)));
+    }
+
+    /// The other half: no gate sentence pending, no change. A run that never reached the gate still
+    /// reports the budget, because the budget is all there is to report.
+    #[tokio::test]
+    async fn a_run_with_no_gate_sentence_still_reports_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let args = serde_json::json!({ "path": "index.html", "content": "<p>x</p>" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![tool_call("c1", "write_file", &args)]),
+            dir.path(),
+            1,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Block, ws.clone());
+        let err = a
+            .run(None, "build it", &DenyAll, &|_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::MaxIterations(1)),
+            "a run that never reached the gate still ran out of turns: {err:?}"
+        );
     }
 }

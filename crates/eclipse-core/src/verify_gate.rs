@@ -97,8 +97,12 @@ pub enum Decision {
     Silent,
     /// Add this sentence to the answer the run is about to give.
     Notify(String),
-    /// Not finished: hand this back to the model as a user message and let it work.
-    Retry(String),
+    /// Not finished: hand `note` back to the model as a user message and let it work.
+    ///
+    /// `sentence` is the same failure in the words a person reads, kept because the retry may be
+    /// the run's last turn: the loop then has no request left to spend, and reporting the iteration
+    /// budget instead of the phase that failed is a report about the wrong thing (`#1277`).
+    Retry { note: String, sentence: String },
 }
 
 /// Policy: a report and a mode become a decision.
@@ -130,7 +134,10 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
         Verdict::Unverified => Decision::Silent,
         Verdict::Fail => {
             if gate == Gate::Block && report.source.may_block() && attempts < MAX_ATTEMPTS {
-                Decision::Retry(retry_note(report))
+                Decision::Retry {
+                    note: retry_note(report),
+                    sentence: failure_sentence(report),
+                }
             } else {
                 Decision::Notify(failure_sentence(report))
             }
@@ -179,13 +186,14 @@ pub async fn gate(
             let sentence = no_recipe_sentence(&root, workspace);
             return if mode == Gate::Block && *attempts < MAX_ATTEMPTS {
                 *attempts += 1;
-                Decision::Retry(format!(
+                let note = format!(
                     "{sentence}\n\nBefore you finish: declare how this project is checked. Run \
                      `eclipse verify --save` in {} - it proposes only what it can prove, and refuses \
                      to invent a test - or write {} by hand, then say what the verdict was.",
                     root.display(),
                     root.join(verify::RECIPE_FILE).display()
-                ))
+                );
+                Decision::Retry { note, sentence }
             } else {
                 Decision::Notify(sentence)
             };
@@ -216,7 +224,7 @@ pub async fn gate(
         Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, why)),
     };
     let decision = decide(mode, &report, *attempts);
-    if matches!(decision, Decision::Retry(_)) {
+    if matches!(decision, Decision::Retry { .. }) {
         *attempts += 1;
     }
     decision
@@ -529,7 +537,7 @@ mod tests {
         )
         .await;
         match decision {
-            Decision::Retry(note) => {
+            Decision::Retry { note, .. } => {
                 assert!(
                     note.contains("declares no way"),
                     "names the finding: {note}"
@@ -710,11 +718,16 @@ mod tests {
     fn block_hands_a_failing_phase_back_twice_and_then_states_it() {
         let (_root, report) = report_for("blockfail", Some("echo broken && exit 1"));
         let first = decide(Gate::Block, &report, 0);
-        assert!(matches!(first, Decision::Retry(_)), "{first:?}");
-        let Decision::Retry(note) = first else {
+        assert!(matches!(first, Decision::Retry { .. }), "{first:?}");
+        let Decision::Retry { note, sentence } = first else {
             unreachable!()
         };
         assert!(note.contains("do not pass the recipe"), "{note}");
+        // The sentence the reader gets if this retry turns out to be the last turn names the phase
+        // and its output — that is the whole of `#1277`.
+        assert!(sentence.contains("does not pass"), "{sentence}");
+        assert!(sentence.contains("`test` phase"), "{sentence}");
+        assert!(sentence.contains("broken"), "{sentence}");
         assert!(
             note.contains("broken"),
             "the model gets the actual output: {note}"
@@ -722,7 +735,7 @@ mod tests {
 
         let second = decide(Gate::Block, &report, 1);
         assert!(
-            matches!(second, Decision::Retry(_)),
+            matches!(second, Decision::Retry { .. }),
             "a second chance: {second:?}"
         );
 
@@ -764,7 +777,7 @@ mod tests {
                 &AllowAll
             )
             .await,
-            Decision::Retry(_)
+            Decision::Retry { .. }
         ));
         assert_eq!(attempts, 1);
         assert!(matches!(
@@ -778,7 +791,7 @@ mod tests {
                 &AllowAll
             )
             .await,
-            Decision::Retry(_)
+            Decision::Retry { .. }
         ));
         assert_eq!(attempts, 2);
         assert!(matches!(
