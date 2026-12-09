@@ -742,6 +742,9 @@ pub struct Worker {
     /// `toolCallId` → name, so a result the protocol left unnamed still draws as the call did.
     names: HashMap<String, String>,
     timeout: Duration,
+    /// `#1278`: what this entry says a permission request may do without asking, carried from the
+    /// `[[worker]]` it was started from so the card is not always the answer.
+    policy: Policy,
     stopped: bool,
 }
 
@@ -822,6 +825,7 @@ impl Worker {
             adapter,
             names: HashMap::new(),
             timeout: spec.timeout(),
+            policy: spec.policy,
             stopped: false,
         })
     }
@@ -1003,8 +1007,29 @@ impl Worker {
                 summary,
                 arguments,
             } => {
-                let pending = Pending::new(id.clone(), tool, summary, arguments.to_string());
-                let decision = gate.ask(pending);
+                // `#1279`: the identity a card shows is this build's, not the worker's. The
+                // protocol's own id is kept for `answer` — a reply has to name the request the
+                // worker made — while the card names the program that is asking, and its id
+                // cannot collide with a builtin's when `approvals::Recorded` replays it.
+                let summary = format!("worker `{}`: {summary}", self.name);
+                let pending = Pending::new(
+                    format!("{}:{}", self.name, id),
+                    tool,
+                    summary,
+                    arguments.to_string(),
+                );
+                // `#1278`: what the entry says happens before the gate is consulted. `ask` is the
+                // default because a worker being a different program is not a reason to stop
+                // asking; `deny` and `allow` are the operator having answered already.
+                let decision = match self.policy {
+                    Policy::Deny => Decision::Deny(format!(
+                        "worker `{}` is declared with `policy = \"deny\"`, so its requests are \
+                         refused without asking anybody",
+                        self.name
+                    )),
+                    Policy::Allow => Decision::Allow,
+                    Policy::Ask => gate.ask(pending),
+                };
                 let line = self.adapter.answer(&id, &decision);
                 if let Some(line) = line {
                     if let Err(why) = self.write(&line) {
@@ -1548,7 +1573,7 @@ for line in sys.stdin:
             asked[0].tool, "patch",
             "an edit is drawn as the builtin patch"
         );
-        assert_eq!(asked[0].summary, "Edit src/main.rs");
+        assert_eq!(asked[0].summary, "worker `acp`: Edit src/main.rs");
 
         // The deny reached the worker, in the protocol's own words: `cancelled`, not a yes.
         let reply: Value =
@@ -1569,6 +1594,104 @@ for line in sys.stdin:
             .iter()
             .any(|event| matches!(event, AgentEvent::ToolResult { is_error: true, .. }));
         assert!(failed, "the refused call is drawn as a failure");
+    }
+
+    /// `#1278` and `#1279`: the entry's policy decides before anybody is asked, the card names the
+    /// program that is asking, and the protocol's own id is still what the worker is answered on.
+    #[tokio::test]
+    async fn a_workers_policy_decides_and_the_card_names_the_worker() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+
+        // `ask` — the default — still puts one card, and that card says whose request it is.
+        let answer_file = tmp.path().join("asked.json");
+        let mut spec = fake(tmp.path(), "acp-asked", ACP_WORKER, Protocol::Acp);
+        spec.command.push(answer_file.display().to_string());
+        let gate = Recorder::new(Decision::Deny("that file is not ours".to_string()));
+        let outcome = run(
+            &spec,
+            "edit the file",
+            tmp.path(),
+            &gate,
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.answer.as_deref(), Ok("I could not edit the file"));
+        let asked = gate.asked();
+        assert_eq!(asked.len(), 1, "one request, one card: {asked:#?}");
+        assert_eq!(
+            asked[0].call_id, "acp-asked:99",
+            "the id a card carries names the worker, so a replay cannot answer a builtin's call"
+        );
+        assert_eq!(
+            asked[0].summary, "worker `acp-asked`: Edit src/main.rs",
+            "the card says which program is asking"
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&answer_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["id"], 99,
+            "the raw protocol id is still what the adapter answers: {reply:#?}"
+        );
+
+        // `allow`: answered without a card, and the worker gets its own protocol's yes.
+        let allowed_file = tmp.path().join("allowed.json");
+        let mut spec = fake(tmp.path(), "acp-allowed", ACP_WORKER, Protocol::Acp);
+        spec.command.push(allowed_file.display().to_string());
+        spec.policy = Policy::Allow;
+        let gate = Recorder::new(Decision::Deny("this answer is never asked for".to_string()));
+        let outcome = run(
+            &spec,
+            "edit the file",
+            tmp.path(),
+            &gate,
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.answer.as_deref(), Ok("I could not edit the file"));
+        assert!(
+            gate.asked().is_empty(),
+            "`policy = \"allow\"` answers without a card: {:#?}",
+            gate.asked()
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&allowed_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["optionId"], "yes",
+            "an allow selects the protocol's own option: {reply:#?}"
+        );
+
+        // `deny`: refused without a card, with a sentence that names the entry.
+        let denied_file = tmp.path().join("denied.json");
+        let mut spec = fake(tmp.path(), "acp-denied", ACP_WORKER, Protocol::Acp);
+        spec.command.push(denied_file.display().to_string());
+        spec.policy = Policy::Deny;
+        let gate = Recorder::new(Decision::Allow);
+        let outcome = run(
+            &spec,
+            "edit the file",
+            tmp.path(),
+            &gate,
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.answer.as_deref(), Ok("I could not edit the file"));
+        assert!(
+            gate.asked().is_empty(),
+            "`policy = \"deny\"` refuses without a card: {:#?}",
+            gate.asked()
+        );
+        let reply: Value =
+            serde_json::from_str(&std::fs::read_to_string(&denied_file).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["outcome"]["outcome"], "cancelled",
+            "a refusal is the protocol's `cancelled`, never a yes: {reply:#?}"
+        );
     }
 
     /// A worker that would sit forever if nobody killed it, and that says where it lives.
