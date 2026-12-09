@@ -3332,7 +3332,7 @@ The model can call:
 | `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is last on `PATH`, so a real command wins over a script of the same name. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
-| `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
+| `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python`/`node` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `web_search` | `ask` | Search the web through the SearXNG at `[search] url`: rows of title, URL and snippet, read with `fetch`. Absent from the tool set when that URL is empty. |
 | `transcribe` | `allow` | Upload an audio file inside the workspace (`.wav`, `.m4a`, `.mp3`, `.ogg`, `.flac`, `.webm`) to `[audio] transcribe`'s `/audio/transcriptions` endpoint, returning a labelled transcript block (`transcript of <file>, written by <model>`). Absent when `[audio] transcribe` is empty. |
@@ -3631,7 +3631,7 @@ bridge (you ran it outside a run) — so `&&` chains behave.
 `execute_code` is the same machinery without a file that keeps its name: the model writes code for
 one job, it runs in the **workspace**, and the file is deleted afterwards. Use `script` for a
 program worth keeping and `execute_code` for a one-off. A shebang in the code picks the interpreter
-when it is one this tool runs, and its flags are kept — `#!/bin/bash -e` still stops on the first
+when it is one this tool runs — `sh`, `bash`, `python`, `python3` or `node` — and its flags are kept — `#!/bin/bash -e` still stops on the first
 error — and a shebang below a blank first line counts as the declaration just the same.
 
 ### Deferring tools
