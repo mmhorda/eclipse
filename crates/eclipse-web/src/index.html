@@ -727,6 +727,13 @@
   #openname { font-weight:600; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
   #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* `#1324`: the gateway's own line under it — one row, quietly, in the same monospace as the
+     numbers above. `warn` is a lane that is retrying or has not answered for minutes, and `bad`
+     is left for a lane that never started at all. */
+  #gateway { font:11px/1.4 ui-monospace, monospace; color:var(--dim); padding:2px 20px 0;
+    text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #gateway.warn { color:var(--warn); }
+  #gateway.bad { color:var(--bad); }
   /* The read-out's tripwire, in the two colours the terminal gives it: `│` is the column where
      compaction begins and `▓` is a fill that has already reached it. Both characters come from
      `eclipse_core::contextbar`; the page's whole share is this colour (#264). */
@@ -1154,6 +1161,11 @@
     <button id="railtoggle" type="button" aria-controls="sessionsrail" aria-expanded="true"
             title="the session list (Ctrl+B)">&#9776;</button>
     <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
+    <!-- `#1324`: the gateway's own life, on one line: how long it has been up, how many times it has
+         been restarted, and which lanes are attached with how long ago each last answered. Filled
+         from `/api/status`; hidden until that answers, so a page with no gateway behind it says
+         nothing rather than inventing an uptime. -->
+    <div id="gateway" hidden></div>
     <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
          a session can be running a level nobody chose in the file, and that was invisible here.
          The title carries the sentence `/reasoning` prints — the long form does not fit a row. -->
@@ -7523,10 +7535,70 @@
     if (stale) add('notice', 'That session is gone — here is the newest.');
   }
 
+  // `#1324`: what this gateway is. Uptime, restarts and whether the Telegram lanes are still
+  // answering lived in `journalctl` and nowhere on screen, so a wedged lane and a lane that had
+  // replied a second ago drew the same Bots row. The server answers from what it already knows —
+  // this is one fetch, not a probe, and it never polls Telegram itself.
+  function span(secs) {
+    if (secs == null) return '--';
+    if (secs < 90) return Math.round(secs) + 's';
+    if (secs < 5400) return Math.round(secs / 60) + 'm';
+    const h = Math.floor(secs / 3600), m = Math.round((secs % 3600) / 60);
+    return m ? h + 'h ' + m + 'm' : h + 'h';
+  }
+
+  // A lane's own word, plus how long ago it was true. "polling 40m ago" is the line that catches a
+  // thread which died while still claiming to be alive — the word cannot be trusted alone.
+  function laneLine(lane, now) {
+    if (lane.state === 'failed') return lane.lane + ' failed' + (lane.error ? ': ' + lane.error : '');
+    if (lane.state === 'backoff') return lane.lane + ' retrying' + (lane.error ? ': ' + lane.error : '');
+    if (lane.state === 'stopped') return lane.lane + ' not polling yet';
+    return lane.lane + ' polling' +
+      (lane.last_poll_ms ? ' ' + agoWords(lane.last_poll_ms) : '');
+  }
+
+  async function refreshGateway() {
+    const el = document.getElementById('gateway');
+    if (!el) return;
+    let r;
+    try { r = await fetch('/api/status'); }
+    catch (e) { return; }
+    if (r.status === 401) return;
+    if (!r.ok) { el.hidden = true; return; }
+    const s = await r.json().catch(() => ({}));
+    // The anonymous answer is one word and nothing else: that is a page whose cookie expired, not
+    // a gateway with no uptime, and inventing a row from it would be worse than no row.
+    if (typeof s.uptime_secs !== 'number') { el.hidden = true; return; }
+    const now = Date.now();
+    const lanes = Array.isArray(s.lanes) ? s.lanes : [];
+    const parts = ['gateway up ' + span(s.uptime_secs)];
+    if (s.restarts && s.restarts.count != null) {
+      parts.push(s.restarts.count === 1 ? '1 restart' : s.restarts.count + ' restarts');
+    } else {
+      parts.push('restarts unknown');
+    }
+    for (const lane of lanes) parts.push(laneLine(lane, now));
+    if (!lanes.length) parts.push('no lanes attached');
+    el.textContent = parts.join(' \u00b7 ');
+    // Warn on a lane that says so, and on one that has said "polling" for too long: a lane's own
+    // word is written by its thread, and a thread that is gone cannot write a new one.
+    const stale = lanes.some(l => l.state === 'backoff' || l.state === 'failed' ||
+      (l.state === 'polling' && l.last_poll_ms && now - l.last_poll_ms > 5 * 60 * 1000));
+    el.className = stale ? 'warn' : '';
+    el.title = 'pid ' + s.pid + ' \u00b7 v' + s.version +
+      ' \u00b7 ' + (s.endpoints || []).map(e => e.kind + ' ' + e.url).join(' \u00b7 ') +
+      (stale ? '\n' + lanes.map(l => laneLine(l, now) + (l.error ? ' \u2014 ' + l.error : '')).join('\n') : '');
+    el.hidden = false;
+  }
+
   // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
   // read back once on load and from then on it is the API's.
   bootSession();
   refreshSessions();
+  // `#1324`: once on load, then every ten seconds. A lane's age is the part that matters and it
+  // changes without anybody clicking.
+  refreshGateway();
+  setInterval(refreshGateway, 10000);
   // `#505`: the count on the sidebar button, so a broken skill is visible without opening the
   // pane. Quiet: it must not put an error line on a dashboard that opened fine.
   loadProblems(true);

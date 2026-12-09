@@ -402,6 +402,27 @@ fn run_lane_thread(
     status: Arc<Mutex<LaneStatus>>,
 ) {
     let label = lane.label();
+    // `#1324`: this lane's row in `/api/status`, written by the thread that knows the answer. A
+    // page that asked the network itself would be a second poller, and a page that read the journal
+    // would be a person with a terminal open.
+    let bots = lane.bots.clone();
+    let lanes = state.lanes();
+    let mut last_poll_ms: Option<u64> = None;
+    // Owned, not borrowed: the lane's own name and bot list travel with the closure into the
+    // runtime below, where `label` is already spoken for by the log lines.
+    let (mine, my_bots) = (label.clone(), bots.clone());
+    let publish = move |word: &'static str, polled: Option<u64>, error: Option<String>| {
+        lanes.upsert(eclipse_web::status::LaneReport {
+            lane: mine.clone(),
+            bots: my_bots.clone(),
+            state: word,
+            last_poll_ms: polled,
+            error,
+        });
+    };
+    // Nothing has been polled yet: `stopped` until the first `getUpdates` comes back, which is the
+    // truth about a lane that is still publishing its command menu.
+    publish("stopped", None, None);
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -410,7 +431,8 @@ fn run_lane_thread(
         Err(e) => {
             let msg = format!("could not build private runtime: {e}");
             eprintln!("[telegram] lane ({label}): {msg}");
-            record_error(&status, msg, false);
+            record_error(&status, msg.clone(), false);
+            publish("failed", None, Some(msg));
             return;
         }
     };
@@ -423,7 +445,8 @@ fn run_lane_thread(
         Err(e) => {
             let msg = sanitize(&e.without_url().to_string(), &lane.token);
             eprintln!("[telegram] lane ({label}): could not build HTTP client: {msg}");
-            record_error(&status, msg, false);
+            record_error(&status, msg.clone(), false);
+            publish("failed", None, Some(msg));
             return;
         }
     };
@@ -468,6 +491,10 @@ fn run_lane_thread(
                 Ok(Ok(updates)) => {
                     backoff = timings.initial_backoff;
                     reset_errors(&status);
+                    // `#1324`: a long-poll that came back is the only proof this lane is attached,
+                    // and the page reads it here rather than from a log line.
+                    last_poll_ms = Some(eclipse_core::session::now_ms());
+                    publish("polling", last_poll_ms, None);
                     updates
                 }
                 Ok(Err(PollError::TimedOut)) | Err(_) => {
@@ -476,6 +503,7 @@ fn run_lane_thread(
                         timings.http_timeout
                     );
                     let snap = record_error(&status, msg, true);
+                    publish("backoff", last_poll_ms, snap.last_error.clone());
                     eprintln!(
                         "[telegram] lane ({label}): {} (wedged #{}, consecutive #{})",
                         snap.last_error.as_deref().unwrap_or(""),
@@ -491,6 +519,7 @@ fn run_lane_thread(
                 Ok(Err(PollError::Other(msg))) => {
                     let clean = sanitize(&msg, &lane.token);
                     let snap = record_error(&status, clean, false);
+                    publish("backoff", last_poll_ms, snap.last_error.clone());
                     eprintln!(
                         "[telegram] lane ({label}): {} (consecutive #{})",
                         snap.last_error.as_deref().unwrap_or(""),

@@ -11,5 +11,6 @@ pub mod calls;
 pub mod fs;
 pub mod loops_gateway;
 pub mod startup;
+pub mod status;
 pub mod terminal;
 pub mod verb;

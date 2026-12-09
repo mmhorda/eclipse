@@ -3258,6 +3258,16 @@ when I asked" is the question a background run makes people ask, so the answer c
 that waits for you to poke it. With no tasks at all the line is not drawn — an install that has
 never used `/bg` gains nothing above its prompt.
 
+**What the page tells you about the gateway.** One quiet line above the composer, under the numbers
+the turn cost: `gateway up 37m · 3 restarts · telegram polling 4s ago · dashboard live`. It comes from
+`GET /api/status`, which answers what the process already knows — its own uptime, the restart count
+systemd reported when it started, the address it serves, and one row per adapter lane with the age of
+its last successful poll. A lane that is retrying or has not answered for minutes is amber and names
+its error, so a wedged Telegram poller is visible without a terminal. A gateway started by hand has no
+unit to ask, and then the line says `restarts unknown` rather than `0`. There is no `cli` lane: the CLI
+runs its own agent and talks to the model server directly — it only ever asks the gateway to
+`install`, report `status` or `restart`.
+
 **In the browser.** The dashboard has the same list as a section in the sidebar, under
 `background`, with the count of live runs and the state, age, prompt and last line of each. It is
 absent while there is nothing to show, and it keeps itself current on the event stream the page
