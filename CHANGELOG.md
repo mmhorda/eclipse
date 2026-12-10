@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.5] — 2026-12-10
+
+The release that ends the attachments chapter: a file a turn was handed is a file the agent can
+open, a drop is routed by kind instead of refused, the store lives under the workspace where the
+pane and the terminal can reach it, and the pane previews, filters and can write behind a key it
+names. Two things it says about itself were wrong and are fixed with it: a retain that times out no
+longer reads as an outage, and `[attachments] dir` no longer means a folder outside the workspace.
+
 ### Docs
 
 - `docs/TODO.md` is the live plan again, and the record moved to `docs/HISTORY.md`. The file had been
