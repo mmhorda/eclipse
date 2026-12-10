@@ -142,6 +142,29 @@ pub async fn pick_model(
     ))
 }
 
+/// The agent a conversation's turns run on: the bot's when it has one, the dashboard's otherwise.
+///
+/// The same resolution `/compress` and every run use (`#573`), asked here by the one verb that used
+/// to skip it (`#1437`).
+fn conversation_agent(
+    st: &AppState,
+    session: Option<&str>,
+) -> Result<std::sync::Arc<eclipse_core::runtime::Agent>, String> {
+    match session.filter(|id| !id.is_empty()) {
+        Some(id) => st
+            .agent_for(id)?
+            .ok_or_else(|| crate::app::unconfigured(st)),
+        None => st.agent().ok_or_else(|| crate::app::unconfigured(st)),
+    }
+}
+
+/// Whether this is the dashboard's own agent rather than a bot's — the one `/model` always meant.
+fn is_dashboards_own(st: &AppState, agent: &std::sync::Arc<eclipse_core::runtime::Agent>) -> bool {
+    st.agent()
+        .map(|own| std::sync::Arc::ptr_eq(&own, agent))
+        .unwrap_or(false)
+}
+
 /// Run one command and answer it. `front` is what to call the interface in a sentence: the
 /// dashboard and the Telegram lane run this same function (`#1095`), and `/help` lists what the
 /// front that asked actually has. `arg` is the text after the word, trimmed, exactly as `parse`
@@ -176,12 +199,29 @@ pub async fn serve(
         "/model" if st.agent().is_none() => Answer::refused(crate::app::unconfigured(st)),
         "/model" => match arg.is_empty() {
             true => Answer::said(model_readout(st)),
-            false => match apply_model(st, Some(arg.to_string()), None).await {
-                Ok(answer) => Answer::said(format!(
-                    "model: {} (the next turn uses it; config.toml is not touched)",
-                    answer["model"].as_str().unwrap_or("?")
-                )),
-                Err((_, why)) => Answer::refused(why),
+            // `#1437`: *whose* model this moves is the conversation's question, not the process's.
+            // A `/model` typed in a `bot:<name>` tab posts to `/api/chat` with the bot's session id,
+            // and `apply_model` takes `st.agent()` — so the person's own model moved while the bot
+            // kept its own, and "the next turn uses it" was false in the very conversation it was
+            // drawn in. The Telegram lane special-cases this exact line; the bot tab did not.
+            false => match conversation_agent(st, session) {
+                Ok(agent) if !is_dashboards_own(st, &agent) => {
+                    match pick_model(&agent, arg, None).await {
+                        Ok(said) => Answer::said(said),
+                        Err(why) => Answer::refused(why),
+                    }
+                }
+                Ok(_) => match apply_model(st, Some(arg.to_string()), None).await {
+                    Ok(answer) => Answer::said(format!(
+                        "model: {} (the next turn uses it; config.toml is not touched)",
+                        answer["model"].as_str().unwrap_or("?")
+                    )),
+                    Err((_, why)) => Answer::refused(why),
+                },
+                // A bot that is declared and broken, or gone from `[bots]`: nothing here can move,
+                // and the refusal is the one `agent_for` wrote. Silently moving the person's agent
+                // instead is exactly the bug.
+                Err(why) => Answer::refused(why),
             },
         },
         // `#172`: a goal is a row the runtime judges at the end of every turn, so the gateway can
@@ -570,6 +610,99 @@ mod tests {
         assert!(
             bang_refusal("a ! b", false).is_none(),
             "nor is an inner one"
+        );
+    }
+
+    /// A never-answered provider: nothing in these tests runs a turn, and a `/model` that reached
+    /// one would be testing something else.
+    struct Stub;
+
+    #[async_trait::async_trait]
+    impl eclipse_core::provider::ChatProvider for Stub {
+        async fn chat(
+            &self,
+            _: &[eclipse_core::message::Message],
+            _: &[eclipse_core::tools::ToolSpec],
+        ) -> eclipse_core::Result<eclipse_core::message::Message> {
+            Ok(eclipse_core::message::Message::assistant("stub"))
+        }
+    }
+
+    /// An agent that can actually be switched: `set_model` refuses one built without a provider
+    /// configuration, which would turn every `/model` into a refusal for the wrong reason.
+    fn agent_on(
+        model: &str,
+        store: &eclipse_core::session::SessionStore,
+    ) -> std::sync::Arc<eclipse_core::runtime::Agent> {
+        std::sync::Arc::new(
+            eclipse_core::runtime::Agent::new(
+                std::sync::Arc::new(Stub),
+                std::sync::Arc::new(eclipse_core::tools::ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_provider_config(eclipse_core::config::ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: model.into(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// `#1437`: `/model <name>` always called `apply_model`, which takes `st.agent()` — so in a
+    /// `bot:<name>` conversation it moved the person's agent and left the bot on its own, while the
+    /// answer said "the next turn uses it" in the conversation where it did not.
+    #[tokio::test]
+    async fn model_in_a_bot_conversation_moves_the_bots_agent_and_not_the_persons() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let mine = agent_on("my-model", &store);
+        let bot = agent_on("bot-model", &store);
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&mine)),
+            store.clone(),
+            "my-model".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            Duration::from_secs(3_600),
+        );
+        st.register_bot(
+            "nox",
+            eclipse_core::config::BotConfig::default(),
+            Ok(std::sync::Arc::clone(&bot)),
+        );
+        store.begin_bot("bot-conv-1", "nox").unwrap();
+        let command = commands::COMMANDS
+            .iter()
+            .find(|c| c.name == "/model")
+            .expect("`/model` is in the table");
+
+        let answer = serve(&st, Front::Web, command, "picked-model", Some("bot-conv-1")).await;
+        assert!(!answer.refused, "{}", answer.text);
+        assert_eq!(
+            bot.model().as_deref(),
+            Some("picked-model"),
+            "the bot's next turn uses it: {}",
+            answer.text
+        );
+        assert_eq!(
+            mine.model().as_deref(),
+            Some("my-model"),
+            "and the person's own agent is untouched"
+        );
+
+        // With no session there is one agent to move, and it is the dashboard's own — that is the
+        // case `/model` always meant, and it still has to work.
+        let answer = serve(&st, Front::Web, command, "second-model", None).await;
+        assert!(!answer.refused, "{}", answer.text);
+        assert_eq!(
+            mine.model().as_deref(),
+            Some("second-model"),
+            "{}",
+            answer.text
         );
     }
 }
