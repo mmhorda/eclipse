@@ -162,6 +162,18 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
     }
 }
 
+/// What the gate is told about the run that is asking: the paths it wrote, the workspace those
+/// paths are clamped to, and when it started.
+///
+/// One argument because the three only mean anything together — `wrote` is authoritative
+/// provenance (`#1295`), and `run_started` is what makes a recipe written *by this run*
+/// recognisable — and because a seventh parameter is where the gate stopped fitting.
+pub struct Evidence<'a> {
+    pub wrote: &'a [PathBuf],
+    pub workspace: &'a Path,
+    pub run_started: SystemTime,
+}
+
 /// The gate for one run: did it write into `workspace`, and does `workspace` declare a recipe?
 ///
 /// `Off` and a run that wrote nothing cost one comparison each. A workspace with no recipe is
@@ -169,15 +181,23 @@ pub fn decide(gate: Gate, report: &Report, attempts: usize) -> Decision {
 ///
 /// `consent` is what the runtime read from `tools.shell`, and `approver` is the run's own gate: the
 /// only two things that decide whether a command the model did not type may run (`#1272`).
+///
+/// `stop` is the run's own Stop (`#1456`): the recipe is a blocking loop, so the flag is how it
+/// learns the run was cancelled — see the note at the `spawn_blocking` below.
 pub async fn gate(
     mode: Gate,
-    wrote: &[PathBuf],
-    workspace: &Path,
-    run_started: SystemTime,
+    evidence: Evidence<'_>,
     budget: &mut Budget,
     consent: Consent,
     approver: &dyn Approver,
+    stop: Option<&crate::cancel::Cancel>,
 ) -> Decision {
+    // Shared and `Copy`, so the body below reads exactly as it did when these were parameters.
+    let Evidence {
+        wrote,
+        workspace,
+        run_started,
+    } = evidence;
     if mode == Gate::Off || wrote.is_empty() {
         return Decision::Silent;
     }
@@ -259,7 +279,35 @@ pub async fn gate(
         ),
     };
     let report = match may_run {
-        Ok(()) => inspect(&at, &loaded, wrote, run_started),
+        Ok(()) => {
+            // `#1456`: the recipe is `std::process` — `try_wait` polling and drain threads — not a
+            // future, so running it on this task made the gate a single poll that never yields:
+            // `select!`'s cancel arm could not win, Stop looked ignored for the length of a
+            // `cargo test`, and in the gateway one session's recipe held a runtime thread that every
+            // other session shares. Off the worker the await is real.
+            //
+            // The flag matters for the other half: dropping this task's handle cannot stop a
+            // blocking job that has already begun, so `verify::run` checks the run's own `Cancel`
+            // and tears the child group down instead of running it to completion.
+            let at = at.clone();
+            let loaded = loaded.clone();
+            let wrote = wrote.to_vec();
+            let stop = stop.cloned();
+            match tokio::task::spawn_blocking(move || {
+                inspect(&at, &loaded, &wrote, run_started, stop.as_ref())
+            })
+            .await
+            {
+                Ok(report) => report,
+                // The pool refused the job, or the recipe runner panicked. Nothing was proven, and
+                // saying so is the honest answer: a silent gate would read as a pass.
+                Err(error) => {
+                    return Decision::Notify(format!(
+                        "verification: the recipe did not run: {error}"
+                    ))
+                }
+            }
+        }
         Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, why)),
     };
     let decision = decide(mode, &report, budget.attempts);
@@ -375,8 +423,13 @@ pub fn inspect(
     loaded: &verify::Loaded,
     wrote: &[PathBuf],
     run_started: SystemTime,
+    stop: Option<&crate::cancel::Cancel>,
 ) -> Report {
-    let mut report = verify::run(at, &loaded.recipe, &verify::Options::default());
+    let opts = verify::Options {
+        stop: stop.cloned(),
+        ..verify::Options::default()
+    };
+    let mut report = verify::run(at, &loaded.recipe, &opts);
     if written_by_this_run(&loaded.path, wrote, run_started) {
         report.written_this_run = true;
         // A pass cannot survive this: the run that wrote the exam does not get to sit it.
@@ -588,12 +641,15 @@ mod tests {
         let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
-            &wrote,
-            &root,
-            SystemTime::now(),
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await;
         match decision {
@@ -619,12 +675,15 @@ mod tests {
         let mut budget = Budget::default();
         match gate(
             Gate::Warn,
-            &wrote,
-            &root,
-            SystemTime::now(),
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await
         {
@@ -646,12 +705,15 @@ mod tests {
         };
         match gate(
             Gate::Block,
-            &wrote,
-            &root,
-            SystemTime::now(),
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await
         {
@@ -669,12 +731,15 @@ mod tests {
         assert_eq!(
             gate(
                 Gate::Off,
-                &wrote,
-                &root,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Silent
@@ -689,12 +754,15 @@ mod tests {
         assert_eq!(
             gate(
                 Gate::Block,
-                &[],
-                &root,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &[],
+                    workspace: &root,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Silent
@@ -709,12 +777,15 @@ mod tests {
         assert_eq!(
             gate(
                 Gate::Block,
-                &elsewhere,
-                &root,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &elsewhere,
+                    workspace: &root,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Silent
@@ -732,12 +803,15 @@ mod tests {
         // 0.25.0 run that wrote 33 KB of game and heard nothing is why.
         let Decision::Notify(sentence) = gate(
             Gate::Warn,
-            &wrote,
-            &root,
-            SystemTime::now(),
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await
         else {
@@ -751,6 +825,42 @@ mod tests {
         assert_eq!(
             budget.attempts, 0,
             "nothing is handed back: there is nothing to fix"
+        );
+    }
+
+    /// `#1456`: the recipe runs off the worker, so the run's `select!` can answer Stop.
+    ///
+    /// One worker, and on purpose — `#[tokio::test]` is the current-thread flavour. A recipe run
+    /// inline holds the only thread for its whole duration, so the timer below cannot fire until it
+    /// finishes: that is the bug (Stop ignored for the length of a `cargo test`, and every other
+    /// session in the gateway stalled behind one). Off the worker, the timer wins at 300 ms.
+    #[tokio::test]
+    async fn the_recipe_runs_off_the_worker_so_a_cancel_can_win() {
+        let root = scratch("gate-yields");
+        std::fs::create_dir_all(root.join("game")).unwrap();
+        std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
+        let wrote = vec![root.join("game/index.html")];
+        let recipe = verify::Recipe {
+            name: "fixture".into(),
+            test: vec!["sleep 2".into()],
+            ..verify::Recipe::default()
+        };
+        verify::save_local(&root, &recipe).unwrap();
+        let mut budget = Budget::default();
+        let winner = tokio::select! {
+            _ = gate(
+                Gate::Warn,
+                Evidence { wrote: &wrote, workspace: &root, run_started: SystemTime::now() },
+                &mut budget,
+                Consent::Granted,
+                &AllowAll,
+                None,
+            ) => "gate",
+            _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => "timer",
+        };
+        assert_eq!(
+            winner, "timer",
+            "the gate held the only worker for the whole recipe, so a cancel arm could not win"
         );
     }
 
@@ -832,12 +942,15 @@ mod tests {
         assert!(matches!(
             gate(
                 Gate::Block,
-                &wrote,
-                &root,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Retry { .. }
@@ -846,12 +959,15 @@ mod tests {
         assert!(matches!(
             gate(
                 Gate::Block,
-                &wrote,
-                &root,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Retry { .. }
@@ -860,12 +976,15 @@ mod tests {
         assert!(matches!(
             gate(
                 Gate::Block,
-                &wrote,
-                &root,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Notify(_)
@@ -885,12 +1004,15 @@ mod tests {
         let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
-            &wrote,
-            &root,
-            SystemTime::now(),
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await;
         let Decision::Notify(sentence) = decision else {
@@ -917,12 +1039,15 @@ mod tests {
         assert!(matches!(
             gate(
                 Gate::Block,
-                &wrote,
-                &root,
-                run_started,
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Retry { .. }
@@ -946,12 +1071,15 @@ mod tests {
         .unwrap();
         let decision = gate(
             Gate::Block,
-            &wrote,
-            &root,
-            run_started,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await;
         assert!(
@@ -979,12 +1107,15 @@ mod tests {
         // The budget is gone, so the honest output is the failure — stated, still never a pass.
         let decision = gate(
             Gate::Block,
-            &wrote,
-            &root,
-            run_started,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await;
         let Decision::Notify(sentence) = decision else {
@@ -1016,12 +1147,15 @@ mod tests {
         let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
-            &wrote,
-            &root,
-            run_started,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await;
         let Decision::Notify(sentence) = decision else {
@@ -1035,12 +1169,15 @@ mod tests {
         assert_eq!(
             gate(
                 Gate::Block,
-                &wrote,
-                &root,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Silent
@@ -1062,12 +1199,15 @@ mod tests {
         // is not run at all. It says there is no way to check the project, and names the fix.
         let decision = gate(
             Gate::Warn,
-            &wrote,
-            &root,
-            SystemTime::now(),
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await;
         let Decision::Notify(sentence) = decision else {
@@ -1100,12 +1240,15 @@ mod tests {
         assert_eq!(
             gate(
                 Gate::Block,
-                &[game.join("index.html")],
-                &workspace,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &[game.join("index.html")],
+                    workspace: &workspace,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Silent
@@ -1114,12 +1257,15 @@ mod tests {
         std::fs::write(workspace.join("notes.md"), "x").unwrap();
         let decision = gate(
             Gate::Warn,
-            &[workspace.join("notes.md")],
-            &workspace,
-            SystemTime::now(),
+            Evidence {
+                wrote: &[workspace.join("notes.md")],
+                workspace: &workspace,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await;
         let Decision::Notify(sentence) = decision else {
@@ -1147,12 +1293,15 @@ mod tests {
         assert_eq!(
             gate(
                 Gate::Block,
-                &[src.join("main.js")],
-                &workspace,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &[src.join("main.js")],
+                    workspace: &workspace,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Silent,
@@ -1185,12 +1334,15 @@ mod tests {
         assert_eq!(
             gate(
                 Gate::Warn,
-                &[game.join("index.html")],
-                &workspace,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &[game.join("index.html")],
+                    workspace: &workspace,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
-                &AllowAll
+                &AllowAll,
+                None
             )
             .await,
             Decision::Silent,
@@ -1259,12 +1411,15 @@ mod tests {
         let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
-            &wrote,
-            &root,
-            SystemTime::now(),
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Granted,
             &AllowAll,
+            None,
         )
         .await;
         let Decision::Notify(sentence) = decision else {
@@ -1299,12 +1454,15 @@ mod tests {
         let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
-            &wrote,
-            &root,
-            SystemTime::now(),
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started: SystemTime::now(),
+            },
             &mut budget,
             Consent::Ask,
             &DenyAll,
+            None,
         )
         .await;
         let Decision::Notify(sentence) = decision else {
@@ -1346,12 +1504,15 @@ mod tests {
         assert_eq!(
             gate(
                 Gate::Block,
-                &wrote,
-                &workspace,
-                SystemTime::now(),
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &workspace,
+                    run_started: SystemTime::now()
+                },
                 &mut budget,
                 Consent::Granted,
                 &AllowAll,
+                None
             )
             .await,
             Decision::Silent,
