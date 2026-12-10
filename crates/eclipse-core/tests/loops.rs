@@ -597,6 +597,52 @@ async fn a_tick_keeps_the_prompt_the_record_gained_while_it_was_running() {
 }
 
 #[tokio::test]
+async fn a_stop_that_lands_before_a_skipped_tick_is_not_written_back_by_it() {
+    // `#1390`: the sweep reads the records, then hands one to a tick. A `/loop stop` typed in that
+    // window is the later word, and the tick used to save the copy it was handed — recording a skip
+    // against a stopped loop, re-arming it and putting `Running` back on disk.
+    let fx = fixture(false).await;
+    let mut state = start(&fx.root, "s1", "2m check the build", 0);
+    assert_eq!(state.next_due_ms, 120_000, "armed for the next sweep");
+
+    // Stopped after the sweep read it.
+    let mut stopped = state.clone();
+    stopped.end(Ended::Stopped);
+    loops::save(&fx.root, &stopped).unwrap();
+
+    // ... and the tick finds the session busy, so the only thing left to do is record a skip.
+    let held = fx.agent.store().try_lock("s1").unwrap();
+    assert!(held.is_some(), "nothing else holds it yet");
+    assert!(
+        !fx.agent
+            .loop_tick_begin(&fx.root, &mut state, 120_000)
+            .unwrap(),
+        "a busy session does not run the tick"
+    );
+
+    let after = loops::load(&fx.root, "s1").unwrap().expect("still there");
+    assert_eq!(
+        after.status,
+        Status::Ended,
+        "the stop was written back over: {after:?}"
+    );
+    assert_eq!(after.ended, Some(Ended::Stopped), "{after:?}");
+    assert_eq!(after.fired, 0, "{after:?}");
+    assert_eq!(
+        after.skipped, 0,
+        "a stopped loop has no tick to record: {after:?}"
+    );
+    assert!(after.note.is_none(), "{:?}", after.note);
+    assert_eq!(
+        state.status,
+        Status::Ended,
+        "the front's copy is the file's, so it cannot report a loop that is not running"
+    );
+    drop(held);
+    drop(fx.dir);
+}
+
+#[tokio::test]
 async fn the_record_is_written_before_the_until_check_so_a_crash_still_counts_the_tick() {
     let fx = fixture(true).await;
     let mut state = start(&fx.root, "s1", "2m go --until it is green", 0);

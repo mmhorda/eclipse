@@ -1653,14 +1653,21 @@ impl Draft {
     }
 }
 
-/// `~/x` and `$HOME/x` as the path they mean.
+/// `~/x`, `$HOME/x`, a bare `~` or `$HOME` as the path they mean.
 ///
-/// The tick resolves a job's own directory the same way (`cron_cli::expand_path`), so a `workdir`
-/// that is a directory when it is checked is a directory when it is used.
+/// The tick resolves a job's own directory with this function (`cron_cli::expand_path` delegates
+/// here), so a `workdir` that is a directory when it is checked is a directory when it is used.
+/// A `$HOME` that is part of a longer name (`$HOMEDIR`, `~user`) is not a home and is left alone.
 pub fn expand_tilde(text: &str) -> PathBuf {
-    if let Some(rest) = text.strip_prefix("~/") {
-        if let Some(home) = crate::config::process_env("HOME") {
+    if let Some(home) = crate::config::process_env("HOME") {
+        if let Some(rest) = text
+            .strip_prefix("~/")
+            .or_else(|| text.strip_prefix("$HOME/"))
+        {
             return PathBuf::from(home).join(rest);
+        }
+        if text == "~" || text == "$HOME" {
+            return PathBuf::from(home);
         }
     }
     PathBuf::from(text)
@@ -2694,6 +2701,38 @@ mod tests {
         };
         let why = missing_dir.to_job().unwrap_err().to_string();
         assert!(why.contains("not a directory"), "{why}");
+    }
+
+    /// `#1367`: the doc has always said `~/x` and `$HOME/x`, and only the first expanded. A `workdir`
+    /// of `$HOME/project` is the directory `~/project` is, and `to_job` rejected it as "not a
+    /// directory" because it checked the literal string.
+    #[test]
+    fn a_workdir_written_with_dollar_home_is_the_directory_it_names() {
+        let home = crate::config::process_env("HOME").expect("the test host has a HOME");
+        let home = PathBuf::from(home);
+        assert_eq!(expand_tilde("~/project"), home.join("project"));
+        assert_eq!(expand_tilde("$HOME/project"), home.join("project"));
+        assert_eq!(expand_tilde("~"), home, "a bare tilde is the home itself");
+        assert_eq!(expand_tilde("$HOME"), home);
+        // Not a home: a name that merely starts with the same letters is left as it was typed.
+        assert_eq!(expand_tilde("$HOMEDIR/x"), PathBuf::from("$HOMEDIR/x"));
+        assert_eq!(expand_tilde("~user/x"), PathBuf::from("~user/x"));
+        assert_eq!(expand_tilde("/abs/path"), PathBuf::from("/abs/path"));
+
+        // The check a submitted draft runs takes the same view of it.
+        let draft = Draft {
+            name: "brief".into(),
+            schedule: "hourly".into(),
+            prompt: "p".into(),
+            workdir: Some("$HOME".into()),
+            ..Default::default()
+        };
+        let job = draft.to_job().expect("the home is a directory");
+        assert_eq!(
+            job.workdir.as_deref(),
+            Some("$HOME"),
+            "the job keeps what was typed; only the check expands it"
+        );
     }
 
     #[test]

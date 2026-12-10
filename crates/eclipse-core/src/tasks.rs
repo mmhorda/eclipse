@@ -444,12 +444,11 @@ impl Registry {
             Some((at, _)) => format!("{}…", &detail[..at]),
             None => detail.to_string(),
         };
-        task.detail = detail.clone();
-        // An empty detail means the run simply ended: `last` keeps what it actually did
-        // (`replied`), because a row that says `done` beside `done` says it twice.
-        if !detail.is_empty() {
-            task.last = detail;
-        }
+        task.detail = detail;
+        // `last` keeps what the run last *did*, and the row folds the detail in beside it
+        // (`replied (turn 3 · 4.1K tok)`, `thinking (the model refused the shape)`). Writing the
+        // detail over `last` printed it twice — `<detail> (<detail>)` — for every task that failed
+        // (#1368), and an empty detail already keeps `last` by falling through.
         task.updated_ms = now_ms();
         self.write(&task)
     }
@@ -474,10 +473,13 @@ impl Registry {
                 let state = t.state_now();
                 let age = ago_words(t.updated_ms);
                 let age = age.strip_suffix(" ago").map(str::to_string).unwrap_or(age);
-                let last = if t.detail.is_empty() {
-                    t.last.clone()
-                } else {
-                    format!("{} ({})", t.last, t.detail)
+                // `last` and the detail are two different facts, and the row says both: what the run
+                // was doing, then why it ended. A task that never got as far as a `last` line still
+                // says why it failed rather than printing an empty row (#1368).
+                let last = match (t.last.is_empty(), t.detail.is_empty()) {
+                    (true, _) => t.detail.clone(),
+                    (false, true) => t.last.clone(),
+                    (false, false) => format!("{} ({})", t.last, t.detail),
                 };
                 Row {
                     alive: state.alive_only(),
@@ -879,7 +881,10 @@ mod tests {
         let ended = registry.load("700-7-0").unwrap();
         assert_eq!(ended.state, State::Failed);
         assert_eq!(ended.detail, "the model refused the shape");
-        assert_eq!(ended.last, "the model refused the shape");
+        assert_eq!(
+            ended.last, "replied",
+            "the reason is the detail; `last` keeps what the run last did (#1368)"
+        );
 
         // A clean finish keeps what the run last *did*: the row already says `done`, and
         // `done` beside `done` is the same word twice.
@@ -890,6 +895,47 @@ mod tests {
         assert_eq!(finished.state, State::Done);
         assert_eq!(finished.last, "thinking", "what it was doing when it ended");
         assert!(finished.detail.is_empty());
+    }
+
+    /// `#1368`: `finish` wrote the detail over `last`, and `rows` folds the detail in beside `last` —
+    /// so every finished task that had a reason printed it twice, `<detail> (<detail>)`.
+    #[test]
+    fn a_reason_appears_once_in_the_row_that_carries_it() {
+        let (_dir, registry) = scratch();
+        registry.write(&Task::begun("703-7-3", "x")).unwrap();
+        registry
+            .finish("703-7-3", State::Failed, "the model refused the shape")
+            .unwrap();
+        let row = registry
+            .rows()
+            .into_iter()
+            .find(|r| r.session == "703-7-3")
+            .expect("a row");
+        assert_eq!(
+            row.last, "thinking (the model refused the shape)",
+            "what it was doing, then why it ended"
+        );
+        assert_eq!(
+            row.last.matches("the model refused the shape").count(),
+            1,
+            "the reason is said once: {}",
+            row.last
+        );
+
+        // A run that never got as far as a line of its own still says why it failed rather than
+        // printing an empty row.
+        let mut bare = Task::begun("704-7-4", "x");
+        bare.last = String::new();
+        registry.write(&bare).unwrap();
+        registry
+            .finish("704-7-4", State::Failed, "the provider refused")
+            .unwrap();
+        let row = registry
+            .rows()
+            .into_iter()
+            .find(|r| r.session == "704-7-4")
+            .expect("a row");
+        assert_eq!(row.last, "the provider refused");
     }
 
     #[test]

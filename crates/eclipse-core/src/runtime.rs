@@ -3040,6 +3040,22 @@ Rules, and an answer that breaks them is thrown away whole:
         if !self.store.is_busy(&state.session) {
             return Ok(true);
         }
+        // `#1390`: the record on disk is the later word. The copy this call was handed was read
+        // before the sweep reached it, and a `/loop stop` typed meanwhile is not the tick's to
+        // overwrite — saving the stale copy put a stopped loop back to `Running`. So the skip is
+        // recorded against the file as it stands, and a file that is no longer this running loop
+        // ends the matter without a write (the same rule `save_tick` applies at the other end).
+        match crate::loops::load(root, &state.session)? {
+            Some(stored)
+                if stored.created_ms != state.created_ms
+                    || stored.status != crate::loops::Status::Running =>
+            {
+                *state = stored;
+                return Ok(false);
+            }
+            Some(stored) => *state = stored,
+            None => {}
+        }
         state.record(
             now_ms,
             crate::loops::Outcome::Skipped("a run is in flight".into()),
