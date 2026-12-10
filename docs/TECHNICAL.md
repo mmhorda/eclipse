@@ -3334,11 +3334,19 @@ asks for it. An ambient recall would anchor a fresh topic on last week's, which 
   the program makes, and a step every caller must remember is a step one caller will forget.
   `[hooks.redact-secrets] allow` deliberately does not reach this path: an exemption is a promise
   about a file staying local, and this call is the one place that promise cannot hold.
-- **A failed retain is recorded, never returned.** `retain_settled` writes `state/memory-retain.json`
+- **A failed retain is recorded, never returned.** `retain_and_record` writes `state/memory-retain.json`
   — one attempt, overwritten, `ok` and the sentence that came back — and `problems::collect` and
   `doctor` read it. A run that answered must not fail because the memory server was down, and a
   spawn-and-forget would lose the failure entirely on a one-shot CLI, which is why the call is
-  awaited at settle with the bank's own timeout and the `retain = "settled"` opt-in.
+  awaited at settle with the bank's own timeout and the `retain = "settled"` opt-in. `#1344`: a front
+  whose process outlives the answer sets `RunOptions::retain_in_background` and the write becomes a
+  task of its own — the dashboard and the gateway do, because their stream/response is dropped the
+  moment the reader goes away, and that drop cancels the run. Awaiting it there meant a turn that
+  looked hung for the bank's 7–16 s, and a tab closed after the answer cancelled a request the bank
+  had already received: one live case finished storing 0.4 s after the record said "nothing was
+  sent". The report is written by whichever task ran the write, so the record is now true; the CLI
+  and cron keep the await, because the process ends with the turn and a detached write would die
+  with it.
 - **The document id is a fingerprint of the content** (`memory_bank::fingerprint`, FNV-1a). A resumed
   run that re-sends the same exchange names the same document, so the bank consolidates instead of
   filing it twice; an id that changed per attempt would defeat its own dedup.

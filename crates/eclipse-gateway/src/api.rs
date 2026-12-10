@@ -410,6 +410,9 @@ pub async fn chat_completions(
         // `#646`: the channel exists on this path too, and an API caller simply never fills it —
         // an assistant API has no keyboard between its requests.
         steer: Default::default(),
+        // `#1344`: the gateway outlives the response, and the response was being held open for the
+        // bank. A caller that hangs up after the answer is not cancelling a write.
+        retain_in_background: true,
     };
     let result = agent
         .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)

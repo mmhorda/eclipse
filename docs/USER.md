@@ -1809,6 +1809,15 @@ catalogue and `doctor` exist to catch.
 `eclipse doctor` shows one row, and the problems pane carries one line about the last retain that
 did not land. A memory server is not a dependency of a run.
 
+**The answer is not held open for the bank.** A bank takes 7–16 s to extract what a turn decided,
+and the dashboard used to keep the turn running for all of it — the reply painted, the page still
+busy. Worse, the page closing after that reply is how the stream ends, and that was cancelling the
+write with the run: the note in the problems pane said *nothing was sent* about a request the bank
+had already received and answered a moment later (`#1344`). On the dashboard and the gateway the
+write now finishes behind the answer and records its own outcome — a closed tab, a reload or a hung
+connection is not a person cancelling memory. In the terminal the run still waits for it, because
+`eclipse run` exits as soon as the run returns and a write still in flight would go with it.
+
 **What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
 blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
 `MEMORY.md`, then the skills index (see [Skills](#skills)).
