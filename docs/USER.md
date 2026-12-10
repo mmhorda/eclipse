@@ -5409,6 +5409,11 @@ Rules worth knowing:
 own scrollback as it happens, with a composer and a readout held at the bottom of the screen. Your
 terminal scrolls it, selects it and copies it, and the right-click menu is your terminal's.
 
+The screen is cleared before the banner, so the first thing you read is `eclipse <version> <workspace>`
+rather than the tail of whatever the shell last printed. Only the visible screen is cleared: what you
+scrolled past is still one wheel notch away, because that is your copy/paste history and the program
+does not own it. `[cli] clear_on_exit` is the other end of the same session and does not change this.
+
 ```
  ◐ eclipse 0.2.0 · inkling-2-mini · 1795859523909-402458-0 · ~/projects/x
 ❯ Use git_status and tell me in one short line what changed.

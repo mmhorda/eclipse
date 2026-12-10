@@ -2227,9 +2227,19 @@ report, not the registry.
 the workspace and `starting mcp servers…` while the process is still an ordinary program, so a
 terminal shows its first lines in milliseconds. The registry is built behind them, and
 `Plugins::with_progress` names each server as it starts and each result as it settles — the same
-sentence the Telegram lane already prints for a tool call. `Terminal::enter` then takes a `clear`
-flag: with a banner already on screen it leaves the scrollback alone and draws the live region under
-those lines.
+sentence the Telegram lane already prints for a tool call.
+
+**And it is painted on a cleared screen** (`#1488`). `#1251` moved the banner ahead of the registry
+build, which left the startup clear stranded: it lived in `Terminal::enter`, whose parameter was
+always false because its only caller passed `!booted` and `booted` was `true` at its only
+construction — dead code behind a flag, and the banner started under whatever the shell had last
+printed, reading as one document with it. The clear is now the first write of `boot_screen`, the
+function `boot_banner` calls, so the order is structural rather than a convention: `start_clear()` is
+`farewell::prefix(ClearOnExit::Screen)` — `2J` then `H`, the visible screen and the cursor, never
+`3J`, because the scrollback is the reader's copy/paste history and the same reasoning decides both
+ends of a session. `booted` and `Terminal::enter`'s flag are gone; the interactive start is one
+ordered function and `the_clear_is_written_before_the_banner` asserts the order into a `Vec<u8>` sink,
+so a later move of the banner above the clear fails a test instead of quietly returning to the bug.
 
 **Why one entry per server.** The manifest has `[[tool]]`, one tool per block, and `[[mcp]]`, one
 *server* per block, because a filesystem server lists fourteen tools and nobody wants fourteen
