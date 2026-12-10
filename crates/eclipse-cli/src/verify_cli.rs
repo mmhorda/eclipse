@@ -158,6 +158,9 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
             .ready_timeout_secs
             .map(Duration::from_secs)
             .unwrap_or(verify::DEFAULT_READY_TIMEOUT),
+        // `eclipse verify` is a person waiting on the terminal for this answer, so the run is not
+        // interruptible: it ends when the recipe does (`#1456`).
+        stop: None,
     };
 
     let report = if detected {

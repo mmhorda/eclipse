@@ -4552,12 +4552,17 @@ impl Agent {
                     }
                     decided = crate::verify_gate::gate(
                         self.verify_gate,
-                        &wrote,
-                        &self.workspace_root,
-                        run_started,
+                        crate::verify_gate::Evidence {
+                            wrote: &wrote,
+                            workspace: &self.workspace_root,
+                            run_started,
+                        },
                         &mut gate_budget,
                         consent,
                         approver,
+                        // `#1456`: the gate answers Stop for the recipe too, not only for the
+                        // approval card it waits on (`#1422`).
+                        Some(cancel),
                     ) => decided,
                 };
                 match decided {

@@ -705,6 +705,20 @@ impl PhaseOutcome {
             note: Some("not run: another phase was selected".into()),
         }
     }
+
+    /// A phase the run was stopped before reaching. Unverified, because nothing was proven: a
+    /// cancelled run must never read as a pass (`#1456`).
+    fn not_reached(phase: Phase, command: String) -> PhaseOutcome {
+        PhaseOutcome {
+            phase,
+            command: Some(command),
+            verdict: Verdict::Unverified,
+            exit_code: None,
+            duration_ms: 0,
+            output_tail: String::new(),
+            note: Some("not run: the run was cancelled".into()),
+        }
+    }
 }
 
 /// The whole result, and the thing `--json` prints.
@@ -745,6 +759,13 @@ pub struct Options {
     /// on purpose: five minutes is a generous build and a very long hang, and a server that is
     /// still not answering after thirty seconds is not about to.
     pub ready_timeout: Duration,
+    /// The person's Stop, when the caller has one (`#1456`).
+    ///
+    /// `None` is `eclipse verify` on a terminal, where a person is waiting on the answer and
+    /// blocking is the whole point. The gate inside a run passes the run's own `Cancel` instead,
+    /// so a `cargo test` phase is torn down when Stop is pressed rather than run to completion on
+    /// a worker every other session shares.
+    pub stop: Option<crate::cancel::Cancel>,
 }
 
 /// Long enough for an interpreter to load and bind, short enough that a server that will never
@@ -757,6 +778,7 @@ impl Default for Options {
             only: None,
             timeout: DEFAULT_PHASE_TIMEOUT,
             ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop: None,
         }
     }
 }
@@ -789,13 +811,25 @@ pub fn run(root: &Path, recipe: &Recipe, opts: &Options) -> Report {
                 phases.push(PhaseOutcome::skipped(phase, command));
                 continue;
             }
+            // `#1456`: a cancelled run starts no new phase. What it already ran stays in the
+            // report, unverified, because the recipe never finished saying anything.
+            if opts.stop.as_ref().is_some_and(|stop| stop.is_cancelled()) {
+                phases.push(PhaseOutcome::not_reached(phase, command));
+                continue;
+            }
             if phase == Phase::Start {
                 let (outcome, server) = serve(root, &command, recipe, opts);
                 phases.push(outcome);
                 serving = server;
                 continue;
             }
-            phases.push(execute(root, phase, &command, opts.timeout));
+            phases.push(execute(
+                root,
+                phase,
+                &command,
+                opts.timeout,
+                opts.stop.as_ref(),
+            ));
         }
     }
     // Every other phase has had its turn: whatever the start left running does not outlive the
@@ -992,6 +1026,21 @@ fn serve(
                 None,
             );
         }
+        // `#1456`: a `start` that is still not answering is a child-group wait like any other, so a
+        // cancelled run stops waiting for it.
+        if opts.stop.as_ref().is_some_and(|stop| stop.is_cancelled()) {
+            end_group(&mut child);
+            let tail = tail_of(&log);
+            return (
+                outcome(
+                    Verdict::Unverified,
+                    None,
+                    tail,
+                    "cancelled: the process group was stopped".to_string(),
+                ),
+                None,
+            );
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -1141,7 +1190,13 @@ fn end_group(child: &mut std::process::Child) {
 /// The drain threads are not an optimisation: reading a child's pipe only after it exits deadlocks
 /// on any answer larger than a pipe buffer, and the symptom is a phase that "timed out" while the
 /// command returned in milliseconds.
-fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> PhaseOutcome {
+fn execute(
+    root: &Path,
+    phase: Phase,
+    command: &str,
+    timeout: Duration,
+    stop: Option<&crate::cancel::Cancel>,
+) -> PhaseOutcome {
     let started = Instant::now();
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
@@ -1200,6 +1255,7 @@ fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> Phase
     let err = drain(stderr.map(|s| Box::new(s) as Box<dyn Read + Send>));
 
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -1215,6 +1271,14 @@ fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> Phase
                     note: Some(format!("could not wait for the command: {e}")),
                 }
             }
+        }
+        // `#1456`: the group is what a cancelled recipe is waiting on — `cargo test`, `npm test` —
+        // so the flag is checked here, in the loop that already polls, and the teardown is the same
+        // one the timeout uses. Before this, Stop was answered only after the recipe finished.
+        if stop.is_some_and(|stop| stop.is_cancelled()) {
+            end_group(&mut child);
+            cancelled = true;
+            break None;
         }
         if started.elapsed() >= timeout {
             // The same teardown the `start` phase uses: the group, not the shell (`#1275`).
@@ -1238,6 +1302,11 @@ fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> Phase
                 Some(0) | None => "killed by a signal".to_string(),
                 Some(code) => format!("exit code {code}"),
             }),
+        ),
+        None if cancelled => (
+            Verdict::Unverified,
+            None,
+            Some("cancelled: the process group was stopped".to_string()),
         ),
         None if timed_out => (
             Verdict::Fail,
@@ -1452,6 +1521,77 @@ mod tests {
             .unwrap();
         assert_eq!(test.verdict, Verdict::Fail);
         assert!(test.note.as_deref().unwrap_or("").contains("timed out"));
+    }
+
+    /// `#1456`: a cancelled recipe is torn down, not run to completion.
+    ///
+    /// The assertion that matters is the *time*. The phase is a 30 s sleep, so a run that answers
+    /// the flag only when the phase ends fails here rather than passing on its verdict. The pid file
+    /// is the other half: the report saying "cancelled" is not the same thing as the child group
+    /// being gone.
+    #[test]
+    fn a_cancelled_recipe_is_torn_down_instead_of_run_to_completion() {
+        let root = scratch("cancel");
+        let pidfile = root.join("child.pid");
+        let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let stop = crate::cancel::Cancel::new();
+        let (at, r) = (root.clone(), recipe(&[], &[command.as_str()]));
+        let opts = Options {
+            stop: Some(stop.clone()),
+            ..Options::default()
+        };
+        let started = Instant::now();
+        let running = std::thread::spawn(move || run(&at, &r, &opts));
+        // Long enough for the phase to have started its child and be waiting on it — cancelling
+        // before the spawn would pass for a different reason.
+        for _ in 0..100 {
+            if pidfile.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pidfile.exists(), "the phase never started its child");
+        stop.cancel();
+        let report = running.join().unwrap();
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(10),
+            "the cancel was observed only when the recipe finished: {took:?}"
+        );
+        let test = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Test)
+            .unwrap();
+        assert_eq!(
+            test.verdict,
+            Verdict::Unverified,
+            "a cancelled phase proved nothing: {:?}",
+            test.note
+        );
+        assert!(
+            test.note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("cancelled"),
+            "the report does not say it was cancelled: {:?}",
+            test.note
+        );
+        let pid = std::fs::read_to_string(&pidfile)
+            .expect("the child's pid was written")
+            .trim()
+            .to_string();
+        let alive = || std::path::Path::new(&format!("/proc/{pid}")).exists();
+        for _ in 0..30 {
+            if !alive() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !alive(),
+            "the recipe's child outlived the cancel (pid {pid})"
+        );
     }
 
     #[test]
@@ -1860,7 +2000,13 @@ mod tests {
         let pidfile = root.join("grandchild.pid");
         let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
         let started = Instant::now();
-        let outcome = execute(&root, Phase::Test, &command, Duration::from_millis(400));
+        let outcome = execute(
+            &root,
+            Phase::Test,
+            &command,
+            Duration::from_millis(400),
+            None,
+        );
         assert_eq!(outcome.verdict, Verdict::Fail);
         assert!(
             outcome
@@ -1903,6 +2049,7 @@ mod tests {
             "yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 200000000; \
              echo END-OF-OUTPUT",
             Duration::from_secs(120),
+            None,
         );
         assert_eq!(outcome.verdict, Verdict::Pass, "{:?}", outcome.note);
         assert!(
@@ -2019,6 +2166,7 @@ mod tests {
             Phase::Test,
             "test -z \"$VERIFY_EXEC_PARENT_SECRET\"",
             Duration::from_secs(30),
+            None,
         );
         std::env::remove_var("VERIFY_EXEC_PARENT_SECRET");
         assert_eq!(
