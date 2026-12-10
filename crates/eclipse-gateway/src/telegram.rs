@@ -6837,7 +6837,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
         let tg = FakeTelegram::start(vec![]).await;
-        let gate = gate_in_session(&tg, "session-with-a-grant");
+        // A chat id of its own: the grant map is process-global and keyed `(bot, chat, tool)`, and
+        // another test in this binary grants `("nox", 42, "shell")` for its own `/new` press. Two
+        // tests on one key made this one pass or fail on scheduling rather than on the rule it
+        // states — `cargo test` runs them in parallel, and it failed every time here.
+        let gate = gate_in_chat(&tg, "session-with-a-grant", 43);
 
         let asked = tokio::spawn({
             let gate = Arc::clone(&gate);
@@ -6853,7 +6857,7 @@ mod tests {
         });
         let sent = wait_for_sends(&tg, 1).await;
         let data = button_in(&sent[0], 0, 1).expect("an 'allow for this session' button");
-        let _ = press(st.clone(), None, 42, &tg.base_url, &data).await;
+        let _ = press(st.clone(), None, 43, &tg.base_url, &data).await;
         assert!(matches!(asked.await.unwrap(), Decision::Allow));
 
         // The same tool, the same session: no card, still a yes.
@@ -6888,6 +6892,8 @@ mod tests {
             "nobody pressed there"
         );
         assert_eq!(tg.sent.lock().unwrap().len(), 2, "the other chat was asked");
+        // Leave the map as it was found: the grant is process-global, not per-test.
+        forget_grants("nox", 43);
     }
 
     /// `#1145`: "allow for this session" is scoped to the conversation it was pressed in. The key
