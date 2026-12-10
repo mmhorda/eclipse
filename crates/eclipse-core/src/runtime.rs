@@ -3626,6 +3626,8 @@ Rules, and an answer that breaks them is thrown away whole:
             }),
             // The validator already refused this once; reaching here means it parsed for the
             // check and not for the caller, which can only happen if they disagree about `T`.
+            // `#1421` is why the two are allowed to be the same string: a gate sentence that
+            // belongs in the answer is kept off `RunResult.reply` once a run promised a shape.
             Err(e) => Err(Error::Unparsed {
                 error: e.to_string(),
                 reply: out.reply,
@@ -4102,7 +4104,7 @@ impl Agent {
         // `#1229` part B: the paths this run wrote, and how many times the verify gate has handed
         // a failure back. Both outlive a turn, because a retry *is* another turn.
         let mut wrote: Vec<std::path::PathBuf> = Vec::new();
-        let mut gate_attempts: usize = 0;
+        let mut gate_budget = crate::verify_gate::Budget::default();
         // Provenance for the verify gate: a recipe file newer than this moment was written by this
         // run, and a run cannot be certified by the recipe it just wrote.
         let run_started = std::time::SystemTime::now();
@@ -4522,17 +4524,27 @@ impl Agent {
                     }
                     _ => crate::verify_gate::Consent::Ask,
                 };
-                match crate::verify_gate::gate(
-                    self.verify_gate,
-                    &wrote,
-                    &self.workspace_root,
-                    run_started,
-                    &mut gate_attempts,
-                    consent,
-                    approver,
-                )
-                .await
-                {
+                // `#1422`: the gate can spawn a shell command the model did not type, and an `ask`
+                // card can sit unanswered for as long as the person is away — so the one wait in
+                // this loop that was not raced against the flag was the longest one. Every other
+                // hold (the request, the tool batch, `sight`) answers Stop; so does this.
+                let decided = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        *turns = turn + 1;
+                        return Err(Error::Cancelled);
+                    }
+                    decided = crate::verify_gate::gate(
+                        self.verify_gate,
+                        &wrote,
+                        &self.workspace_root,
+                        run_started,
+                        &mut gate_budget,
+                        consent,
+                        approver,
+                    ) => decided,
+                };
+                match decided {
                     crate::verify_gate::Decision::Silent => {}
                     crate::verify_gate::Decision::Notify(sentence) => {
                         // Not part of what the model wrote, so it cannot ride on the answer alone:
@@ -4540,11 +4552,20 @@ impl Agent {
                         // (`ui.rs`), which is how the gate ran, said something, and showed
                         // nothing. It goes out as a delta when the answer streamed, into the text
                         // when it did not, and into the store either way so the record has it.
-                        if text_streamed.load(std::sync::atomic::Ordering::Relaxed) {
+                        //
+                        // `#1421`: except when the answer *is* a value somebody parses. `text` is
+                        // `RunResult.reply`, and `validate` has already passed on it — appending
+                        // prose makes `run_typed`'s `from_str` fail on a reply the validator called
+                        // good. A typed run therefore keeps `text` byte-identical, and the sentence
+                        // takes the one route that is not the reply: the event channel.
+                        let parsed = validate.is_some() || opts.output_schema.is_some();
+                        if parsed || text_streamed.load(std::sync::atomic::Ordering::Relaxed) {
                             on_event(AgentEvent::Delta(format!("\n\n{sentence}")));
                         }
-                        text.push_str("\n\n");
-                        text.push_str(&sentence);
+                        if !parsed {
+                            text.push_str("\n\n");
+                            text.push_str(&sentence);
+                        }
                         self.store
                             .append(session_id, &Message::assistant(sentence.clone()))?;
                     }
@@ -10495,6 +10516,68 @@ memory = {memory:?}
         assert!(
             matches!(err, Error::MaxIterations(1)),
             "a run that never reached the gate still ran out of turns: {err:?}"
+        );
+    }
+
+    /// `#1421`: a typed run promises a value somebody parses, and the gate's sentence is not that
+    /// value. Appending it to `RunResult.reply` made `run_typed` refuse a reply its own validator
+    /// had just accepted — the runtime wrote the prose and the model was blamed for it. The reply
+    /// stays exactly what the model wrote, and the sentence takes the one route that is not the
+    /// reply: the event channel, which is where a surface reads it anyway.
+    #[tokio::test]
+    async fn a_gate_sentence_does_not_spoil_a_typed_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let body = r#"{"goal":"ship it","steps":["write","verify"]}"#;
+        let args = serde_json::json!({ "path": "notes.md", "content": "x" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant(body),
+            ]),
+            dir.path(),
+            4,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        // `warn` and a workspace with no recipe: the gate has something to say after the write.
+        .with_verify_gate(crate::verify_gate::Gate::Warn, ws.clone());
+        let seen = std::sync::Mutex::new(Vec::new());
+        let rec = |e: AgentEvent| seen.lock().unwrap().push(e);
+        let typed: Typed<Plan> = a
+            .run_typed(
+                Some("t1"),
+                "plan it",
+                plan_schema(),
+                &DenyAll,
+                &rec,
+                &RunOptions::default(),
+            )
+            .await
+            .expect("the reply is the JSON this run promised");
+        assert_eq!(typed.value.goal, "ship it");
+        assert_eq!(
+            typed.reply, body,
+            "the reply is what the model wrote, byte for byte"
+        );
+        assert!(
+            !typed.reply.contains("verification:"),
+            "a gate sentence was appended to a value somebody parses: {}",
+            typed.reply
+        );
+
+        // Said, not swallowed: the sentence lands on the channel a surface reads.
+        let events = without_stats(seen.into_inner().unwrap());
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Delta(line) if line.contains("declares no way")
+            )),
+            "the reader is told nothing was checked: {events:?}"
         );
     }
 }

@@ -3,9 +3,10 @@
 //! The engine is [`eclipse_core::verify`]; this module is the door. Two rules live here rather
 //! than there, because they are about what a *command* may do:
 //!
-//! 1. **A detected recipe is proposed, never used.** With no `.eclipse/environment.json`, `verify`
-//!    refuses and points at `--detect-only` / `--save`. Running a proposal the project never
-//!    committed would verify a tree against a recipe nobody chose.
+//! 1. **A detected recipe runs, and is never mistaken for a promise.** With no
+//!    `.eclipse/environment.json`, `verify` runs what `verify::detect` proposes and the report says
+//!    which it is: `detected`, not declared. Only the verify *gate* refuses to run or block on a
+//!    guess, because a guess it acts on is a guess it holds a model's run hostage to.
 //! 2. **The exit code carries the verdict**, so a script can branch on it:
 //!    `0` pass · `1` fail · `2` unverified (nothing was proven) · `4` no recipe.
 //!    `unverified` is its own code precisely so `verify` cannot be used as a green light that
@@ -61,11 +62,9 @@ pub fn run(_style: &Style, path: Option<&str>, args: &Args) -> Result<i32> {
         Ok(found) => found,
         Err(e) => {
             if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&without_report(&root, &format!("{e}")))?,
-                );
-                return Ok(EXIT_FAIL);
+                let (answer, code) = unreadable_recipe(&root, &format!("{e}"));
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+                return Ok(code);
             }
             return Err(e.into());
         }
@@ -214,7 +213,11 @@ fn no_recipe(root: &Path, json: bool, lines: &[String]) -> Result<i32> {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&without_report(root, &lines.join("; ")))?,
+            serde_json::to_string_pretty(&without_report(
+                root,
+                &lines.join("; "),
+                Verdict::Unverified
+            ))?,
         );
     } else {
         for line in lines {
@@ -224,16 +227,27 @@ fn no_recipe(root: &Path, json: bool, lines: &[String]) -> Result<i32> {
     Ok(EXIT_NO_RECIPE)
 }
 
+/// The `--json` answer for a tree whose recipe will not parse, and the code that goes with it.
+///
+/// One value because the two have to agree (`#1376`): the process exits `1`, so the object says
+/// `fail`. It said `unverified` — normally exit `2` — which is the one thing a caller switching on
+/// `verdict` cannot recover from without also reading the exit code it was promised it could
+/// ignore.
+fn unreadable_recipe(root: &Path, error: &str) -> (serde_json::Value, i32) {
+    (without_report(root, error, Verdict::Fail), EXIT_FAIL)
+}
+
 /// The JSON answer for a run that has no report to give.
 ///
 /// The same keys [`verify::Report::to_json`] prints, with the verdict the CLI would have reached
-/// — `unverified`, because nothing was proven — and the reason in `error`. A caller that switches on
-/// `verdict` therefore needs no second code path for the outcomes that never ran (`#1295`).
-fn without_report(root: &Path, error: &str) -> serde_json::Value {
+/// for the same outcome — `unverified` when nothing was proven, `fail` when the reason is a
+/// failure — and the reason in `error`. A caller that switches on `verdict` therefore needs no
+/// second code path for the outcomes that never ran (`#1295`).
+fn without_report(root: &Path, error: &str, verdict: Verdict) -> serde_json::Value {
     serde_json::json!({
         "root": root,
         "recipe": serde_json::Value::Null,
-        "verdict": Verdict::Unverified.name(),
+        "verdict": verdict.name(),
         "source": serde_json::Value::Null,
         "writtenThisRun": false,
         "phases": [],
@@ -283,7 +297,7 @@ mod tests {
     #[test]
     fn a_path_with_no_report_still_answers_in_json() {
         let root = scratch("json-shape");
-        let answer = without_report(&root, "no recipe at /x");
+        let answer = without_report(&root, "no recipe at /x", Verdict::Unverified);
         assert_eq!(
             answer["verdict"], "unverified",
             "the same word a report uses, so a caller has one code path"
@@ -298,6 +312,25 @@ mod tests {
                 .as_array()
                 .is_some_and(|phases| phases.is_empty()),
             "an empty list, not a missing key"
+        );
+    }
+
+    /// `#1376`: the object and the exit code are one answer. A recipe that will not parse exits
+    /// `1`, and the verdict it prints used to be `unverified` — the word that goes with exit `2` —
+    /// so a script that switched on `verdict` read a failure as "nothing was proven".
+    #[test]
+    fn a_recipe_that_will_not_parse_prints_the_verdict_it_exits_with() {
+        let root = scratch("unreadable");
+        let (answer, code) = unreadable_recipe(&root, "not a recipe: expected value");
+        assert_eq!(code, EXIT_FAIL);
+        assert_eq!(
+            answer["verdict"], "fail",
+            "the exit code says fail, so the object does: {answer}"
+        );
+        assert_eq!(answer["error"], "not a recipe: expected value");
+        assert!(
+            answer["recipe"].is_null(),
+            "and nothing was run to report on"
         );
     }
 
