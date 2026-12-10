@@ -48,6 +48,12 @@ pub fn short_tokens(n: u64) -> String {
 /// A tiny but non-zero fill would otherwise round to nothing and read as "empty", so it gets
 /// a one-eighth block — the smallest thing that is still true.
 pub fn bar(fraction: f64, width: usize) -> String {
+    // `#1399`: no cells, no bar. The one-eighth fill below is drawn as `width - 1` empty cells,
+    // which a zero width underflows — `bar_marked` has always guarded this and this one, the
+    // entry point the other surfaces call directly, did not.
+    if width == 0 {
+        return String::new();
+    }
     let fraction = fraction.clamp(0.0, 1.0);
     let filled = ((fraction * width as f64).round() as usize).min(width);
     if filled == 0 && fraction > 0.0 {
@@ -275,6 +281,19 @@ mod tests {
         let past = Reading::new(Some(90_000), 100_000, Some(0.8));
         assert!(past.passed());
         assert!(past.bar(10).contains(PAST_MARKER), "{}", past.bar(10));
+    }
+
+    /// `#1399`: a zero-width bar has nothing to draw — and the one-eighth fill used to ask for
+    /// `width - 1` empty cells, which is a panic in a debug build and a `usize::MAX` repeat in a
+    /// release one. `bar_marked` has always guarded it; this is the entry point that did not.
+    #[test]
+    fn a_zero_width_bar_is_empty_instead_of_underflowing() {
+        assert_eq!(bar(0.01, 0), "");
+        assert_eq!(bar(0.0, 0), "");
+        assert_eq!(bar(1.0, 0), "");
+        assert_eq!(bar_marked(0.01, 0.8, 0), "");
+        // One cell is still one cell, with the tiny-fill marker on it.
+        assert_eq!(bar(0.01, 1), "▏");
     }
 
     #[test]
