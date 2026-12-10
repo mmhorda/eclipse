@@ -2124,6 +2124,22 @@ pub struct MemoryConfig {
     /// How long one bank call may take. A bank that is down must cost this much and no more;
     /// `reflect` asks the bank to run a model, so it gets at least 120 s whatever this says.
     pub bank_timeout_secs: u64,
+    /// Whether every turn starts with what the bank already knows about the last message (`#1486`).
+    ///
+    /// Off by default, and deliberately: consulting a bank on every turn is a decision about what
+    /// goes into the prompt, not a courtesy. The recall is paid for in the background at the end
+    /// of the previous turn, so the turn that reads it waits for nothing — which is also why the
+    /// line it draws describes the *previous* message (see `bank_recall_indicator`).
+    pub bank_recall: bool,
+    /// What one per-turn recall may spend, in tokens. Its own number, not
+    /// [`MemoryConfig::bank_budget_tokens`]: a retain hands a whole transcript over once, while a
+    /// recall puts facts into a live prompt where they compete with the window and the verbatim
+    /// tail — the two want to move independently.
+    pub bank_recall_tokens: usize,
+    /// Whether the turn says that it was recalled for (`🧠 recalled N memories`), on every front.
+    /// The display is separate from the behaviour, so a chat that wants the facts without the line
+    /// can have them, and a quiet line costs nothing to put back.
+    pub bank_recall_indicator: bool,
 }
 
 impl Default for MemoryConfig {
@@ -2136,6 +2152,9 @@ impl Default for MemoryConfig {
             bank_allow_cloud: false,
             bank_retain: RetainWhen::Off,
             bank_timeout_secs: crate::memory_bank::DEFAULT_TIMEOUT_SECS,
+            bank_recall: false,
+            bank_recall_tokens: crate::memory_bank::DEFAULT_RECALL_TOKENS,
+            bank_recall_indicator: true,
         }
     }
 }
@@ -2186,6 +2205,17 @@ impl MemoryConfig {
                 return Err(Error::Config(
                     "memory.bank_retain = \"settled\" needs memory.backend = \"hindsight\": the \
                      file backend has no bank to hand a finished run's transcript to"
+                        .into(),
+                ));
+            }
+            // `#1486`: the same refusal for the other direction. A recall setting with no bank
+            // would be accepted and silently do nothing, which reads on every surface as a bank
+            // that never has anything to say.
+            if self.bank_recall {
+                return Err(Error::Config(
+                    "memory.bank_recall needs memory.backend = \"hindsight\": the file backend \
+                     builds no bank, so there is nothing to recall from — set the backend and a \
+                     bank_url, or leave this off"
                         .into(),
                 ));
             }
@@ -2273,6 +2303,16 @@ impl MemoryConfig {
                  floor and {} is the default",
                 self.bank_budget_tokens,
                 crate::memory_bank::DEFAULT_BUDGET_TOKENS
+            )));
+        }
+        // `#1486`: a recall that may spend nothing is a recall that puts nothing in the prompt, and
+        // the same floor the tool's own budget gets is the honest one.
+        if self.bank_recall && self.bank_recall_tokens < 64 {
+            return Err(Error::Config(format!(
+                "memory.bank_recall_tokens: {} is too small for a recall to put in a prompt; 64 is \
+                 the floor and {} is the default",
+                self.bank_recall_tokens,
+                crate::memory_bank::DEFAULT_RECALL_TOKENS
             )));
         }
         if self.bank_timeout_secs == 0 {
@@ -5828,6 +5868,74 @@ model = "qwen-3.6-35b-a3b"
             .memory
             .validate()
             .unwrap();
+    }
+
+    /// `#1486`: a recall that could never fire is refused at load, the way `bank_retain` with a
+    /// file backend is — an accepted setting that can never do anything is the failure the
+    /// catalogue and `doctor` exist to catch.
+    #[test]
+    fn a_recall_that_could_never_fire_is_refused_by_name() {
+        let cfg =
+            Config::from_toml_str("[memory]\nbackend = \"file\"\nbank_recall = true\n").unwrap();
+        let err = cfg.memory.validate().unwrap_err().to_string();
+        assert!(err.contains("memory.bank_recall"), "{err}");
+        assert!(
+            err.contains("memory.backend") && err.contains("hindsight"),
+            "the sentence names the key that fixes it: {err}"
+        );
+
+        let err = Config::from_toml_str(
+            "[memory]\nbackend = \"hindsight\"\nbank_url = \"http://127.0.0.1:9177\"\n\
+             bank = \"hermes-default\"\nbank_recall = true\nbank_recall_tokens = 8\n",
+        )
+        .unwrap()
+        .memory
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("memory.bank_recall_tokens"),
+            "a budget too small for one fact is refused: {err}"
+        );
+    }
+
+    /// `#1486`: the recall knobs are settings too, and the two that matter are on unless the file
+    /// says otherwise — a person who has a bank and no opinion gets the facts, and the line that
+    /// says where they came from.
+    #[test]
+    fn the_recall_keys_are_settings_a_person_can_set() {
+        use crate::config::settings::set_in_text;
+        let cfg = Config::default();
+        assert!(
+            !cfg.memory.bank_recall,
+            "consulting a bank on every turn is a decision, not a default"
+        );
+        assert_eq!(
+            cfg.memory.bank_recall_tokens,
+            crate::memory_bank::DEFAULT_RECALL_TOKENS
+        );
+        assert!(cfg.memory.bank_recall_indicator);
+
+        let mut text = String::new();
+        // The backend first, because `bank_recall` on a file backend is refused — a key that could
+        // never fire is not a setting, it is a typo with consequences.
+        for (key, value) in [
+            (
+                "memory.bank_url",
+                toml::Value::String("http://127.0.0.1:9177".into()),
+            ),
+            ("memory.bank", toml::Value::String("hermes-default".into())),
+            ("memory.backend", toml::Value::String("hindsight".into())),
+            ("memory.bank_recall", toml::Value::Boolean(true)),
+            ("memory.bank_recall_tokens", toml::Value::Integer(400)),
+            ("memory.bank_recall_indicator", toml::Value::Boolean(false)),
+        ] {
+            text = set_in_text(&text, key, &value).expect("a settable key");
+        }
+        let cfg = Config::from_toml_str(&text).unwrap();
+        assert!(cfg.memory.bank_recall);
+        assert_eq!(cfg.memory.bank_recall_tokens, 400);
+        assert!(!cfg.memory.bank_recall_indicator);
     }
 
     /// `#802`: the keys are settings, so `config set` finds them — flat scalars in `[memory]`, with

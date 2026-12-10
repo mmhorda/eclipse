@@ -8197,6 +8197,9 @@ async fn chat(
                 // `#646`: the run read the words at its iteration boundary. The bubble the page
                 // already drew is marked read here rather than drawn again — the message is one row,
                 // and a second one would make the transcript disagree with the store.
+                Out::Event(AgentEvent::Recalled { facts }) => {
+                    sse("recall", json!({ "facts": facts }))
+                }
                 // `#1485`: the settled memory write, as a status and then a line. It can arrive
                 // after the run has returned, which is why it is its own event and not a field on
                 // `done` — the page has already painted the answer by the time the bank answers.
@@ -11301,6 +11304,24 @@ mod tests {
             "a row says when it last moved, which is what the page sections by"
         );
         assert!(!html.contains("{{"));
+    }
+
+    /// `#1486`: the turn says it was recalled for, before anything else happens in it.
+    #[test]
+    fn the_page_says_when_the_turn_opened_with_a_recall() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("case 'recall':"),
+            "the status line has no case for the recall"
+        );
+        assert!(
+            page.contains("'🧠 recalled ' + data.facts"),
+            "the line does not say how many"
+        );
+        assert!(
+            page.contains("data.facts === 1 ? ' memory' : ' memories'"),
+            "one memory reads as one memory"
+        );
     }
 
     /// `#1485`: the page draws the settled memory write on the status line, and it is the last word
