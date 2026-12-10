@@ -155,7 +155,10 @@ impl Memory {
             }
             let mut next = entries.to_vec();
             next.push(entry.to_string());
-            Ok(Change::Write(next))
+            Ok(Change::Write {
+                entries: next,
+                entry: entry.to_string(),
+            })
         })
     }
 
@@ -174,7 +177,10 @@ impl Memory {
             };
             let mut next = entries.to_vec();
             next[at] = new.to_string();
-            Ok(Change::Write(next))
+            Ok(Change::Write {
+                entries: next,
+                entry: new.to_string(),
+            })
         })
     }
 
@@ -189,15 +195,26 @@ impl Memory {
                 return Ok(Change::Keep(Outcome::NotFound(needle.clone())));
             };
             let mut next = entries.to_vec();
-            next.remove(at);
-            Ok(Change::Write(next))
+            let dropped = next.remove(at);
+            Ok(Change::Write {
+                entries: next,
+                entry: dropped,
+            })
         })
     }
 
     /// Put the entries back as they were — for `eclipse memory prune`, which decides what to
     /// drop itself.
     pub fn replace(&self, entries: Vec<String>) -> Result<Outcome> {
-        self.mutate(|_old| Ok(Change::Write(entries.clone())))
+        // Nothing single to report: this rewrites the whole file, so the outcome describes the
+        // file rather than claiming one of its entries changed (`#1427`).
+        let said = describes(&entries);
+        self.mutate(|_old| {
+            Ok(Change::Write {
+                entries: entries.clone(),
+                entry: said,
+            })
+        })
     }
 
     /// The one path every mutation goes through: lock, read, decide, check the budget, write
@@ -205,9 +222,9 @@ impl Memory {
     fn mutate(&self, decide: impl FnOnce(&[String]) -> Result<Change>) -> Result<Outcome> {
         let _guard = self.lock()?;
         let entries = self.read()?;
-        let next = match decide(&entries)? {
+        let (next, entry) = match decide(&entries)? {
             Change::Keep(outcome) => return Ok(outcome),
-            Change::Write(next) => next,
+            Change::Write { entries, entry } => (entries, entry),
         };
         let text = render(&next);
         let chars = text.chars().count();
@@ -220,7 +237,7 @@ impl Memory {
         }
         self.write_atomically(&text, &next)?;
         Ok(Outcome::Changed {
-            entry: next.last().cloned().unwrap_or_default(),
+            entry,
             chars,
             budget: self.budget_chars,
         })
@@ -272,7 +289,21 @@ impl Memory {
 enum Change {
     /// Nothing to write, and what to say about it.
     Keep(Outcome),
-    Write(Vec<String>),
+    /// Write these entries, and the text this change is about: the entry that was added or
+    /// rewritten, or, for a `remove`, the text that was dropped.
+    ///
+    /// `#1427`: the confirmation used to name `next.last()`, so a `patch` of entry 1 of 5 reported
+    /// entry 5, and a `remove` confirmed a memory that was still in the file.
+    Write { entries: Vec<String>, entry: String },
+}
+
+/// What a whole-file rewrite reports: the file, not one of its entries (`#1427`).
+fn describes(entries: &[String]) -> String {
+    match entries.len() {
+        0 => "the memory file is now empty".to_string(),
+        1 => "the file now holds 1 entry".to_string(),
+        n => format!("the file now holds {n} entries"),
+    }
 }
 
 struct LockGuard {
@@ -401,6 +432,54 @@ mod tests {
             m.remove("nothing like this").unwrap(),
             Outcome::NotFound("nothing like this".into())
         );
+    }
+
+    /// `#1427`: `patch` and `remove` confirmed the file's *last* entry whoever was touched, so a
+    /// `remove` of entry 2 of 5 told the model entry 5 had changed — and that the removed fact was
+    /// still there.
+    #[test]
+    fn a_patch_and_a_remove_name_the_entry_they_touched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = memory(tmp.path(), 1000);
+        for entry in ["first fact", "second fact", "third fact"] {
+            m.add(entry).unwrap();
+        }
+
+        let changed = |outcome: &Outcome| match outcome {
+            Outcome::Changed { entry, .. } => entry.clone(),
+            other => panic!("expected Changed, got {other:?}"),
+        };
+
+        // `add` reports the entry it appended.
+        assert_eq!(changed(&m.add("fourth fact").unwrap()), "fourth fact");
+
+        // A patch of the *first* entry names that entry, not the newest one in the file.
+        let patched = m.patch("first", "first fact, corrected").unwrap();
+        assert_eq!(changed(&patched), "first fact, corrected");
+        let said = patched.describe();
+        assert!(said.contains("first fact, corrected"), "{said}");
+        assert!(
+            !said.contains("fourth fact"),
+            "the confirmation invented a different entry: {said}"
+        );
+
+        // A remove names the text it dropped, which is the one thing that is no longer in the file.
+        let removed = m.remove("second").unwrap();
+        assert_eq!(changed(&removed), "second fact");
+        assert!(removed.describe().contains("second fact"));
+        assert!(
+            !m.read().unwrap().iter().any(|e| e == "second fact"),
+            "the reported entry is the one that left"
+        );
+        assert!(
+            !removed.describe().contains("fourth fact"),
+            "the file's last entry was not the one removed: {}",
+            removed.describe()
+        );
+
+        // `replace` rewrites the whole file, so it describes the file and claims no entry changed.
+        let replaced = m.replace(vec!["only fact".to_string()]).unwrap();
+        assert_eq!(changed(&replaced), "the file now holds 1 entry");
     }
 
     #[test]
