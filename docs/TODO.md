@@ -10,13 +10,13 @@ is an archive, not a queue. Nothing in it is open.
 
 ## Where we are
 
-- **0.28.4**, cut **2026-12-10** — **beta**, **public**.
-- **215 402 lines of Rust in four crates** — `eclipse-core` 131 692, `eclipse-cli` 49 018,
+- **0.28.5**, cut **2026-12-10** — **beta**, **public**.
+- **215 568 lines of Rust in four crates** — `eclipse-core` 131 858, `eclipse-cli` 49 018,
   `eclipse-web` 25 399, `eclipse-gateway` 9 293 — plus the hand-written dashboard
   (`index.html`, 8 542 lines) and a TOML writer that keeps a file's comments.
-- **3 007 test functions**; `fmt` + `clippy -D warnings` clean; CI green on both jobs — `verify`
+- **3 010 test functions**; `fmt` + `clippy -D warnings` clean; CI green on both jobs — `verify`
   running `./verify.sh`, and MSRV 1.95 compiling every target — for every push.
-- **88 release sections** in `CHANGELOG.md`; every tag from `v0.1.0` to `v0.28.4` is a GitHub
+- **89 release sections** in `CHANGELOG.md`; every tag from `v0.1.0` to `v0.28.5` is a GitHub
   release carrying an x86_64 Linux tarball and `SHA256SUMS`.
 - **Config shape v18** (`CONFIG_VERSION`), so `config migrate` and the stamp in a config file both
   have something to say, and `doctor` can warn when they disagree.
@@ -57,20 +57,17 @@ with `.old` kept for a rollback.
 
 | | |
 |---|---|
+| **0.28.5** | A file a turn was handed is one the agent can open; a drop is routed by kind; the store lives under the workspace; the pane previews and writes behind `[web] files_write`; a retain that times out no longer reads as an outage |
 | **0.28.4** | An attached picture is kept on disk whatever its size; the attachments folder is part of the layout from install; the answer no longer waits for the memory bank |
 | **0.28.3** | The gateway card opens upward from the row it hangs from; a message folds at ten lines; a finished plan draws no section; the panel above the composer re-reads itself |
 | **0.28.2** | The gateway's health is a dot beside the session toggle, with the detail in a card behind it |
 | **0.28.1** | A bot's agent stops building a second plugin registry; a rail row is one line whatever its title costs; the page says what the gateway is; `[cli] mcp_startup` decides what starts quietly |
-| **0.28.0** | The verbatim tail is bounded by a token budget as well as a turn count; a judge that answers `escalate` for everything is visible instead of silently costing a card |
-
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**First, a release.** `develop` carries work that `main` does not — the attachments root (`#1348`),
-a composer that takes documents and sound (`#1349`) and a file pane that previews and can write
-behind `[web] files_write` (`#1350`) — so `main` at 0.28.4 is no longer what the tree is. A 0.28.5
-cut is the next action, and the crates are published for it afterwards.
+**Nothing is filed.** `main` and `develop` are level at 0.28.5, so there is no release waiting and
+no issue open. The next thing is chosen from the list below or from a tail, not read off a queue.
 
 ### Later — asked for, not scheduled
 
