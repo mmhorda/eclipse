@@ -1,4 +1,4 @@
-//! `#810`: the workspace the agent writes into, read-only, behind three routes.
+//! `#810`: the workspace the agent writes into — five read routes, and two writes behind a key.
 //!
 //! Every file tool is confined to `Config::workspace_root`, and the confinement is one function —
 //! `eclipse_core::tools::confine` — that resolves the requested path against that root and refuses
@@ -6,11 +6,18 @@
 //! "is this inside the workspace"; it calls that one. A second implementation is how one surface
 //! comes to allow what another refuses.
 //!
-//! Three verbs, and no write:
+//! What it answers:
 //!
 //! * `GET /api/fs/list?path=.` — one directory level, with a cap and a count of what was left out.
 //! * `GET /api/fs/read-text?path=…` — a bounded read for a preview, or a sentence saying binary.
 //! * `GET /api/fs/download?path=…` — the bytes, as an attachment.
+//! * `POST /api/fs/put?path=<dir>` — a file in, as a base64 `data:` URL.
+//! * `POST /api/fs/remove?path=…` — a file or a confirmed directory out, to `<state>/trash/…`.
+//!
+//! The two writes are the only ones, they are off unless `[web] files_write = true`, and neither can
+//! unlink anything: a remove is a move into the trash, and an upload will not replace a file that is
+//! already there unless the caller says so. `#1350` is where they came from, and the reason they are
+//! gated is that a page which can write is a new capability rather than a wider read.
 //!
 //! Two classes of path are refused on top of the confinement, both for the reason the shell's own
 //! sandbox refuses them: `.env` and its variants (a secret the agent is not handed either), and
@@ -162,14 +169,20 @@ pub async fn list(State(st): State<Shared>, Query(ask): Query<Ask>) -> Response 
     let Ok(scope) = scope(&st) else {
         return no_workspace();
     };
+    // `#1350`: whether the pane may write, from the same config the routes read, so the page draws
+    // a control only where the server would honour it.
+    let writable = st
+        .reload_config()
+        .map(|cfg| cfg.web.files_write)
+        .unwrap_or(false);
     let asked = ask.path.unwrap_or_else(|| ".".into());
     off_thread!(
-        move || list_dir(&scope, &asked),
+        move || list_dir(&scope, &asked, writable),
         "the listing did not finish"
     )
 }
 
-fn list_dir(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
+fn list_dir(scope: &Scope, asked: &str, writable: bool) -> Result<serde_json::Value, String> {
     let dir = resolve(scope, asked)?;
     let meta = std::fs::metadata(&dir).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
     if !meta.is_dir() {
@@ -247,6 +260,9 @@ fn list_dir(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
         // `#1350`: the pane's header names the directory it is reading. A pane that says only
         // "workspace" cannot answer the first question a person asks it when two installs disagree.
         "root": scope.root.display().to_string(),
+        // `#1350`: with the key off the page draws no upload and no remove control at all, rather
+        // than drawing one that answers with a refusal.
+        "write": writable,
         "entries": entries,
         "more": more,
         "truncated": more > 0,
@@ -670,6 +686,208 @@ fn rfc5987(name: &str) -> String {
     out
 }
 
+/// The most one upload may carry, decoded — the composer's own `file` allowance, restated where a
+/// second door writes into the same tree (`#1350`).
+const UPLOAD_CAP: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct PutBody {
+    /// The file's name, as the browser reported it.
+    pub name: String,
+    /// The bytes, as a base64 `data:` URL — the same shape the composer sends, so there is one
+    /// decoder and one cap.
+    pub value: String,
+    /// Whether a file already at that name may be replaced. Absent is `false`: an upload that
+    /// silently overwrote a file is the one mistake this route cannot undo.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// `#1350`: put a file into a directory of the workspace.
+///
+/// Behind `[web] files_write` (off by default) and the CSRF guard every POST route already passes.
+/// The name is the browser's, so it is checked here as well as in the store: one line, no
+/// separators, nothing that would escape the directory or hide the file from the listing.
+pub async fn put(
+    State(st): State<Shared>,
+    Query(ask): Query<Ask>,
+    Json(body): Json<PutBody>,
+) -> Response {
+    let Ok(cfg) = st.reload_config() else {
+        return error(StatusCode::BAD_REQUEST, "the config could not be read");
+    };
+    if !cfg.web.files_write {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "the file pane cannot write: set `[web] files_write = true` and restart the dashboard",
+        );
+    }
+    let Ok(scope) = scope(&st) else {
+        return no_workspace();
+    };
+    let asked = ask.path.unwrap_or_else(|| ".".into());
+    off_thread!(
+        move || put_file(&scope, &asked, &body),
+        "the upload did not finish"
+    )
+}
+
+fn put_file(scope: &Scope, dir: &str, body: &PutBody) -> Result<serde_json::Value, String> {
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > 120 {
+        return Err("a file needs a name of at most 120 characters".to_string());
+    }
+    if name.contains(['/', '\\']) || name.chars().any(char::is_control) || name.starts_with('.') {
+        return Err(format!(
+            "{name:?} is not a file name: no separators, no control characters, and a leading dot \
+             is how this build spells a hidden file"
+        ));
+    }
+    let target_dir = resolve(scope, dir)?;
+    if !std::fs::metadata(&target_dir)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Err(format!("`{dir}` is not a directory"));
+    }
+    let (_, bytes) = eclipse_core::attachments::decode_data_url(&body.value, UPLOAD_CAP)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let target = target_dir.join(name);
+    if target.exists() && !body.overwrite {
+        return Err(format!(
+            "{name} already exists here: ask to replace it, or pick another name"
+        ));
+    }
+    std::fs::write(&target, &bytes).map_err(|e| format!("{name} could not be written: {e}"))?;
+    restrict_private(&target);
+    Ok(serde_json::json!({
+        "path": target.display().to_string(),
+        "bytes": bytes.len(),
+    }))
+}
+
+/// `#1350`: move a file or an empty-or-confirmed directory out of the workspace.
+///
+/// It never unlinks. The target lands in `<state>/trash/<unix seconds>/<name>` — the same tree, so a
+/// restore is a move back, and a misclick costs a search rather than the file. A directory only goes
+/// if the page passes the entry count it drew, which is a confirmation rather than a silent `rm -r`.
+#[derive(Debug, Deserialize)]
+pub struct RemoveBody {
+    /// What the row showed: the number of entries in the directory. A file needs none.
+    #[serde(default)]
+    pub entries: Option<usize>,
+}
+
+pub async fn remove(
+    State(st): State<Shared>,
+    Query(ask): Query<Ask>,
+    Json(body): Json<RemoveBody>,
+) -> Response {
+    let Ok(cfg) = st.reload_config() else {
+        return error(StatusCode::BAD_REQUEST, "the config could not be read");
+    };
+    if !cfg.web.files_write {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "the file pane cannot remove: set `[web] files_write = true` and restart the dashboard",
+        );
+    }
+    let Ok(scope) = scope(&st) else {
+        return no_workspace();
+    };
+    let Some(path) = ask.path else {
+        return error(StatusCode::BAD_REQUEST, "which file? `path` is empty");
+    };
+    let env = eclipse_core::config::process_env;
+    let trash = match cfg.state_dir(&env) {
+        Ok(state) => state.join("trash"),
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    off_thread!(
+        move || remove_path(&scope, &path, body.entries, &trash),
+        "the remove did not finish"
+    )
+}
+
+fn remove_path(
+    scope: &Scope,
+    asked: &str,
+    entries: Option<usize>,
+    trash: &Path,
+) -> Result<serde_json::Value, String> {
+    let target = resolve(scope, asked)?;
+    if target == scope.root {
+        return Err("that is the workspace itself, not something in it".to_string());
+    }
+    // The repository's own metadata is not one person's file: moving `.git` costs every branch in
+    // the tree, and nothing this pane offers is worth that (`#1350`).
+    if target.file_name().map(|n| n == ".git").unwrap_or(false) {
+        return Err(
+            "`.git` is the repository's own metadata, and the pane will not move it".to_string(),
+        );
+    }
+    // The reader's own rules, applied to the one route that can destroy: a secret file and a hidden
+    // root are not removable through the page either.
+    if is_secret_file(&target) {
+        return Err(format!(
+            "`{asked}` is a secret file this build will not touch"
+        ));
+    }
+    let real = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    if scope
+        .hidden
+        .iter()
+        .any(|h| real.starts_with(h) || real == *h)
+    {
+        return Err(format!(
+            "`{asked}` is inside a directory the shell hides; the pane will not remove it"
+        ));
+    }
+    let meta = std::fs::metadata(&target).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    if meta.is_dir() {
+        let count = std::fs::read_dir(&target).map(|d| d.count()).unwrap_or(0);
+        if count > 0 && entries != Some(count) {
+            return Err(format!(
+                "`{asked}` holds {count} entries: say how many you saw before this removes a \
+                 directory that is not empty"
+            ));
+        }
+    }
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| format!("`{asked}` has no name to move"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "now".to_string());
+    let into = trash.join(&stamp);
+    std::fs::create_dir_all(&into)
+        .map_err(|e| format!("could not make {}: {e}", into.display()))?;
+    let mut dest = into.join(&name);
+    // Two files of one name in one second: keep both rather than replacing the one already there.
+    let mut n = 1;
+    while dest.exists() {
+        dest = into.join(format!("{n}-{name}"));
+        n += 1;
+    }
+    std::fs::rename(&target, &dest).map_err(|e| format!("`{asked}` could not be moved: {e}"))?;
+    Ok(serde_json::json!({
+        "path": asked,
+        "moved": dest.display().to_string(),
+    }))
+}
+
+/// 0600 on a file this route created: the workspace is the person's, but a page that can write is a
+/// page whose output should not be readable by every account on the machine.
+fn restrict_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,7 +941,7 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        let listing = list_dir(&scope, ".").expect("a listing");
+        let listing = list_dir(&scope, ".", false).expect("a listing");
         let entry = listing["entries"]
             .as_array()
             .expect("entries")
@@ -773,6 +991,130 @@ mod tests {
         );
     }
 
+    /// `#1350`: an upload lands where it was asked to, refuses a name that could leave the
+    /// directory, and will not replace a file without being told twice.
+    #[test]
+    fn an_upload_lands_in_the_directory_and_does_not_replace_a_file_unasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope_for(dir.path());
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        let put = |name: &str, text: &str, overwrite: bool| {
+            put_file(
+                &scope,
+                "sub",
+                &PutBody {
+                    name: name.into(),
+                    value: format!("data:text/markdown;base64,{}", base64(text)),
+                    overwrite,
+                },
+            )
+        };
+
+        let said = put("notes.md", "# hi\n", false).expect("a file goes in");
+        assert!(
+            said["path"].as_str().unwrap().ends_with("notes.md"),
+            "{said}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sub/notes.md")).unwrap(),
+            "# hi\n"
+        );
+
+        // Twice is a refusal, not a silent replace: an upload that overwrote a file is the one
+        // mistake this route cannot undo.
+        let why = put("notes.md", "clobbered", false).expect_err("no overwrite");
+        assert!(why.contains("already exists"), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sub/notes.md")).unwrap(),
+            "# hi\n"
+        );
+        put("notes.md", "replaced", true).expect("asked to replace");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sub/notes.md")).unwrap(),
+            "replaced"
+        );
+
+        // A name is a name: no separators, no hidden files, nothing that could leave the directory.
+        for bad in ["../../etc/passwd", ".env", "a/b", ""] {
+            let why = put(bad, "x", false).expect_err(bad);
+            assert!(
+                why.contains("not a file name") || why.contains("at most"),
+                "{bad}: {why}"
+            );
+        }
+    }
+
+    /// `#1350`: a remove moves the file into the trash — it never unlinks — and the workspace root,
+    /// `.git` and anything outside the root are refused.
+    #[test]
+    fn a_remove_moves_the_file_to_the_trash_and_refuses_the_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope_for(dir.path());
+        let trash = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gone.txt"), "still here").unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join("sub.txt"), "x").unwrap();
+
+        let said = remove_path(&scope, "gone.txt", None, trash.path()).expect("a remove");
+        assert!(
+            !dir.path().join("gone.txt").exists(),
+            "it is out of the workspace"
+        );
+        let moved = std::path::PathBuf::from(said["moved"].as_str().unwrap());
+        assert!(moved.starts_with(trash.path()), "{moved:?}");
+        assert_eq!(
+            std::fs::read_to_string(&moved).unwrap(),
+            "still here",
+            "the bytes are in the trash, which is what makes a misclick cheap"
+        );
+
+        // Three refusals: the workspace itself, the repository's own metadata, and a path above it.
+        let why = remove_path(&scope, "", None, trash.path()).expect_err("the root");
+        assert!(why.contains("workspace itself"), "{why}");
+        let why = remove_path(&scope, ".git", None, trash.path()).expect_err(".git");
+        assert!(why.contains(".git"), "{why}");
+        assert!(
+            remove_path(&scope, "../outside", None, trash.path()).is_err(),
+            "a path above the root is not removable"
+        );
+
+        // A directory with entries only goes when the page says how many it saw.
+        std::fs::create_dir_all(dir.path().join("full")).unwrap();
+        std::fs::write(dir.path().join("full/one.txt"), "x").unwrap();
+        let why = remove_path(&scope, "full", Some(0), trash.path()).expect_err("not confirmed");
+        assert!(why.contains("1 entries"), "{why}");
+        remove_path(&scope, "full", Some(1), trash.path()).expect("confirmed");
+        assert!(!dir.path().join("full").exists());
+    }
+
+    fn base64(text: &str) -> String {
+        // Small enough that the three-byte groups are easy to spell out rather than adding a crate.
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = text.as_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 {
+                T[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                T[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
     /// `#943`: the page refuses `.env` by name, so it has to refuse a link that carries the same
     /// bytes — and refuse it in the listing too, or the tree advertises a path the reader answers
     /// with a sentence.
@@ -790,7 +1132,7 @@ mod tests {
         assert!(text_of(&scope, "notes.txt").is_err());
         assert!(file_of(&scope, "notes.txt").is_err());
 
-        let listing = list_dir(&scope, ".").expect("a listing");
+        let listing = list_dir(&scope, ".", false).expect("a listing");
         let names: Vec<&str> = listing["entries"]
             .as_array()
             .expect("entries")
@@ -830,7 +1172,7 @@ mod tests {
         assert!(text_of(&scope, ".ssh/id_ed25519").is_err());
 
         // The listing agrees: `dots` shows its ordinary entries and not the hidden target.
-        let listing = list_dir(&scope, "dots").expect("a listing");
+        let listing = list_dir(&scope, "dots", false).expect("a listing");
         let names: Vec<&str> = listing["entries"]
             .as_array()
             .expect("entries")
@@ -839,7 +1181,7 @@ mod tests {
             .collect();
         assert!(!names.contains(&"ssh"), "{names:?}");
         // The root still lists the link itself, under the name the config hides.
-        let root_listing = list_dir(&scope, ".").expect("a root listing");
+        let root_listing = list_dir(&scope, ".", false).expect("a root listing");
         let root_names: Vec<&str> = root_listing["entries"]
             .as_array()
             .expect("entries")

@@ -45,6 +45,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   same palette table the terminal reads, and everything else keeps the body colour (`#1350`). A mark
   beside the name says the same thing, so the kind survives a greyscale screenshot and a colour-blind
   reader, and the size and the date stay faint: the right-hand columns still have to read as columns.
+- The pane previews a file and can write, behind a key of its own (`#1350`). A click draws a picture,
+  reads text up to 256 KiB, and says how big anything else is instead of drawing mojibake; download
+  and copy-path sit beside it, a filter box and a refresh under the header. `[web] files_write` is
+  off by default: with it off no upload or remove control is drawn and both routes answer with the
+  key's name; with it on an **↑** puts a file into the directory the pane is showing and a row's
+  **✕** moves it to `<state>/trash/<timestamp>/` — never an unlink, so a misclick costs a search
+  rather than the file. An upload does not replace an existing file unless told twice, and a remove
+  refuses the workspace itself, `.git`, a secret file, a hidden root and an unconfirmed directory.
+  `CONFIG_VERSION` 17 → 18.
 
 ## [0.28.4] — 2026-12-10
 

@@ -1242,6 +1242,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/fs/read-text", get(crate::fs::read_text))
         .route("/api/fs/download", get(crate::fs::download))
         .route("/api/fs/stream", get(crate::fs::stream))
+        // `#1350`: the pane's two write verbs, behind `[web] files_write` and the CSRF guard every
+        // POST route already passes.
+        .route("/api/fs/put", post(crate::fs::put))
+        .route("/api/fs/remove", post(crate::fs::remove))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         // The three context files, resolved by the loader (`context_files::editable`) and written
@@ -10062,15 +10066,20 @@ mod tests {
         // kill (`#713`), the answer to a question (`#714`) and the panel row's stop (`#1166`) —
         // one helper, so another verb cannot be the one request that forgot the token. The flare
         // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and the
-        // count is of writes for exactly that reason.
+        // count is of writes for exactly that reason. `#1350` added the pane's two: an upload and a
+        // remove, which are the only writes the file pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            18,
+            20,
             "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
              session writes, the bot writes, the flare cancel, the question answer, the task \
-             kill, the panel row's stop, and the three route writes (add, edit, test)"
+             kill, the panel row's stop, the three route writes (add, edit, test), and the pane's \
+             upload and remove"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
+        // The pane is its own script block, so it carries its own copy of the helper — and the same
+        // header, spelled with its own token name.
+        assert!(page.contains("'X-Eclipse-CSRF': csrf"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
     }
 
@@ -10183,6 +10192,82 @@ mod tests {
         )
         .unwrap();
         state_with(dir, true, Some(cfg))
+    }
+
+    /// `#1350`: the pane's write routes answer only with the key on and the page's token attached.
+    #[tokio::test]
+    async fn the_file_pane_writes_only_behind_the_key_and_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let body = json!({"name": "up.txt", "value": "data:text/plain;base64,aGk="});
+        let uri = "/api/fs/put?path=.";
+
+        // The key is absent from this config, which reads as off — the default.
+        let st = fs_state(dir.path(), &ws);
+        let (status, _, raw) = post_raw(Arc::clone(&st), uri, body.clone(), Some(TEST_CSRF)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            String::from_utf8_lossy(&raw).contains("files_write"),
+            "the refusal names the key: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(
+            !ws.join("up.txt").exists(),
+            "nothing was written with it off"
+        );
+
+        // With the key on, a request without the page's token is refused by the arrival guard.
+        let cfg_dir = dir.path().join("cfg-on");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[tools]\nworkspace_root = {ws:?}\n[web]\nfiles_write = true\n",
+                ws = ws
+            ),
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(cfg));
+        let (status, _, raw) = post_raw(Arc::clone(&st), uri, body.clone(), None).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{:?}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(!ws.join("up.txt").exists());
+
+        // Both, and the file lands with the bytes the page sent.
+        let (status, _, raw) = post_raw(Arc::clone(&st), uri, body, Some(TEST_CSRF)).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+        assert_eq!(std::fs::read_to_string(ws.join("up.txt")).unwrap(), "hi");
+    }
+
+    async fn post_raw(
+        st: Shared,
+        uri: &str,
+        body: serde_json::Value,
+        csrf: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = HttpRequest::post(uri)
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("content-type", "application/json");
+        if let Some(token) = csrf {
+            req = req.header(CSRF_HEADER, token);
+        }
+        let r = router(st)
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = r.status();
+        let headers = r.headers().clone();
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, bytes.to_vec())
     }
 
     async fn get_raw(st: Shared, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
