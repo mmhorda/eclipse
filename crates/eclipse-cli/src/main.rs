@@ -6005,7 +6005,6 @@ async fn real_main() -> Result<()> {
                 let read_from = config_target(&cli).ok();
                 let setup = tui::Setup {
                     status,
-                    booted: true,
                     // `/reasoning`: the dial the agent's providers read, and what the route offers
                     // as data — this interface never sees the agent, on purpose. The fifth entry is
                     // the display the file names, so a `/reasoning` that never touched the display

@@ -30,7 +30,6 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::widgets::Widget as _;
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -217,7 +216,39 @@ impl Approver for UiApprover {
 pub fn boot_banner(cfg: &eclipse_core::config::Config, env: eclipse_core::config::EnvFn) {
     use std::io::Write as _;
     let mut out = std::io::stdout();
+    boot_screen(&mut out, cfg, env);
+    let _ = out.flush();
+}
+
+/// The escape an interactive start writes before its banner (`#1488`).
+///
+/// `#1251` moved the banner ahead of the registry build so the MCP wait is visible, and left the
+/// clear behind: it lived in `Terminal::enter`, whose only caller passed `!booted`, and `booted` was
+/// `true` at its only construction — so the sequence was never written, and the banner started under
+/// whatever the shell had last printed and read as one document with it.
+///
+/// This is `farewell::prefix(ClearOnExit::Screen)` and nothing more, for the reason that function
+/// records: the visible screen is cleared and the cursor homed, and the scrollback is not, because
+/// the scrollback is the reader's copy/paste history and this program does not own it. No mode is
+/// offered — `[cli] clear_on_exit` describes the other end of the session, and one key for two
+/// moments is a reading nobody would guess.
+pub fn start_clear() -> &'static str {
+    crate::farewell::prefix(eclipse_core::config::ClearOnExit::Screen)
+}
+
+/// The clear and then the banner, in that order, into any sink (`#1488`).
+///
+/// One function rather than two writes at the call site: the screen this clears has to be cleared
+/// before the first line is drawn on it, and a later move of the banner above the clear would put
+/// the interface back under the shell's output silently. `boot_screen` is what the boot path calls,
+/// and the order is what its test asserts.
+fn boot_screen(
+    out: &mut dyn std::io::Write,
+    cfg: &eclipse_core::config::Config,
+    env: eclipse_core::config::EnvFn,
+) {
     let workspace = cfg.workspace_root(env);
+    let _ = write!(out, "{}", start_clear());
     let _ = writeln!(
         out,
         "\n  eclipse {}  {}",
@@ -233,7 +264,6 @@ pub fn boot_banner(cfg: &eclipse_core::config::Config, env: eclipse_core::config
     if cfg.cli.mcp_startup == eclipse_core::config::McpStartup::Lines {
         let _ = writeln!(out, "  starting mcp servers…");
     }
-    let _ = out.flush();
 }
 
 /// Restores the terminal however this function is left, panics included.
@@ -249,19 +279,12 @@ struct Terminal;
 pub const LIVE_HEIGHT: u16 = 13;
 
 impl Terminal {
-    /// `clear` is false when the caller has already printed the boot banner (`#1251`): that text
-    /// stays in the scrollback, and the pane is drawn under it.
-    fn enter(clear: bool) -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
-        // A clean slate before the first line: `2J` clears the screen, `H` puts the cursor at the
-        // top of it, and `3J` clears the scrollback the shell left behind. Without the third one the
-        // banner starts under whatever the last command printed, and the two read as one document.
-        // It is also the anchor the inline viewport wants: after a clear-home the cursor is at a
-        // known row, so nothing has to be guessed from what was already on screen.
+    /// No clear of its own: the screen was cleared before the banner, in [`boot_screen`] (`#1488`).
+    /// Its text is in the scrollback and the pane is drawn under it, which is what `#1251` wanted.
+    fn enter() -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
+        // The cursor is at a known row here — `boot_screen` cleared and homed it — which is what the
+        // inline viewport wants: nothing has to be guessed from what was already on screen.
         let mut out = std::io::stdout();
-        if clear {
-            let _ = write!(out, "\x1b[2J\x1b[H\x1b[3J");
-            let _ = out.flush();
-        }
 
         // No alternate screen, and no mouse reporting, which is what makes the wheel, the text
         // selection, the right-click menu and the clipboard the terminal's own — the same bargain
@@ -329,9 +352,6 @@ pub struct Setup {
     pub update: Option<eclipse_core::update::Watch>,
     /// What the exit does to the screen: `[cli] clear_on_exit`.
     pub clear_on_exit: eclipse_core::config::ClearOnExit,
-    /// Whether the caller has already printed [`boot_banner`] (`#1251`). When it has, the pane is
-    /// drawn under those lines instead of wiping them.
-    pub booted: bool,
     /// Where `[hooks]` hooks put their one-line reports. The full-screen UI owns the terminal,
     /// so a line on stderr would garble the screen or be lost; these are shown as notes when
     /// the run that produced them is done.
@@ -415,7 +435,6 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         place,
         update,
         clear_on_exit,
-        booted,
         hook_notes,
         sandbox,
         spawner,
@@ -494,7 +513,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         spawner,
     };
 
-    let (guard, mut terminal) = Terminal::enter(!booted)?;
+    let (guard, mut terminal) = Terminal::enter()?;
 
     // What the interface holds about the run in flight: the flag `esc` sets, and the queue Enter
     // fills while the model is working (`#646`). One struct, because a cancel with no queue next
@@ -3102,6 +3121,43 @@ mod tests {
     use crate::status::Status;
     use eclipse_core::usage::TurnUsage;
     use ratatui::crossterm::event::KeyCode;
+
+    /// `#1488`: the start clears the visible screen and keeps the scrollback, which is the same
+    /// bargain `farewell::prefix` records at the other end of the session — the scrollback is the
+    /// reader's copy/paste history and this program does not own it.
+    #[test]
+    fn the_start_clear_clears_the_screen_and_keeps_the_scrollback() {
+        assert_eq!(start_clear(), "\x1b[2J\x1b[H");
+        assert!(
+            !start_clear().contains("\x1b[3J"),
+            "the scrollback is the reader's, not ours"
+        );
+        assert_eq!(
+            start_clear(),
+            crate::farewell::prefix(eclipse_core::config::ClearOnExit::Screen),
+            "one mapping for both ends of a session"
+        );
+    }
+
+    /// `#1488`: order, not output — the clear is written before the banner, so moving the banner
+    /// above it again fails here instead of putting the interface back under the shell's output.
+    #[test]
+    fn the_clear_is_written_before_the_banner() {
+        let cfg = eclipse_core::config::Config::default();
+        let no_env = |_: &str| -> Option<String> { None };
+        let mut sink: Vec<u8> = Vec::new();
+        boot_screen(&mut sink, &cfg, &no_env);
+        let written = String::from_utf8(sink).expect("the start writes text");
+        let clear_at = written
+            .find(start_clear())
+            .expect("the start writes no clear at all");
+        let banner_at = written.find("  eclipse ").expect("no banner was written");
+        assert_eq!(clear_at, 0, "the clear is the first thing on the screen");
+        assert!(
+            clear_at < banner_at,
+            "the banner was drawn before the clear: {written:?}"
+        );
+    }
 
     fn app() -> App {
         App::new(Status::new("m", "h:1", 1000, "/w".into()), "m", "/w", None)
