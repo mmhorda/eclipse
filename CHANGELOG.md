@@ -6,6 +6,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Dashboard
+
+- The workspace pane draws a close control like every other card's, opens at a width the person can
+  drag to half the window, and gives each row a mark, a date and a humanised size (`#1350`). The
+  pane's button carried no rule at all, so it drew as the browser's own grey box beside the gateway
+  card's faint glyph; the column was 300 px for ever; and a row was a name and `743948 B` with one
+  verb behind it, which was the click. `GET /api/fs/list` carries `mtime` and the resolved root now,
+  so a row can say `08:12`, `yesterday` or `Dec 5` — and the header names the directory and counts
+  what is in it.
+- A file's name is drawn in its kind's colour — directory, picture, audio, video, code — from the
+  same palette table the terminal reads, and everything else keeps the body colour (`#1350`). A mark
+  beside the name says the same thing, so the kind survives a greyscale screenshot and a colour-blind
+  reader, and the size and the date stay faint: the right-hand columns still have to read as columns.
+
 ## [0.28.4] — 2026-12-10
 
 ### Agent
