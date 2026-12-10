@@ -16,6 +16,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   inbox, and `write_file`, `patch` and `speak` keep the single write root, so an attach's original is
   readable and not replaceable. One rule, `tools::confine`, resolves each root; a refusal names every
   directory it searched and the root it left.
+- A dropped document, archive or video is an attachment now (`#1349`). The composer had one door for
+  pictures and nothing else: an `.mp3` came back as "is not a picture; the drop carries image/png,
+  …", and a PDF had no kind to travel as at all. A drop, a paste and every picker now route by kind —
+  picture, audio (transcribed through `[audio] transcribe`), text read here under the 64 KiB rule, and
+  everything else as a new `file` kind that the server writes into the attachments store while the
+  turn carries one line with the name, the type, the size and the path. Never the bytes: a 20 MB
+  video inlined as base64 would be 27 MB of text re-sent with every later turn of the session.
+- Attachments live under the workspace now (`#1349`): `[attachments] dir`, else
+  `<workspace>/attachments`, and `<home>/workspace/attachments` when `[tools] workspace_root` is
+  unset, so the dashboard and the terminal agree on one folder. The old `<state_dir>/attachments` was
+  a directory nothing but the agent could reach — the file pane, the terminal and every file tool
+  refused it — so a person could attach a PDF and then not open it, download it, replace it or see
+  what the model was given, which is the opposite of what the workspace pane exists for. A
+  `.gitignore` holding `*` is written beside the session folders, so a project's `git status` stays
+  clean; deleting a session removes its files through the configured path, not a guessed sibling.
 
 ### Dashboard
 

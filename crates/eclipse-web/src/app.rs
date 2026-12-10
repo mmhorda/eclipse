@@ -92,6 +92,14 @@ const TASKS_PANE: &str = r#"  <section id="taskspane" hidden aria-label="backgro
   </section>
 "#;
 
+/// The `file` kind's cap, decoded (`#1349`): one attachment, and the whole turn's worth.
+///
+/// A PDF or a deck is small; a short clip is not. Base64 inflates by 4/3, so the body allowance
+/// below adds room for these bytes rather than assuming the pictures' share covers them.
+pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// All the `file` attachments in one turn, decoded. Two 8 MiB PDFs, or one 16 MiB clip.
+pub const MAX_TURN_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 /// The most one chat message may weigh. A paste over this is refused by name rather than by
 /// axum's own 413, which says nothing a person can act on.
 ///
@@ -99,9 +107,10 @@ const TASKS_PANE: &str = r#"  <section id="taskspane" hidden aria-label="backgro
 /// `MAX_ATTACHMENTS × MAX_PICTURE_BYTES` promised 8 × 2 MiB, and base64 inflates a picture by 4/3.
 /// **Two** 2 MiB pictures are 5.6 MB of data URL, so they were refused with the advice "write it
 /// to a file and send the path" — advice no one can follow with a picture. The text allowance is
-/// `MAX_ATTACHED_CHARS` on top of the pictures' own room.
+/// `MAX_ATTACHED_CHARS` on top of the pictures' own room, and the `file` allowance on top of both.
 pub const CHAT_BODY_LIMIT: usize = MAX_ATTACHMENTS
     * (eclipse_core::message::MAX_PICTURE_BYTES / 3 * 4 + 1024)
+    + MAX_TURN_FILE_BYTES / 3 * 4
     + MAX_ATTACHED_CHARS;
 
 /// The logo's geometry, as committed. Its colours are *not* the ones served: `mark_svg` replaces
@@ -4549,7 +4558,23 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
         .into_response();
     };
     match deleted {
-        Ok(()) => Json(json!({ "id": id, "deleted": true })).into_response(),
+        Ok(()) => {
+            // `#1349`: the store's default home is now `<workspace>/attachments`, so the sibling
+            // guess in `forget_beside` finds nothing. The config knows where the store is; a
+            // session's files go with it, and a failure here is a warning, not a dead delete.
+            if let Ok(cfg) = st.reload_config() {
+                if let Some(dir) = cfg.attachments_dir(&eclipse_core::config::process_env) {
+                    let store =
+                        eclipse_core::attachments::Store::new(dir, cfg.attachments.max_total_bytes);
+                    if let Err(e) = store.forget(&id) {
+                        eprintln!(
+                            "warning: session {id} was deleted but its attachments were not: {e}"
+                        );
+                    }
+                }
+            }
+            Json(json!({ "id": id, "deleted": true })).into_response()
+        }
         // Lost the race between the check above and the delete: another process took the lock.
         Err(e) if e.to_string().contains("is in use") => {
             error(StatusCode::CONFLICT, e.to_string()).into_response()
@@ -7168,7 +7193,10 @@ struct SteerRequest {
 /// pretending it listened, and any unconfigured or unknown kind is refused honestly by name.
 #[derive(Debug, Deserialize)]
 struct Attachment {
-    /// `text`, `path`, `url`, `image` or `audio`. Any kind outside that list is refused by name.
+    /// `text`, `path`, `url`, `image`, `audio` or `file`. Any kind outside that list is refused by
+    /// name. `file` is a document, an archive or a video: the bytes are written into the attachments
+    /// store and the turn carries its path (`#1349`), because a 20 MB video inlined as base64 would
+    /// be 27 MB of text re-sent with every later turn.
     kind: String,
     /// What the chip is labelled with, and what the composed line quotes. Optional for `path` and
     /// `url`, where the value is its own name.
@@ -7292,6 +7320,14 @@ fn compose_attachments(
                         .to_string(),
                 );
             }
+            // A `file` is written into the store and named by its path, which needs the config and
+            // the session id — [`compose_turn`] is the door that has both (`#1349`).
+            "file" => {
+                return Err(format!(
+                    "{name} has to be kept before the turn is composed: a file is stored and \
+                     referenced, never inlined"
+                ))
+            }
             other => {
                 return Err(format!(
                     "this page cannot attach {other} yet: the request has no part for one, so it would \
@@ -7319,14 +7355,22 @@ fn compose_attachments(
     Ok((text, pictures))
 }
 
-/// Async companion to [`compose_attachments`] that transcribes `audio` attachments via
-/// `[audio] transcribe` (`#648`) and folds each labelled transcript block into the turn's text.
-async fn compose_attachments_with_audio(
+/// The turn as the model receives it, for the kinds that need the run's own machinery (`#1349`).
+///
+/// `audio` is transcribed through `[audio] transcribe` (`#648`) and folded in as a labelled
+/// transcript. `file` is written into the attachments store, so the message carries a path instead
+/// of megabytes of base64 that every later turn of the session would re-send. Everything else is
+/// [`compose_attachments`]'s work, one item at a time, in chip order.
+async fn compose_turn(
     st: &Shared,
     message: &str,
     items: &[Attachment],
+    session: &str,
 ) -> Result<(String, Vec<eclipse_core::message::ImagePart>), String> {
-    if !items.iter().any(|item| item.kind == "audio") {
+    let wants_kitchen = items
+        .iter()
+        .any(|item| matches!(item.kind.as_str(), "audio" | "file"));
+    if !wants_kitchen {
         return compose_attachments(message, items);
     }
     if items.len() > MAX_ATTACHMENTS {
@@ -7340,16 +7384,26 @@ async fn compose_attachments_with_audio(
     // broken file.
     let cfg = match config_now(st).await {
         Ok(cfg) => cfg,
-        Err(e) => return Err(format!("cannot attach audio: {e}")),
+        Err(e) => {
+            return Err(if items.iter().any(|item| item.kind == "audio") {
+                format!("cannot attach audio: {e}")
+            } else {
+                format!("cannot attach a file: {e}")
+            })
+        }
     };
-    let audio_route = Some(&cfg).and_then(eclipse_core::audio::AudioRoute::transcribe_from);
-    let Some(route) = audio_route else {
+    let env = eclipse_core::config::process_env;
+    let store = cfg
+        .attachments_dir(&env)
+        .map(|dir| eclipse_core::attachments::Store::new(dir, cfg.attachments.max_total_bytes));
+    let audio_route = eclipse_core::audio::AudioRoute::transcribe_from(&cfg);
+    if items.iter().any(|item| item.kind == "audio") && audio_route.is_none() {
         return Err(
             "cannot attach audio: `[audio] transcribe` is not set — configure a transcription \
              route first"
                 .to_string(),
         );
-    };
+    }
     let max_seconds = cfg.audio.max_seconds;
     let max_output_bytes = cfg.tools.max_output_bytes;
 
@@ -7359,38 +7413,75 @@ async fn compose_attachments_with_audio(
     // total, so a turn with one audio chip and eight 64 KB text files carried 512 KB of pasted text
     // that the same turn without audio refused.
     let mut added = 0usize;
+    // `#1349`: files have a second, turn-wide budget of their own. They are the only kind whose
+    // bytes are big enough that the request body itself is the thing to bound.
+    let mut file_bytes = 0usize;
     for item in items {
-        if item.kind == "audio" {
-            let (clean_name, _mime, bytes) =
-                eclipse_core::audio::decode_audio_data_url(&item.name, &item.value)?;
-            let transcript = eclipse_core::audio::transcribe_bytes(
-                &route,
-                &clean_name,
-                &bytes,
-                None,
-                eclipse_core::audio::MAX_AUDIO_BYTES,
-                max_seconds,
-                max_output_bytes,
-            )
-            .await?;
-            blocks.push(eclipse_core::audio::transcript_block(
-                &transcript.filename,
-                &transcript.model,
-                &transcript.text,
-            ));
-        } else {
-            let (one_block, mut one_pics) = compose_attachments("", std::slice::from_ref(item))?;
-            added = added.saturating_add(one_block.chars().count());
-            if added > MAX_ATTACHED_CHARS {
-                return Err(format!(
-                    "the attachments add {added} characters and the limit is {MAX_ATTACHED_CHARS}: \
-                     attach a file as a path and let the agent read the part it needs"
+        match item.kind.as_str() {
+            "audio" => {
+                let route = audio_route.as_ref().expect("checked above");
+                let (clean_name, _mime, bytes) =
+                    eclipse_core::audio::decode_audio_data_url(&item.name, &item.value)?;
+                let transcript = eclipse_core::audio::transcribe_bytes(
+                    route,
+                    &clean_name,
+                    &bytes,
+                    None,
+                    eclipse_core::audio::MAX_AUDIO_BYTES,
+                    max_seconds,
+                    max_output_bytes,
+                )
+                .await?;
+                blocks.push(eclipse_core::audio::transcript_block(
+                    &transcript.filename,
+                    &transcript.model,
+                    &transcript.text,
                 ));
             }
-            if !one_block.is_empty() {
-                blocks.push(one_block);
+            "file" => {
+                let store = store.as_ref().ok_or_else(|| {
+                    "cannot attach a file: no attachments directory — set `[attachments] dir` or \
+                     `ECLIPSE_HOME`"
+                        .to_string()
+                })?;
+                // The name the page sent, bounded like every other label (`#868`), because it is
+                // quoted in the block and written into a file name.
+                let name = one_line_name(&item.name).unwrap_or_else(|| "file".to_string());
+                let (mime, bytes) =
+                    eclipse_core::attachments::decode_data_url(&item.value, MAX_FILE_BYTES)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                file_bytes = file_bytes.saturating_add(bytes.len());
+                if file_bytes > MAX_TURN_FILE_BYTES {
+                    return Err(format!(
+                        "the files in one turn add up to {} MB and the limit is {} MB: send fewer, \
+                         or put the big one in the workspace and attach its path",
+                        file_bytes.div_ceil(1024 * 1024),
+                        MAX_TURN_FILE_BYTES / (1024 * 1024)
+                    ));
+                }
+                let kept = store
+                    .keep_file(session, &name, &mime, &bytes)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                let note = kept.note(&name, &mime);
+                added = added.saturating_add(note.chars().count());
+                blocks.push(note);
             }
-            pictures.append(&mut one_pics);
+            _ => {
+                let (one_block, mut one_pics) =
+                    compose_attachments("", std::slice::from_ref(item))?;
+                added = added.saturating_add(one_block.chars().count());
+                if added > MAX_ATTACHED_CHARS {
+                    return Err(format!(
+                        "the attachments add {added} characters and the limit is \
+                         {MAX_ATTACHED_CHARS}: attach a file as a path and let the agent read the \
+                         part it needs"
+                    ));
+                }
+                if !one_block.is_empty() {
+                    blocks.push(one_block);
+                }
+                pictures.append(&mut one_pics);
+            }
         }
     }
     let blocks = blocks.join("\n\n");
@@ -7759,9 +7850,9 @@ async fn chat(
     // the chips were in (#239). A refusal here is a sentence — a path that is not one, a file over
     // the cap, a kind the wire has no part for — because every one of them is something the page
     // could have caught and the person should be told about rather than see a 500.
-    let (message, pictures) = compose_attachments_with_audio(&st, &req.message, &req.attachments)
-        .await
-        .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+    //
+    // `#1349`: a `file` is written into the store before the turn is composed, so this needs the
+    // session id — hence below the id, not beside the request body.
     let Some(_) = st.agent() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
     };
@@ -7792,6 +7883,9 @@ async fn chat(
         }
         None => st.store.new_id(),
     };
+    let (message, pictures) = compose_turn(&st, &req.message, &req.attachments, &session_id)
+        .await
+        .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
     // `#509`: the row decides which agent answers. A session whose `origin` is `bot:<name>` runs
     // on that bot's agent — its instructions, its own memory file, the skills it declared — and
     // every other session runs on the dashboard's own. The page sends no second field: the
@@ -14175,14 +14269,22 @@ mod tests {
 
     /// `#963`: a picture has one way in and three doors — the picker, a file dropped on the
     /// composer, and the clipboard — so the cap, the accepted types and the chip cannot drift
-    /// apart. Before this, the drop did nothing and a pasted screenshot was read as an empty
-    /// string, which is what a plain keypress looks like.
+    /// apart.
+    ///
+    /// `#1349` widened those doors: a drop now routes by *kind*, so an `.mp3` is transcribed, a
+    /// `.md` is read here and a `.pdf` is stored and sent by path, and every door goes through one
+    /// `attachFiles`, so a second copy of "what may be attached" cannot reappear beside it.
     #[test]
     fn the_page_attaches_a_picture_from_the_picker_a_drop_and_the_clipboard() {
         assert_eq!(
-            INDEX_HTML.matches("async function attachPictures(").count(),
+            INDEX_HTML.matches("async function attachFiles(").count(),
             1,
-            "one function owns the rules"
+            "one function owns the routing"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("function kindOf(").count(),
+            1,
+            "one function decides which door a file takes"
         );
         assert_eq!(
             INDEX_HTML.matches("const PICTURE_MAX_BYTES").count(),
@@ -14191,15 +14293,30 @@ mod tests {
         );
         for door in [
             "pictureInput.addEventListener('change'",
+            "audioInput.addEventListener('change'",
+            "attachFile.addEventListener('change'",
             "composerBox.addEventListener('drop'",
-            "attachPictures(e.dataTransfer.files)",
-            "attachPictures(pictures)",
+            "attachFiles(e.dataTransfer.files)",
         ] {
             assert!(
                 INDEX_HTML.contains(door),
-                "the picture path opens from {door}"
+                "the attach path opens from {door}"
             );
         }
+        // `#1349`: the drop hands every kind to its own door instead of refusing what is not a
+        // picture — the sentence a dropped `.mp3` used to get.
+        for route in [
+            "if (kind === 'image') last = await addPicture(f);",
+            "else if (kind === 'audio') last = await addAudio(f);",
+            "else if (kind === 'text') last = await addText(f);",
+            "const said = await addFile(f, turnFiles);",
+        ] {
+            assert!(INDEX_HTML.contains(route), "a drop routes: {route}");
+        }
+        assert!(
+            !INDEX_HTML.contains("is not a picture; the drop carries"),
+            "a drop no longer answers a document with a type complaint"
+        );
         // The picker's own copy of the rules is gone: it calls the one function like the others.
         assert!(
             !INDEX_HTML.contains("attached.push({ kind: 'image', name: f.name"),
@@ -14285,31 +14402,44 @@ mod tests {
         assert!(handler.contains("railBtn.focus();"), "{handler}");
     }
 
-    /// `#984`: a drop used to hand every file straight to `attachPictures`, which read the bytes and
-    /// only then tested the type — a 4 MB `.zip` became a 5.3 MB data URL before being refused. The
-    /// filter runs at the top of the one function both doors share, ahead of the cap and the reader.
+    /// `#984`: a drop used to read the bytes and only then test the type — a 4 MB `.zip` became a
+    /// 5.3 MB data URL before being refused.
+    ///
+    /// `#1349` removed the refusal itself (a `.zip` is a `file` now, so nothing is turned away for
+    /// its type) and kept the rule that mattered: the door is chosen, and every cap is checked,
+    /// before a byte is read.
     #[test]
-    fn the_page_refuses_a_dropped_non_picture_before_it_reads_it() {
+    fn the_page_decides_a_dropped_files_door_before_it_reads_it() {
         let start = INDEX_HTML
-            .find("async function attachPictures(")
-            .expect("the one picture function");
+            .find("async function attachFiles(")
+            .expect("the one routing function");
         let body = &INDEX_HTML[start..];
-        let filter = body
-            .find("startsWith('image/')")
-            .expect("the picture type filter");
-        let reader = body.find("new FileReader()").expect("the reader");
-        assert!(
-            filter < reader,
-            "the type filter runs before the file is read"
-        );
-        // Both doors still reach the same function, and the paste door keeps its own early filter so
-        // clipboard text is not diverted into the picture path.
-        assert!(INDEX_HTML.contains("attachPictures(e.dataTransfer.files)"));
-        assert!(INDEX_HTML.contains("attachPictures(pictures)"));
-        assert!(
-            !body[..filter].contains("readAsDataURL"),
-            "nothing is read before the filter"
-        );
+        let door = body
+            .find("const kind = kindOf(f);")
+            .expect("the door is chosen first");
+        let read = body.find("readDataUrl(f)").expect("the reader");
+        assert!(door < read, "the door is chosen before the file is read");
+
+        // Each door refuses by name and size before it reads: a 40 MB video is a sentence, not a
+        // 53 MB data URL.
+        for door in [
+            "async function addPicture(",
+            "async function addAudio(",
+            "async function addText(",
+            "async function addFile(",
+        ] {
+            let at = INDEX_HTML.find(door).unwrap_or_else(|| panic!("{door}"));
+            let tail = &INDEX_HTML[at..(at + 2000).min(INDEX_HTML.len())];
+            let cap = tail
+                .find("f.size > ")
+                .unwrap_or_else(|| panic!("{door} checks the size"));
+            let read = tail
+                .find("readDataUrl(f)")
+                .or_else(|| tail.find("f.text()"))
+                .unwrap_or_else(|| panic!("{door} reads"));
+            assert!(cap < read, "{door} checks the cap before it reads");
+        }
+        assert!(INDEX_HTML.contains("attachFiles(e.dataTransfer.files)"));
         // The accepted list is still the one the server enforces.
         assert!(INDEX_HTML.contains(
             "const PICTURE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];"
@@ -16729,6 +16859,118 @@ mod tests {
         assert!(compose_attachments("x", &many)
             .unwrap_err()
             .contains("at most 8"));
+    }
+
+    /// `#1349`: a document dropped on the composer is kept in the store and the turn carries its
+    /// path.
+    ///
+    /// The bytes are not inlined: a 20 MB video would be 27 MB of base64 re-sent with every later
+    /// turn of the session. And the path is one a reader can open — that is `#1348`'s read root
+    /// doing its half, and the reason the store's default home moved under the workspace.
+    #[tokio::test]
+    async fn a_dropped_document_is_stored_and_the_turn_carries_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!("[attachments]\ndir = \"{}\"\n", store.display()),
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(cfg));
+        let items = vec![Attachment {
+            kind: "file".into(),
+            name: "roadmap.pdf".into(),
+            value: "data:application/pdf;base64,JVBERi0xLjcgaGVsbG8=".into(),
+        }];
+
+        let (said, pictures) = compose_turn(&st, "look at this", &items, "s1")
+            .await
+            .expect("a pdf is a file the wire can carry now");
+        assert!(pictures.is_empty(), "a file is not a picture part");
+        assert!(
+            said.starts_with("look at this\n\n--- attached file: roadmap.pdf"),
+            "{said}"
+        );
+        assert!(said.contains("application/pdf"), "{said}");
+
+        // The turn's path is the file that was sent, and it is inside the store.
+        let kept: Vec<std::path::PathBuf> = std::fs::read_dir(store.join("s1"))
+            .expect("the store made the session's directory")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        let pdf = kept
+            .iter()
+            .find(|p| p.extension() == Some("pdf".as_ref()))
+            .unwrap_or_else(|| panic!("no pdf in {kept:?}"));
+        assert!(said.contains(&pdf.display().to_string()), "{said}");
+        assert_eq!(std::fs::read(pdf).unwrap(), b"%PDF-1.7 hello");
+    }
+
+    /// `#1349`: the turn's file budget is per turn, and the sentence names the file it refused.
+    #[tokio::test]
+    async fn files_in_one_turn_share_a_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!("[attachments]\ndir = \"{}\"\n", store.display()),
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(cfg));
+        // Each is under the per-file cap; together they are over the turn's.
+        let half = MAX_TURN_FILE_BYTES / 2 + 1024;
+        let body = format!(
+            "data:application/zip;base64,{}",
+            "A".repeat(half / 3 * 4 + 4)
+        );
+        let items: Vec<Attachment> = (0..3)
+            .map(|n| Attachment {
+                kind: "file".into(),
+                name: format!("part{n}.zip"),
+                value: body.clone(),
+            })
+            .collect();
+        let why = compose_turn(&st, "", &items, "s1")
+            .await
+            .expect_err("three halves are over the turn's file budget");
+        assert!(why.contains("the files in one turn add up to"), "{why}");
+        assert!(why.contains("limit is"), "{why}");
+    }
+
+    /// `#1349`: a file over the per-file cap is refused by name and size, and nothing is stored.
+    #[tokio::test]
+    async fn a_file_over_the_cap_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!("[attachments]\ndir = \"{}\"\n", store.display()),
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(cfg));
+        let items = vec![Attachment {
+            kind: "file".into(),
+            name: "movie.mp4".into(),
+            // `decode_data_url` refuses on the declared payload length, before decoding it: base64
+            // is 4 characters per 3 bytes, so this declares 16 MiB and a byte.
+            value: format!(
+                "data:video/mp4;base64,{}",
+                "A".repeat(MAX_FILE_BYTES / 3 * 4 + 16)
+            ),
+        }];
+        let why = compose_turn(&st, "", &items, "s1")
+            .await
+            .expect_err("a 16 MB video is over the cap");
+        assert!(why.starts_with("movie.mp4: "), "{why}");
+        assert!(why.contains("may be 16 MB"), "{why}");
+        assert!(
+            !store.exists(),
+            "a refused file does not leave a store behind: {store:?}"
+        );
     }
 
     /// `#239` end to end through the router: the block the composer produced is the turn the model

@@ -2513,11 +2513,13 @@ A picture you attach is kept at full size — always, whatever its size — and 
 smaller copy only when the picture needs one, so a photo straight off a camera works and nothing
 about it is lost.
 
-- **What is kept**: the file exactly as you sent it, under
-  `~/.eclipse/state/attachments/<session>/`. Every picture lands there, a 40 KB screenshot as much
-  as an 18 MB photo, and the folder is part of the layout from the first run. Nothing rewrites it,
-  ever: a later turn can crop it at full resolution, hand it to a render as a reference, or send it
-  as a file.
+- **What is kept**: the file exactly as you sent it, under `<workspace>/attachments/<session>/` — by
+  default `~/.eclipse/workspace/attachments/<session>/`. Every picture lands there, a 40 KB
+  screenshot as much as an 18 MB photo. Nothing rewrites it, ever: a later turn can crop it at full
+  resolution, hand it to a render as a reference, or send it as a file. The folder is the one the
+  workspace pane lists and the terminal starts in, so an attachment is a file you can open,
+  download, replace and delete — which was the whole point of having a workspace pane (`#1349`).
+  It carries a `.gitignore` holding `*`, so a project's `git status` stays clean.
 - **What the model sees**: a copy at or under 1.5 MB (2048 px on the long edge, and smaller if that
   is not enough). PNG stays PNG — a screenshot re-encoded as JPEG gets ringing artefacts right
   around the text the model was asked to read — and JPEG stays JPEG. A picture already under the
@@ -2525,18 +2527,20 @@ about it is lost.
   sent, so there is no second copy on disk.
 - **What it is told**: one line in the message, giving the original's path, size and pixel
   dimensions — and naming the copy a copy when there is one — so `read_file`, `view_image`,
-  `transcribe` or a shell command can reach the real thing. The store is outside the workspace, and
-  those readers are handed it as a **read root**: a path a turn was given is one the agent may open,
-  while `write_file` and `patch` still stop at the workspace and cannot replace it.
+  `transcribe` or a shell command can reach the real thing. A store an operator points elsewhere
+  with `[attachments] dir` is still reachable: readers take a list of roots, the workspace first and
+  then the store and a lane's inbox, while `write_file` and `patch` are built over the one write
+  root (`#1348`).
 - **What shrinks it**: ImageMagick, Pillow (`python3 -m pip install pillow`) or `ffmpeg` —
   whichever is installed. If none is, the original is still kept and the refusal names the three.
 - **The ceiling**: 32 MB per picture (past that the refusal stands), and 2 GiB of pictures on disk
   in total. When that fills, the oldest files go first; an attach is only refused if pruning cannot
   make room.
-- `[attachments] dir` puts them somewhere else, and `[attachments] max_total_bytes` raises or
-  lowers the disk budget. A relative `dir` is taken under `~/.eclipse`, never under the directory
-  you happened to start Eclipse from — `dir = "attachments"` is `~/.eclipse/attachments` for the
-  dashboard and the terminal alike. Deleting a session removes its pictures with it, whichever
+- `[attachments] dir` puts them somewhere else — the default is `<workspace>/attachments`, and the
+  alternative is a directory of your own, not a hidden state folder. `[attachments] max_total_bytes`
+  raises or lowers the disk budget. A relative `dir` is taken under `~/.eclipse`, never under the
+  directory you happened to start Eclipse from — `dir = "attachments"` is `~/.eclipse/attachments`
+  for the dashboard and the terminal alike. Deleting a session removes its files with it, whichever
   surface did the deleting — `eclipse sessions delete <id>`, the dashboard, or a prune pass.
 - A shrink is given 30 seconds. A helper that has not finished by then is killed and the attach is
   refused by name, rather than leaving the turn blocked on a process that will never return.
@@ -5995,6 +5999,20 @@ the top of this file).
   it needs). What the model receives is your words, then one block per item — `--- attached file:
   trace.txt (27 chars) ---`, the text, `--- end of trace.txt ---` — so it can tell the file from
   your sentence, and a `path` or `link` block carries the reference and says which tool owns it.
+- **A drop is routed by kind, not refused.** `#1349`: dropping a file used to reach the picture door
+  and nothing else, so an `.mp3` came back as "is not a picture" and a PDF had nowhere to go. Now the
+  file's type decides the door, and all three doors (drop, paste, picker) use the same rule:
+  `image/png|jpeg|webp|gif` is a picture; `audio/*` — or an `.mp3`, `.wav`, `.ogg`, `.opus`, `.flac`,
+  `.m4a`, `.aac` — is transcribed through `[audio] transcribe`; `text/*` and the source and config
+  types (`.md`, `.csv`, `.json`, `.toml`, `.yaml`, `.rs`, `.py`, `.js`, `.sh`, …) are read here and
+  travel in the turn under the 64 KiB rule; **everything else** is a `file`. A `file` is a document,
+  a deck, an archive or a video: the page sends the bytes once, the server writes them into the
+  attachments store and the turn carries one line with the name, the type, the size and the path —
+  not the bytes, because a 20 MB video inlined as base64 would be 27 MB of text re-sent with every
+  later turn of the session. `read_file` opens it, `ffmpeg` runs on it, and a video is bytes for a
+  tool rather than something the model watches; the line says so, so the model does not invent what
+  is in it. Caps, each refused by the name of the file it is about: 16 MB per file and 16 MB of
+  files per turn.
 - **Settings is a window now.** The button opens a dialog over the page: **PROVIDERS** (`providers &
   routes`) at the top of the rail, **SETTINGS** ordered by the server's `section_order` (`provider`,
   `agent`, `tools`, …, with `all` last), and **CONTEXT FILES** below. The header shows the active
