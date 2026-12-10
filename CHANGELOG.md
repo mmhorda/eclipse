@@ -6,6 +6,27 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.3] — 2026-12-10
+
+### Dashboard
+
+- The gateway's card opens upward, over the transcript, from the row it hangs from, and scrolls
+  inside the window when a gateway has enough lanes to make it tall (`#1336`). It hung from that
+  row's bottom edge, and that row is the last one above the composer: a six-row card landed on the
+  composer and the bottom of the window, so `Address` and `Up` were readable and the restarts, the
+  lanes and the foot were cut off.
+- A message folds at ten lines, never on a single line however long it runs, and a folded turn keeps
+  its first line on the summary (`#1339`). The fold fired at six lines *or 160 characters* — the
+  composer chip's limit, which answers a different question about a different box — so an ordinary
+  two-sentence turn, and even a one-line 196-character question, disappeared behind `1 lines · 196
+  chars — click to read`.
+- A plan whose every step is done or cancelled draws no section, so no `plan 5/5` line is left above
+  the composer once the work is finished — in the served page and in `/activity` alike (`#1337`).
+- The panel above the composer re-reads itself every three seconds while a session is open and the
+  tab is visible, instead of only while this tab owns a run (`#1337`). A step marked done by the
+  gateway, a bot, a shell or another window carries no event to this page, so the panel used to keep
+  the old count until someone reloaded.
+
 ## [0.28.2] — 2026-12-09
 
 ### Dashboard
