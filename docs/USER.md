@@ -1809,6 +1809,15 @@ catalogue and `doctor` exist to catch.
 `eclipse doctor` shows one row, and the problems pane carries one line about the last retain that
 did not land. A memory server is not a dependency of a run.
 
+**A slow bank is not a down bank, and the line says which** (`#1358`). A retain on a CPU-only bank
+routinely runs 7–20 s, so the client's `bank_timeout_secs` can expire while the bank is still working
+— and, because `reqwest` words a timeout and a refused connection identically, that used to arrive
+as *the bank did not answer*, which reads as an outage about work the bank went on to store. The
+timeout case now says how long it waited, names the key, and says the request was abandoned from
+this side; a refused connection says nothing is listening at that address. If you see the timeout
+one on a healthy bank, raise the key — 20 s is the default and a busy Hindsight on this class of box
+can need more.
+
 **The answer is not held open for the bank.** A bank takes 7–16 s to extract what a turn decided,
 and the dashboard used to keep the turn running for all of it — the reply painted, the page still
 busy. Worse, the page closing after that reply is how the stream ends, and that was cancelling the
