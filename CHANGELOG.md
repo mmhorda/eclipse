@@ -18,6 +18,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `docs/HISTORY.md`, moved verbatim, and `TODO.md` is ~260 lines: where the tree is, what exists, the
   five most recent releases, the later list, the loop, the release recipe, and the decisions.
 
+### Memory
+
+- A retain that times out is no longer reported as a bank that "did not answer" (`#1358`). The bank
+  was healthy, a retain on it took 20.019 s against the 20 s `[memory] bank_timeout_secs`, and the
+  document was stored — but the client hung up 19 ms early and wrote a ledger line that read as an
+  outage, because `reqwest` prints a timeout and a refused connection the same way. The timeout now
+  says how long it waited, names the key, and says what a timeout means: the request was abandoned
+  from this side, so a bank that was busy with it may still have stored it. A refused connection
+  says nothing is listening at that address, which is a different place to go looking. `ready()`
+  says the same three things, because `doctor` reads it.
+
 ### Agent
 
 - A file a turn was handed is one the agent can open (`#1348`). A picture's original is kept in the

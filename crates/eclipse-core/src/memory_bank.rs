@@ -108,17 +108,43 @@ impl Bank {
             .map_err(|e| format!("could not build an HTTP client for {}: {e}", self.url))
     }
 
+    /// How a call that never got an answer is worded (`#1358`).
+    ///
+    /// `reqwest` prints a timeout and a refused connection the same way — "error sending request
+    /// for url (…)" — and the two send a person to opposite places: one to a service that is up and
+    /// busy, the other to a service that is not running. A retain on this machine took 20.019 s
+    /// against a 20 s key, stored its document anyway, and was reported as a bank that "did not
+    /// answer", which reads as an outage. The timeout case also says what a timeout actually means
+    /// — the request was abandoned client-side, so the bank may have finished the work.
+    fn transport(&self, call: &str, e: &reqwest::Error) -> String {
+        let secs = self.timeout.as_secs();
+        if e.is_timeout() {
+            format!(
+                "{call}: the memory bank at {} did not answer within {secs}s (`[memory] \
+                 bank_timeout_secs`) — the request was abandoned from this side, and a bank that \
+                 was busy with it may still have stored it; check the bank's own log before \
+                 assuming it was lost",
+                self.url
+            )
+        } else if e.is_connect() {
+            format!(
+                "{call}: nothing is listening at {}, so the bank is not running — {e}",
+                self.url
+            )
+        } else {
+            format!(
+                "{call}: the memory bank at {} did not answer ({e})",
+                self.url
+            )
+        }
+    }
+
     /// Send one call and read its JSON, with the URL and the status in every failure. A bank that
     /// is down, a bank id that does not exist and a bank that answers garbage are three different
     /// sentences, and a caller that printed only "recall failed" would leave a person guessing at
     /// all three.
     async fn json(&self, call: &str, request: reqwest::RequestBuilder) -> Result<Value, String> {
-        let response = request.send().await.map_err(|e| {
-            format!(
-                "{call}: the memory bank at {} did not answer ({e})",
-                self.url
-            )
-        })?;
+        let response = request.send().await.map_err(|e| self.transport(call, &e))?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -145,7 +171,7 @@ impl Bank {
             .get(format!("{}/health/ready", self.url))
             .send()
             .await
-            .map_err(|e| format!("the memory bank at {} did not answer ({e})", self.url))?;
+            .map_err(|e| self.transport("memory ready", &e))?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if status.is_success() {
@@ -572,6 +598,50 @@ mod tests {
         );
     }
 
+    /// `#1358`: a bank that is slow and a bank that is absent are two sentences, because they send
+    /// a person to two different places. A retain here took 20.019 s against a 20 s key, stored its
+    /// document, and was reported as a bank that "did not answer" — an outage in a ledger for a
+    /// service that was healthy the whole time.
+    #[tokio::test]
+    async fn a_bank_that_is_slow_is_named_as_a_timeout_and_not_as_silence() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // Accept, read the request, and then never answer: a bank that is working and busy,
+            // which is the case the old sentence got wrong.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let mut slow = bank(&url, "memory-test");
+        slow.timeout = Duration::from_secs(1);
+        let err = slow
+            .retain(&[RetainItem {
+                content: "one fact".into(),
+                context: None,
+                document_id: None,
+            }])
+            .await
+            .unwrap_err();
+        server.abort();
+
+        assert!(err.contains("did not answer within 1s"), "{err}");
+        assert!(
+            err.contains("bank_timeout_secs"),
+            "the sentence names the key that would have waited: {err}"
+        );
+        assert!(
+            err.contains("may still have stored it"),
+            "a timeout is not a no, and the ledger must not claim one: {err}"
+        );
+        assert!(
+            !err.contains("nothing is listening"),
+            "a busy bank is not an absent one: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn a_down_bank_names_the_url_and_the_status_and_never_panics() {
         // Nothing listens on port 1 on a machine that can run this suite (`dead()` in the route
@@ -581,7 +651,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("http://127.0.0.1:1"), "{err}");
-        assert!(err.contains("did not answer"), "{err}");
+        // `#1358`: a refused connection is not silence. "did not answer" sent a person to a bank
+        // that was answering, and this case has a different sentence.
+        assert!(err.contains("nothing is listening at"), "{err}");
+        assert!(err.contains("not running"), "{err}");
 
         let (url, server) = serve_once("503 Service Unavailable", "{\"detail\":\"down\"}").await;
         let err = bank(&url, "memory-test").recall("x").await.unwrap_err();
