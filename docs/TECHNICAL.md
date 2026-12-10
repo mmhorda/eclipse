@@ -2691,13 +2691,15 @@ the original file — do not conflict, so both are kept.
 - **Where the folder is**: `[attachments] dir`, else `<workspace>/attachments` (`#1349`). It used to
   be `<state_dir>/attachments`, which nothing but the agent could reach: the file pane, the terminal
   and every file tool refused it, so a person could attach a PDF and then not open, download,
-  replace or even see it. The default is now the folder the workspace pane lists. A relative `dir`
-  is still taken under the Eclipse home, not the process's working directory (`#1338`) — the gateway
-  runs from `$HOME` and a shell from wherever the person stood, so `dir = "attachments"` used to be
-  two folders from one config. `Store::ensure_root` creates the folder before the first attachment
-  and writes a `.gitignore` holding `*` beside the session directories, so a project's `git status`
-  does not list the store; `config::ensure_layout` no longer plants one under `state/`, because a
-  layout cannot know a configured path.
+  replace or even see it. The default is now the folder the workspace pane lists.
+  `Config::store_root` is the one place the base is decided — `[tools] workspace_root`, else
+  `<home>/workspace` — and a relative `dir` is joined to it (`#1360`). `#1338`'s rule was that a
+  relative path must never follow the process's cwd, because the gateway starts in `$HOME` and a
+  shell starts wherever the person stood; it anchored the path at the Eclipse home, which was right
+  while the store lived under `state/` and wrong the moment it moved into the workspace.
+  `Store::ensure_root` creates the folder before the first attachment and writes a `.gitignore`
+  holding `*` beside the session directories, so a project's `git status` does not list the store;
+  `config::ensure_layout` plants `workspace/attachments`, and no longer `state/attachments`.
 - **Where the shrink comes from**: `magick`/`convert`, else `python3` with Pillow, else `ffmpeg`,
   probed once per `Store` and named in the refusal when none is installed. A missing helper never
   loses the original — the file is already on disk by the time the copy is attempted.

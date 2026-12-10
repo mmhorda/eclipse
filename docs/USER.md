@@ -2547,8 +2547,9 @@ about it is lost.
   make room.
 - `[attachments] dir` puts them somewhere else — the default is `<workspace>/attachments`, and the
   alternative is a directory of your own, not a hidden state folder. `[attachments] max_total_bytes`
-  raises or lowers the disk budget. A relative `dir` is taken under `~/.eclipse`, never under the
-  directory you happened to start Eclipse from — `dir = "attachments"` is `~/.eclipse/attachments`
+  raises or lowers the disk budget. A relative `dir` is taken **under the workspace**, never under
+  the directory you happened to start Eclipse from and no longer under `~/.eclipse`: `dir =
+  "attachments"` and leaving the key out are the same folder, which is the one the file pane lists,
   for the dashboard and the terminal alike. Deleting a session removes its files with it, whichever
   surface did the deleting — `eclipse sessions delete <id>`, the dashboard, or a prune pass.
 - A shrink is given 30 seconds. A helper that has not finished by then is killed and the attach is
