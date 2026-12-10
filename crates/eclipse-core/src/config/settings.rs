@@ -774,6 +774,7 @@ pub fn about(path: &str) -> &'static str {
         ("web.reasoning_display", "How reasoning is drawn in the page: `folded` (default), `full` or `hidden`"),
         ("web.session_ttl_hours", "Hours a browser session stays signed in; 0 = default (12 hours)"),
         ("web.terminal", "Whether the dashboard draws a terminal pane: the reader's own shell in the workspace, off unless asked for"),
+        ("web.files_write", "Whether the file pane may upload into the workspace and move files to the trash; off unless asked for"),
     ];
     ABOUT
         .iter()

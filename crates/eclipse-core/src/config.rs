@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 17;
+pub const CONFIG_VERSION: u32 = 18;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1284,6 +1284,14 @@ pub struct WebConfig {
     /// default — a mode nobody can see must not be reachable. With it off the header has no
     /// toggle and the socket closes `4404` with a sentence naming this key.
     pub terminal: bool,
+    /// `#1350`: whether the file pane may write — upload a file into the workspace, and remove one.
+    ///
+    /// Off by default, for the same reason `terminal` is: it is a capability the page did not have,
+    /// and the failure it adds is a hostile page rather than a slip of the mouse. With it off the
+    /// pane draws neither control and both routes answer with a sentence naming this key. With it on
+    /// a remove still moves the file to `<state>/trash/<timestamp>/…` rather than unlinking it, and
+    /// an upload refuses to overwrite without being told twice.
+    pub files_write: bool,
 }
 
 impl Default for WebConfig {
@@ -1296,6 +1304,7 @@ impl Default for WebConfig {
             default_profile: None,
             reasoning_display: ReasoningDisplay::default(),
             terminal: false,
+            files_write: false,
         }
     }
 }

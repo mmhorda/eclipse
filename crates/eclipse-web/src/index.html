@@ -483,13 +483,39 @@
      nothing else, so a person could not tell one root from another or how much was there. */
   #filesmeta { color:var(--faint); font:11px/1.45 ui-monospace, monospace; margin-top:2px;
     overflow-wrap:anywhere; }
+  /* `#1350`: the header carries the verbs and the filter carries the box. A pane with one verb hides
+     it behind the row itself, so refresh, upload and close are controls a person can see. */
+  aside.files header button.x { font:13px/1 ui-monospace, monospace; }
+  aside.files header button.x:disabled { opacity:.35; cursor:default; }
+  #filesfilter { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:4px;
+    color:var(--fg); font:12px/1.4 ui-monospace, monospace; padding:3px 7px; }
+  #filesfilter:focus-visible { outline:1px solid var(--accent); border-color:var(--accent); }
+  #filesbar { padding:7px 10px 6px 14px; border-bottom:1px solid var(--line); }
+  #filesbar[hidden] { display:none; }
+  /* A row's verbs: hidden until the row is hovered or focused, so the listing stays a listing. */
+  #filestree .verbs { display:flex; gap:2px; opacity:0; }
+  #filestree button.entry:hover .verbs, #filestree button.entry:focus-within .verbs { opacity:1; }
+  #filestree .verbs button { background:transparent; border:0; color:var(--faint); cursor:pointer;
+    font:12px/1 ui-monospace, monospace; padding:1px 3px; border-radius:3px; }
+  #filestree .verbs button:hover { color:var(--fg); background:var(--rule); }
+  /* The preview sits under the tree, in the pane, so a person can look without losing the listing. */
+  #filepreview { border-top:1px solid var(--line); max-height:45%; display:flex; flex-direction:column; }
+  #filepreview[hidden] { display:none; }
+  #filepreview .pvhead { display:flex; align-items:center; gap:8px; padding:7px 10px 6px 14px; }
+  #filepreview .pvhead span { flex:1; color:var(--dim); font:12px/1.3 ui-monospace, monospace;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #filepreview img { max-width:100%; max-height:38vh; object-fit:contain; display:block;
+    margin:0 auto 8px; }
+  #filepreview pre { margin:0; padding:0 12px 10px; overflow:auto; font:12px/1.45 ui-monospace, monospace;
+    color:var(--fg); }
+  #filepreview .note { padding:0 12px 10px; color:var(--faint); font:12px/1.45 ui-monospace, monospace; }
   #filestree { flex:1; overflow:auto; padding:6px 6px 12px; font:13px/1.5 ui-monospace, monospace; }
   #filestree ul { list-style:none; margin:0; padding-left:14px; }
   #filestree ul.root { padding-left:0; }
   /* `#1350`: a row is a table line, not a sentence. The mark says what kind of thing a row is before
      the name is read, and the size and the date sit in columns of their own so the eye can run down
      either one. Everything but the name stays `--faint`: colour belongs to the name. */
-  #filestree button.entry { display:grid; grid-template-columns:14px minmax(0,1fr) auto auto;
+  #filestree button.entry { display:grid; grid-template-columns:14px minmax(0,1fr) auto auto auto;
     align-items:baseline; gap:0 8px; width:100%; text-align:left; background:transparent;
     border:0; color:var(--fg); font:inherit; padding:2px 6px; border-radius:4px; cursor:pointer; }
   #filestree button.entry:hover { background:var(--rule); }
@@ -1360,9 +1386,24 @@
       <div id="filesmeta"></div>
     </div>
     <span class="grow"></span>
+    <!-- `#1350`: three verbs and a close. Upload is drawn only where `[web] files_write` is on —
+         the listing's own `write` field decides, so a control never appears that the server would
+         refuse. -->
+    <button id="filesupload" class="x" type="button" hidden aria-label="upload a file here"
+            title="upload a file into this directory">&#8593;</button>
+    <button id="filesrefresh" class="x" type="button" aria-label="reload the listing"
+            title="reload">&#8635;</button>
     <button id="filesclose" class="x" type="button" aria-label="close the workspace pane">&#10005;</button>
   </header>
+  <div id="filesbar"><input id="filesfilter" type="search" placeholder="filter" autocomplete="off"
+       aria-label="filter this listing by name"></div>
   <div id="filestree" role="tree" aria-label="the workspace the agent writes into"></div>
+  <div id="filepreview" hidden>
+    <div class="pvhead"><span id="pvname"></span>
+      <button id="pvclose" class="x" type="button" aria-label="close the preview">&#10005;</button></div>
+    <div id="pvbody"></div>
+  </div>
+  <input id="filesuploadinput" type="file" hidden>
 </aside>
 <!-- `#813`: the terminal's renderer and its fit addon, deferred so they load after the document
      and before any click can reach them — the page's own script is inline and runs while the
@@ -7873,6 +7914,23 @@
   const KEY = 'eclipse.workspace.open';
   const join = (dir, name) => (dir === '.' || dir === '' ? name : dir.replace(/\/$/, '') + '/' + name);
   const meta = document.getElementById('filesmeta');
+  // `#1350`: the pane's other chrome — the filter, the two verbs in the header, the hidden picker and
+  // the preview. Any of them missing leaves the pane as it was rather than throwing on load.
+  // The pane is its own script block, so the composer's `post` is not in scope. Same contract: every
+  // request that changes something carries the session's CSRF token, which the guard requires.
+  const csrf = (document.querySelector('meta[name=csrf]') || {}).content || '';
+  const post = (url, body) => fetch(url, {
+    method: 'POST',
+    headers: { 'X-Eclipse-CSRF': csrf, 'content-type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  const uploadBtn = document.getElementById('filesupload');
+  const refreshBtn = document.getElementById('filesrefresh');
+  const filterBox = document.getElementById('filesfilter');
+  const uploadInput = document.getElementById('filesuploadinput');
+  const previewBox = document.getElementById('filepreview');
+  const previewName = document.getElementById('pvname');
+  const previewBody = document.getElementById('pvbody');
   // `#1350`: what kind of thing a row is. The three media kinds come from the same map the call
   // cards classify with — `window.eclipseMediaKind`, published by the page's first script block,
   // because this pane is the second one and cannot see that closure. A build that served only one
@@ -8180,6 +8238,169 @@
     railShow(saved === null ? !narrowRail.matches : saved === '1');
   }
 
+  // `#1350`: what the pane knows about itself between requests — whether the server would honour a
+  // write, and which directory the root listing is showing (a refresh reloads that one).
+  let paneWrite = false;
+  let rootPath = '.';
+
+  // ---- `#1350`: the pane's verbs ---------------------------------------------------------------
+  //
+  // A row's click previews, and the three things a person does next are buttons: download it, copy
+  // its path, or — only where `[web] files_write` is on — move it to the trash. Nothing here writes
+  // directly: the two write verbs go through `POST /api/fs/put|remove`, which check the key and the
+  // CSRF header again.
+  function copyPath(dir, name) {
+    const path = join(dir, name);
+    const said = () => { say('copied ' + path); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(path).then(said, () => say('could not reach the clipboard'));
+      return;
+    }
+    // A pane served over plain http on a LAN name has no `navigator.clipboard`: the older selection
+    // API is the fallback, and a path in a prompt is the last resort rather than a dead button.
+    try {
+      const box = document.createElement('textarea');
+      box.value = path;
+      document.body.appendChild(box);
+      box.select();
+      document.execCommand('copy');
+      box.remove();
+      said();
+    } catch (e) {
+      window.prompt('copy this path', path);
+    }
+  }
+
+  function previewClose() {
+    if (previewBox) previewBox.hidden = true;
+    if (previewBody) previewBody.textContent = '';
+  }
+
+  /// Open a file in the pane: a picture is drawn, text is read under the server's 256 KiB cap, and
+  /// anything else says what it is and offers the download rather than showing mojibake.
+  async function preview(path, name, kind) {
+    if (!previewBox || !previewBody) { download(path, name); return; }
+    previewName.textContent = name;
+    previewBody.textContent = '';
+    previewBox.hidden = false;
+    const url = '/api/fs/download?path=' + encodeURIComponent(path);
+    if (kind === 'image') {
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = name;
+      previewBody.appendChild(img);
+      return;
+    }
+    const note = (text) => {
+      const p = document.createElement('div');
+      p.className = 'note';
+      p.textContent = text;
+      previewBody.appendChild(p);
+    };
+    let said = null;
+    try {
+      const r = await fetch('/api/fs/read-text?path=' + encodeURIComponent(path),
+        { credentials: 'same-origin' });
+      said = await r.json().catch(() => null);
+      if (!r.ok || !said) {
+        previewBody.textContent = '';
+        note((said && said.error) || (name + ' could not be read'));
+        return;
+      }
+    } catch (e) {
+      note(name + ' could not be read: ' + e);
+      return;
+    }
+    if (said.binary) {
+      note(bytes(said.bytes) + ' of ' + (kind === 'audio' || kind === 'video' ? kind : 'binary') +
+        ' — download it to open it');
+      return;
+    }
+    const pre = document.createElement('pre');
+    pre.textContent = said.text;
+    previewBody.appendChild(pre);
+    if (said.bytes >= 256 * 1024) note('the preview reads the first 256 KiB of ' + bytes(said.bytes));
+  }
+
+  async function removeEntry(path, name, kind) {
+    const ask = 'move ' + name + ' to the trash?';
+    if (!window.confirm(ask)) return;
+    let body = {};
+    if (kind === 'dir') {
+      // The server takes the count the row showed as the confirmation: a directory that is not
+      // empty only goes when the page can say how much was in it.
+      const li = [...tree.querySelectorAll('li')].find(n => n.querySelector('.name') &&
+        n.querySelector('.name').textContent === name);
+      const rows = li ? li.querySelectorAll(':scope > ul > li').length : 0;
+      if (rows > 0 && !window.confirm(name + ' holds ' + rows + ' entries — move all of it?')) return;
+      body = { entries: rows };
+    }
+    try {
+      const r = await post('/api/fs/remove?path=' + encodeURIComponent(path), body);
+      const said = await r.json().catch(() => null);
+      if (!r.ok) { say((said && said.error) || 'could not remove ' + name); return; }
+      say('moved to ' + said.moved);
+      reloadRoot();
+    } catch (e) { say('could not remove ' + name + ': ' + e); }
+  }
+
+  /// Re-read the whole tree from the root. A refresh, an upload and a remove all leave the pane
+  /// looking at something that is no longer true, and a level cached as loaded would not ask again.
+  function reloadRoot() {
+    if (!tree) return;
+    tree.textContent = '';
+    const root = document.createElement('div');
+    tree.appendChild(root);
+    load(rootPath, root, true).then(ok => { if (!ok) reloadRoot(); });
+  }
+
+  if (filterBox) {
+    filterBox.addEventListener('input', () => {
+      const needle = filterBox.value.trim().toLowerCase();
+      for (const li of tree.querySelectorAll('li')) {
+        const name = li.dataset.name;
+        if (name === undefined) continue;
+        li.hidden = needle !== '' && !name.includes(needle);
+      }
+    });
+  }
+  if (refreshBtn) refreshBtn.addEventListener('click', reloadRoot);
+  if (previewBox) {
+    const pvClose = document.getElementById('pvclose');
+    if (pvClose) pvClose.addEventListener('click', previewClose);
+  }
+  if (uploadBtn && uploadInput) {
+    uploadBtn.addEventListener('click', () => uploadInput.click());
+    uploadInput.addEventListener('change', async e => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!f) return;
+      // The picker hands the page bytes and never a path, so the file goes up as the same base64
+      // data URL the composer sends — one decoder, one cap, on the server.
+      if (f.size > 16 * 1024 * 1024) {
+        say(f.name + ' is over 16 MB, the most one upload may carry');
+        return;
+      }
+      let value;
+      try {
+        value = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error || 'could not read it');
+          reader.readAsDataURL(f);
+        });
+      } catch (err) { say(f.name + ' could not be read: ' + err); return; }
+      try {
+        const r = await post('/api/fs/put?path=' + encodeURIComponent(rootPath),
+          { name: f.name, value });
+        const said = await r.json().catch(() => null);
+        if (!r.ok) { say((said && said.error) || f.name + ' could not be uploaded'); return; }
+        say('uploaded ' + f.name + ' \u00b7 ' + bytes(said.bytes));
+        reloadRoot();
+      } catch (err) { say('could not upload ' + f.name + ': ' + err); }
+    });
+  }
+
   // Resolves true when the level is on screen, so the caller can mark it loaded — and only then.
   async function load(path, container, isRoot) {
     let listed = null;
@@ -8207,6 +8428,11 @@
     });
     // `#1350`: the header says what the pane is looking at and how much of it, from the root listing
     // only — a count of everything under a subdirectory is a second walk nobody asked for.
+    if (isRoot) {
+      rootPath = path;
+      paneWrite = !!listed.write;
+      if (uploadBtn) uploadBtn.hidden = !paneWrite;
+    }
     if (isRoot && meta) {
       const dirs = entries.filter(e => e.kind === 'dir').length;
       const files = entries.length - dirs;
@@ -8269,14 +8495,32 @@
         const stamp = document.createElement('span');
         stamp.className = 'when';
         stamp.textContent = when(entry.mtime);
-        row.append(size, stamp);
         const path_ = join(path, entry.name);
+        // `#1350`: the click is the first verb — a preview in the pane, which is what a person wants
+        // from a listing. Download, copy-path and remove are buttons beside it, hidden until the row
+        // is hovered so the listing stays a listing.
+        const verbs = document.createElement('span');
+        verbs.className = 'verbs';
+        const verb = (label, title, act) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          b.title = title;
+          b.setAttribute('aria-label', title + ' ' + entry.name);
+          b.addEventListener('click', ev => { ev.stopPropagation(); act(); });
+          verbs.appendChild(b);
+        };
+        verb('\u2193', 'download', () => download(path_, entry.name));
+        verb('\u29c9', 'copy path', () => copyPath(path_, entry.name));
+        if (paneWrite) verb('\u2715', 'remove', () => removeEntry(path_, entry.name, entry.kind));
+        row.append(verbs, size, stamp);
         // The exact bytes and the absolute time are one hover away: a humanised figure is a summary,
         // and a summary that cannot be opened is a number a person has to trust.
         row.title = [path_, entry.size != null ? entry.size + ' B' : '',
           entry.mtime ? new Date(entry.mtime * 1000).toLocaleString() : '']
           .filter(Boolean).join(' \u00b7 ');
-        row.addEventListener('click', () => download(path_, entry.name));
+        li.dataset.name = entry.name.toLowerCase();
+        row.addEventListener('click', () => preview(path_, entry.name, kind));
       }
       li.appendChild(row);
       ul.appendChild(li);

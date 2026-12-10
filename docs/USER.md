@@ -2742,12 +2742,23 @@ badge in the top right while `behind` is true, which opens a small panel naming 
 the second is what makes the dashboard run it. An answer older than a week is not a claim the page
 repeats, and `check = "off"` produces `behind: false` no matter what the cache holds.
 
-## The files pane: what the agent wrote, read-only
+## The files pane: what the agent wrote
 
-`Ctrl+Shift+F` (or the folder button beside the model) opens the workspace beside the chat: one directory level at a
-time, from `GET /api/fs/list`, with a preview and a download for a file. Nothing in it writes — the
-three routes behind it answer `GET` and nothing else — so a pane that shows a bad edit can be looked
-at without being the place it gets fixed.
+`Ctrl+Shift+F` (or the folder button beside the model) opens the workspace beside the chat: one
+directory level at a time, from `GET /api/fs/list`. **Clicking a file previews it** — a picture is
+drawn, text is read up to 256 KiB, and anything else says how big it is and offers the download; a
+preview that hit the cap says so rather than ending mid-sentence. Beside every row are the verbs
+that follow: **download** and **copy path**.
+
+**Upload and remove are behind one key.** `[web] files_write = false` is the default, and with it off
+the pane draws neither control and both routes answer with a sentence naming the key. Turn it on and
+an **↑** appears in the header — it puts a file into the directory the pane is showing — and each row
+gains an **✕**. A remove never deletes: the file moves to `<state>/trash/<timestamp>/` and is still
+readable there, so a misclick costs a search rather than the file. It refuses the workspace itself,
+`.git`, a secret file and anything the reader would refuse, and a directory that is not empty only
+goes when the page passes the entry count it drew — a confirmation, not a silent `rm -r`. An upload
+will not replace a file that is already there unless it is told to. Both routes carry the session's
+`X-Eclipse-CSRF` header like every other write on the page.
 
 **The width is yours.** It opens between a third and a half of the window and the handle on its
 inner edge drags it wider, up to half the screen; the arrow keys move the same handle, and the width
