@@ -1025,8 +1025,16 @@ impl DelegateTool {
             .map(std::path::Path::to_path_buf)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
+        // `#1372`: the child's approval requests go through the same wrapper a subagent agent gets.
+        // Handing `worker::run` the parent's raw approver let a worker's prompt reach a person with
+        // no `[subagent on …]` prefix, and — worse — let a `Decision::Defer` stand, when a child's
+        // turn has nowhere to wait for one.
+        let marked = ChildApprover {
+            inner: approver,
+            route: &outcome.route,
+        };
         let run =
-            crate::worker::run(spec, job.prompt, &workspace, approver, cancel, Some(&sink)).await;
+            crate::worker::run(spec, job.prompt, &workspace, &marked, cancel, Some(&sink)).await;
         outcome.calls = run.calls;
         // The worker's own sentence already names its exit status and says what was wrong; what
         // `what()` adds is *who* it was, in the sentence the caller writes about a failure.
@@ -1347,6 +1355,132 @@ for line in sys.stdin:
             .filter(|r| r.message.role == crate::message::Role::Tool)
             .count();
         assert_eq!(results, 1, "and its result is the row beside it: {rows:#?}");
+    }
+
+    /// `#1372`: a worker's approval request goes through the same wrapper a child agent's does.
+    ///
+    /// Two things have to be true and neither was. The person has to see whose subagent is asking —
+    /// approving `delegate` is not approving what the program then does — and a `Defer`, which
+    /// means "nobody has answered yet", has to become a refusal: a child's turn has nowhere to wait
+    /// for an answer, so a deferred request wrote a pending approval nobody could ever reach.
+    const ASKS_JSONL: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "prompt":
+        sys.stdout.write(json.dumps({"type": "permission", "id": "p1", "tool": "shell",
+                                     "summary": "run the tests",
+                                     "arguments": {"command": "cargo test"}}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("type") == "decision":
+        sys.stdout.write(json.dumps({"type": "done",
+            "text": ("allowed" if msg.get("allow")
+                     else "refused: " + (msg.get("reason") or ""))}) + "\n")
+        sys.stdout.flush()
+"#;
+
+    #[tokio::test]
+    async fn a_workers_approval_names_the_child_and_is_never_deferred() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+
+        /// Says "not yet" to everything, which is what a gate with a queue answers.
+        #[derive(Default)]
+        struct Deferring(Mutex<Vec<crate::approvals::Pending>>);
+
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for Deferring {
+            async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+                self.0.lock().unwrap().push(call.clone());
+                crate::approvals::Decision::Defer
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("worker.py");
+        std::fs::write(&script, ASKS_JSONL).unwrap();
+        let workers = Arc::new(crate::worker::Set::from_config(&[crate::worker::Spec {
+            name: "fake".to_string(),
+            command: vec!["python3".to_string(), script.display().to_string()],
+            protocol: crate::worker::Protocol::Jsonl,
+            env: vec!["PATH".to_string()],
+            timeout_secs: Some(10),
+            policy: Policy::Ask,
+            disabled: false,
+        }]));
+        let providers = Fixed {
+            routes: Vec::new(),
+            default: "local".to_string(),
+        };
+        let tools = Arc::new(ToolRegistry::from_config(
+            &ToolsConfig::default(),
+            tmp.path().to_path_buf(),
+        ));
+        let store = SessionStore::new(tmp.path().join("sessions"));
+        store.append("parent", &Message::user("go")).unwrap();
+        let tool = DelegateTool::new(
+            Arc::new(providers),
+            Arc::clone(&tools),
+            store.clone(),
+            DelegateSettings {
+                max_output_bytes: 4096,
+                max_malformed_calls: 3,
+                tool_concurrency: 1,
+                lock_wait: Duration::from_secs(1),
+            },
+            workers,
+            (crate::verify_gate::Gate::Off, std::path::PathBuf::from(".")),
+            crate::config::ToolImages::default(),
+        );
+        let front = Deferring::default();
+        let outcome = tool
+            .run_child(
+                Arc::clone(&tools),
+                ChildJob {
+                    session_id: "child-1",
+                    prompt: "run the tests",
+                    system: None,
+                    route: "",
+                    worker: Some("fake"),
+                    workspace: Some(tmp.path()),
+                    budget: 2,
+                    origin: ChildOrigin::Subagent {
+                        parent: "parent",
+                        route: "fake",
+                    },
+                },
+                &front,
+                &crate::cancel::Cancel::new(),
+            )
+            .await;
+
+        let asked = front.0.lock().unwrap();
+        assert_eq!(asked.len(), 1, "the worker's request reached the front");
+        assert!(
+            asked[0].summary.starts_with("[subagent on worker:fake] "),
+            "the card says whose subagent is asking: {}",
+            asked[0].summary
+        );
+        assert!(
+            asked[0].summary.contains("run the tests"),
+            "and what it is asking for: {}",
+            asked[0].summary
+        );
+
+        let said = outcome.answer.expect("the worker answered");
+        assert!(
+            said.starts_with("refused:") && said.contains("cannot wait for an approval"),
+            "a child has nowhere to wait, so a defer is a refusal: {said}"
+        );
     }
 
     /// `#1188`: a worker name that is not configured is a refusal that says what is, before any

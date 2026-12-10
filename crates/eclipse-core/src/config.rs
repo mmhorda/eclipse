@@ -2192,16 +2192,19 @@ impl MemoryConfig {
                 self.bank.trim()
             )));
         }
-        let parsed = reqwest::Url::parse(self.bank_url.trim()).map_err(|e| {
-            Error::Config(format!(
-                "memory.bank_url: {:?} is not a URL ({e})",
-                self.bank_url.trim()
-            ))
-        })?;
+        // `#1418`: an error message is the one place an address is printed with nothing scrubbing
+        // it. A bank address carries a token in its userinfo or in its query often enough, and
+        // `Error::Config` ends up in a terminal, a dashboard pane and a pasted issue — so every
+        // message below names the address the way `config show` does. Nothing interpolates the
+        // query or the fragment a second time: `shown` already carries both, with the secret-named
+        // parameters scrubbed, and the raw form is what was being leaked.
+        let raw = self.bank_url.trim();
+        let shown = redact_url(raw).unwrap_or_else(|| raw.to_string());
+        let parsed = reqwest::Url::parse(raw)
+            .map_err(|e| Error::Config(format!("memory.bank_url: {shown:?} is not a URL ({e})")))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(Error::Config(format!(
-                "memory.bank_url: {} is not an http or https URL",
-                self.bank_url.trim()
+                "memory.bank_url: {shown} is not an http or https URL"
             )));
         }
         // `#980`: this address is the base every bank path is appended to
@@ -2210,38 +2213,33 @@ impl MemoryConfig {
         // turn the bank path into part of the query or the fragment; a base path would be ignored
         // by `probe`, which builds its request from the host and the caller's path — so `doctor`
         // would report on an endpoint no run ever calls.
-        if let Some(query) = parsed.query().filter(|q| !q.is_empty()) {
+        if parsed.query().is_some_and(|q| !q.is_empty()) {
             return Err(Error::Config(format!(
-                "memory.bank_url: {} carries a query (`?{query}`); every call appends the bank \
-                 path to this address, so give the scheme, host and port and nothing after them",
-                self.bank_url.trim()
+                "memory.bank_url: {shown} carries a query; every call appends the bank path to \
+                 this address, so give the scheme, host and port and nothing after them"
             )));
         }
-        if let Some(fragment) = parsed.fragment().filter(|f| !f.is_empty()) {
+        if parsed.fragment().is_some_and(|f| !f.is_empty()) {
             return Err(Error::Config(format!(
-                "memory.bank_url: {} carries a fragment (`#{fragment}`); every call appends the \
-                 bank path to this address, so give the scheme, host and port and nothing after \
-                 them",
-                self.bank_url.trim()
+                "memory.bank_url: {shown} carries a fragment; every call appends the bank path to \
+                 this address, so give the scheme, host and port and nothing after them"
             )));
         }
         let base_path = parsed.path();
         if !matches!(base_path, "" | "/") {
             return Err(Error::Config(format!(
-                "memory.bank_url: {} carries a base path (`{base_path}`); `probe` builds its \
+                "memory.bank_url: {shown} carries a base path (`{base_path}`); `probe` builds its \
                  request from the host while a run appends `/v1/default/banks/<bank>` to this \
                  address, so the two would address different endpoints — give the scheme, host \
-                 and port alone",
-                self.bank_url.trim()
+                 and port alone"
             )));
         }
         if !self.bank_allow_cloud && !crate::vision::is_local_url(&self.bank_url) {
             return Err(Error::Config(format!(
-                "memory.bank_url: {} is not on this machine or this LAN, and retaining a \
+                "memory.bank_url: {shown} is not on this machine or this LAN, and retaining a \
                  transcript is the largest egress this program makes — the same gate a picture \
                  gets. Point it at a local bank, or set memory.bank_allow_cloud = true to send \
-                 the transcript to the internet anyway",
-                self.bank_url.trim()
+                 the transcript to the internet anyway"
             )));
         }
         if self.bank_budget_tokens < 64 {
@@ -2591,6 +2589,10 @@ impl Config {
     /// Where plugins are looked for, in order: this profile's own `plugins/` directory
     /// first, then the shared one (`[plugins] dir`, else `<config_dir>/plugins`). A profile
     /// copy of a plugin shadows the shared copy.
+    ///
+    /// `#1419`: `[plugins] dir` is read with `expand_dir`, so a relative one is under the Eclipse
+    /// home — the same folder for the CLI, the gateway and the dashboard — rather than under
+    /// whichever directory each of them was started from.
     pub fn plugins_dirs(&self, env: EnvFn) -> Vec<PathBuf> {
         let mut out = Vec::new();
         if let Some(name) = &self.profile {
@@ -2599,7 +2601,7 @@ impl Config {
             }
         }
         let shared = match &self.plugins.dir {
-            Some(p) => expand_tilde(p, env),
+            Some(p) => expand_dir(p, env),
             None => match config_dir(env) {
                 Some(d) => d.join("plugins"),
                 None => return out,
@@ -3099,10 +3101,13 @@ impl Config {
                 )));
             }
             if !crate::vision::is_local_url(url) && !self.audio.allow_cloud {
+                // `#1418`: the address is the leak here, not the route name — an audio lane with
+                // `https://:token@host/v1` on a cloud-less config printed the token in the refusal.
+                let shown = redact_url(url).unwrap_or_else(|| url.to_string());
                 return Err(Error::Config(format!(
-                    "`[audio] {role} = \"{raw_name}\"` ({url}) is not on this machine, and sending \
-                     audio there would leave it — set `[audio] allow_cloud = true` if that is what \
-                     you want"
+                    "`[audio] {role} = \"{raw_name}\"` ({shown}) is not on this machine, and \
+                     sending audio there would leave it — set `[audio] allow_cloud = true` if that \
+                     is what you want"
                 )));
             }
         }
@@ -3365,9 +3370,13 @@ impl Config {
     /// The tree the store lives in: `[tools] workspace_root`, else `<home>/workspace` — the same
     /// fallback `attachments_dir` has used since `#1349`, never the process's cwd, because a store
     /// that moves with the directory you started from is the `#1338` bug in a different coat.
+    ///
+    /// `#1419`: that is why the key is read with `expand_dir` and not `expand_tilde` — a relative
+    /// `workspace_root = "work"` came back as a bare `work`, and this doc comment was describing a
+    /// rule the code did not keep.
     fn store_root(&self, env: EnvFn) -> Option<PathBuf> {
         match &self.tools.workspace_root {
-            Some(root) => Some(expand_tilde(root, env)),
+            Some(root) => Some(expand_dir(root, env)),
             None => home_root(env).map(|root| root.join("workspace")),
         }
     }
@@ -3477,9 +3486,16 @@ impl Config {
         home_dir(env)
     }
 
+    /// The directory every file tool is confined to (`#1348`).
+    ///
+    /// Unset means "the directory this process was started in", which is the one place a cwd is
+    /// the honest answer: it is what a shell in a project expects. A *named* workspace is read the
+    /// way every other directory in this file is (`#1419`) — `~` expanded and a relative path taken
+    /// under the Eclipse home — so `workspace_root = "work"` names one folder on every front
+    /// instead of one folder per directory a front happened to start from.
     pub fn workspace_root(&self, env: EnvFn) -> PathBuf {
         match &self.tools.workspace_root {
-            Some(p) => expand_tilde(p, env),
+            Some(p) => expand_dir(p, env),
             None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
     }
@@ -5456,10 +5472,37 @@ pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
         out.push_str(&line);
         out.push('\n');
     }
+    // `#1420`: prove the rendered line reads back as this value *before* it replaces anything.
+    // This check used to run only after `write_private`, so a value the loader reads differently —
+    // `a #b` loses the tail to a comment, `"x"` loses its quotes — had already overwritten `.env`
+    // and taken the old secret with it by the time the error was reported. "Prove, then save" is
+    // the rule the settings writers already follow (`set_and_prove`); a `.env` gets it too.
+    let proof = crate::dotenv::parse(&out)
+        .map_err(|e| Error::Config(format!("{}: {e}, so nothing was written", path.display())))?
+        .into_iter()
+        .rfind(|a| a.key == key)
+        .map(|a| a.value);
+    match proof {
+        Some(got) if got == value => {}
+        Some(got) => {
+            return Err(Error::Config(format!(
+                "{key} would read back as {got:?}, not {value:?}: a `.env` value cannot be written \
+                 raw when it holds an inline `#` or starts with a quote, so nothing was written and \
+                 {} is as it was",
+                path.display()
+            )))
+        }
+        None => {
+            return Err(Error::Config(format!(
+                "{key} would not be visible to the loader, so nothing was written and {} is as it \
+                 was",
+                path.display()
+            )))
+        }
+    }
     write_private(path, &out)?;
-    // And prove it with the parser the next run reads with. A line this wrote that reads back as
-    // something else — an inline `#`, a quote the loader honours and this writer does not — is how a
-    // saved secret silently becomes a different one (`#538`).
+    // And prove the file, not just the string: a write that landed short is the one failure the
+    // proof above cannot see, and it is a secret-shaped failure.
     let back = crate::dotenv::load(path)
         .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?
         .into_iter()
@@ -5828,6 +5871,68 @@ model = "qwen-3.6-35b-a3b"
         .memory
         .validate()
         .unwrap();
+    }
+
+    /// `#1418`: a load error is the one place a URL is printed with nothing scrubbing it, and
+    /// `Error::Config` goes to a terminal, a dashboard pane and often a pasted issue. The bank
+    /// address keeps its shape — scheme, host, port, the *names* of its parameters — because that
+    /// is what makes the refusal useful, and loses the secret.
+    #[test]
+    fn a_refused_bank_url_does_not_print_the_secret_it_carries() {
+        let build = |url: &str| {
+            Config::from_toml_str(&format!(
+                "[memory]\nbackend = \"hindsight\"\nbank_url = \"{url}\"\nbank = \"hermes-default\"\n"
+            ))
+            .unwrap()
+            .memory
+            .validate()
+            .unwrap_err()
+            .to_string()
+        };
+        // A token in the query, on the arm that exists to say the address has a query.
+        let query = build("http://127.0.0.1:9177/?access_token=hunter2");
+        assert!(query.contains("memory.bank_url"), "{query}");
+        assert!(query.contains("query"), "the part is named: {query}");
+        assert!(
+            !query.contains("hunter2"),
+            "the token is in the refusal: {query}"
+        );
+        // A token in front of the host, with the empty password `#1425` taught `redact_url` to see.
+        let userinfo = build("http://:hunter2@127.0.0.1:9177/some/path");
+        assert!(userinfo.contains("base path"), "{userinfo}");
+        assert!(
+            !userinfo.contains("hunter2"),
+            "the token is in the refusal: {userinfo}"
+        );
+        assert!(
+            userinfo.contains("127.0.0.1:9177"),
+            "and the address is still readable: {userinfo}"
+        );
+        // Nothing is rewritten when there is nothing to hide: the plain refusal reads as it did.
+        let plain = build("http://127.0.0.1:9177/#banks");
+        assert!(plain.contains("http://127.0.0.1:9177/#banks"), "{plain}");
+    }
+
+    /// The other half of `#1418`: `validate_routes` refused a cloud audio lane and printed the
+    /// lane's `base_url` — the address, which is where the credential is, not the route name.
+    #[test]
+    fn a_refused_audio_route_does_not_print_the_secret_in_its_url() {
+        let cfg = Config::from_toml_str(
+            "[audio]\nallow_cloud = false\ntranscribe = \"voice\"\n\
+             [[provider.route]]\nname = \"voice\"\n\
+             base_url = \"https://:hunter2@audio.example.com/v1\"\nmodel = \"whisper\"\n",
+        )
+        .unwrap();
+        let err = cfg.validate_routes().unwrap_err().to_string();
+        assert!(err.contains("transcribe"), "{err}");
+        assert!(
+            !err.contains("hunter2"),
+            "the token is in the refusal: {err}"
+        );
+        assert!(
+            err.contains("audio.example.com"),
+            "and the address is still readable: {err}"
+        );
     }
 
     /// `#981`: `bank_retain = "settled"` with the file backend is a promise nothing keeps — no
@@ -7671,6 +7776,48 @@ timeout_secs = 900
         );
     }
 
+    /// `#1420`: the round-trip check ran *after* `write_private`, so a value the loader reads
+    /// differently had already replaced `.env` — and the secret that was there — by the time the
+    /// error was reported. The proof now runs on the rendered text, before the file is touched.
+    #[test]
+    fn a_value_the_loader_would_read_differently_never_reaches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        let before = "ECLIPSE_WEB_AUTH_TOKEN=tok\nECLIPSE_API_KEY=***";
+        std::fs::write(&dotenv, before).unwrap();
+
+        // An inline `#` is a comment to the loader; a leading quote is stripped by it.
+        for bad in ["a #b", "\"x\"", "'y'"] {
+            let err = save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", bad).unwrap_err();
+            let said = err.to_string();
+            assert!(
+                said.contains("nothing was written"),
+                "{bad:?}: the refusal says the file is untouched: {said}"
+            );
+            assert!(
+                said.contains("ECLIPSE_API_KEY"),
+                "{bad:?}: the key is named: {said}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&dotenv).unwrap(),
+                "ECLIPSE_WEB_AUTH_TOKEN=tok\nECLIPSE_API_KEY=***",
+                "{bad:?}: the old secret must survive a refused save"
+            );
+        }
+        // A value the loader reads back as itself still saves, and replaces the old line.
+        save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", "sk-#1").unwrap();
+        assert_eq!(
+            dotenv_var(&dotenv, "ECLIPSE_API_KEY").as_deref(),
+            Some("sk-#1"),
+            "a `#` with no space in front of it is part of the value"
+        );
+        assert_eq!(
+            dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN").as_deref(),
+            Some("tok"),
+            "and the unrelated secret is still there"
+        );
+    }
+
     /// And the file that survives a save is the file the loader reads: comments, quotes, `export` and
     /// a duplicate key all come through untouched.
     #[test]
@@ -7963,6 +8110,54 @@ output_schema = \"schemas/plan.json\"
             ses.sessions_dir(&env).unwrap(),
             PathBuf::from("/home/m/.eclipse/sessions")
         );
+    }
+
+    /// `#1419`: a *named* root is read the way every other directory in this file is read — `~`
+    /// expanded, and a relative path taken under the Eclipse home. `expand_tilde` left it relative,
+    /// so `[tools] workspace_root = "work"` reached the store as `work/attachments` and each front
+    /// resolved it against its own working directory: the CLI from a project, the gateway from
+    /// `$HOME`, one config naming two folders on one disk. `store_root`'s own doc comment already
+    /// claimed otherwise.
+    #[test]
+    fn a_relative_workspace_and_plugin_root_resolve_under_the_home_not_the_cwd() {
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/m".to_string()),
+            _ => None,
+        };
+        let cfg = Config::from_toml_str(
+            "[tools]\nworkspace_root = \"work\"\n[plugins]\ndir = \"my-plugins\"\n",
+        )
+        .unwrap();
+
+        let root = cfg.workspace_root(&env);
+        assert_eq!(root, PathBuf::from("/home/m/.eclipse/work"));
+        assert!(
+            root.is_absolute(),
+            "a configured root is never cwd-relative"
+        );
+        assert_eq!(
+            cfg.attachments_dir(&env),
+            Some(PathBuf::from("/home/m/.eclipse/work/attachments")),
+            "the store hangs off the same root, so it is absolute too"
+        );
+        assert_eq!(
+            cfg.plugins_dirs(&env),
+            vec![PathBuf::from("/home/m/.eclipse/my-plugins")]
+        );
+
+        // An absolute path and `~` still read as written, and `ECLIPSE_HOME` moves a relative one
+        // with the tree rather than with the process.
+        let moved = |k: &str| match k {
+            "HOME" => Some("/home/m".to_string()),
+            "ECLIPSE_HOME" => Some("/srv/ecl".to_string()),
+            _ => None,
+        };
+        assert_eq!(cfg.workspace_root(&moved), PathBuf::from("/srv/ecl/work"));
+        for (written, want) in [("/srv/work", "/srv/work"), ("~/work", "/home/m/work")] {
+            let cfg = Config::from_toml_str(&format!("[tools]\nworkspace_root = \"{written}\"\n"))
+                .unwrap();
+            assert_eq!(cfg.workspace_root(&env), PathBuf::from(want), "{written}");
+        }
     }
 
     /// `#1338`: the folder is part of the layout, so asking where an attachment goes before there is

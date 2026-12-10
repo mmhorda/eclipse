@@ -28,13 +28,16 @@
 //! The attachments store and the Telegram lane's inbox are reachable, but only by a request that
 //! names them: the listing starts at the workspace, and `#1348` added them to the same read roots
 //! the file tools use, so a file the turn handed the model can be previewed and downloaded here
-//! instead of being a path nothing could open.
+//! instead of being a path nothing could open. Reachable for a *read*, and only for a read: both
+//! write routes resolve against the workspace alone (`#1434`), because the store holds the person's
+//! own original and the inbox is where a bot reads documents.
 
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::app::Shared;
@@ -89,7 +92,7 @@ fn scope(st: &Shared) -> Result<Scope, String> {
     })
 }
 
-/// The file or directory a request names, or the sentence that refuses it.
+/// The file or directory a read names, or the sentence that refuses it.
 fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
     let asked = asked.trim();
     let asked = if asked.is_empty() { "." } else { asked };
@@ -113,8 +116,60 @@ fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
             "`{asked}` is a link to a secret file (`.env` and its variants); the page does not read it"
         ));
     }
-    // Hidden roots are compared after resolution, so a symlink inside the workspace that points at
-    // `~/.ssh` is refused like the path itself would be.
+    refuse_hidden(scope, &real, asked)?;
+    Ok(real)
+}
+
+/// The file or directory a *write* names, or the sentence that refuses it (`#1434`).
+///
+/// The same rule as [`resolve`] with one difference: the root. A read searches `scope.roots`, which
+/// `#1348` filled with the places a run is *handed* files — the attachments store, where an attached
+/// picture's original lives, and the Telegram lane's inbox, where a document's path is the only
+/// handle a bot-chat turn gets. A write searches `scope.root` alone, because the store is where the
+/// person's own originals live and the inbox is where a bot reads documents: a remove that honoured
+/// them moved an attachment the turn was holding into `<state>/trash`, and an upload named at the
+/// store dropped a file where the turn is told those originals are.
+fn resolve_write(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
+    let asked = asked.trim();
+    let asked = if asked.is_empty() { "." } else { asked };
+    confine_write(scope, asked)
+}
+
+/// Resolve against the one root a write may use, and refuse anything that leaves it.
+///
+/// `Scope::root`'s doc says "the one root a write would use"; this is where that sentence is kept.
+///
+/// `resolve` searches `scope.roots`, which `#1348` filled with the places a run is *handed* files —
+/// the attachments store, where an attached picture's original lives, and the Telegram lane's
+/// inbox, where a document's path is the only handle a bot-chat turn gets. A remove that honoured
+/// them moved an attachment the turn was holding into `<state>/trash`, and an upload named at the
+/// store dropped a file where the turn is told the person's originals are. `Scope::root` says "the
+/// one root a write would use", and this is where that sentence is kept.
+fn confine_write(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
+    let path = eclipse_core::tools::confine(&scope.root, asked).map_err(|_| {
+        format!(
+            "`{asked}` is outside the workspace `{}`, the one directory this pane writes into",
+            scope.root.display()
+        )
+    })?;
+    let real =
+        std::fs::canonicalize(&path).map_err(|e| format!("`{asked}` cannot be resolved: {e}"))?;
+    // The reader's own two refusals, applied to the route that destroys: a secret file and a hidden
+    // root are not written or moved through the page either.
+    if is_secret_file(&real) {
+        return Err(format!(
+            "`{asked}` is a secret file (`.env` and its variants); the page does not touch it"
+        ));
+    }
+    refuse_hidden(scope, &real, asked)?;
+    Ok(real)
+}
+
+/// Refuse a path under one of the roots the shell's own sandbox hides.
+///
+/// The comparison is made after resolution, so a symlink inside the workspace that points at
+/// `~/.ssh` is refused like the path itself would be (`#982`).
+fn refuse_hidden(scope: &Scope, real: &Path, asked: &str) -> Result<(), String> {
     for hidden in &scope.hidden {
         let hidden = std::fs::canonicalize(hidden).unwrap_or_else(|_| hidden.clone());
         if real == hidden || real.starts_with(&hidden) {
@@ -124,7 +179,7 @@ fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
             ));
         }
     }
-    Ok(real)
+    Ok(())
 }
 
 fn is_secret_file(path: &Path) -> bool {
@@ -182,31 +237,21 @@ pub async fn list(State(st): State<Shared>, Query(ask): Query<Ask>) -> Response 
     )
 }
 
-fn list_dir(scope: &Scope, asked: &str, writable: bool) -> Result<serde_json::Value, String> {
-    let dir = resolve(scope, asked)?;
-    let meta = std::fs::metadata(&dir).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
-    if !meta.is_dir() {
-        return Err(format!("`{asked}` is not a directory"));
-    }
-    // A hidden root may itself be a link (`shell_isolate_hide` can name one), and `resolve` refuses
-    // what lies behind it because it compares the canonical form. The listing has to make the same
-    // comparison on the same form, or the tree advertises entries the page then refuses (#982). Each
-    // root is canonicalised once per call, as `resolve` does, and a root that cannot be resolved
-    // stays as it was named.
-    let hidden: Vec<PathBuf> = scope
-        .hidden
-        .iter()
-        .map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.clone()))
-        .collect();
-    let mut entries = Vec::new();
-    let mut more = 0usize;
-    let read = std::fs::read_dir(&dir).map_err(|e| format!("`{asked}` cannot be listed: {e}"))?;
+/// The entries a listing may draw, in the order the directory gave them.
+///
+/// A listing is a probe: an entry the reader would refuse must not appear usable, so secrets and
+/// hidden roots are dropped here rather than in the caller — otherwise the tree advertises a link
+/// the download route answers with a sentence (`#943`, `#982`).
+///
+/// One function for the listing *and* for the remove confirmation (`#1433`). The two counts used to
+/// be made differently — the page counted the rows it drew, `remove` counted `read_dir()` — so a
+/// directory holding a `.env`, or more than `LIST_CAP` entries, could never be removed through the
+/// pane: the page could only ever send a number the server was guaranteed to disagree with.
+fn drawable(dir: &Path, hidden: &[PathBuf], asked: &str) -> Result<Vec<std::fs::DirEntry>, String> {
+    let read = std::fs::read_dir(dir).map_err(|e| format!("`{asked}` cannot be listed: {e}"))?;
+    let mut kept = Vec::new();
     for entry in read.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
-        // A listing is a probe: an entry the reader would refuse must not appear usable, so the
-        // check is made on the resolved path here too — otherwise the tree advertises a link the
-        // download route answers with a sentence (`#943`).
         let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if is_secret_file(&path) || is_secret_file(&real) {
             continue;
@@ -217,6 +262,37 @@ fn list_dir(scope: &Scope, asked: &str, writable: bool) -> Result<serde_json::Va
         {
             continue;
         }
+        kept.push(entry);
+    }
+    Ok(kept)
+}
+
+/// The hidden roots in the form every comparison is made in: canonical where it resolves, as it was
+/// named otherwise. A hidden root may itself be a link (`shell_isolate_hide` can name one), and
+/// `resolve` refuses what lies behind it because it compares the canonical form; the listing and the
+/// remove count have to compare the same form, or they disagree about what the page can see.
+fn hidden_roots(scope: &Scope) -> Vec<PathBuf> {
+    scope
+        .hidden
+        .iter()
+        .map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.clone()))
+        .collect()
+}
+
+fn list_dir(scope: &Scope, asked: &str, writable: bool) -> Result<serde_json::Value, String> {
+    let dir = resolve(scope, asked)?;
+    let meta = std::fs::metadata(&dir).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    if !meta.is_dir() {
+        return Err(format!("`{asked}` is not a directory"));
+    }
+    let kept = drawable(&dir, &hidden_roots(scope), asked)?;
+    // Everything past the cap is counted, not drawn: a directory over `LIST_CAP` says how much it
+    // left out rather than answering a page that has to render ten thousand rows.
+    let more = kept.len().saturating_sub(LIST_CAP);
+    let mut entries = Vec::new();
+    for entry in kept.into_iter().take(LIST_CAP) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
         let kind = match entry.file_type() {
             Ok(t) if t.is_dir() => "dir",
             // `#1006`: the page draws a directory it can open and a file it can read, and has no
@@ -229,10 +305,6 @@ fn list_dir(scope: &Scope, asked: &str, writable: bool) -> Result<serde_json::Va
             },
             _ => "file",
         };
-        if entries.len() >= LIST_CAP {
-            more += 1;
-            continue;
-        }
         // `#1350`: the row's date. `DirEntry::metadata` is the link's own (it does not follow), which
         // is what a listing wants: a row that is about to be refused must not report the target's
         // time. Seconds, not a formatted string — the page turns it into "08:12" or "yesterday" and
@@ -743,7 +815,10 @@ fn put_file(scope: &Scope, dir: &str, body: &PutBody) -> Result<serde_json::Valu
              is how this build spells a hidden file"
         ));
     }
-    let target_dir = resolve(scope, dir)?;
+    // `#1434`: the directory is resolved against the write root, not against every read root — the
+    // attachments store and the lane inbox are places a run *reads*, and an upload named at one of
+    // them put a file where the turn is told the person's own originals live.
+    let target_dir = resolve_write(scope, dir)?;
     if !std::fs::metadata(&target_dir)
         .map(|m| m.is_dir())
         .unwrap_or(false)
@@ -752,13 +827,33 @@ fn put_file(scope: &Scope, dir: &str, body: &PutBody) -> Result<serde_json::Valu
     }
     let (_, bytes) = eclipse_core::attachments::decode_data_url(&body.value, UPLOAD_CAP)
         .map_err(|e| format!("{name}: {e}"))?;
-    let target = target_dir.join(name);
-    if target.exists() && !body.overwrite {
-        return Err(format!(
-            "{name} already exists here: ask to replace it, or pick another name"
-        ));
+    // `#1432`: the *final* path is confined, not only the directory the name is joined onto.
+    // `confine` walks the nearest existing ancestor with `symlink_metadata`, so a link already
+    // sitting at this name — `notes.md -> ~/.bashrc`, dangling or not — is refused instead of being
+    // written through, which is what `fs::write` did: the bytes landed outside the workspace, on a
+    // file the shell's own sandbox refuses to touch, and `restrict_private` then chmodded it 0600.
+    let target =
+        eclipse_core::tools::confine(&scope.root, &target_dir.join(name).to_string_lossy())
+            .map_err(|e| e.to_string())?;
+    // Created exclusively unless the caller asked to replace. `exists()` followed by a write is a
+    // race, and `Path::exists` follows a link — so a *dangling* one answered "nothing here" and the
+    // write then created the file it pointed at.
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true);
+    if body.overwrite {
+        open.create(true).truncate(true);
+    } else {
+        open.create_new(true);
     }
-    std::fs::write(&target, &bytes).map_err(|e| format!("{name} could not be written: {e}"))?;
+    let mut file = open.open(&target).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            format!("{name} already exists here: ask to replace it, or pick another name")
+        }
+        _ => format!("{name} could not be written: {e}"),
+    })?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("{name} could not be written: {e}"))?;
+    drop(file);
     restrict_private(&target);
     Ok(serde_json::json!({
         "path": target.display().to_string(),
@@ -815,7 +910,11 @@ fn remove_path(
     entries: Option<usize>,
     trash: &Path,
 ) -> Result<serde_json::Value, String> {
-    let target = resolve(scope, asked)?;
+    // `#1434`: both writes resolve against the one root a write may use. `resolve` searches every
+    // read root, so a `path=` naming an attachment the turn is holding moved it into
+    // `<state>/trash` — and the later `view_image`/`read_file` on that path failed against a file
+    // the page had just told the person was there.
+    let target = resolve_write(scope, asked)?;
     if target == scope.root {
         return Err("that is the workspace itself, not something in it".to_string());
     }
@@ -845,7 +944,14 @@ fn remove_path(
     }
     let meta = std::fs::metadata(&target).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
     if meta.is_dir() {
-        let count = std::fs::read_dir(&target).map(|d| d.count()).unwrap_or(0);
+        // `#1433`: the count the page can send. `read_dir().count()` counted the rows the listing
+        // never draws — a `.env`, a hidden root, everything past `LIST_CAP` — so `entries` could
+        // never match and a project folder holding a secret was refused for ever; and
+        // `unwrap_or(0)` moved a directory it could not even list with no confirmation at all.
+        // The cap is part of the answer: the page cannot name more rows than it was given.
+        let count = drawable(&target, &hidden_roots(scope), asked)?
+            .len()
+            .min(LIST_CAP);
         if count > 0 && entries != Some(count) {
             return Err(format!(
                 "`{asked}` holds {count} entries: say how many you saw before this removes a \
@@ -921,9 +1027,12 @@ mod tests {
     }
 
     fn scope_for(dir: &Path) -> Scope {
+        // Canonical, as `ReadRoots::new` leaves it: `confine` is documented to want a canonical root,
+        // and a test that handed it a temp path with a link in it would be testing the link.
+        let real = std::fs::canonicalize(dir).unwrap();
         Scope {
-            root: dir.to_path_buf(),
-            roots: vec![dir.to_path_buf()],
+            root: real.clone(),
+            roots: vec![real],
             hidden: Vec::new(),
         }
     }
@@ -1227,6 +1336,175 @@ mod tests {
             bytes.len(),
             1025,
             "the cap, plus the one byte that proves there was more"
+        );
+    }
+
+    /// `#1432`: the upload confined the *directory* and then joined the browser's name onto it, so a
+    /// link already sitting at that name was written through — and `fs::write` follows a dangling
+    /// one without ever asking whether there was a file there.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_is_refused_when_a_link_sits_at_its_name() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("authorized_keys");
+        std::fs::write(&victim, "the person's own key\n").unwrap();
+        symlink(&victim, root.path().join("notes.md")).unwrap();
+        let scope = scope_for(root.path());
+
+        for overwrite in [false, true] {
+            let why = put_file(
+                &scope,
+                ".",
+                &PutBody {
+                    name: "notes.md".into(),
+                    value: format!("data:text/plain;base64,{}", base64("owned")),
+                    overwrite,
+                },
+            )
+            .expect_err("a link out of the workspace is not a file to write");
+            assert!(why.contains("outside the workspace"), "{why}");
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "the person's own key\n",
+                "the bytes landed outside the workspace (overwrite: {overwrite})"
+            );
+        }
+
+        // A *dangling* link is the second half: `Path::exists` follows the link, answered `false`,
+        // and the write then created the file it pointed at.
+        let dangling = outside.path().join("created-outside");
+        symlink(&dangling, root.path().join("fresh.md")).unwrap();
+        assert!(
+            put_file(
+                &scope,
+                ".",
+                &PutBody {
+                    name: "fresh.md".into(),
+                    value: format!("data:text/plain;base64,{}", base64("owned")),
+                    overwrite: false,
+                },
+            )
+            .is_err(),
+            "a dangling link is not a free name"
+        );
+        assert!(!dangling.exists(), "the upload created a file outside");
+
+        // And the directory itself: `..` and an absolute path both leave the workspace.
+        for dir in ["..", "/etc"] {
+            let why = put_file(
+                &scope,
+                dir,
+                &PutBody {
+                    name: "notes.md".into(),
+                    value: format!("data:text/plain;base64,{}", base64("x")),
+                    overwrite: false,
+                },
+            )
+            .expect_err(dir);
+            assert!(why.contains("outside the workspace"), "{dir}: {why}");
+        }
+    }
+
+    /// `#1434`: `remove_path` resolved against every *read* root, so a `path=` naming an attachment
+    /// the turn was holding moved it into the trash — and the later `view_image` on that path failed
+    /// against a file the page had just said was there.
+    #[test]
+    fn the_write_routes_cannot_reach_a_read_root() {
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let attachment = store.path().join("shot.png");
+        std::fs::write(&attachment, "png").unwrap();
+        let mut scope = scope_for(root.path());
+        scope.roots.push(store.path().to_path_buf());
+        let trash = tempfile::tempdir().unwrap();
+        let asked = attachment.display().to_string();
+
+        // A read still reaches it: that is what `#1348` added the store for.
+        assert!(
+            resolve(&scope, &asked).is_ok(),
+            "the preview still opens it"
+        );
+
+        let why = remove_path(&scope, &asked, None, trash.path()).expect_err("a read root");
+        assert!(why.contains("outside the workspace"), "{why}");
+        assert!(
+            attachment.exists(),
+            "an attachment the turn was handed was moved to the trash"
+        );
+
+        let why = put_file(
+            &scope,
+            &store.path().display().to_string(),
+            &PutBody {
+                name: "dropped.md".into(),
+                value: format!("data:text/plain;base64,{}", base64("x")),
+                overwrite: false,
+            },
+        )
+        .expect_err("a read root is not a place to write");
+        assert!(why.contains("outside the workspace"), "{why}");
+        assert!(
+            !store.path().join("dropped.md").exists(),
+            "the upload landed in the attachments store"
+        );
+    }
+
+    /// `#1433`: the confirmation compared the browser's row count with a raw `read_dir().count()`,
+    /// which is not the set the listing drew — so a folder holding a `.env` could never be removed
+    /// through the pane, and one that could not be listed at all counted as empty.
+    #[test]
+    fn a_directory_is_removed_with_the_count_the_page_could_see() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = scope_for(root.path());
+        let trash = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("project")).unwrap();
+        std::fs::write(root.path().join("project/main.rs"), "fn main() {}").unwrap();
+        // Never drawn by the listing, so never counted by the page.
+        std::fs::write(root.path().join("project/.env"), "KEY=value\n").unwrap();
+
+        let listed = list_dir(&scope, "project", false).expect("a listing");
+        let drawn = listed["entries"].as_array().unwrap().len();
+        assert_eq!(drawn, 1, "the `.env` is not a row: {listed}");
+
+        let why = remove_path(&scope, "project", Some(2), trash.path())
+            .expect_err("a count the page cannot send");
+        assert!(why.contains("holds 1 entries"), "{why}");
+
+        remove_path(&scope, "project", Some(drawn), trash.path())
+            .expect("the count the page drew is the count it is asked for");
+        assert!(!root.path().join("project").exists());
+    }
+
+    /// The mirror image of the same bug: a directory whose entries cannot be read is not an empty
+    /// one, and the old `unwrap_or(0)` moved it with no confirmation at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_not_called_empty() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let scope = scope_for(root.path());
+        let trash = tempfile::tempdir().unwrap();
+        let dir = root.path().join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("inside.txt"), "x").unwrap();
+        // `r-x` gone: the entries cannot be read, but the directory is still renameable.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        if std::fs::read_dir(&dir).is_ok() {
+            // Running as root: the mode proves nothing, so there is no case to make here.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+
+        let why = remove_path(&scope, "locked", None, trash.path()).expect_err("it cannot be read");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(why.contains("cannot be listed"), "{why}");
+        assert!(
+            dir.exists(),
+            "an unreadable directory was moved as if it were empty"
         );
     }
 }

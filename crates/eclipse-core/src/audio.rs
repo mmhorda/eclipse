@@ -315,23 +315,26 @@ pub fn sanitize_transcript(raw: &str, max_output_bytes: usize) -> String {
 }
 
 /// Guess the audio MIME type from magic bytes first, then filename extension.
+///
+/// `#1405`: this carries the audio-only table and `sniff_media` carries the containers, and the two
+/// had drifted — ADTS AAC (`FF F1` / `FF F9`) was labelled `audio/mpeg`, and RF64/WAVE64 WAV and
+/// WebM were recognised only by extension, so an extensionless or data-URL clip of either was
+/// refused as "not a recognisable audio file". A container that is *not* audio deliberately keeps
+/// falling through to the extension arm: this answer decides egress (`transcribe` sends nothing
+/// whose type is `application/octet-stream`), so naming a PNG here would post a screenshot to the
+/// endpoint (`#871`).
 pub fn mime_for(filename: &str, bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        return "audio/wav";
+    match sniff_media(bytes) {
+        Some(media) if media.mime.starts_with("audio/") => return media.mime,
+        // The sniffer names the container, and the extension arm already called this one audio.
+        Some(media) if media.mime == "video/webm" => return "audio/webm",
+        _ => {}
     }
+    // `ftyp` is audio/mp4 either way here: the brand cannot be trusted to say whether the track is
+    // audio, and the caller already chose to upload it (`#1153` reads the brand where it matters,
+    // in `sniff_media`).
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         return "audio/mp4";
-    }
-    if bytes.starts_with(b"fLaC") {
-        return "audio/flac";
-    }
-    if bytes.starts_with(b"OggS") {
-        return "audio/ogg";
-    }
-    if bytes.starts_with(b"ID3")
-        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
-    {
-        return "audio/mpeg";
     }
     let ext = std::path::Path::new(filename)
         .extension()
@@ -736,11 +739,16 @@ pub async fn speak_bytes(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .unwrap_or(DEFAULT_VOICE);
+    // `#1406`: the format arrives from a tool argument, a config line and a caller alike, so it is
+    // compared — and sent — in one case with the padding removed. `"PCM"` used to skip the
+    // headerless branch and be refused as "not audio" even when the bytes were exactly what it
+    // asked for.
+    let declared = response_format.trim().to_ascii_lowercase();
     let payload = serde_json::json!({
         "model": route.model,
         "input": input,
         "voice": chosen_voice,
-        "response_format": response_format,
+        "response_format": declared,
     });
 
     // Single attempt, bounded timeout, no redirects, no retry storm.
@@ -795,40 +803,66 @@ pub async fn speak_bytes(
     // is written and say what actually came back, so the failure names the route's real fault.
     // `#1087`: raw PCM has no header to sniff, and `format` offers it — so the declared format is
     // the only evidence there is, and refusing the body rejected a reply the caller asked for.
-    if container_of(&audio).is_none() && response_format != "pcm" {
+    // `#1406`: that exemption is for *headerless audio*, not for any body — a 200 carrying an HTML
+    // error page or a JSON message is the endpoint talking, in every format including `pcm`.
+    if container_of(&audio).is_none() {
         let head: String = String::from_utf8_lossy(&audio[..audio.len().min(200)])
             .chars()
             .take(160)
             .collect();
         let head = crate::redact::redact(head.trim(), &[]).text;
-        let (what, hint) = if head.starts_with('<') || content_type.contains("html") {
-            (
-                "an HTML page",
-                "the endpoint, or a proxy in front of it, is answering with an error page",
-            )
-        } else if head.starts_with('{') || head.starts_with('[') || content_type.contains("json") {
-            (
-                "JSON",
-                "the endpoint answered with a structured message instead of audio",
-            )
-        } else {
-            (
-                "not audio",
-                "no RIFF/WAVE, ID3 or MPEG, ADTS AAC, OggS, fLaC, WebM or ftyp header in the body",
-            )
-        };
-        let content_type = if content_type.is_empty() {
-            "no content-type".to_string()
-        } else {
-            format!("content-type {content_type}")
-        };
-        return Err(format!(
-            "`[audio] speak` ({url}) answered {status} with {} bytes of {what}, not audio: {hint} \
-             ({content_type}, first bytes {head:?}); nothing was written",
-            audio.len()
-        ));
+        if declared != "pcm" || looks_like_text(&head, &content_type) {
+            let (what, hint) = if head.starts_with('<') || content_type.contains("html") {
+                (
+                    "an HTML page",
+                    "the endpoint, or a proxy in front of it, is answering with an error page",
+                )
+            } else if head.starts_with('{')
+                || head.starts_with('[')
+                || content_type.contains("json")
+            {
+                (
+                    "JSON",
+                    "the endpoint answered with a structured message instead of audio",
+                )
+            } else if content_type.starts_with("text/") {
+                (
+                    "a text body",
+                    "the endpoint answered with text instead of audio",
+                )
+            } else {
+                (
+                    "not audio",
+                    "no RIFF/WAVE, ID3 or MPEG, ADTS AAC, OggS, fLaC, WebM or ftyp header in the body",
+                )
+            };
+            let content_type = if content_type.is_empty() {
+                "no content-type".to_string()
+            } else {
+                format!("content-type {content_type}")
+            };
+            return Err(format!(
+                "`[audio] speak` ({url}) answered {status} with {} bytes of {what}, not audio: \
+                 {hint} ({content_type}, first bytes {head:?}); nothing was written",
+                audio.len()
+            ));
+        }
     }
     Ok(audio)
+}
+
+/// Does a headerless 200 look like the endpoint answering with words rather than samples?
+///
+/// The only thing a raw PCM reply cannot tell you is whether it is audio at all, so the shape of
+/// the body and the content-type are the evidence: a page, a JSON message, or text is the failure
+/// being reported as a success (`#1406`).
+fn looks_like_text(head: &str, content_type: &str) -> bool {
+    head.starts_with('<')
+        || head.starts_with('{')
+        || head.starts_with('[')
+        || content_type.contains("html")
+        || content_type.contains("json")
+        || content_type.starts_with("text/")
 }
 
 /// Generate a valid 1-second silent PCM WAV clip (16 kHz, 16-bit mono, 32,044 bytes).
@@ -1295,6 +1329,42 @@ mod tests {
         assert!(sniff_media(b"RF64\x00\x00\x00\x00MP4 ").is_none());
     }
 
+    /// `#1405`: `mime_for` labelled ADTS AAC `audio/mpeg` and knew neither RF64/WAVE64 WAV nor WebM,
+    /// though `sniff_media` has named all three since `#1087`/`#1153` — an `.aac` upload went to a
+    /// strict transcription endpoint as `audio/mpeg`, and an extensionless 5 GB WAV was refused as
+    /// "not a recognisable audio file". A picture is still not audio, because this answer decides
+    /// what leaves the box (`#871`).
+    #[test]
+    fn an_aac_upload_is_labelled_aac_and_the_containers_the_sniffer_knows_are_named() {
+        assert_eq!(mime_for("clip.aac", &[0xFF, 0xF1, 0x50, 0x80]), "audio/aac");
+        assert_eq!(mime_for("clip", &[0xFF, 0xF9, 0x50, 0x80]), "audio/aac");
+        assert_eq!(
+            mime_for("clip.mp3", &[0xFF, 0xFB, 0x90, 0x00]),
+            "audio/mpeg"
+        );
+        assert_eq!(
+            mime_for("clip", b"RF64\x00\x00\x00\x00WAVEds64"),
+            "audio/wav"
+        );
+        assert_eq!(
+            mime_for(
+                "clip",
+                b"riff\x2e\x91\xcf\x11\xa5\xd6\x28\xdb\x04\xc1\x00\x00wave"
+            ),
+            "audio/wav"
+        );
+        assert_eq!(mime_for("clip", &[0x1A, 0x45, 0xDF, 0xA3]), "audio/webm");
+        // Not audio, with or without a name: the fallback is the egress guard, not a label.
+        assert_eq!(
+            mime_for("shot", b"\x89PNG\r\n\x1a\n"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            mime_for("shot.png", b"\x89PNG\r\n\x1a\n"),
+            "application/octet-stream"
+        );
+    }
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn local_route(base_url: &str, model: &str) -> AudioRoute {
@@ -1305,6 +1375,76 @@ mod tests {
             api_key: None,
             timeout: Duration::from_secs(2),
         }
+    }
+
+    /// Serve exactly one reply with a fixed status, content-type and body, and hand back the route
+    /// that reaches it. `speak_bytes` posts a small JSON body, so one read is the whole request.
+    async fn mock_tts(
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> (String, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65_536];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&body).await;
+            let _ = tx.send(buf[..n].to_vec());
+        });
+        (base, rx)
+    }
+
+    /// `#1406`: `speak` compared `response_format` case-sensitively, so `"PCM"` was refused as "not
+    /// audio" while a lowercase `"pcm"` turned the 200 check off altogether — a proxy's HTML error
+    /// page came back as valid audio bytes and was written to a file. The exemption is for a
+    /// headerless body, and only when the body is not the endpoint talking.
+    #[tokio::test]
+    async fn a_pcm_reply_is_read_in_any_case_and_a_page_or_message_is_still_refused() {
+        // Lower case, and the endpoint answered 200 with an HTML error page.
+        let (base, _seen) = mock_tts(
+            "text/html",
+            b"<html><body>502 Bad Gateway</body></html>".to_vec(),
+        )
+        .await;
+        let err = speak_bytes(&local_route(&base, "tts"), "hi", None, "pcm")
+            .await
+            .expect_err("an HTML page is not audio, `pcm` or not");
+        assert!(err.contains("an HTML page"), "{err}");
+
+        // `PCM` is the same format, and real headerless samples are still accepted — `#1087`'s
+        // rule, which case-sensitivity had quietly narrowed.
+        let samples: Vec<u8> = (0..64u16).map(|i| (i % 251) as u8).collect();
+        let (base, _seen) = mock_tts("audio/pcm", samples.clone()).await;
+        let got = speak_bytes(&local_route(&base, "tts"), "hi", None, "PCM")
+            .await
+            .expect("a declared pcm body is headerless by nature");
+        assert_eq!(got, samples);
+
+        // Padded, and the endpoint answered with a JSON message instead of samples.
+        let (base, _seen) =
+            mock_tts("application/json", br#"{"error":"no such voice"}"#.to_vec()).await;
+        let err = speak_bytes(&local_route(&base, "tts"), "hi", None, "  Pcm  ")
+            .await
+            .expect_err("a JSON body is not audio");
+        assert!(err.contains("JSON"), "{err}");
+
+        // `looks_like_text` is the one rule behind all of that.
+        assert!(looks_like_text("<html>", "text/html"));
+        assert!(looks_like_text("{\"error\":\"x\"}", ""));
+        assert!(looks_like_text("[1,2]", "application/octet-stream"));
+        assert!(looks_like_text("no such voice", "text/plain"));
+        assert!(!looks_like_text("\u{0}\u{1}\u{2}", "audio/pcm"));
+        assert!(!looks_like_text(
+            "\u{fffd}\u{fffd}",
+            "application/octet-stream"
+        ));
     }
 
     async fn mock_stt(

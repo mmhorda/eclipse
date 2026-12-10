@@ -204,7 +204,21 @@ impl Tool for PlanTool {
         // Refused before anything is written: a list with an empty step is a list that cannot be
         // worked, and a write that half-landed would leave the previous plan gone.
         plans::validate(&incoming).map_err(ToolError::InvalidArgs)?;
-        let merge = args.get("merge").and_then(Value::as_bool).unwrap_or(false);
+        // `#1371`: `as_bool().unwrap_or(false)` read every wrong type as `false`, so `"merge":
+        // "true"` — a string a model writes as readily as a boolean — replaced the plan instead of
+        // patching it, and said nothing. Present-and-not-a-boolean is a refused argument now;
+        // absent and `null` both still mean "not given".
+        let merge = match args.get("merge") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(merge)) => *merge,
+            Some(_) => {
+                return Err(ToolError::InvalidArgs(
+                    "`merge` is `true` or `false`, not a string or a number — and left out it \
+                     defaults to false, replacing the whole list"
+                        .to_string(),
+                ))
+            }
+        };
         let existing = self.store.plan(&session).map_err(failed)?;
         let mut items = match (merge, existing) {
             (true, Some(plan)) => plans::merge(&plan.items, &incoming),
@@ -276,6 +290,60 @@ mod tests {
         assert_eq!(
             read, out,
             "a read must be the same list a write answered with, revision included"
+        );
+    }
+
+    /// `#1371`: a `merge` that is present and is not a boolean is refused, not read as `false`.
+    ///
+    /// A model writes `"merge": "true"` as readily as `true`, and the coercion silently turned that
+    /// into a replace — the plan the caller meant to patch was gone, and the answer said nothing
+    /// about it.
+    #[tokio::test]
+    async fn a_merge_that_is_not_a_boolean_is_refused_instead_of_read_as_false() {
+        let f = fixture();
+        call(
+            f.store.clone(),
+            json!({"items":[{"id":"a","content":"one"},{"id":"b","content":"two"}]}),
+        )
+        .await
+        .unwrap();
+        for wrong in [
+            json!({"items":[{"id":"c","content":"three"}],"merge":"true"}),
+            json!({"items":[{"id":"c","content":"three"}],"merge":1}),
+        ] {
+            let err = call(f.store.clone(), wrong.clone())
+                .await
+                .expect_err("a wrong type is a wrong argument");
+            assert!(err.to_string().contains("`merge`"), "{err}");
+        }
+        let read = call(f.store.clone(), json!({})).await.unwrap();
+        assert!(
+            read.contains("a one") && read.contains("b two"),
+            "a refused call writes nothing: {read}"
+        );
+
+        // The two forms that do mean something still do: `true` patches, `null` is not given.
+        let patched = call(
+            f.store.clone(),
+            json!({"items":[{"id":"b","content":"two","status":"done"}], "merge": true}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            patched.contains("a one"),
+            "a patch keeps its siblings: {patched}"
+        );
+        assert!(patched.contains("[x] b two"), "{patched}");
+
+        let replaced = call(
+            f.store.clone(),
+            json!({"items":[{"id":"z","content":"zed"}], "merge": null}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !replaced.contains("a one"),
+            "`null` is an argument that was not given: {replaced}"
         );
     }
 

@@ -4,7 +4,9 @@
 //! window it shows depends on how many lines the blocks wrap to — which is only known
 //! once the width is known, which is only known inside `draw`.
 
-use super::app::{self, Activity, App, Block, Menu, NoteKind, Picker, ToolState, Welcome};
+use super::app::{
+    self, Activity, App, Block, Menu, NewConfirm, NoteKind, Picker, ToolState, Welcome,
+};
 use crate::approve::Choice;
 use crate::status;
 use eclipse_core::md;
@@ -13,6 +15,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block as Box_, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const ACCENT: Color = rgb(eclipse_core::palette::ACCENT);
@@ -91,6 +94,10 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
         // (`act()`). Drawing a picker on top of a card that is receiving `y`/`s`/`N` hid the call
         // while the keystroke granted it.
         approval(f, area, &a.tool, &a.summary, a.choice);
+    } else if let Some(c) = &app.confirm_new {
+        // `#1462`: the same precedence the keyboard gives it, one rung below the two the loop can
+        // raise on its own.
+        new_session(f, area, c);
     } else if let Some(p) = &app.picker {
         picker(f, area, p);
     } else if let Some(m) = &app.menu {
@@ -164,6 +171,10 @@ fn panel_lines(app: &App, width: usize, budget: usize) -> Vec<Line<'static>> {
 
 /// Each column's width in a section: as wide as its widest cell, so a table of rows lines up
 /// without any front hard-coding a number that a longer session id would break.
+///
+/// In cells (`#1466`): the number is spent as a *cell* width by [`cells_line`]'s padding and by
+/// [`truncate`], so measuring it in `char`s sized a CJK column at half the room it needs and let
+/// the table's second column start at a different cell on every row.
 fn column_widths(rows: &[eclipse_core::panel::PanelRow], room: usize) -> Vec<usize> {
     let cols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
     let cap = room / cols.max(1);
@@ -171,7 +182,7 @@ fn column_widths(rows: &[eclipse_core::panel::PanelRow], room: usize) -> Vec<usi
         .map(|i| {
             rows.iter()
                 .filter_map(|r| r.cells.get(i))
-                .map(|c| c.chars().count())
+                .map(|c| UnicodeWidthStr::width(c.as_str()))
                 .max()
                 .unwrap_or(0)
                 .min(cap)
@@ -192,7 +203,7 @@ fn cells_line(cells: &[String], widths: &[usize], room: usize) -> String {
                 .get(i)
                 .copied()
                 .unwrap_or(0)
-                .saturating_sub(cell.chars().count());
+                .saturating_sub(UnicodeWidthStr::width(cell.as_str()));
             out.push_str(&" ".repeat(pad));
         }
     }
@@ -207,7 +218,9 @@ fn badge(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let text = behind.line();
-    let pad = (area.width as usize).saturating_sub(text.chars().count());
+    // Cells, not chars (`#1466`): the badge is right-aligned on the row, so one wide glyph in the
+    // version line — the endpoint reports what it likes — used to push the tail past the pane.
+    let pad = (area.width as usize).saturating_sub(UnicodeWidthStr::width(text.as_str()));
     let spans = vec![
         Span::raw(" ".repeat(pad)),
         Span::styled(
@@ -242,8 +255,13 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
         Style::default().fg(DIM),
     ));
     spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
-    // Keep the head of the line intact and let the workspace shrink into what is left.
-    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    // Keep the head of the line intact and let the workspace shrink into what is left. The spend
+    // is in cells (`#1466`): a CJK session id is two columns per `char`, so a `char` budget handed
+    // `short_path` more room than the row had and the header ran off the edge.
+    let used: usize = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
     let room = width.saturating_sub(used + 1);
     if room > 8 {
         spans.push(Span::styled(
@@ -1139,7 +1157,11 @@ fn fitting(pairs: Vec<(String, Style)>, width: usize) -> Line<'static> {
             break;
         }
         let text = truncate(&text, room);
-        let n = text.chars().count();
+        // `#1412`: the width that was spent is the width that was drawn. `truncate` measures in
+        // cells, so a `char` count here under-billed every wide glyph (two cells, one `char`) and
+        // over-billed every combining mark (one cell, two `char`s): the line then ran past the
+        // pane, or gave up on a span that would have fitted.
+        let n = UnicodeWidthStr::width(text.as_str());
         if n == 0 {
             break;
         }
@@ -1211,11 +1233,11 @@ fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)
 }
 
 /// Widest label plus a two-space gutter, so `workspace` lines up with `model` rather than
-/// sitting one space off.
+/// sitting one space off. Widest in cells, because the gutter it feeds is a padding (`#1466`).
 fn label_width(facts: &[(&str, String)]) -> usize {
     facts
         .iter()
-        .map(|(l, _)| l.chars().count())
+        .map(|(l, _)| UnicodeWidthStr::width(*l))
         .max()
         .unwrap_or(0)
         + 2
@@ -1268,8 +1290,11 @@ fn hints(width: usize) -> Vec<(String, Style)> {
             (" quits", faint),
         ],
     ];
-    let fits =
-        |t: &[(&str, Style)]| -> usize { t.iter().map(|(text, _)| text.chars().count()).sum() };
+    let fits = |t: &[(&str, Style)]| -> usize {
+        t.iter()
+            .map(|(text, _)| UnicodeWidthStr::width(*text))
+            .sum()
+    };
     let chosen = tiers
         .iter()
         .find(|t| fits(t) <= width)
@@ -1377,7 +1402,9 @@ fn wrapped_group(out: &mut Vec<Line<'static>>, source: &str, names: &[String], w
         } else {
             format!(", {name}")
         };
-        if line.chars().count() + piece.chars().count() > width.saturating_sub(1) {
+        if UnicodeWidthStr::width(line.as_str()) + UnicodeWidthStr::width(piece.as_str())
+            > width.saturating_sub(1)
+        {
             // A wrapped line does not start with the separator: `, skill_view` at the left edge
             // reads as a typo, and the indent already says the line continues.
             out.push(Line::from(Span::styled(
@@ -1601,7 +1628,7 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
     let label_width = menu
         .items
         .iter()
-        .map(|c| c.label().chars().count())
+        .map(|c| UnicodeWidthStr::width(c.label().as_str()))
         .max()
         .unwrap_or(0);
     let first = menu.cursor.saturating_sub(rows.saturating_sub(1));
@@ -1613,8 +1640,12 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
         .map(|(i, c)| {
             let current = i == menu.cursor;
             let mark = if current { "› " } else { "  " };
+            // Pad by the difference in cells rather than with `{:<label_width$}`, which pads by
+            // `char`s (`#1466`): one CJK label made its own row two columns longer than the rest
+            // and the help column stepped sideways on exactly that row.
+            let pad = label_width.saturating_sub(UnicodeWidthStr::width(c.label().as_str()));
             let text = truncate(
-                &format!("{mark}{:<label_width$}  {}", c.label(), c.help),
+                &format!("{mark}{}{}  {}", c.label(), " ".repeat(pad), c.help),
                 width,
             );
             if current {
@@ -1694,30 +1725,32 @@ const PROMPT_ROWS: u16 = 10;
 /// How many rows the composer draws: the line soft-wrapped to the pane in cells, capped at ten
 /// rows or a third of the frame, whichever is smaller, and never below one row.
 fn prompt_height(input: &str, width: u16, frame: u16) -> u16 {
-    let chars: Vec<char> = input.chars().collect();
     let room = width.saturating_sub(PROMPT_GUTTER) as usize;
-    let rows = prompt_rows(&chars, room).len() as u16;
+    let rows = prompt_rows(input, room).len() as u16;
     rows.min((frame / 3).clamp(1, PROMPT_ROWS))
 }
 
 /// Where each drawn row of the composer begins, in characters: a *soft* wrap at `room` cells, so
 /// no newline is inserted and `Enter` still submits exactly what was typed.
 ///
-/// Counted in cells, never `char`s (`#409`): a CJK character or an emoji is one `char` and two
-/// cells, and a wrap that counted characters would put twice the pane on a row of them. A glyph
-/// wider than the whole room still goes on a row rather than being dropped — it cannot be split,
-/// and a row one cell too wide is clipped by the frame instead of losing a character.
-pub(crate) fn prompt_rows(chars: &[char], room: usize) -> Vec<usize> {
+/// Counted in cells, never `char`s (`#409`), and in **grapheme clusters** rather than in single
+/// `char`s (`#1413`): a CJK character or an emoji is one `char` and two cells, and a ZWJ sequence
+/// such as `👩‍🔬` is three `char`s that the terminal draws as one glyph — a walk that steps per
+/// `char` breaks between the join and the glyph it joins. The offsets stay *character* indices,
+/// because that is the unit the cursor and every slice in the composer is counted in.
+pub(crate) fn prompt_rows(text: &str, room: usize) -> Vec<usize> {
     let room = room.max(1);
     let mut starts = vec![0];
     let mut used = 0usize;
-    for (at, ch) in chars.iter().enumerate() {
-        let w = unicode_width::UnicodeWidthChar::width(*ch).unwrap_or(0);
+    let mut at = 0usize;
+    for cluster in text.graphemes(true) {
+        let w = UnicodeWidthStr::width(cluster);
         if used + w > room && used > 0 {
             starts.push(at);
             used = 0;
         }
         used += w;
+        at += cluster.chars().count();
     }
     starts
 }
@@ -1755,7 +1788,7 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
     let room = area.width.saturating_sub(PROMPT_GUTTER) as usize;
     let chars: Vec<char> = app.input.chars().collect();
     let cursor = app.cursor.min(chars.len());
-    let starts = prompt_rows(&chars, room);
+    let starts = prompt_rows(&app.input, room);
     // The row the cursor is on: the last row that begins at or before it. A cursor exactly at a
     // row's end belongs to the next row, which is where a terminal would draw it.
     let at = starts.partition_point(|&s| s <= cursor).saturating_sub(1);
@@ -1937,14 +1970,22 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     // Right-align by measuring: a Paragraph has no "two ends" mode.
     let left_text: String = left.iter().map(|s| s.content.as_ref()).collect();
     let right_text: String = right.iter().map(|s| s.content.as_ref()).collect();
-    let width = area.width as usize;
-    let pad = width
-        .saturating_sub(left_text.chars().count() + right_text.chars().count())
-        .max(1);
+    let pad = readout_pad(&left_text, &right_text, area.width);
     let mut spans = left;
     spans.push(Span::raw(" ".repeat(pad)));
     spans.extend(right);
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The gap between the readout's two ends, in cells (`#1411`).
+///
+/// The two ends are right-aligned by hand because a `Paragraph` has no "two ends" mode, so the
+/// padding has to be measured in the unit the terminal draws in: a `char` count short-changes every
+/// wide glyph — the cache share's `⚡` is one `char` and two cells — and the line then overflows
+/// `width` and wraps, pushing the status bar onto a second row.
+fn readout_pad(left: &str, right: &str, width: u16) -> usize {
+    let used = UnicodeWidthStr::width(left) + UnicodeWidthStr::width(right);
+    (width as usize).saturating_sub(used).max(1)
 }
 
 /// `#714`: the model's question, in the approval's shape and the approval's frame.
@@ -2068,7 +2109,7 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) {
     } else {
         "↑↓ · enter answer · e type · esc"
     };
-    let hint = if full.chars().count() <= inner {
+    let hint = if UnicodeWidthStr::width(full) <= inner {
         full
     } else {
         short
@@ -2145,6 +2186,74 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
     );
 }
 
+/// `#1462`: `/new` asking before it files the conversation.
+///
+/// The approval panel's shape, and for the same reason: a keystroke is about to do something that
+/// cannot be taken back, so it is put to the person once, with the cursor resting on the answer
+/// that changes nothing. `esc` is that same answer.
+fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) {
+    let w = (area.width as f32 * 0.7) as u16;
+    // Two borders, header, the sentence, blank, one row per answer, blank, keys.
+    let h = 8.min(area.height);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    // One line, cut to the inner width, like the approval's summary: the frame is drawn in a
+    // region that cannot grow, and a wrapped sentence pushes the second answer off the bottom.
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "Start a new session",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("?", Style::default().fg(DIM)),
+        ]),
+        Line::from(Span::styled(
+            truncate(
+                "this files the conversation you are reading — /resume reaches it again",
+                w.saturating_sub(2) as usize,
+            ),
+            Style::default(),
+        )),
+        Line::from(""),
+    ];
+    for (start, label) in [(true, "start a new session"), (false, "cancel")] {
+        lines.push(if card.start == start {
+            Line::from(vec![
+                Span::styled("  › ", Style::default().fg(ACCENT)),
+                Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!("    {label}"),
+                Style::default().fg(DIM),
+            ))
+        });
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑↓ move · enter confirm · esc cancel",
+        Style::default().fg(FAINT),
+    )));
+    let block = Box_::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(" new session ", Style::default().fg(ACCENT)));
+    f.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .alignment(Alignment::Left),
+        rect,
+    );
+}
+
 // ---- text helpers ---------------------------------------------------------------
 
 /// Collapse whitespace so a value can sit on one line.
@@ -2175,20 +2284,19 @@ fn prompt_window(chars: &[char], cursor: usize, room: usize) -> (usize, usize) {
 }
 
 /// The longest prefix of `s` that fits in `width` cells, and the rest.
-fn split_at_cells(s: &str, width: usize) -> (String, String) {
-    let mut head = String::new();
+///
+/// Cut on a cluster boundary (`#1413`): half of a `👩‍🔬` is not a glyph the terminal can draw, so a
+/// cut between the join and the glyph it joins would leave a mojibake prefix under the ellipsis.
+pub(crate) fn split_at_cells(s: &str, width: usize) -> (String, String) {
     let mut used = 0;
-    let mut at = s.len();
-    for (i, ch) in s.char_indices() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (at, cluster) in s.grapheme_indices(true) {
+        let w = UnicodeWidthStr::width(cluster);
         if used + w > width {
-            at = i;
-            break;
+            return (s[..at].to_string(), s[at..].to_string());
         }
-        head.push(ch);
         used += w;
     }
-    (head, s[at..].to_string())
+    (s.to_string(), String::new())
 }
 
 /// Cut to `width` terminal cells with an ellipsis, on a character boundary.
@@ -2446,6 +2554,52 @@ mod tests {
         assert_eq!(text[1].trim(), "two");
     }
 
+    /// `#1462`: the modal has to *show* both answers, and the mark has to be on the one that files
+    /// nothing — a confirm nobody can see the cursor on is the slip it was added to stop.
+    #[test]
+    fn the_new_session_modal_draws_both_answers_with_the_cursor_on_cancel() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.session = Some("s1".into());
+        app.confirm_new = Some(NewConfirm::new());
+        let rows = frame_of(&app, 80, 24);
+        let screen = rows.join("\n");
+        assert!(screen.contains("new session"), "{screen}");
+        assert!(
+            screen.contains("this files"),
+            "it says what it does:\n{screen}"
+        );
+        let row = |needle: &str| {
+            rows.iter()
+                .find(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle:?} row:\n{screen}"))
+        };
+        assert!(
+            row("cancel").contains('›'),
+            "the cursor is not on cancel:\n{screen}"
+        );
+        assert!(
+            !row("start a new session").contains('›'),
+            "the cursor is on the answer that files the transcript:\n{screen}"
+        );
+
+        // Moved down, the mark follows — the same frame, the other answer.
+        app.confirm_new = Some(NewConfirm {
+            start: true,
+            answered: false,
+        });
+        let rows = frame_of(&app, 80, 24);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("› start a new session"),
+            "the mark did not move:\n{screen}"
+        );
+    }
+
     /// `#837`: a turn that streams taller than the window used to be cropped to its last lines for
     /// the whole run — the screen did not move, the head of the answer was unreachable, and then the
     /// finished block arrived in one jump. The front of the answer is handed to the scrollback as it
@@ -2664,6 +2818,324 @@ mod tests {
         assert_eq!(truncate("abcdef", 4), "abc…");
         // An emoji is two cells as well.
         assert_eq!(UnicodeWidthStr::width(truncate("🙂🙂🙂", 3).as_str()), 3);
+    }
+
+    /// `#1412`: `truncate` cuts in cells, so the width it spent has to be counted in cells too.
+    /// `中文` is two `char`s and four cells: a `char` count billed two, left three cells of room,
+    /// and `abc` took all three — seven cells drawn into a five-cell pane.
+    #[test]
+    fn fitting_advances_by_cells_so_a_wide_pair_cannot_overflow_the_pane() {
+        let style = Style::default();
+        let drawn = |line: &Line| -> usize {
+            line.spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum()
+        };
+        let line = fitting(
+            vec![("中文".to_string(), style), ("abc".to_string(), style)],
+            5,
+        );
+        assert!(
+            drawn(&line) <= 5,
+            "{} cells in a five-cell pane: {:?}",
+            drawn(&line),
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        );
+        // The other half: `e\u{301}` is two `char`s and ONE cell, so a `char` count spent four
+        // cells on a two-cell word and then dropped a span that still had a cell to fill.
+        let line = fitting(
+            vec![
+                ("e\u{301}e\u{301}".to_string(), style),
+                ("xx".to_string(), style),
+            ],
+            3,
+        );
+        assert_eq!(
+            line.spans.len(),
+            2,
+            "the second span had a cell left to spend: {:?}",
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        );
+        assert!(drawn(&line) <= 3, "{} cells in three", drawn(&line));
+    }
+
+    fn panel_row(cells: &[&str]) -> eclipse_core::panel::PanelRow {
+        eclipse_core::panel::PanelRow {
+            cells: cells.iter().map(|c| c.to_string()).collect(),
+            session: None,
+            run: None,
+            bad: false,
+            current: false,
+        }
+    }
+
+    /// Where in cells the given text starts on a drawn row.
+    fn cell_of(line: &Line, needle: &str) -> usize {
+        let text = text_of(std::slice::from_ref(line));
+        let byte = text
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is not on {text:?}"));
+        UnicodeWidthStr::width(&text[..byte])
+    }
+
+    fn cells_of(line: &Line) -> usize {
+        line.spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum()
+    }
+
+    /// `#1466`: the facts table's gutter is a padding, so the widest label is measured in cells.
+    #[test]
+    fn a_fact_label_is_measured_in_cells_so_its_column_stays_put() {
+        let facts = vec![("model", "m".to_string()), ("会话一", "x".to_string())];
+        assert_eq!(
+            label_width(&facts),
+            8,
+            "three CJK glyphs are six cells, wider than `model`, plus the two-cell gutter"
+        );
+    }
+
+    /// `#1466`: `column_widths`' number is spent as a *cell* width by the padding and by
+    /// `truncate`, so a `char` count sizes the column at half the room a CJK cell needs.
+    #[test]
+    fn a_panel_column_is_as_wide_as_its_widest_cell_in_cells() {
+        let rows = vec![panel_row(&["中文", "ok"]), panel_row(&["ab", "fine"])];
+        assert_eq!(
+            column_widths(&rows, 80),
+            vec![4, 4],
+            "two CJK glyphs are four cells, and `fine` is four"
+        );
+    }
+
+    /// The other half of the seam: the width is *spent* by the padding, so a `char` count there
+    /// pushed the second column two cells right on the CJK row and nowhere else — which is the
+    /// thing a table exists not to do.
+    #[test]
+    fn a_panel_rows_second_column_starts_at_the_same_cell_on_every_row() {
+        let rows = vec![panel_row(&["中文", "ok"]), panel_row(&["ab", "fine"])];
+        let widths = column_widths(&rows, 80);
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|r| cells_line(&r.cells, &widths, 80))
+            .collect();
+        let at = |line: &str, cell: &str| -> usize {
+            let byte = line
+                .find(cell)
+                .unwrap_or_else(|| panic!("{cell:?} is not in {line:?}"));
+            UnicodeWidthStr::width(&line[..byte])
+        };
+        assert_eq!(
+            at(&lines[0], "ok"),
+            at(&lines[1], "fine"),
+            "the second column moves between rows: {lines:?}"
+        );
+        assert_eq!(at(&lines[0], "ok"), 6, "four cells of column, two of gap");
+    }
+
+    /// `#1466`: the badge is right-aligned by padding its row, so the padding is cells. The version
+    /// comes from the endpoint and can say anything; four CJK glyphs are four `char`s and eight
+    /// columns, which the old count billed four cells short and the tail fell past the pane.
+    #[test]
+    fn the_update_badge_ends_at_the_panes_last_cell_when_the_version_is_wide() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.update = Some(eclipse_core::update::Behind {
+            installed: "0.1.0".into(),
+            latest: "中文版本".into(),
+        });
+        let mut term = ratatui::Terminal::new(TestBackend::new(60, 1)).expect("term");
+        term.draw(|f| badge(f, &app, f.area())).expect("draw");
+        let row = rows_of(&term).remove(0);
+        assert!(
+            row.trim_end().ends_with("eclipse upgrade"),
+            "the tail of the badge was pushed past the pane: {row:?}"
+        );
+        // The badge is `↑ 中文版本 available · eclipse upgrade`: thirty-eight cells, so the padding
+        // is twenty-two. Read from the buffer, because a wide glyph's second cell holds a blank
+        // symbol and a summed string is not the row's width.
+        let buffer = term.backend().buffer();
+        let first = (0..60)
+            .find(|x| buffer[(*x, 0)].symbol() != " ")
+            .expect("the badge is drawn");
+        assert_eq!(
+            first, 22,
+            "the badge starts where twenty-two cells of padding put it: {row:?}"
+        );
+        assert_ne!(
+            buffer[(59, 0)].symbol(),
+            " ",
+            "and it ends on the pane's last cell, not past it: {row:?}"
+        );
+    }
+
+    /// `#1466`: `header_line` spends its budget on the prefix and hands what is left to
+    /// `short_path`. A CJK session id is two columns per `char`, so a `char` count left the
+    /// workspace twelve cells of room on a row that had nine, and the header ran off the edge.
+    #[test]
+    fn the_headers_workspace_gets_the_room_the_row_has_left_in_cells() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/mnt/sandbox/projects/eclipse",
+            None,
+        );
+        app.session = Some("会话一".into());
+        let line = header_line(&app, 40);
+        assert!(
+            cells_of(&line) <= 40,
+            "{} cells in a forty-cell header: {:?}",
+            cells_of(&line),
+            text_of(std::slice::from_ref(&line))
+        );
+        assert!(
+            line.spans
+                .last()
+                .is_some_and(|s| s.content.starts_with('…')),
+            "the workspace is on the row, cut to what was left: {:?}",
+            text_of(std::slice::from_ref(&line))
+        );
+    }
+
+    /// `#1466`: `wrapped_group` breaks a `source: a, b, c` line when it would pass the width, and
+    /// the width is cells. Three wide names fitted a twenty-three-cell budget as twelve `char`s and
+    /// drew twenty-six columns instead.
+    #[test]
+    fn a_wrapped_group_stays_inside_the_pane_with_wide_names() {
+        let names: Vec<String> = vec!["中文".into(), "中文".into(), "中文".into()];
+        let mut out = Vec::new();
+        wrapped_group(&mut out, "skills", &names, 24);
+        for line in &out {
+            assert!(
+                cells_of(line) < 24,
+                "{} cells in a twenty-four-cell pane: {:?}",
+                cells_of(line),
+                text_of(std::slice::from_ref(line))
+            );
+        }
+        assert_eq!(
+            text_of(&out).matches("中文").count(),
+            3,
+            "every name is still on the rows: {:?}",
+            text_of(&out)
+        );
+    }
+
+    /// `#1466`: the help column starts after the widest label, padded by the difference —
+    /// `{:<width$}` pads by `char`s, so a CJK label made its own row two columns longer than the
+    /// rest and the help column stepped sideways on exactly that row.
+    #[test]
+    fn the_menus_help_column_starts_at_the_same_cell_on_every_row() {
+        use eclipse_core::commands::{Args, Command, Front};
+        let wide: &'static Command = Box::leak(Box::new(Command {
+            name: "/中文命令",
+            aliases: &[],
+            args: Args::None,
+            help: "a wide label",
+            fronts: &[Front::Tui],
+        }));
+        let narrow: &'static Command = Box::leak(Box::new(Command {
+            name: "/bg",
+            aliases: &[],
+            args: Args::None,
+            help: "the work that outlives the turn",
+            fronts: &[Front::Tui],
+        }));
+        let menu = Menu {
+            items: vec![wide, narrow],
+            cursor: 0,
+        };
+        let lines = menu_lines(&menu, 8, 60);
+        assert_eq!(lines.len(), 2, "{:?}", text_of(&lines));
+        let cols = [
+            cell_of(&lines[0], "a wide label"),
+            cell_of(&lines[1], "the work"),
+        ];
+        assert_eq!(
+            cols[0],
+            cols[1],
+            "the help column stepped between rows: {:?}",
+            text_of(&lines)
+        );
+        assert_eq!(cols[0], 13, "two cells of mark, nine of label, two of gap");
+    }
+
+    /// `#1411`: the status bar's two ends are held apart by a measured gap, so the gap is measured
+    /// in cells. `⚡40%` is four `char`s and five cells: three cells of padding instead of two put
+    /// the bar one cell past the pane, and the terminal wrapped the status line onto a second row.
+    #[test]
+    fn the_readout_pads_by_cells_so_a_wide_glyph_does_not_wrap_the_bar() {
+        let (left, right) = ("⚡40%", "x");
+        let pad = readout_pad(left, right, 12);
+        assert_eq!(
+            UnicodeWidthStr::width(left) + pad + UnicodeWidthStr::width(right),
+            12,
+            "the bar is exactly the pane wide"
+        );
+        assert_eq!(pad, 6, "five cells of text and one, in a twelve-cell bar");
+        // Narrow text is unchanged, and the one-cell floor holds when the ends collide.
+        assert_eq!(readout_pad("ab", "cd", 10), 6);
+        assert_eq!(readout_pad("aaaa", "bbbb", 4), 1);
+        assert_eq!(readout_pad("", "", 0), 1);
+    }
+
+    /// `#1413`: `👩\u{200d}🔬` is three `char`s drawn as one glyph — the crate measures the joined
+    /// sequence at two cells where the sum of its `char`s is four. A per-`char` walk both overcounted
+    /// the cells and put a row boundary between the join and the glyph it joins, so the composer drew
+    /// half an emoji at the end of one row and the other half at the start of the next.
+    #[test]
+    fn the_prompt_wraps_on_clusters_and_never_splits_a_joined_glyph() {
+        let text = "👩\u{200d}🔬x👩\u{200d}🔬";
+        // Two cells of room: the glyph, then the `x` and the second glyph. The second row starts at
+        // char 3 — the `x` — never at char 2, which is the microscope half of the first glyph.
+        assert_eq!(prompt_rows(text, 2), vec![0, 3, 4]);
+        // Room for the `x` beside the first glyph: it rides with it, and the second glyph takes the
+        // second row. Counting `char`s had already spent four cells on one two-cell glyph.
+        assert_eq!(prompt_rows(text, 3), vec![0, 4]);
+        // Every row boundary is a cluster boundary, whatever the room.
+        let boundaries: Vec<usize> = text
+            .grapheme_indices(true)
+            .map(|(at, _)| text[..at].chars().count())
+            .collect();
+        for room in 1..=8 {
+            for start in prompt_rows(text, room) {
+                assert!(
+                    boundaries.contains(&start),
+                    "room {room}: a row starts at char {start}, inside a glyph ({boundaries:?})"
+                );
+            }
+        }
+        // A combining mark rides with its base character, and the offsets stay in characters.
+        assert_eq!(prompt_rows("e\u{301}f", 1), vec![0, 2]);
+        assert_eq!(prompt_rows("", 4), vec![0]);
+    }
+
+    /// The cut `truncate` makes is the same walk (`#1413`): a head that ends mid-glyph leaves a lone
+    /// join under the ellipsis, which some terminals draw as a box.
+    #[test]
+    fn a_cut_never_lands_inside_a_joined_glyph() {
+        let text = "ab👩\u{200d}🔬cd";
+        // Four cells hold `ab` and the whole glyph; the `c` is the character that does not fit.
+        let (head, rest) = split_at_cells(text, 4);
+        assert_eq!(head, "ab👩\u{200d}🔬");
+        assert_eq!(rest, "cd");
+        // Three cells do not hold the glyph at all, so the head stops before it rather than leaving
+        // the join dangling under the ellipsis.
+        let (head, rest) = split_at_cells(text, 3);
+        assert_eq!(head, "ab");
+        assert_eq!(rest, "👩\u{200d}🔬cd");
     }
 
     /// The cursor is placed from this, so it is the bug in `#409` in its purest form: with the

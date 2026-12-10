@@ -139,6 +139,13 @@ pub const EXCLUDES: &[&str] = &[
 /// over it would take long enough that the safety net becomes a slowdown.
 pub const MAX_FILES: usize = 50_000;
 
+/// `take`'s answer when the tree already matches the newest snapshot: there is nothing new to
+/// record. Not a failure — the newest snapshot *is* the tree as it stands — but it is worth its own
+/// name, because `restore` has to tell it apart from a snapshot it could not take (#1364): the
+/// before-rollback snapshot of an unedited tree answers this, and refusing the rollback over it
+/// made going back to an older snapshot impossible exactly when nothing had been touched since.
+const UNCHANGED: &str = "no changes since the last snapshot";
+
 /// Names that make a directory a project root. The same list for every language, because the
 /// question is only "is this the top of a tree", not "what kind of tree is it".
 const MARKERS: &[&str] = &[
@@ -351,7 +358,7 @@ impl Checkpoints {
         // about to write: they are unreachable until `update-ref` lands below. Shared, so two
         // projects still snapshot in parallel (#971).
         let store_lock = StoreLock::acquire(&self.base, LockMode::Shared)?;
-        let tip = self.rev(&refname)?;
+        let tip = self.rev(dir, &refname)?;
 
         // A throwaway index per snapshot: seeding a long-lived one from the ref drifts as soon
         // as an exclusion changes, and a stale index stages nothing while reporting success.
@@ -404,7 +411,7 @@ impl Checkpoints {
             let cmp = git(&store, dir, Some(&index), &args)
                 .map_err(|e| format!("git {}: {e}", command_line(&args)))?;
             match cmp.status.code() {
-                Some(0) => return Err("no changes since the last snapshot".into()),
+                Some(0) => return Err(UNCHANGED.into()),
                 Some(1) => {}
                 _ => return Err(git_failed(&args, &cmp)),
             }
@@ -859,10 +866,18 @@ impl Checkpoints {
         // undone by rolling back to this snapshot. `take` acquires the project lock this function
         // holds, so it runs in the window where that lock is free.
         drop(_lock);
-        if let Err(why) = self.take(&dir, "before rollback", now_secs()) {
-            return Err(format!(
-                "could not record a snapshot before rolling back, so nothing was changed: {why}"
-            ));
+        // `#1364`: "no changes since the last snapshot" is not a reason to refuse a rollback — it
+        // means the newest snapshot already holds the tree as it stands, which is the same thing the
+        // snapshot taken here would have recorded. Every other failure still stops the restore
+        // before a byte is rewritten, because a rollback that cannot be undone is not one to start.
+        match self.take(&dir, "before rollback", now_secs()) {
+            Ok(()) => {}
+            Err(why) if why == UNCHANGED => {}
+            Err(why) => {
+                return Err(format!(
+                    "could not record a snapshot before rolling back, so nothing was changed: {why}"
+                ))
+            }
         }
         let _lock = ProjectLock::acquire(&self.base, &hash)?;
 
@@ -1228,7 +1243,7 @@ impl Checkpoints {
         // (#993). Project then store is the order `take` uses, so the two cannot deadlock.
         let _lock = ProjectLock::acquire(&self.base, &hash)?;
         let _store_lock = StoreLock::acquire(&self.base, LockMode::Shared)?;
-        let Some(tip) = self.rev(&refname)? else {
+        let Some(tip) = self.rev(dir, &refname)? else {
             return Ok(0);
         };
         let commits = self.chain(&store, dir, &refname)?;
@@ -1472,11 +1487,15 @@ impl Checkpoints {
     /// (`EMFILE`, `ENOMEM`, a corrupt ref, a pack being rewritten). Folding both into `None` made
     /// a failure look like a project with no history, and `take` then wrote a root commit over the
     /// existing chain, which the next `gc` pruned (#989).
-    fn rev(&self, refname: &str) -> Result<Option<String>, String> {
+    ///
+    /// `workdir` is the directory being inspected, not the net's own workspace: `git` runs with it
+    /// as `current_dir`, so passing a workspace that has been deleted since the net was built made
+    /// every `rev-parse` fail with `ENOENT` and aborted the snapshot or the prune (#1365).
+    fn rev(&self, workdir: &Path, refname: &str) -> Result<Option<String>, String> {
         let store = self.store();
         let out = git(
             &store,
-            &self.workspace,
+            workdir,
             None,
             &["rev-parse", "--verify", "-q", refname],
         )
@@ -3084,5 +3103,59 @@ mod tests {
             big.exists(),
             "a file the snapshot never held is not a file a rollback removes"
         );
+    }
+
+    /// A rollback to an older snapshot was refused whenever the tree matched the newest one: the
+    /// `before rollback` snapshot answered "no changes since the last snapshot" and `restore` read
+    /// that as "nothing was changed". So going back was impossible exactly when nothing had been
+    /// touched since the last snapshot — which is the usual case (#1364).
+    #[test]
+    fn a_rollback_to_an_older_snapshot_works_when_nothing_changed_since_the_newest() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("restore-unchanged");
+        let cp = Checkpoints::new(&cfg_with(20, 10, 0), work.0.join(".store"), work.0.clone());
+        let file = work.0.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        cp.take(&work.0, "first", now_secs()).expect("first");
+        fs::write(&file, "two\n").unwrap();
+        cp.take(&work.0, "second", now_secs()).expect("second");
+        // Nothing has been edited since `second`, so the newest snapshot already holds this tree.
+        // `2` is the older one: `list` is newest first.
+        let report = cp
+            .restore(&work.0, "2", None, false)
+            .expect("the older snapshot is the whole point of a rollback");
+        assert_eq!(report.restored, vec!["a.txt".to_string()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "one\n");
+    }
+
+    /// `rev` hands git the directory under inspection as its `current_dir`. It used `&self.workspace`
+    /// instead, so a workspace that was gone by the time a snapshot was taken made every
+    /// `rev-parse` fail with `ENOENT` — no snapshot, and no per-project prune, for a project whose
+    /// history was perfectly readable (#1365).
+    #[test]
+    fn a_project_is_snapshotted_even_when_the_nets_own_workspace_is_gone() {
+        if !git_available() {
+            return;
+        }
+        let work = Temp::new("rev-workdir");
+        let project = work.0.join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("a.txt"), "one\n").unwrap();
+        // A workspace that does not exist: built for a directory removed since, the shape a stale
+        // `Checkpoints` in a long-lived process has.
+        let cp = Checkpoints::new(
+            &cfg_with(20, 10, 0),
+            work.0.join(".store"),
+            work.0.join("gone"),
+        );
+        cp.take(&project, "first", now_secs())
+            .expect("a snapshot of the project it was pointed at");
+        // The second one has to read the ref the first wrote, which is the call that failed.
+        fs::write(project.join("a.txt"), "two\n").unwrap();
+        cp.take(&project, "second", now_secs())
+            .expect("and the next one reads the ref it just wrote");
+        assert_eq!(cp.list(&project).len(), 2);
     }
 }

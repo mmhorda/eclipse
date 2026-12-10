@@ -179,7 +179,14 @@ pub fn parse(arg: &str) -> Result<Request> {
                 .into(),
         ));
     }
-    if let Some(rest) = text.strip_prefix("gate ") {
+    // `gate` is matched case-insensitively like every other verb here — `/goal GATE make smoke` used
+    // to fall through to `Start` and make a twelve-turn goal whose text was "GATE make smoke"
+    // (#1388). The word is ASCII, so the five-byte head is the word and its space.
+    if let Some(rest) = text
+        .get(..5)
+        .filter(|head| head.eq_ignore_ascii_case("gate "))
+        .map(|_| &text[5..])
+    {
         let rest = unquote(rest);
         if rest.is_empty()
             || rest.eq_ignore_ascii_case("clear")
@@ -810,6 +817,32 @@ mod tests {
             let said = parse(line).unwrap_err().to_string();
             assert!(said.contains("gate clear"), "{said}");
         }
+    }
+
+    /// #1388: `gate ` was the one verb in this function matched case-sensitively, so `/goal GATE
+    /// make smoke` fell through to `Start` and began a twelve-turn goal whose text was
+    /// "GATE make smoke" — a loop against a goal nobody wrote, in place of the gate that was asked
+    /// for.
+    #[test]
+    fn the_gate_word_is_matched_however_it_is_typed() {
+        for line in ["GATE make smoke", "Gate make smoke", "gAtE make smoke"] {
+            match parse(line).unwrap() {
+                Request::Gate(Some(command)) => assert_eq!(command, "make smoke", "{line}"),
+                other => panic!("{line} is not a gate: {other:?}"),
+            }
+        }
+        for line in ["GATE clear", "Gate none"] {
+            match parse(line).unwrap() {
+                Request::Gate(None) => {}
+                other => panic!("{line} is not a gate being cleared: {other:?}"),
+            }
+        }
+        // Still a word and not a prefix: a goal whose sentence begins with the same letters is the
+        // goal it says it is.
+        assert!(
+            matches!(parse("gateway is down").unwrap(), Request::Start { .. }),
+            "a word that starts with `gate` is not the gate verb"
+        );
     }
 
     #[test]

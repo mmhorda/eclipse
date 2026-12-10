@@ -1119,3 +1119,176 @@ fn the_older_handoff_sits_behind_this_round() {
     );
     assert_eq!(proj.constraints.len(), 2, "the cap keeps both at two");
 }
+
+/// `#1401`: `elide`'s budget is a count of characters, and so are the two halves it spends it on.
+/// They were handed to the byte-based boundary helpers, which is the same thing for ASCII and
+/// roughly a third of the intended excerpt for anything else.
+#[test]
+fn a_cut_spends_a_character_budget_on_characters() {
+    // Sixteen CJK characters per copy: no spaces, so nothing can snap the cut shorter.
+    let cjk = "日本語のテキストがここにあります".repeat(8);
+    assert_eq!(cjk.chars().count(), 128);
+    for limit in [24, 40, 60, 90] {
+        let cut = elide(&cjk, limit);
+        let kept = cut.chars().count();
+        assert!(
+            kept <= limit,
+            "a {limit}-character budget returned {kept} characters: {cut:?}"
+        );
+        assert!(
+            kept > limit - 6,
+            "a {limit}-character budget bought only {kept} characters: {cut:?}"
+        );
+        assert!(cut.contains(" … "), "{cut:?}");
+    }
+
+    // Spaced text still cuts on a word and still spends the budget.
+    let words = "слово ещё одно длинное предложение для проверки границы ".repeat(4);
+    let cut = elide(&words, 80);
+    let kept = cut.chars().count();
+    assert!(kept <= 80, "{kept} characters: {cut:?}");
+    assert!(kept >= 60, "an 80-character budget bought {kept}: {cut:?}");
+    for side in cut.split(" … ") {
+        let side = side.trim();
+        assert!(words.contains(side), "{side:?} is not a run of whole words");
+    }
+}
+
+/// The transcript `#1402` needs: `focus` pins the first call line and nothing else, so the call is
+/// protected while the overflow is still unpaid at the answer that belongs to it.
+fn a_pinned_call_and_its_answer(pairs: usize) -> Vec<Message> {
+    let mut out = vec![Message::user(
+        "run needle-scan over the tree and then keep going",
+    )];
+    for index in 0..pairs {
+        let id = format!("c{index}");
+        let command = if index == 0 {
+            "needle-scan --all".to_string()
+        } else {
+            format!("step-{index}")
+        };
+        out.push(Message::assistant_tool_calls(
+            None,
+            vec![call(
+                &id,
+                "terminal",
+                &format!(r#"{{"command":"{command}"}}"#),
+            )],
+        ));
+        // The answer never repeats the command, so `focus` cannot pin it as well. It is long on
+        // purpose: the trimmer re-renders with the long log marker, so a pair has to cost more
+        // than that paragraph to leave the document fitting — otherwise the pair this test is
+        // about is decided by a later pass, which gives up even a pinned row.
+        out.push(Message::tool_result(
+            &id,
+            format!(
+                r#"{{"output":"{}","exit_code":0}}"#,
+                "checked every file under the tree and found nothing to report in this pass. "
+                    .repeat(6)
+            ),
+        ));
+    }
+    out
+}
+
+/// `#1402`: the Session Log is trimmed a row at a time, so a tool call could be dropped while its
+/// answer stayed — or, with `focus` pinning the call, the call stayed and the answer went. Either
+/// way the model read half a fact. A call and its result are one fact and leave together.
+#[test]
+fn a_trimmed_log_never_keeps_a_call_without_its_result() {
+    let turns = a_pinned_call_and_its_answer(12);
+    let focus = Some("needle-scan");
+    let limits = Limits {
+        result_chars: 480,
+        ..Limits::default()
+    };
+    // Four hundred characters short of the untrimmed handoff. With pairs this size that is one
+    // pair's worth of overflow, so the fit is decided by the pass that trims log rows — and the
+    // pinned pair sits at the front, where a row-at-a-time trim loses the answer first.
+    let free = compile(
+        &turns,
+        &Options {
+            focus,
+            limits,
+            ..Options::new("s", 100_000)
+        },
+    );
+    let budget = free.chars().count() - 400;
+    let doc = compile(
+        &turns,
+        &Options {
+            focus,
+            limits,
+            ..Options::new("s", budget)
+        },
+    );
+    assert!(
+        doc.chars().count() <= budget,
+        "the budget is hard: {} > {budget}",
+        doc.chars().count()
+    );
+    assert!(
+        doc.contains("older log line(s) omitted"),
+        "this fixture has to be one the log is trimmed for:\n{doc}"
+    );
+    // The rule, stated as the log a reader gets: as many answers as requests. A pair given up
+    // together keeps this equal; a half pair cannot.
+    let calls = doc.matches("→ terminal").count();
+    let answers = doc.matches("← terminal").count();
+    assert_eq!(
+        calls, answers,
+        "the log kept {calls} call(s) and {answers} answer(s):\n{doc}"
+    );
+}
+
+/// The same rule at the seam, where the arithmetic decides: `trim_oldest` gives up whole groups,
+/// so a row-at-a-time crossing cannot strand a call. One protected member protects the group.
+#[test]
+fn a_trimmed_group_goes_whole_or_not_at_all() {
+    let line = |text: &str, kind: Kind, keep: bool, pair: Option<u32>| Line {
+        text: text.to_string(),
+        kind,
+        keep,
+        pair,
+    };
+    let lines = vec![
+        line("[#1] user: go", Kind::User, true, None),
+        line("[#2] → terminal: `pinned`", Kind::Call, true, Some(0)),
+        line("[#3] ← terminal ok: pinned", Kind::Result, false, Some(0)),
+        line("[#4] → terminal: `b`", Kind::Call, false, Some(1)),
+        line("[#5] ← terminal ok: b", Kind::Result, false, Some(1)),
+        line("[#6] → terminal: `c`", Kind::Call, false, Some(2)),
+        line("[#7] ← terminal ok: c", Kind::Result, false, Some(2)),
+    ];
+
+    // Room for one pair, and the pinned one is not a candidate: the droppable pair goes whole —
+    // an overflow that the call alone would have paid still takes the answer with it.
+    let call_only = spent("[#4] → terminal: `b`") as i64 + 2;
+    let mut overflow = call_only;
+    let (kept, dropped) = trim_oldest(&lines, &mut overflow, |_, line| !line.keep);
+    let text: Vec<&str> = kept.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(dropped, 2, "half a pair was dropped: {text:?}");
+    assert!(
+        !text.contains(&"[#4] → terminal: `b`") && !text.contains(&"[#5] ← terminal ok: b"),
+        "the droppable pair is all there or all gone: {text:?}"
+    );
+    assert!(
+        text.contains(&"[#2] → terminal: `pinned`") && text.contains(&"[#3] ← terminal ok: pinned"),
+        "a pinned call keeps its answer: {text:?}"
+    );
+
+    // And with no room at all the pinned pair still survives as a pair, while both loose pairs go.
+    let mut overflow = 10_000;
+    let (kept, dropped) = trim_oldest(&lines, &mut overflow, |_, line| !line.keep);
+    let text: Vec<&str> = kept.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(dropped, 4, "{text:?}");
+    assert_eq!(
+        text,
+        vec![
+            "[#1] user: go",
+            "[#2] → terminal: `pinned`",
+            "[#3] ← terminal ok: pinned"
+        ],
+        "{text:?}"
+    );
+}

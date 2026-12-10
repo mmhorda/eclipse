@@ -9,6 +9,7 @@ use crate::status::Status;
 use eclipse_core::commands::{self, Command, Completion, Front};
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::AgentEvent;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// One entry in the scrollback.
 #[derive(Debug, Clone, PartialEq)]
@@ -122,6 +123,49 @@ impl Approval {
             .unwrap_or(Choice::ALL.len() - 1) as isize;
         let next = (at + step).rem_euclid(n) as usize;
         self.choice = Choice::ALL[next];
+    }
+}
+
+/// `/new` asking first (`#1462`): the conversation is about to be filed and its grants dropped, and
+/// neither comes back, so the keystroke is put to the person once.
+///
+/// It carries no reply channel: nothing is waiting on it the way a tool call waits on an approval.
+/// The modal owns a decision the *interface* was about to make on its own, so answering it is a
+/// command in the end — the loop's own `/new` arm starts the session, exactly as it did before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewConfirm {
+    /// Whether the cursor is on `Start a new session` rather than on `Cancel`.
+    pub start: bool,
+    /// Set by the key that answers it, so the second `/new` — the one the answer turns into — can
+    /// tell `enter` on the first row from a person typing `/new` again. Typing it again asks again.
+    pub answered: bool,
+}
+
+impl NewConfirm {
+    pub fn new() -> Self {
+        // On Cancel: the whole point is the slip, so an accidental Enter must not file anything.
+        Self {
+            start: false,
+            answered: false,
+        }
+    }
+
+    /// The two rows, top to bottom, for drawing and for movement.
+    pub const ROWS: [bool; 2] = [true, false];
+
+    pub fn move_by(&mut self, step: isize) {
+        let n = Self::ROWS.len() as isize;
+        let at = Self::ROWS
+            .iter()
+            .position(|row| *row == self.start)
+            .unwrap_or(1) as isize;
+        self.start = Self::ROWS[(at + step).rem_euclid(n) as usize];
+    }
+}
+
+impl Default for NewConfirm {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -285,6 +329,9 @@ pub enum Overlay {
     Question,
     /// An approval card: answers, movement, and the grace window for keys already being typed.
     Approval,
+    /// `/new` asking whether to file the conversation (`#1462`): two answers, and Esc is the second
+    /// one.
+    NewSession,
     /// The session, model or task list.
     Picker,
     /// The `/` command menu.
@@ -301,6 +348,11 @@ impl App {
             Overlay::Question
         } else if self.approval.is_some() {
             Overlay::Approval
+        } else if self.confirm_new.is_some() {
+            // `#1462`: below the two the loop can raise under it — a run cannot start while this is
+            // up (`/new` is one keystroke, and the composer is waiting on the answer), so the only
+            // thing that can arrive over it is one of those two, and they win.
+            Overlay::NewSession
         } else if self.picker.is_some() {
             Overlay::Picker
         } else if self.menu.is_some() {
@@ -430,6 +482,10 @@ pub struct App {
     pub status: Status,
     pub activity: Activity,
     pub approval: Option<Approval>,
+    /// `#1462`: `/new` asks before it files the transcript. `Some` while the modal is up, and it
+    /// owns the keyboard the way the approval does — the two can never be up at once, because
+    /// `/new` is refused while a run is in flight and a run is what draws an approval.
+    pub confirm_new: Option<NewConfirm>,
     /// `#714`: the model's question, while one is up. It owns the keyboard the way the approval
     /// does, and only one of the two can be up at a time — the loop asks nothing else mid-turn.
     pub asking: Option<Asking>,
@@ -971,6 +1027,7 @@ impl App {
             status,
             activity: Activity::Idle,
             approval: None,
+            confirm_new: None,
             asking: None,
             running: false,
             run_started: None,
@@ -2115,8 +2172,7 @@ impl App {
         if self.prompt_room == 0 {
             return vec![0];
         }
-        let chars: Vec<char> = self.input.chars().collect();
-        crate::tui::view::prompt_rows(&chars, self.prompt_room)
+        crate::tui::view::prompt_rows(&self.input, self.prompt_room)
     }
 
     /// The index of the row `cursor` is drawn on; a cursor at a row's end belongs to the next one.
@@ -2321,8 +2377,13 @@ pub fn tokens_per_sec_text(u: &TurnUsage) -> String {
     }
 }
 
-/// `$HOME/x` as `~/x`, cut to `room` characters. The header is one line and the workspace
-/// is the least important thing on it.
+/// `$HOME/x` as `~/x`, cut to `room` cells. The header is one line and the workspace is the least
+/// important thing on it.
+///
+/// Cells, not chars (`#1466`), and the cut keeps whole clusters: a CJK path is two columns per
+/// `char`, so a `char` budget cut it late and the header overflowed, while a combining-mark path
+/// cut it early and threw away room it had. `room` is what the row has left, so the ellipsis is
+/// budgeted inside it rather than added on top.
 pub fn short_path(path: &str, room: usize) -> String {
     let shown = match std::env::var("HOME") {
         // A *path* prefix, not a string one (`#777`): `HOME=/home/bob` made `/home/bobby/proj`
@@ -2332,19 +2393,23 @@ pub fn short_path(path: &str, room: usize) -> String {
         }
         _ => path.to_string(),
     };
-    if shown.chars().count() <= room {
+    if unicode_width::UnicodeWidthStr::width(shown.as_str()) <= room {
         return shown;
     }
-    // Keep the tail — the last directories identify a workspace better than the root does.
-    let tail: String = shown
-        .chars()
-        .rev()
-        .take(room.saturating_sub(2))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("…{tail}")
+    // Keep the tail — the last directories identify a workspace better than the root does. Walk
+    // back a cluster at a time, so one cell is held for the ellipsis and a wide cluster that does
+    // not fit is dropped whole instead of being drawn as half a glyph.
+    let mut left = room.saturating_sub(1);
+    let mut at = shown.len();
+    for (i, cluster) in shown.grapheme_indices(true).rev() {
+        let w = unicode_width::UnicodeWidthStr::width(cluster);
+        if w > left {
+            break;
+        }
+        left -= w;
+        at = i;
+    }
+    format!("…{}", &shown[at..])
 }
 
 /// The context line: used/window, a bar with the compaction threshold marked, and the share of
@@ -3258,6 +3323,34 @@ mod tests {
         assert_eq!(
             a.answer(),
             Some(Answer::Answered(vec!["a".to_string(), "b".to_string()]))
+        );
+    }
+
+    /// `#1466`: the header hands `short_path` the columns it has left, so the cut is cells and it
+    /// lands on a cluster. A CJK path is two columns per `char`: a ten-cell budget came back as
+    /// seventeen cells of path, which the header then drew past the pane. The other direction is
+    /// the combining mark — two `char`s, one cell — which a `char` count cut early, throwing away
+    /// room the row had and putting an ellipsis in a path that fitted.
+    #[test]
+    fn short_path_cuts_in_cells_and_keeps_whole_clusters() {
+        let wide = "/work/项目/深层目录";
+        let cut = short_path(wide, 12);
+        assert!(
+            unicode_width::UnicodeWidthStr::width(cut.as_str()) <= 12,
+            "{} cells of path in twelve: {cut:?}",
+            unicode_width::UnicodeWidthStr::width(cut.as_str())
+        );
+        assert!(cut.starts_with('…'), "the tail is what is kept: {cut:?}");
+        assert!(
+            cut.ends_with("深层目录"),
+            "whole glyphs, not half of one: {cut:?}"
+        );
+
+        let marked = format!("/w/{}", "e\u{301}".repeat(9));
+        assert_eq!(
+            short_path(&marked, 14),
+            marked,
+            "twelve cells fit fourteen, whatever the char count says"
         );
     }
 }

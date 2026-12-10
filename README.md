@@ -14,8 +14,9 @@ The one request it makes that is neither a model call nor yours is a daily updat
 `[update] check = "off"` turns that off too.
 
 > **Status: beta.** The shape is settled and everything below is covered by a suite that gates every
-> change — format, `clippy` with warnings as errors, and the whole test set on the declared minimum
-> Rust 1.95. Beta means the gaps are written down (see [what it does not
+> change — format, `clippy` with warnings as errors, and the whole test set on stable, plus a build of
+> the workspace with the test and example targets included on the declared minimum Rust 1.95. Beta
+> means the gaps are written down (see [what it does not
 > do](#what-it-does-not-do)) rather than that they are gone, and that before 1.0 a minor version may
 > still break something. The code and the documentation are the same commit; where this page and the
 > code disagree, the code wins.
@@ -96,8 +97,12 @@ unless there is something new, which is what it is for in cron.
   endpoints or a wire profile that reshapes the request — not their own APIs.
 - **No plugin runtime beyond "run this command".** No WASM, no embedded scripting, no plugin signing
   or registry. MCP servers are the one exception, and they are external processes by definition.
-- **The sandbox is namespaces, not resources.** No cgroup limits, so a daemon that double-forks and
-  is reparented to init survives a timeout or a cancel.
+- **The sandbox is namespaces and cgroups, not a security boundary.** Where a writable cgroup v2
+  hierarchy exists, `shell_memory_max_mb` and `shell_pids_max` bound a call's memory and pids, and
+  `cgroup.kill` on exit stops every process it started — including a daemon that double-forked and
+  was reparented to init, which is the case a timeout or a cancel would otherwise miss. Without such
+  a hierarchy, or on a non-Linux host, neither applies; there is no seccomp filter and no CPU quota
+  either way.
 - **The dashboard is loopback-only, on purpose.** No TLS, no multi-user, no LAN binding. Reach it
   over an SSH tunnel or not at all.
 - **Cancellation stops what is in front of it.** The model request is dropped and its socket closed,

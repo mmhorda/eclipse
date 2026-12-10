@@ -33,6 +33,31 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 /// something no `PATH` parser accepts. `env` prints the colon-joined variable it exported.
 const QUERY: &str = "env";
 
+/// How often a `spawn` that lost to `ETXTBSY` is retried, and how long apart.
+///
+/// A program somebody is writing cannot be executed — the kernel answers "Text file busy" rather
+/// than waiting for the writer. Ten tries over 200 ms is far longer than any writer holds a shell
+/// open in practice and short enough to cost a tool call nothing (#1454).
+const BUSY_RETRIES: usize = 10;
+const BUSY_RETRY_DELAY: Duration = Duration::from_millis(20);
+
+/// Whether a failed `spawn` means "not right now" rather than "not a shell" (#1454).
+///
+/// `ETXTBSY` is the only errno retried: it is the one a concurrent writer produces, and the one
+/// this ask used to report as a shell that gave no `PATH` — 107 µs of "output" that was never a
+/// timeout at all.
+fn momentarily_busy(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// The last answer, keyed on the two things that decide it — the shell and the home — so a process
 /// asks once, and a test that has just changed either gets an answer for the machine it built.
 static CACHE: Mutex<Option<Keyed>> = Mutex::new(None);
@@ -130,14 +155,26 @@ fn merge(inherited: Option<OsString>, login: Option<OsString>) -> Option<OsStrin
 fn resolve_with(shell: &OsStr, timeout: Duration) -> Option<OsString> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(shell)
-        .arg("-lc")
-        .arg(QUERY)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    // `#1454`: a shell being rewritten under this fork is not a shell that has no `PATH`. The ask
+    // is repeated while the kernel says the program is busy, and every other errno is the answer.
+    let mut busy = 0;
+    let mut child = loop {
+        match Command::new(shell)
+            .arg("-lc")
+            .arg(QUERY)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(error) if momentarily_busy(&error) && busy < BUSY_RETRIES => {
+                busy += 1;
+                std::thread::sleep(BUSY_RETRY_DELAY);
+            }
+            Err(_) => return None,
+        }
+    };
     // Drain as it arrives. Reading *after* the child exits deadlocks the moment its output is
     // larger than the pipe buffer: `env` on a runner with a big environment blocks on write, never
     // exits, and the ask ends at the deadline with the answer sitting in the pipe (CI measured the
@@ -273,11 +310,103 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// A stand-in `$SHELL`: `body` is what it runs for `-lc env`.
+    ///
+    /// Installed by `rename`, never written at the exec path. `fs::write` on a path another thread
+    /// is `execve`-ing fails `ETXTBSY`, and between the create and the `chmod` the path is a file
+    /// no `spawn` can run — both reach `resolve_with` as `spawn().ok()?` and are reported as a
+    /// shell that answered no `PATH`, which is the flake in #1454.
     fn fake_shell(dir: &std::path::Path, body: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         let path = dir.join("fake-shell");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let scratch = dir.join(format!(
+            "fake-shell.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&scratch, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&scratch, &path).unwrap();
         path
+    }
+
+    /// The answer survives the fixture being rebuilt underneath it (#1454).
+    ///
+    /// Two arms of one race, both of which reach `resolve_with` as `spawn().ok()?` — a shell that
+    /// answered no `PATH`:
+    ///
+    /// - `fake_shell` used to write the script *at* the exec path and `chmod` it afterwards, so the
+    ///   path spent the whole write non-executable and part of it without a shebang, `fs::write`
+    ///   lost to `ETXTBSY` when a spawn was already executing it, and a `spawn` in that window got
+    ///   `EACCES`/`ENOEXEC`/`ETXTBSY`.
+    /// - Even after the install became a `rename` — which removes every partial-file arm and the
+    ///   installer's own `ETXTBSY` — a spawn still loses to `ETXTBSY` about once in 400 while the
+    ///   path's inode is replaced under it. Measured, not assumed: that is why the resolver retries
+    ///   it rather than the fixture being expected to make it impossible.
+    #[test]
+    fn an_answer_survives_the_fixture_being_rebuilt_under_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "echo PATH=/a:/b");
+        let stop = Arc::new(AtomicBool::new(false));
+        // As many installers as a cargo run has test threads writing fixtures at once.
+        let installers: Vec<_> = (0..6)
+            .map(|_| {
+                let at = dir.path().to_path_buf();
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        fake_shell(&at, "echo PATH=/a:/b");
+                    }
+                })
+            })
+            .collect();
+
+        let mut lost = 0;
+        for _ in 0..500 {
+            if resolve_with(shell.as_os_str(), Duration::from_secs(3)).as_deref()
+                != Some(std::ffi::OsStr::new("/a:/b"))
+            {
+                lost += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for installer in installers {
+            installer.join().unwrap();
+        }
+        assert_eq!(
+            lost, 0,
+            "{lost} of 500 asks lost the PATH while the fixture was being reinstalled"
+        );
+    }
+
+    /// A shell somebody is writing is waited for, not reported as missing (#1454).
+    ///
+    /// Holding the script open for writing is exactly what a fixture install in a sibling thread
+    /// does, and `execve` refuses a program that has a writer — `ETXTBSY`, at once. The ask used to
+    /// collapse that into "this shell gave no `PATH`" within 107 µs, which is the failure message
+    /// the flaky test was reading as a timeout. It now waits the writer out.
+    #[test]
+    fn a_shell_held_open_for_writing_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(dir.path(), "echo PATH=/held/bin:/usr/bin");
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shell)
+            .unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let asked = resolve_with(shell.as_os_str(), Duration::from_secs(3));
+        writer.join().unwrap();
+        assert_eq!(
+            asked.as_deref().map(|p| p.to_string_lossy().to_string()),
+            Some("/held/bin:/usr/bin".to_string()),
+            "a shell held open for writing is not a shell that gave no PATH"
+        );
     }
 
     #[test]
@@ -314,11 +443,18 @@ mod tests {
     #[test]
     fn a_shell_whose_answer_fills_the_pipe_is_still_read() {
         let dir = tempfile::tempdir().unwrap();
-        // ~200 KiB of filler, then the line that matters: well past any pipe buffer.
+        // ~200 KiB of filler, then the line that matters: well past any pipe buffer. The filler is
+        // a literal run of zeros because the `$(printf …)` this used to call forks a subshell per
+        // line — 2000 of them, measured at 1.0–1.4 s on an idle 32-core box, against the 2 s this
+        // test allows itself. The bound therefore failed under any load while the concurrent reader
+        // it is actually about was working perfectly (#1454).
+        let pad = "0".repeat(100);
         let shell = fake_shell(
             dir.path(),
-            "i=0; while [ $i -lt 2000 ]; do echo \"PAD_$i=$(printf '%0100d' 0)\"; \
-             i=$((i+1)); done; echo PATH=/big/env/bin:/usr/bin",
+            &format!(
+                "i=0; while [ $i -lt 2000 ]; do echo \"PAD_$i={pad}\"; i=$((i+1)); done; \
+                 echo PATH=/big/env/bin:/usr/bin"
+            ),
         );
         let started = Instant::now();
         let asked = resolve_with(shell.as_os_str(), Duration::from_secs(3));

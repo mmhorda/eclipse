@@ -269,6 +269,16 @@ link_binary() {
     fi
 }
 
+# A binary is this script's to remove only when the root still looks like one of ours — the same
+# marker test `--purge` makes before it deletes the whole tree. A distro package or a
+# `cargo install` puts an `eclipse` in `bin/` that this installer never wrote, and
+# `--uninstall --prefix /usr/local` deleted all three of them and reported each one as `removed`,
+# while the guard that refuses `/usr/local` never ran because it belongs to `--purge` (#1444).
+uninstall_target_is_ours() {
+    [ -f "$STATE_DIR/install.json" ] || [ -f "$CONFIG_DIR/config.toml" ] || die \
+        "--uninstall refuses $BIN_DIR: no state/install.json and no config.toml in $PREFIX, so these binaries are not this installer's. Remove them yourself if you mean it."
+}
+
 # `--purge` deletes $PREFIX itself, and the prefix is the whole install root — config, `.env`,
 # memory, skills, plugins, profiles, sessions, workspace — not a bin directory. That is what turned
 # the documented `--prefix /usr/local` into a system-wide deletion, so a purge has to recognise the
@@ -293,6 +303,10 @@ purge_target_is_ours() {
 do_uninstall() {
     if [ "$PURGE" = 1 ]; then
         purge_target_is_ours
+    else
+        # `--purge` makes this test on its own way to deleting the tree; a plain `--uninstall`
+        # deletes binaries, which is just as final for somebody else's copy of them.
+        uninstall_target_is_ours
     fi
     step "uninstalling from $BIN_DIR"
     local removed=0 p

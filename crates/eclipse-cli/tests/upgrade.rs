@@ -657,6 +657,62 @@ fn install_sh_records_the_commit_of_the_checkout_and_uninstall_removes_the_marke
     assert!(!s.prefix.join("bin/eclipse").exists());
 }
 
+/// `#1444`: `--uninstall` ran `rm -f` over the three binaries with no ownership test at all, so
+/// `--uninstall --prefix /usr/local` deleted a distro package's or a `cargo install`'s `eclipse`
+/// and printed it as `removed`. The marker test the purge path already makes is the test here too,
+/// and it runs on `--dry-run` as well: a refused command that prints a simulated deletion reads
+/// like it worked.
+#[test]
+fn install_sh_uninstall_leaves_binaries_it_did_not_create() {
+    let s = Script::new();
+    let bin = s.prefix.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["eclipse", "eclipse-gateway"] {
+        std::fs::write(bin.join(name), "#!/bin/sh\nexit 0\n").unwrap();
+    }
+
+    for args in [&["--uninstall"][..], &["--uninstall", "--dry-run"][..]] {
+        let out = s.install(args);
+        assert!(
+            !out.status.success(),
+            "an uninstall with no marker has to refuse: {out:?}"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("not this installer's"),
+            "and say whose binaries it is not removing: {err}"
+        );
+        let said: String = text(&out.stdout);
+        assert!(
+            !said.contains("would remove") && !said.contains("removed"),
+            "nothing may be reported as removed: {said}"
+        );
+    }
+    assert!(
+        bin.join("eclipse").exists() && bin.join("eclipse-gateway").exists(),
+        "the binaries another installer put there are still there"
+    );
+}
+
+/// The other half of the same test: a root that carries a `config.toml` is an Eclipse root even
+/// without `state/install.json` (a hand-made install, or one whose marker was lost), so its
+/// binaries are this script's to remove.
+#[test]
+fn install_sh_uninstall_removes_a_root_that_carries_a_config() {
+    let s = Script::new();
+    let bin = s.prefix.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("eclipse"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(s.prefix.join("config.toml"), "[provider]\nmodel = \"m\"\n").unwrap();
+
+    let out = s.install(&["--uninstall"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !bin.join("eclipse").exists(),
+        "a configured root is ours, so its binary goes"
+    );
+}
+
 /// `--purge` deletes the prefix itself, and the prefix is the whole install root — config, `.env`,
 /// memory, skills, plugins, profiles, sessions, workspace. Following the manual's old
 /// `--prefix /usr/local` and then its removal section ended in `rm -rf /usr/local`, so a purge now

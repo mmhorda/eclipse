@@ -3806,6 +3806,20 @@ exactly what `#586`'s family of preset bugs invites (a preset that forgot the ke
 disable the list). `PlanTool::needs_approval` still answers `false` explicitly, so the registry's
 question has one answer rather than a default.
 
+### Argument types at the dispatch seam (`#1461`)
+
+`argtypes.rs` repairs a call's argument types once, inside `ToolRegistry::dispatch_scoped`, on the
+parsed `Value` and guided by the schema the tool publishes (`Tool::parameters`) — never by a guess
+about the value. It runs **before** the `before_tool` hooks and before the approval gate, so the
+payload a guard plugin reads and the `Pending.args` row a resumed run replays are the arguments the
+call will actually run with. The rewrite is deliberately narrow: `"true"`/`"false"` in any casing,
+`"yes"`/`"no"`, `"on"`/`"off"`, `"1"`/`"0"` and the integers `1`/`0` become a bool, a decimal
+integer string becomes a number, and a string that *is* a JSON array or object becomes that
+container for a field declared as one. **Anything ambiguous keeps its original value**, so the
+tool's own check is the one that complains and names the field — `argtypes::bool_arg` — because a
+pass that guessed would fix a silent `false` by introducing a silent rewrite in the other direction.
+A value already of the right type is untouched, so a correctly-typed call behaves exactly as before.
+
 ### Memory taint (`#482`)
 
 Because `MEMORY.md` is loaded into every later system prompt of the session, `memory` is

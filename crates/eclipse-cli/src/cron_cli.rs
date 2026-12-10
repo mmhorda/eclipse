@@ -1118,14 +1118,11 @@ fn span(delta_ms: i64) -> String {
     }
 }
 
-/// `~/x` and `$HOME/x` into a path, without the config module's private helper.
+/// `~/x` and `$HOME/x` into a path. The rule lives in `cron::expand_tilde`, which is also what
+/// `Draft::to_job` checks the directory with: two copies of it drifted, and a `workdir` that
+/// validated as `$HOME/project` was then used as the literal string (#1367).
 fn expand_path(text: &str) -> std::path::PathBuf {
-    if let Some(rest) = text.strip_prefix("~/") {
-        if let Some(home) = process_env("HOME") {
-            return std::path::PathBuf::from(home).join(rest);
-        }
-    }
-    std::path::PathBuf::from(text)
+    eclipse_core::cron::expand_tilde(text)
 }
 
 /// Whether anything is firing jobs, read off the filesystem.

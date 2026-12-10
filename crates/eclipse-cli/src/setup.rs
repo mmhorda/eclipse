@@ -127,28 +127,46 @@ enum Preset {
 }
 
 impl Preset {
-    fn policies(self) -> [(&'static str, &'static str); 4] {
+    /// Every policy a preset decides, in one place: eight, because a tool that edits the tree
+    /// without a prompt is a preset decision whether or not it is written here (#1439).
+    fn policies(self) -> [(&'static str, &'static str); 8] {
         match self {
             // The defaults the starter config ships with.
             Preset::Standard => [
                 ("read_file", "allow"),
                 ("write_file", "ask"),
+                ("patch", "allow"),
                 ("shell", "ask"),
                 ("fetch", "ask"),
+                ("script", "ask"),
+                ("execute_code", "ask"),
+                ("memory", "ask"),
             ],
-            // A guard rail for a first run with a model you do not trust yet.
+            // A guard rail for a first run with a model you do not trust yet, and the name has to
+            // be true of the tools, not of four of them: `patch` edits a file that already exists
+            // with no prompt (`ToolsConfig::default` allows it), and one `y` at a `script` or
+            // `execute_code` prompt runs arbitrary code — the two things a cautious user picked
+            // this preset to prevent (#1439).
             Preset::ReadOnly => [
                 ("read_file", "allow"),
                 ("write_file", "deny"),
+                ("patch", "deny"),
                 ("shell", "deny"),
                 ("fetch", "deny"),
+                ("script", "deny"),
+                ("execute_code", "deny"),
+                ("memory", "deny"),
             ],
             // Everything runs: only for a workspace and a model you trust completely.
             Preset::Trusting => [
                 ("read_file", "allow"),
                 ("write_file", "allow"),
+                ("patch", "allow"),
                 ("shell", "allow"),
                 ("fetch", "allow"),
+                ("script", "allow"),
+                ("execute_code", "allow"),
+                ("memory", "allow"),
             ],
         }
     }
@@ -642,10 +660,10 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     };
     let preset = presets[pi];
     // A preset is a decision; Enter is not. The default is derived from `tools.shell` alone, so
-    // the other three policies in `Preset::policies` are guessed from one value — writing them all
+    // the other seven policies in `Preset::policies` are guessed from one value — writing them all
     // flattened a hand-set `deny` back to `ask` on a second run (#586). Accepting the offered
     // preset leaves every policy as the file has it; choosing a different one still writes all
-    // four, because that is what choosing a preset means.
+    // eight, because that is what choosing a preset means.
     let rewrite_policies = pi != preset_default;
 
     // 6. Search: a SearXNG the person already runs (`#644`). Offered, never assumed. The probe is
@@ -908,10 +926,11 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         println!("    tools     {}", preset.label());
     } else {
         // Nothing was rewritten, so the preset's name would describe a guess and not the file.
-        // Say what is actually in force instead (#586).
-        let kept: Vec<String> = ["read_file", "write_file", "shell", "fetch"]
+        // Say what is actually in force instead (#586) — every key a preset would have written.
+        let kept: Vec<String> = preset
+            .policies()
             .into_iter()
-            .filter_map(|name| current("tools", name).map(|p| format!("{name} {p}")))
+            .filter_map(|(name, _)| current("tools", name).map(|p| format!("{name} {p}")))
             .collect();
         println!("    tools     kept ({})", kept.join(", "));
     }
@@ -1104,6 +1123,59 @@ mod tests {
             None,
             "no base means the loader's own default, not the overlay read twice"
         );
+    }
+
+    /// `#1439`: `read-only` wrote four keys and left `patch` at its `allow` default and `script` /
+    /// `execute_code` at `ask`, so the preset a cautious user picks still let the model edit any
+    /// existing file with no prompt and run arbitrary code on one `y`. Written through the two
+    /// calls the wizard uses, then read back by the loader.
+    #[test]
+    fn the_read_only_preset_denies_every_tool_that_can_change_the_tree() {
+        let mut text = config::starter_config().unwrap();
+        for (name, policy) in Preset::ReadOnly.policies() {
+            text = config::toml_set_string(&text, "tools", name, policy);
+        }
+        let parsed = config::parse_text(&text).expect("the preset's own config parses");
+        let denied = [
+            ("write_file", parsed.tools.write_file),
+            ("patch", parsed.tools.patch),
+            ("shell", parsed.tools.shell),
+            ("fetch", parsed.tools.fetch),
+            ("script", parsed.tools.script),
+            ("execute_code", parsed.tools.execute_code),
+            ("memory", parsed.tools.memory),
+        ];
+        for (tool, policy) in denied {
+            assert_eq!(
+                policy,
+                config::Policy::Deny,
+                "`read-only` must deny `{tool}`: it edits the tree or runs code"
+            );
+        }
+        assert_eq!(
+            parsed.tools.read_file,
+            config::Policy::Allow,
+            "and the one tool the preset promises stays"
+        );
+
+        // `trusting` is the other direction of the same list: what it says it allows, it allows.
+        let mut trusting = config::starter_config().unwrap();
+        for (name, policy) in Preset::Trusting.policies() {
+            trusting = config::toml_set_string(&trusting, "tools", name, policy);
+        }
+        let parsed = config::parse_text(&trusting).unwrap();
+        for (tool, policy) in [
+            ("patch", parsed.tools.patch),
+            ("script", parsed.tools.script),
+            ("execute_code", parsed.tools.execute_code),
+            ("memory", parsed.tools.memory),
+        ] {
+            assert_eq!(
+                policy,
+                config::Policy::Allow,
+                "`trusting` allows `{tool}`, and used to leave it at a default"
+            );
+        }
     }
 
     /// `#642`: the Ollama Cloud preset is the whole recipe — the cloud's address, the profile that

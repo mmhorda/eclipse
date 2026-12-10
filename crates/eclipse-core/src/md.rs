@@ -282,45 +282,79 @@ fn find_backtick_run(chars: &[char], from: usize, n: usize) -> Option<usize> {
     None
 }
 
-/// `[text](url)` starting at `chars[i] == '['`: returns (text, url, index after `)`).
-fn parse_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
-    let mut depth = 0usize;
-    let mut close = None;
-    for (j, &c) in chars.iter().enumerate().skip(i) {
-        match c {
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    close = Some(j);
-                    break;
-                }
-            }
+/// Matching closer for every bracket on the line, in one pass.
+///
+/// `parse_link` used to scan to the end of the line for *every* unmatched `[` and every unmatched
+/// `(` — the same quadratic shape `#1057` fixed for `*`, from the other side (#1403). A
+/// right-to-left stack pass gives each opener its closer once, so a lookup is O(1) and a line is
+/// O(n) however hostile it is. Nesting is preserved: `[[a]]`'s first `[` still closes on the last
+/// `]`, which is what depth counting answered before.
+fn closers(chars: &[char]) -> (Vec<usize>, Vec<usize>) {
+    let n = chars.len();
+    let mut brackets = vec![usize::MAX; n + 1];
+    let mut parens = vec![usize::MAX; n + 1];
+    let mut open_square: Vec<usize> = Vec::new();
+    let mut open_round: Vec<usize> = Vec::new();
+    for j in (0..n).rev() {
+        match chars[j] {
+            ']' => open_square.push(j),
+            '[' => brackets[j] = open_square.pop().unwrap_or(usize::MAX),
+            ')' => open_round.push(j),
+            '(' => parens[j] = open_round.pop().unwrap_or(usize::MAX),
             _ => {}
         }
     }
-    let close = close?;
-    if chars.get(close + 1) != Some(&'(') {
+    (brackets, parens)
+}
+
+/// May a renderer draw this target as a link?
+///
+/// An allow-list, not a block-list: `http`, `https`, `mailto`, and a target with no scheme at all
+/// — relative, `#anchor`, `//host/path`. `javascript:`, `data:`, `vbscript:` and `file:` are
+/// refused, and a refused target leaves the whole link as literal text, so no surface is ever
+/// handed a target that runs or embeds something (#1404). A control character in the target is a
+/// refusal too: the scheme is what runs, and `java\u{1}script:` is that scheme with a byte in it.
+fn allowed_target(url: &str) -> bool {
+    if url.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((scheme, _)) = url.split_once(':') else {
+        return true;
+    };
+    if scheme.is_empty() || scheme.contains('/') {
+        // Not a scheme: a relative target, an anchor, or `//host/path`.
+        return true;
+    }
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "mailto"
+    )
+}
+
+/// `[text](url)` starting at `chars[i] == '['`: returns (text, url, index after `)`).
+///
+/// `brackets` and `parens` are [`closers`]' tables: the close of this `[` and the close of the `(`
+/// that follows it. Both were scans to the end of the line before #1403.
+fn parse_link(
+    chars: &[char],
+    i: usize,
+    brackets: &[usize],
+    parens: &[usize],
+) -> Option<(String, String, usize)> {
+    let close = *brackets.get(i).unwrap_or(&usize::MAX);
+    if close == usize::MAX {
         return None;
     }
-    let mut depth = 0usize;
-    let mut end = None;
-    for (j, &c) in chars.iter().enumerate().skip(close + 1) {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(j);
-                    break;
-                }
-            }
-            _ => {}
-        }
+    let open = close + 1;
+    if chars.get(open) != Some(&'(') {
+        return None;
     }
-    let end = end?;
+    let end = *parens.get(open).unwrap_or(&usize::MAX);
+    if end == usize::MAX {
+        return None;
+    }
     let url: String = chars[close + 2..end].iter().collect();
-    if url.is_empty() || url.chars().any(char::is_whitespace) {
+    if url.is_empty() || url.chars().any(char::is_whitespace) || !allowed_target(&url) {
         return None;
     }
     Some((chars[i + 1..close].iter().collect(), url, end + 1))
@@ -389,6 +423,13 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
             strong_closer[j + 1]
         };
     }
+    // The same treatment for links, and only on a line that can hold one: the tables cost two
+    // `usize` per character, and prose without a `[` is most of a reply (#1403).
+    let (brackets, parens) = if chars.contains(&'[') {
+        closers(&chars)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut i = 0;
     let mut plain = String::new();
     macro_rules! flush {
@@ -459,7 +500,7 @@ fn inline_into(s: &str, out: &mut Vec<Span>) {
                 let is_image = c == '!';
                 let open = if is_image { i + 1 } else { i };
                 if chars.get(open) == Some(&'[') {
-                    if let Some((text, url, next)) = parse_link(&chars, open) {
+                    if let Some((text, url, next)) = parse_link(&chars, open, &brackets, &parens) {
                         flush!();
                         if is_image {
                             out.push(Span::new(format!("[image: {text}]"), Kind::Image));
@@ -906,6 +947,83 @@ mod tests {
 
         assert_eq!(Parser::default().line("[no url]").text(), "[no url]");
         assert_eq!(Parser::default().line("[a](b c)").text(), "[a](b c)");
+    }
+
+    /// `#1403`: a line of unmatched brackets is linear. `parse_link` scanned to the end of the line
+    /// for every unmatched `[` — and again for every unmatched `(` — so a reply holding a few
+    /// thousand of them was quadratic on the UI thread of both front-ends, the same shape `#1057`
+    /// fixed for `*`. The bound keeps a regression from hanging the suite instead of failing it.
+    #[test]
+    fn a_line_of_unmatched_brackets_parses_in_linear_time() {
+        let line = "[".repeat(40_000);
+        let started = std::time::Instant::now();
+        let parsed = Parser::default().line(&line);
+        let elapsed = started.elapsed();
+        assert_eq!(parsed.text(), line);
+        assert!(!parsed.spans.iter().any(|s| s.kind == Kind::Link));
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "20 000 unmatched `[` took {elapsed:?}, which is not linear"
+        );
+
+        // The paren scan was the same bug: every `[a](` whose `(` never closes rescanned the tail.
+        let line = "[a](".repeat(20_000);
+        let started = std::time::Instant::now();
+        let parsed = Parser::default().line(&line);
+        let elapsed = started.elapsed();
+        assert_eq!(parsed.text(), line);
+        assert!(!parsed.spans.iter().any(|s| s.kind == Kind::Link));
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "20 000 unmatched `(` took {elapsed:?}, which is not linear"
+        );
+    }
+
+    /// `#1404`: a target whose scheme no renderer may draw is not a link. `md` hands a surface a
+    /// span, never markup — so the URL goes out as text — and a `javascript:` or `data:` target is
+    /// exactly the kind a consumer would turn into something that runs. The whole link stays as
+    /// written instead, which changes nothing for a target a reply legitimately carries.
+    #[test]
+    fn a_link_target_outside_the_web_schemes_stays_literal_text() {
+        for line in [
+            "[x](javascript:alert(1))",
+            "[x](JaVaScRiPt:alert(1))",
+            "[x](data:text/html;base64,PHNjcmlwdD4=)",
+            "[x](vbscript:msgbox(1))",
+            "[x](file:///etc/passwd)",
+            "[x](java\u{1}script:alert(1))",
+            "![x](javascript:alert(1))",
+        ] {
+            let parsed = Parser::default().line(line);
+            assert_eq!(parsed.text(), line, "a refused target stays as written");
+            assert!(
+                !parsed
+                    .spans
+                    .iter()
+                    .any(|s| matches!(s.kind, Kind::Link | Kind::Image)),
+                "{line} still produced a link span"
+            );
+        }
+
+        // What a reply does carry still links, and a scheme is compared in any case.
+        for (line, text) in [
+            (
+                "[docs](https://example.com/a)",
+                "docs (https://example.com/a)",
+            ),
+            ("[docs](HTTP://example.com)", "docs (HTTP://example.com)"),
+            ("[mail](mailto:a@b.example)", "mail (mailto:a@b.example)"),
+            ("[rel](/a/b?c=d)", "rel (/a/b?c=d)"),
+            ("[top](#section)", "top (#section)"),
+            ("[proto](//example.com/x)", "proto (//example.com/x)"),
+        ] {
+            let parsed = Parser::default().line(line);
+            assert_eq!(parsed.text(), text);
+            assert!(
+                parsed.spans.iter().any(|s| s.kind == Kind::Link),
+                "{line} lost its link"
+            );
+        }
     }
 
     #[test]

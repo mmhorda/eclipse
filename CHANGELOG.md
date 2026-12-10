@@ -6,6 +6,184 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-10
+
+The 0.28.5 audit sweep: 82 issues filed against one tree and closed in sixteen batches, one of
+them critical. Nothing was added. Every change is one of three things. A surface that said
+something the tree did not do — `eclipse mcp` offered for a command that needs a subcommand, a
+page that said no crate is on crates.io while all four sat there at 0.28.5, a `title` role denied
+in one paragraph and documented forty lines above it. A guard that could be walked around — `..`
+in an upload name, `javascript:` in a link target, a password in a URL that redaction refused to
+parse, the parent's whole environment reaching `/bin/sh -c`. And a confirmation that reported
+something other than what happened: a count of rows drawn rather than rows compared, an entry
+named as changed that had not been touched, a signal-killed child read as a pass.
+
+Three findings were the same shape — the thing that exists to stop this lets it through. The
+dashboard upload route confined a *directory* and then joined the browser's filename onto it
+(`#1432`); the blocking verify gate could leave its retry loop with the code still failing
+(`#1377`); and a plugin's `[[hook]]` ran whatever `[plugins] trust` said, which is nothing, so an
+untrusted manifest's `before_tool` guard executed unasked (`#1385`).
+
+### Security
+
+- An upload's filename is resolved, canonicalised and then checked against the upload directory
+  before anything is written, and `remove_path` no longer resolves against every read root — the
+  two directions of one bug, a write route reaching the attachments store and the lane
+  directories (`#1432`, `#1434`).
+- `md` refuses a link target whose scheme is not `http`, `https`, `mailto` or relative, so
+  `javascript:` and `data:` no longer leave the renderer (`#1404`). This is hardening for a
+  published `eclipse-core`, not an XSS fix: no surface in the tree turns a target into an `href`.
+- Redaction answers a URL with empty userinfo (`https://:token@host`) by scrubbing the secret
+  instead of refusing the address, so the password stops reaching logs and error messages
+  (`#1425`); `bank_url` and the audio `base_url` in a config load error go through it, and the raw
+  query and fragment that put the token back are gone (`#1418`).
+- The shell exec path spawns with the sanitised child environment instead of inheriting the
+  parent's, so provider keys and `GITHUB_TOKEN` no longer reach the test command a recipe asked
+  for. The allowlist is the fix, not a regression: a project that needs a variable names it in its
+  own recipe. `PATH` still resolves, which keeps `cargo`, `node` and `python3` findable under a
+  systemd unit (`#1378`).
+- `[[hook]]` gained the `policy` field the plugin tools already had. A hook has no approval card —
+  it runs around somebody else's call — so `[plugins] trust` is the consent and `policy` can only
+  narrow it: an untrusted `before_tool` hook refuses the call it was guarding, and an untrusted
+  `after_tool` hook says on the tool's output that it did not run, because a redactor that quietly
+  stops redacting leaves the secret in the text (`#1385`).
+- The `read-only` setup preset denies all eight tool policies rather than four. `patch` was on
+  `allow` and `script`/`execute_code` on `ask`, so a user who chose the preset for its name could
+  still have the tree edited and arbitrary code run with one `y` (`#1439`).
+
+### Verify
+
+- In `Gate::Block` mode the retry loop's exit conditions were wrong: a model whose code failed
+  `test` could leave the loop with the code still failing. A run that has already been read
+  against a declared recipe now carries that fact beside its attempt count, so a recipe that
+  appears after the first attempt is the answer the gate asked for and not a retry
+  (`#1377`).
+- The gate is raced against `cancel.cancelled()`, and a `Decision::Notify` verdict no longer
+  appends prose to the text the model sees — the sentence has its own event, and `text` stays what
+  the reply was (`#1421`, `#1422`).
+- A signal-killed worker child has no exit code, and `exit.filter(|c| *c != 0)` therefore read a
+  kill as success — a crashed worker could be recorded as a pass (`#1373`).
+- `verify --json` answers with the JSON object *and* the exit code from one value when
+  `environment.json` will not parse, instead of a plain error (`#1376`); the module doc no longer
+  claims a refusal `run()` has not made since `#1295` (`#1380`); an abnormal start-server exit
+  during the test phase is surfaced rather than merely noted (`#1379`); and static-HTML detection
+  matches the `<script` tag instead of entering on `<script src=…>` (`#1375`).
+
+### Agent, loops and scheduling
+
+- A tick whose agent could not be resolved returned before writing its record, so it re-fired on
+  the next sweep; `goal_turn` shared that early return, so the fix covers both and a goal now
+  spends the failed turn against its budget (`#1435`). `loop_tick_end` was handed a `now` captured
+  *before* the turn ran (`#1436`).
+- `State::record` mutated `fired`, `failures` and `note` on a record that was no longer `Running`,
+  and the two callers that could see it saved the copy they had read — putting `Running` back on
+  disk over a `/loop stop`, after which the loop came back and kept firing (`#1390`).
+- `restore` aborts entirely when its "before rollback" snapshot answers "no changes since the last
+  snapshot", which is the state a rollback is most often wanted in. That answer is now "nothing to
+  snapshot", not a failure (`#1364`).
+- A `daily`, `weekly` or `once` schedule takes the shortest prefix of the line that parses, up to
+  three words, so `weekly mon 09:00` works instead of being refused (`#1389`); `gate` matches
+  case-insensitively like every other verb (`#1388`); `expand_tilde` handles `$HOME/` as its doc
+  claimed, in the tick as well as at validation (`#1367`); `Registry::finish` no longer overwrites
+  `task.last` with the detail line (`#1368`); and `rev` uses the directory under inspection as
+  git's cwd instead of the workspace (`#1365`).
+- `fit()` drops Session Log lines one at a time, so a `Kind::Call` could survive its result — the
+  model reading a tool call with no answer, or an answer to a call it never made. The walker
+  assigns the pair and the trimmer drops or keeps it as a unit (`#1402`). `ImagePart::from_data_url`
+  checks the encoded length before decoding (`#1398`), `Elide` stops mixing character counts with
+  byte offsets (`#1401`), and `Contextbar::bar` handles `width == 0` (`#1399`).
+
+### Storage and config
+
+- `import_legacy` opens `BEGIN IMMEDIATE` instead of taking a lock upgrade after its first INSERT
+  (`#1395`); the atomic rename fsyncs the parent directory, which is what the module doc already
+  claimed (`#1429`); `SessionStore::delete` finds attachments that live beside another root
+  (`#1396`); `Store::keep` budgets, applies `0600` and touches the derived copy (`#1397`); and a
+  platform that cannot probe locks no longer reports "not locked" while still scanning stale ones
+  (`#1400`).
+- A relative `store_root`, `workspace_root` or `plugins_dirs` is resolved against the home rather
+  than the process's cwd, and a `workspace_root` with no key still returns the cwd on purpose — a
+  shell in a project expects that (`#1419`).
+- `save_dotenv_var` verifies the result still loads on a copy and then renames, instead of writing
+  over the live file first (`#1420`).
+
+### Provider and wire
+
+- `download` vets every redirect hop before requesting it, not just the first URL. The first URL
+  stays unvetted: it is the address the release document published or the mirror its owner
+  configured. A LAN mirror that redirects to another LAN host now fails; one that serves the asset
+  directly is unaffected (`#1424`).
+- `SseParser::push` has a ceiling, and the caller refuses the turn when it is reached rather than
+  silently shortening a reply (`#1423`).
+- `ReplayProvider` honours a non-empty patch instead of ignoring it, and overrides `can_see()` so a
+  replayed vision turn does not degrade (`#1408`, `#1409`).
+
+### Tools and extensions
+
+- `delegate` hands the child a scoped approver rather than the parent's raw one (`#1372`);
+  `run_command` kills the process group on cancel and drop, not only on timeout (`#1384`); an
+  out-of-process cancel reaches `run_state`, so a flair closes as cancelled instead of failed
+  (`#1366`); `search_content` honours the byte budget in `per_file` mode (`#1369`); `speak_bytes`
+  cleans up its `.part` temp file when the write fails (`#1370`); and `plan` refuses a non-boolean
+  `merge` instead of coercing it to false (`#1371`).
+- A later plugin's tool wins a name collision instead of leaving the earlier one reachable
+  (`#1383`); `RequestPatch::merge` keeps `later.tool_images` (`#1382`); `install()` rolls back
+  placed directories when a later step fails (`#1386`); and the MCP (re)connect handshake answers
+  cancel instead of waiting out its backoff (`#1426`).
+- `mime_for` stops calling an ADTS AAC frame `audio/mpeg` and knows the audio types it was missing
+  (`#1405`); `speak_bytes` sniffing no longer depends on a loose `response_format` comparison
+  (`#1406`).
+
+### Display, CLI and install
+
+- `readout`, `fitting`, `prompt_rows`/`split_at_cells` and the approval summary all measure
+  display width, summed per grapheme cluster, instead of `chars().count()` — one unit in every
+  place that pads, truncates or wraps, which is what non-ASCII and emoji needed (`#1411`, `#1412`,
+  `#1413`, `#1416`). `Progress::piece_clipped` no longer underflows `room` when the header is
+  exactly the room (`#1410`).
+- `Overlay::Question` and `Overlay::Picker` route `ctrl-c` instead of swallowing it, and a
+  question declined on the way out is answered as declined rather than closed unanswered
+  (`#1414`). `Panel::counts` counts the flares its own section shows (`#1393`).
+- `[cli] markdown` no longer emits escapes on a non-TTY stdout — a setting can turn rendering off,
+  it cannot turn escapes on, which `docs/USER.md` already said (`#1415`).
+- A second `SIGINT` leaves through the normal path instead of `process::exit(130)`, so `Drop` runs
+  and the approval state is restored (`#1417`); `update::snapshot` uses the memoised `behind`
+  rather than forking git on every dashboard poll (`#1431`); and `install.sh --uninstall` applies
+  the same `state/install.json`/`config.toml` ownership test the purge path uses before removing
+  binaries it did not create (`#1444`).
+- The entry-count confirmation compares against what the page could have drawn — the filtered,
+  capped set — instead of the raw row count (`#1433`); a `/model` command in a `bot:<name>`
+  conversation moves that conversation's agent (`#1437`).
+
+### Memory and verdicts
+
+- `mutate` names the entry it actually changed rather than the file's last one (`#1427`); a
+  transport timeout quotes the deadline the call ran on, not the configured one, so a `reflect` no
+  longer reports the wrong number (`#1428`); and a 200 with no `items_count` is reported as what
+  came back instead of inventing "N items written" (`#1430`).
+- The judge keeps the ruling it made when it escalates instead of building a fresh pending
+  (`#1381`); `path_token` keeps extensionless filenames, so `contradicts_facts` checks a `Makefile`
+  or `LICENSE` the model claimed to read (`#1374`); a verdict locates the bracket that closes after
+  the byte count rather than splitting on the first `(`, so `screenshot (1).png` parses (`#1392`);
+  `search_verdict` says there were no matches instead of returning an empty string (`#1391`); and
+  `Report::summary` includes `Kind::Memory` in the per-kind breakdown it was already counting
+  (`#1407`).
+
+### Docs
+
+- Five claims the tree disagreed with, corrected: the crates *are* on crates.io (`#1440`); the
+  suite runs on stable and 1.95 builds the workspace with the test and example targets (`#1441`);
+  there are cgroup v2 limits and they are what stops a double-forked daemon (`#1442`); the `title`
+  role exists and sessions are auto-titled (`#1443`); and the MCP list is `eclipse mcp list`
+  (`#1445`). The read-only preset's eight policies, the inert `markdown = true` example and the
+  `[[hook]]`/trust paragraph came with them.
+
+Three findings did not reproduce and were closed without a code change: `#1438` (a pty master
+write does not block on a full buffer — the kernel drops the bytes), `#1394` (`rusqlite` already
+sets a 5 s busy timeout inside `Connection::open`, so the pragma order never had a zero window),
+and `#1387` (nothing reaches the rename in `place()` and then fails the digest — `copy_tree` and
+`verify` refuse the same tree two statements earlier).
+
 ## [0.28.5] — 2026-12-10
 
 The release that ends the attachments chapter: a file a turn was handed is a file the agent can

@@ -142,6 +142,29 @@ pub async fn pick_model(
     ))
 }
 
+/// The agent a conversation's turns run on: the bot's when it has one, the dashboard's otherwise.
+///
+/// The same resolution `/compress` and every run use (`#573`), asked here by the one verb that used
+/// to skip it (`#1437`).
+fn conversation_agent(
+    st: &AppState,
+    session: Option<&str>,
+) -> Result<std::sync::Arc<eclipse_core::runtime::Agent>, String> {
+    match session.filter(|id| !id.is_empty()) {
+        Some(id) => st
+            .agent_for(id)?
+            .ok_or_else(|| crate::app::unconfigured(st)),
+        None => st.agent().ok_or_else(|| crate::app::unconfigured(st)),
+    }
+}
+
+/// Whether this is the dashboard's own agent rather than a bot's — the one `/model` always meant.
+fn is_dashboards_own(st: &AppState, agent: &std::sync::Arc<eclipse_core::runtime::Agent>) -> bool {
+    st.agent()
+        .map(|own| std::sync::Arc::ptr_eq(&own, agent))
+        .unwrap_or(false)
+}
+
 /// Run one command and answer it. `front` is what to call the interface in a sentence: the
 /// dashboard and the Telegram lane run this same function (`#1095`), and `/help` lists what the
 /// front that asked actually has. `arg` is the text after the word, trimmed, exactly as `parse`
@@ -176,12 +199,29 @@ pub async fn serve(
         "/model" if st.agent().is_none() => Answer::refused(crate::app::unconfigured(st)),
         "/model" => match arg.is_empty() {
             true => Answer::said(model_readout(st)),
-            false => match apply_model(st, Some(arg.to_string()), None).await {
-                Ok(answer) => Answer::said(format!(
-                    "model: {} (the next turn uses it; config.toml is not touched)",
-                    answer["model"].as_str().unwrap_or("?")
-                )),
-                Err((_, why)) => Answer::refused(why),
+            // `#1437`: *whose* model this moves is the conversation's question, not the process's.
+            // A `/model` typed in a `bot:<name>` tab posts to `/api/chat` with the bot's session id,
+            // and `apply_model` takes `st.agent()` — so the person's own model moved while the bot
+            // kept its own, and "the next turn uses it" was false in the very conversation it was
+            // drawn in. The Telegram lane special-cases this exact line; the bot tab did not.
+            false => match conversation_agent(st, session) {
+                Ok(agent) if !is_dashboards_own(st, &agent) => {
+                    match pick_model(&agent, arg, None).await {
+                        Ok(said) => Answer::said(said),
+                        Err(why) => Answer::refused(why),
+                    }
+                }
+                Ok(_) => match apply_model(st, Some(arg.to_string()), None).await {
+                    Ok(answer) => Answer::said(format!(
+                        "model: {} (the next turn uses it; config.toml is not touched)",
+                        answer["model"].as_str().unwrap_or("?")
+                    )),
+                    Err((_, why)) => Answer::refused(why),
+                },
+                // A bot that is declared and broken, or gone from `[bots]`: nothing here can move,
+                // and the refusal is the one `agent_for` wrote. Silently moving the person's agent
+                // instead is exactly the bug.
+                Err(why) => Answer::refused(why),
             },
         },
         // `#172`: a goal is a row the runtime judges at the end of every turn, so the gateway can
@@ -453,6 +493,86 @@ fn status_readout(st: &AppState, session: Option<&str>) -> String {
     out
 }
 
+/// The provider the agent's chain starts on, in the words the picker's rows use (`#1463`).
+///
+/// `providers_on` is the list `/model` draws (`#1095`), so a card and the picker cannot name the
+/// same endpoint two ways. The route in force is the chain's first hop; an agent built without a
+/// chain names no route, and then the only row there is *is* what will answer.
+pub fn provider_line(agent: &eclipse_core::runtime::Agent) -> String {
+    let providers = providers_on(agent);
+    let first = agent
+        .route_infos()
+        .into_iter()
+        .next()
+        .map(|route| route.name);
+    let row = first
+        .and_then(|name| providers.iter().find(|(id, _)| *id == name))
+        .or_else(|| providers.first());
+    match row {
+        Some((_, label)) => label.clone(),
+        None => "(no provider)".to_string(),
+    }
+}
+
+/// Who answers a tool call that asks (`#1463`): the posture in force, in one word, and the scope
+/// `/yolo` has widened it to.
+///
+/// `/status` reports the numbers a turn ran with, and this is the one fact neither it nor the model
+/// picker states — while in a chat it is the fact a person has no way to see at all. `judge` is the
+/// aux route (`#340`), which the agent itself knows; `auto` was decided by the config before the
+/// session started, and `ask` is everything else. `/yolo` is the process switch (`#285`), so it is
+/// named beside the word rather than replacing it: the config still says what the *next* process
+/// will do.
+pub fn approval_posture(st: &AppState, agent: &eclipse_core::runtime::Agent) -> String {
+    let mut out = if agent.approval_judge() {
+        "judge".to_string()
+    } else if st
+        .reload_config()
+        .map(|cfg| cfg.cli.approval == eclipse_core::config::Approval::Auto)
+        .unwrap_or(false)
+    {
+        "auto".to_string()
+    } else {
+        "ask".to_string()
+    };
+    if st.yolo.on() {
+        out.push_str(" · every tool call runs without a card (/yolo)");
+    }
+    out
+}
+
+/// The facts a new conversation answers on, one per line (`#1463`): what `/status` reports, in the
+/// order it reports it, plus the two the lane could never say — the provider, and the posture.
+///
+/// `agent` is the *bot's*, not the dashboard's: a chat answers on its own agent, and a card that
+/// described the dashboard's model would be describing a machine the person is not talking to.
+pub fn session_facts(
+    st: &AppState,
+    agent: &eclipse_core::runtime::Agent,
+    session: Option<&str>,
+) -> Vec<String> {
+    let model = agent.model().unwrap_or_else(|| "(none)".to_string());
+    let report = agent.reasoning_report();
+    vec![
+        format!("provider: {} · model: {model}", provider_line(agent)),
+        // `0` is not a window: the endpoint stated none, and printing the number would read as one.
+        format!(
+            "context: {}",
+            match agent.context_window() {
+                0 => "not stated by the endpoint".to_string(),
+                n => format!("{n} tokens"),
+            }
+        ),
+        format!("effort: {} — {}", report.label, report.sentence()),
+        format!("approvals: {}", approval_posture(st, agent)),
+        format!("max iterations: {}", agent.max_iterations()),
+        format!(
+            "session: {}",
+            session.filter(|s| !s.is_empty()).unwrap_or("(none yet)")
+        ),
+    ]
+}
+
 /// `/settings`: every key, its value and whether it is the default — the same rows
 /// `GET /api/settings` serves, in the shape `eclipse config keys` prints.
 fn settings_readout(st: &AppState) -> String {
@@ -570,6 +690,233 @@ mod tests {
         assert!(
             bang_refusal("a ! b", false).is_none(),
             "nor is an inner one"
+        );
+    }
+
+    /// A never-answered provider: nothing in these tests runs a turn, and a `/model` that reached
+    /// one would be testing something else.
+    struct Stub;
+
+    #[async_trait::async_trait]
+    impl eclipse_core::provider::ChatProvider for Stub {
+        async fn chat(
+            &self,
+            _: &[eclipse_core::message::Message],
+            _: &[eclipse_core::tools::ToolSpec],
+        ) -> eclipse_core::Result<eclipse_core::message::Message> {
+            Ok(eclipse_core::message::Message::assistant("stub"))
+        }
+    }
+
+    /// An agent that can actually be switched: `set_model` refuses one built without a provider
+    /// configuration, which would turn every `/model` into a refusal for the wrong reason.
+    fn agent_on(
+        model: &str,
+        store: &eclipse_core::session::SessionStore,
+    ) -> std::sync::Arc<eclipse_core::runtime::Agent> {
+        std::sync::Arc::new(
+            eclipse_core::runtime::Agent::new(
+                std::sync::Arc::new(Stub),
+                std::sync::Arc::new(eclipse_core::tools::ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_provider_config(eclipse_core::config::ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: model.into(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// `#1437`: `/model <name>` always called `apply_model`, which takes `st.agent()` — so in a
+    /// `bot:<name>` conversation it moved the person's agent and left the bot on its own, while the
+    /// answer said "the next turn uses it" in the conversation where it did not.
+    #[tokio::test]
+    async fn model_in_a_bot_conversation_moves_the_bots_agent_and_not_the_persons() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let mine = agent_on("my-model", &store);
+        let bot = agent_on("bot-model", &store);
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&mine)),
+            store.clone(),
+            "my-model".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            Duration::from_secs(3_600),
+        );
+        st.register_bot(
+            "nox",
+            eclipse_core::config::BotConfig::default(),
+            Ok(std::sync::Arc::clone(&bot)),
+        );
+        store.begin_bot("bot-conv-1", "nox").unwrap();
+        let command = commands::COMMANDS
+            .iter()
+            .find(|c| c.name == "/model")
+            .expect("`/model` is in the table");
+
+        let answer = serve(&st, Front::Web, command, "picked-model", Some("bot-conv-1")).await;
+        assert!(!answer.refused, "{}", answer.text);
+        assert_eq!(
+            bot.model().as_deref(),
+            Some("picked-model"),
+            "the bot's next turn uses it: {}",
+            answer.text
+        );
+        assert_eq!(
+            mine.model().as_deref(),
+            Some("my-model"),
+            "and the person's own agent is untouched"
+        );
+
+        // With no session there is one agent to move, and it is the dashboard's own — that is the
+        // case `/model` always meant, and it still has to work.
+        let answer = serve(&st, Front::Web, command, "second-model", None).await;
+        assert!(!answer.refused, "{}", answer.text);
+        assert_eq!(
+            mine.model().as_deref(),
+            Some("second-model"),
+            "{}",
+            answer.text
+        );
+    }
+
+    /// `#1463`: the one fact a chat never stated is who answers a tool call. `judge` is the aux
+    /// route deciding for you, `ask` is you, and `/yolo` widens whichever is in force.
+    #[test]
+    fn the_approvals_line_names_the_judge_and_says_ask_when_nothing_decides_for_you() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let asking = agent_on("small", &store);
+        let judging = std::sync::Arc::new(
+            eclipse_core::runtime::Agent::new(
+                std::sync::Arc::new(Stub),
+                std::sync::Arc::new(eclipse_core::tools::ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_approval_judge(true),
+        );
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&asking)),
+            store.clone(),
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+
+        assert_eq!(
+            approval_posture(&st, &judging),
+            "judge",
+            "the aux route answers the ask-policy calls"
+        );
+        assert_eq!(approval_posture(&st, &asking), "ask");
+
+        // `#285` is a *process* switch: it is named beside the posture, because the config still
+        // says what the next process will do.
+        st.yolo.set(true);
+        let on = approval_posture(&st, &asking);
+        assert!(on.starts_with("ask · "), "{on}");
+        assert!(on.contains("/yolo"), "it says which switch: {on}");
+        assert_eq!(
+            approval_posture(&st, &judging).split(" · ").count(),
+            2,
+            "the judge is still named with the switch on"
+        );
+    }
+
+    /// `#1463`: `0` is not a window. The endpoint stated none, and a bare `0` under `context:`
+    /// reads as a window of nothing.
+    #[test]
+    fn a_window_the_endpoint_never_stated_is_said_in_words_and_not_as_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let agent = agent_on("small", &store);
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&agent)),
+            store.clone(),
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+
+        let silent = session_facts(&st, &agent, None);
+        let context = silent
+            .iter()
+            .find(|line| line.starts_with("context: "))
+            .expect("the card states a context window");
+        assert_eq!(context, "context: not stated by the endpoint");
+        assert!(
+            !context.contains('0'),
+            "a number here reads as a window: {context}"
+        );
+        assert!(
+            silent.iter().any(|line| line == "session: (none yet)"),
+            "`/status` says the same of an id nobody has: {silent:?}"
+        );
+
+        agent.set_advertised_window(327_680);
+        let stated = session_facts(&st, &agent, Some("s-1463"));
+        assert!(
+            stated.iter().any(|line| line == "context: 327680 tokens"),
+            "{stated:?}"
+        );
+        assert!(
+            stated.iter().any(|line| line == "session: s-1463"),
+            "{stated:?}"
+        );
+        assert!(
+            stated
+                .iter()
+                .any(|line| line.starts_with("provider: ") && line.ends_with(" · model: small")),
+            "the provider row carries the model that answers: {stated:?}"
+        );
+    }
+
+    /// `#1463`: the card's every field is `/status`'s — the two read-outs a person compares when
+    /// they ask a chat what is answering must not disagree, and a card that drifted from the
+    /// command would be the second answer.
+    #[test]
+    fn the_card_repeats_what_status_reports_and_the_picker_names_the_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let agent = agent_on("small", &store);
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&agent)),
+            store.clone(),
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+
+        let status = status_readout(&st, Some("s-1"));
+        let facts = session_facts(&st, &agent, Some("s-1"));
+        for line in &facts {
+            // `provider:` and `approvals:` are the card's own; everything else is a `/status` row.
+            if line.starts_with("provider: ") || line.starts_with("approvals: ") {
+                continue;
+            }
+            assert!(
+                status.contains(line.trim_start_matches("context: ")),
+                "`{line}` is not in what `/status` reports:\n{status}"
+            );
+        }
+        let rows = providers_on(&agent);
+        assert_eq!(
+            provider_line(&agent),
+            rows.first()
+                .map(|(_, label)| label.clone())
+                .unwrap_or_default(),
+            "the card names the route the picker draws"
         );
     }
 }

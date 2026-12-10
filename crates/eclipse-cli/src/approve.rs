@@ -14,6 +14,7 @@ use eclipse_core::tools::Approver;
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
+use unicode_width::UnicodeWidthStr;
 
 /// Nobody to ask, and a run that must not answer on the user's behalf: every gated call is
 /// deferred, recorded in the session, and the loop stops. This is what `run --approvals-out` puts
@@ -472,15 +473,17 @@ fn count_lines(block: &str) -> usize {
 }
 
 /// The second line and beyond never fit a menu: keep the head, say it was cut.
+///
+/// Measured and cut in terminal cells (`#1416`), because that is what the menu row costs: a summary
+/// of CJK paths is one cell per glyph but two per `char`, so a `char` count cut it too late and the
+/// wrapped row made `count_lines` under-count the block — leaving stale menu lines above the prompt
+/// on the next keypress redraw. The cut itself is `split_at_cells`, the same walk the transcript
+/// truncates with, so a cluster is never halved here either (`#1413`).
 fn one_line(text: &str, width: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > width {
-        format!(
-            "{}…",
-            flat.chars()
-                .take(width.saturating_sub(1))
-                .collect::<String>()
-        )
+    if UnicodeWidthStr::width(flat.as_str()) > width {
+        let (head, _) = crate::tui::view::split_at_cells(&flat, width.saturating_sub(1));
+        format!("{head}…")
     } else {
         flat
     }
@@ -583,6 +586,19 @@ mod tests {
         assert!(cut.ends_with('…'), "{cut}");
         assert_eq!(cut.chars().count(), 12);
         assert_eq!(one_line("short", 40), "short");
+    }
+
+    /// `#1416`: the menu draws the summary on one row, so the cut is measured in the cells that row
+    /// costs. Five CJK glyphs are five `char`s and ten cells: a `char` count said it fitted in five
+    /// and the terminal wrapped it, which under-counted the drawn block and left stale menu lines
+    /// above the prompt on the next redraw.
+    #[test]
+    fn a_wide_summary_is_cut_to_the_cells_the_row_has() {
+        let cut = one_line("日本語です", 5);
+        assert_eq!(UnicodeWidthStr::width(cut.as_str()), 5, "{cut:?}");
+        assert_eq!(cut, "日本…");
+        // A summary that fits in cells is returned whole, whatever its `char` count.
+        assert_eq!(one_line("日本語", 6), "日本語");
     }
 
     /// `#714`: what a typed line means at the REPL's prompt. A number is the row it names, a label

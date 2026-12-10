@@ -32,6 +32,14 @@ pub const DEFAULT_BUDGET_TOKENS: usize = 1200;
 /// How long one bank call may take, when the config says nothing.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 20;
 
+/// The floor a `reflect` runs with, whatever `[memory] bank_timeout_secs` says.
+///
+/// A reflect is a model loop over the bank's own store, not one query, and a 20-second cap turned
+/// the first attempt of every reflect on a busy server into a failure — seen live, before this
+/// line. The floor is the point; a larger configured timeout still wins, and `transport` reports
+/// whichever deadline the client actually ran on (`#1428`).
+const REFLECT_FLOOR: Duration = Duration::from_secs(120);
+
 /// One recalled fact, as the bank ranked it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fact {
@@ -97,18 +105,21 @@ impl Bank {
         }
     }
 
-    fn client(&self) -> Result<reqwest::Client, String> {
+    fn client(&self) -> Result<(reqwest::Client, Duration), String> {
         self.client_for(self.timeout)
     }
 
-    fn client_for(&self, timeout: Duration) -> Result<reqwest::Client, String> {
-        reqwest::Client::builder()
+    /// One client and the deadline it was built with, handed back together so a failure can quote
+    /// the timeout that actually ran rather than the configured one (`#1428`).
+    fn client_for(&self, timeout: Duration) -> Result<(reqwest::Client, Duration), String> {
+        let client = reqwest::Client::builder()
             .timeout(timeout)
             .build()
-            .map_err(|e| format!("could not build an HTTP client for {}: {e}", self.url))
+            .map_err(|e| format!("could not build an HTTP client for {}: {e}", self.url))?;
+        Ok((client, timeout))
     }
 
-    /// How a call that never got an answer is worded (`#1358`).
+    /// How a call that never got an answer is worded (`#1358`, `#1428`).
     ///
     /// `reqwest` prints a timeout and a refused connection the same way — "error sending request
     /// for url (…)" — and the two send a person to opposite places: one to a service that is up and
@@ -116,14 +127,26 @@ impl Bank {
     /// against a 20 s key, stored its document anyway, and was reported as a bank that "did not
     /// answer", which reads as an outage. The timeout case also says what a timeout actually means
     /// — the request was abandoned client-side, so the bank may have finished the work.
-    fn transport(&self, call: &str, e: &reqwest::Error) -> String {
-        let secs = self.timeout.as_secs();
+    ///
+    /// `deadline` is the timeout of the client this call ran on, not `self.timeout`: `reflect`
+    /// raises its own to a floor, and quoting the configured 20 s there named a number the call
+    /// never used and a key that changes nothing about it.
+    fn transport(&self, call: &str, e: &reqwest::Error, deadline: Duration) -> String {
         if e.is_timeout() {
+            let secs = deadline.as_secs();
+            let configured = self.timeout.as_secs();
+            let whose = if secs > configured {
+                format!(
+                    "the floor this call runs with, not `[memory] bank_timeout_secs` \
+                     ({configured}s) — only a value above {secs}s would have waited longer"
+                )
+            } else {
+                "`[memory] bank_timeout_secs`".to_string()
+            };
             format!(
-                "{call}: the memory bank at {} did not answer within {secs}s (`[memory] \
-                 bank_timeout_secs`) — the request was abandoned from this side, and a bank that \
-                 was busy with it may still have stored it; check the bank's own log before \
-                 assuming it was lost",
+                "{call}: the memory bank at {} did not answer within {secs}s ({whose}) — the \
+                 request was abandoned from this side, and a bank that was busy with it may still \
+                 have stored it; check the bank's own log before assuming it was lost",
                 self.url
             )
         } else if e.is_connect() {
@@ -143,8 +166,16 @@ impl Bank {
     /// is down, a bank id that does not exist and a bank that answers garbage are three different
     /// sentences, and a caller that printed only "recall failed" would leave a person guessing at
     /// all three.
-    async fn json(&self, call: &str, request: reqwest::RequestBuilder) -> Result<Value, String> {
-        let response = request.send().await.map_err(|e| self.transport(call, &e))?;
+    async fn json(
+        &self,
+        call: &str,
+        request: reqwest::RequestBuilder,
+        deadline: Duration,
+    ) -> Result<Value, String> {
+        let response = request
+            .send()
+            .await
+            .map_err(|e| self.transport(call, &e, deadline))?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -166,12 +197,12 @@ impl Bank {
 
     /// `GET /health/ready`: does the server answer, and does it think it is ready?
     pub async fn ready(&self) -> Result<(), String> {
-        let response = self
-            .client()?
+        let (client, deadline) = self.client()?;
+        let response = client
             .get(format!("{}/health/ready", self.url))
             .send()
             .await
-            .map_err(|e| self.transport("memory ready", &e))?;
+            .map_err(|e| self.transport("memory ready", &e, deadline))?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         if status.is_success() {
@@ -194,11 +225,12 @@ impl Bank {
             "query": crate::redact::redact(query, &[]).text,
             "max_tokens": self.budget_tokens
         });
-        let client = self.client()?;
+        let (client, deadline) = self.client()?;
         let value = self
             .json(
                 "memory recall",
                 client.post(self.at("memories/recall")).json(&body),
+                deadline,
             )
             .await?;
         // `#978`: a 200 whose body lost `results` is not an empty bank. Reporting it as one
@@ -220,15 +252,14 @@ impl Bank {
     /// the caller shows it as prose because that is what it is.
     pub async fn reflect(&self, query: &str) -> Result<String, String> {
         let body = json!({ "query": crate::redact::redact(query, &[]).text });
-        // Not `self.timeout`: a reflect is a model loop over the bank's own store, not one query,
-        // and a 20-second cap turned the first attempt of every reflect on a busy server into a
-        // failure — seen live, before this line. The floor is the point; a larger configured
-        // timeout still wins.
-        let client = self.client_for(self.timeout.max(Duration::from_secs(120)))?;
+        // `REFLECT_FLOOR`: not `self.timeout`, because a 20-second cap turned the first attempt of
+        // every reflect on a busy server into a failure — seen live, before this line.
+        let (client, deadline) = self.client_for(self.timeout.max(REFLECT_FLOOR))?;
         let value = self
             .json(
                 "memory reflect",
                 client.post(self.at("reflect")).json(&body),
+                deadline,
             )
             .await?;
         value
@@ -267,11 +298,12 @@ impl Bank {
             })
             .collect();
         let body = json!({ "items": clean });
-        let client = self.client()?;
+        let (client, deadline) = self.client()?;
         let value = self
             .json(
                 "memory retain",
                 client.post(self.at("memories")).json(&body),
+                deadline,
             )
             .await?;
         if value.get("success").and_then(Value::as_bool) == Some(false) {
@@ -280,23 +312,36 @@ impl Bank {
                 self.url
             ));
         }
-        Ok(value
+        // `#1430`: a 200 that carries no count has not said what it wrote, and reporting
+        // `items.len()` for it invented a confirmation — the one direction that hides a lost
+        // write. `stats_of` refuses the same silent default for `total_nodes` (`#978`).
+        value
             .get("items_count")
             .and_then(Value::as_u64)
-            .unwrap_or(items.len() as u64) as usize)
+            .map(|count| count as usize)
+            .ok_or_else(|| {
+                format!(
+                    "memory retain: the memory bank at {} answered without `items_count` as a \
+                     number, so how many documents it wrote is unknown — a bank that took the \
+                     write may still have filed it; the body was {}",
+                    self.url,
+                    clip(&value.to_string(), 240)
+                )
+            })
     }
 
     /// `GET …/stats`: how much the bank holds. A 404 here is the one answer that names the bank
     /// rather than the server — there is no `GET` on the bank itself, only `PUT`/`PATCH`/`DELETE` —
     /// which is why `doctor` asks this and not `/health/ready`.
     pub async fn stats(&self) -> Result<Stats, String> {
-        let client = self.client()?;
+        let (client, deadline) = self.client()?;
         // `refresh=true`: the count is a cached recompute, and a `list` that reports the number
         // from before the last retain is a `list` that lies.
         let value = self
             .json(
                 "memory list",
                 client.get(format!("{}?refresh=true", self.at("stats"))),
+                deadline,
             )
             .await?;
         stats_of(&value)
@@ -691,6 +736,58 @@ mod tests {
         );
     }
 
+    /// `#1428`: the timeout sentence quoted `self.timeout`, not the deadline the call actually ran
+    /// on. A `reflect` raises its own to a 120 s floor, so it was reported as "did not answer
+    /// within 20s (`[memory] bank_timeout_secs`)" and the obvious next step — raising that key —
+    /// changed nothing.
+    #[tokio::test]
+    async fn a_timeout_quotes_the_deadline_the_call_ran_on() {
+        // A bank that accepts the connection, reads the request and never answers: a real client
+        // timeout, from a client whose own deadline is far below the one we report.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let e = client.get(&url).send().await.unwrap_err();
+        server.abort();
+        assert!(e.is_timeout(), "the fixture must produce a timeout: {e}");
+
+        // What `reflect` does: a client built on its floor, and the sentence quoting that floor.
+        let slow = bank(&url, "memory-test");
+        let sentence = slow.transport("memory reflect", &e, Duration::from_secs(120));
+        assert!(
+            sentence.contains("did not answer within 120s"),
+            "{sentence}"
+        );
+        assert!(
+            !sentence.contains("within 5s"),
+            "the configured key is not the deadline that ran: {sentence}"
+        );
+        assert!(
+            sentence.contains("floor"),
+            "the sentence has to say why the number is that number: {sentence}"
+        );
+        assert!(
+            sentence.contains("bank_timeout_secs"),
+            "and which key would have changed it: {sentence}"
+        );
+
+        // A call that ran on the configured timeout still names that key, unchanged.
+        let plain = slow.transport("memory recall", &e, Duration::from_secs(5));
+        assert!(plain.contains("did not answer within 5s"), "{plain}");
+        assert!(plain.contains("`[memory] bank_timeout_secs`"), "{plain}");
+        assert!(!plain.contains("floor"), "{plain}");
+    }
+
     #[tokio::test]
     async fn a_reflect_returns_the_banks_own_answer() {
         let (url, server) =
@@ -745,6 +842,52 @@ mod tests {
             assert!(err.contains("total_nodes"), "{body}: {err}");
             assert!(err.contains(&url), "the bank is named: {body}: {err}");
         }
+    }
+
+    /// `#1430`: a 200 that carries no `items_count` has not said what it wrote. Reporting
+    /// `items.len()` invented a confirmation the bank never gave, and a lost write is exactly the
+    /// case that hides behind it.
+    #[tokio::test]
+    async fn a_retain_that_answers_without_items_count_says_it_does_not_know() {
+        for body in [
+            r#"{"success":true}"#,
+            r#"{}"#,
+            r#"{"items_count":null}"#,
+            r#"{"items_count":"one"}"#,
+        ] {
+            let (url, server) = serve_once("200 OK", body).await;
+            let items = vec![RetainItem {
+                content: "one fact".into(),
+                context: None,
+                document_id: None,
+            }];
+            let err = bank(&url, "memory-test").retain(&items).await.unwrap_err();
+            let _ = server.await;
+            assert!(err.contains("without `items_count`"), "{body}: {err}");
+            assert!(
+                err.contains("unknown"),
+                "the sentence has to admit it does not know: {body}: {err}"
+            );
+            assert!(
+                err.contains("may still have filed it"),
+                "and that the write may have landed: {body}: {err}"
+            );
+            assert!(err.contains(&url), "the bank is named: {body}: {err}");
+        }
+
+        // A body that does carry the count is still read, so this is not a refusal of the call.
+        let (url, server) = serve_once(
+            "200 OK",
+            r#"{"success":true,"bank_id":"memory-test","items_count":2}"#,
+        )
+        .await;
+        let items = vec![RetainItem {
+            content: "one".into(),
+            context: None,
+            document_id: None,
+        }];
+        assert_eq!(bank(&url, "memory-test").retain(&items).await.unwrap(), 2);
+        let _ = server.await;
     }
 
     #[test]
