@@ -349,7 +349,7 @@ impl Tool for Patch {
             "patch {path}: {} line(s) → {} line(s){}",
             line_count(old).max(1),
             line_count(new),
-            if args["replace_all"].as_bool().unwrap_or(false) {
+            if crate::argtypes::as_bool(&args["replace_all"]) == Some(true) {
                 ", every occurrence"
             } else {
                 ""
@@ -361,7 +361,10 @@ impl Tool for Patch {
         let path_arg = str_arg(&args, "path")?;
         let old = str_arg(&args, "old_string")?;
         let new = str_arg(&args, "new_string")?;
-        let replace_all = args["replace_all"].as_bool().unwrap_or(false);
+        // `#1461`: `"replace_all": "True"` is the model asking for every occurrence, and this used
+        // to read it as `false` — the opposite, silently. A present value that is not a boolean is
+        // refused with the field named instead of defaulting.
+        let replace_all = crate::argtypes::bool_arg(&args, "replace_all")?;
 
         if old.is_empty() {
             return Err(ToolError::InvalidArgs(
@@ -620,6 +623,61 @@ mod tests {
             .unwrap();
         assert!(out.contains("2 edit(s)"), "{out}");
         assert_eq!(contents(dir.path(), "a.txt").await, "x = 9\ny = 2\nx = 9\n");
+    }
+
+    /// `#1461`: `"replace_all": "True"` is a model asking for every occurrence. `as_bool()` answers
+    /// `None` for a string and the reader defaulted that to `false`, so the call replaced the first
+    /// occurrence — the opposite of what was asked, silently, and reported as success.
+    #[tokio::test]
+    async fn a_replace_all_written_as_a_word_replaces_every_occurrence() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "x = 1\ny = 2\nx = 1\n").await;
+        let out = tool(dir.path())
+            .call(
+                json!({"path": "a.txt", "old_string": "x = 1", "new_string": "x = 9",
+                         "replace_all": "True"}),
+            )
+            .await
+            .expect("`True` is `true`");
+        assert!(out.contains("2 edit(s)"), "{out}");
+        assert_eq!(
+            contents(dir.path(), "a.txt").await,
+            "x = 9\ny = 2\nx = 9\n",
+            "the model's meaning was every occurrence"
+        );
+    }
+
+    /// The other half of `#1461`: a value that is not a boolean at all must fail loudly.
+    ///
+    /// The fixture has **one** occurrence on purpose: read as `false`, the unfixed tool would edit
+    /// that single match and answer success, so the model's ignored flag leaves no trace. A
+    /// two-occurrence fixture cannot prove this — it errors on the ambiguity, and that message
+    /// happens to mention `replace_all` too, which is a green test for the wrong reason.
+    #[tokio::test]
+    async fn a_replace_all_that_is_not_a_boolean_is_refused_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "x = 1\ny = 2\n";
+        write(dir.path(), "a.txt", before).await;
+        let err = tool(dir.path())
+            .call(
+                json!({"path": "a.txt", "old_string": "x = 1", "new_string": "x = 9",
+                         "replace_all": "maybe"}),
+            )
+            .await
+            .expect_err("an unreadable boolean is a wrong argument");
+        assert!(
+            err.to_string().contains("`replace_all`"),
+            "the refusal names the argument: {err}"
+        );
+        assert!(
+            err.to_string().contains("\"maybe\""),
+            "and the value the model wrote: {err}"
+        );
+        assert_eq!(
+            contents(dir.path(), "a.txt").await,
+            before,
+            "nothing was written on the way to the refusal"
+        );
     }
 
     /// `#367`: a needle of repeated lines matches at offsets that overlap each other, and

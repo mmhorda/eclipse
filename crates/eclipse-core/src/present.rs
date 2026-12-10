@@ -118,7 +118,11 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
         ),
         "patch" => {
             let path = arg(&args, "path").unwrap_or("a file");
-            let every = args["replace_all"].as_bool().unwrap_or(false);
+            // `#1461`: this is a presentation path, so there is no call to refuse — but the line has
+            // to agree with the one that ran. `present::call` is handed the JSON the model wrote
+            // (a transcript row, a recorded call), never the coerced value, so it reads the
+            // argument the way the dispatch pass does.
+            let every = crate::argtypes::as_bool(&args["replace_all"]) == Some(true);
             Call::new(
                 icon,
                 format!("Editing {path}{}", if every { ", every match" } else { "" }),
@@ -656,6 +660,18 @@ fn clock(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#1461`: a recorded call is drawn from the JSON the model wrote, never from the coerced
+    /// value, so this line has to read the argument the way the dispatch pass does — otherwise a
+    /// call that edits every occurrence is drawn as an ordinary patch.
+    #[test]
+    fn a_replace_all_written_as_a_word_draws_what_the_call_will_do() {
+        let drawn = call("patch", r#"{"path":"a.txt","replace_all":"True"}"#, None);
+        assert_eq!(drawn.words, "Editing a.txt, every match");
+        // A value the pass would leave alone is not claimed here either: the call will refuse it.
+        let drawn = call("patch", r#"{"path":"a.txt","replace_all":"maybe"}"#, None);
+        assert_eq!(drawn.words, "Editing a.txt");
+    }
 
     #[test]
     fn a_shell_call_is_a_phrase_and_a_whole_command() {
