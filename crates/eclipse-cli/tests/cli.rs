@@ -2105,10 +2105,13 @@ fn approval_ask_with_no_keyboard_defers_instead_of_declining() {
     );
 }
 
-/// `[cli] markdown = true` overrides the pipe-based default: piped output is markdown unless
-/// the config says otherwise, and ANSI is what rendering markdown actually means here.
+/// `#1415`: this test used to pin the opposite — `[cli] markdown = true` forcing ANSI through a
+/// pipe — while the manual promised what the renderer could not deliver: a pipe "you get the raw
+/// markdown source with no escape codes at all" (`docs/USER.md`). The setting can turn rendering
+/// *off*; it cannot turn a terminal on, because `markdown::render` emits SGR unconditionally and
+/// what a redirect captures has to stay readable (`docs/USER.md` on `markdown = true`).
 #[test]
-fn markdown_can_be_forced_on_even_when_stdout_is_a_pipe() {
+fn markdown_does_not_escape_a_pipe_even_when_the_config_forces_it() {
     let (base, server) = serve_one_reply("**bold** word");
     let home = tempfile::tempdir().unwrap();
     let out = run_against(home.path(), "[cli]\nmarkdown = true\n", &base);
@@ -2116,12 +2119,12 @@ fn markdown_can_be_forced_on_even_when_stdout_is_a_pipe() {
     assert!(out.status.success(), "{out:?}");
     let text = stdout(&out);
     assert!(
-        text.contains("\u{1b}[1m"),
-        "expected bold ANSI, got {text:?}"
+        !text.contains("\u{1b}["),
+        "a pipe gets characters, not escapes: {text:?}"
     );
     assert!(
-        !text.contains("**bold**"),
-        "markers should be rendered: {text:?}"
+        text.contains("**bold**"),
+        "the markers are what a reader of the redirected file can use: {text:?}"
     );
 }
 
