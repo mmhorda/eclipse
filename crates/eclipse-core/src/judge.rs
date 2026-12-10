@@ -310,7 +310,7 @@ fn contradicts_facts(reason: &str, facts: &[String]) -> bool {
     if present.is_empty() {
         return false;
     }
-    let paths = named_paths(reason);
+    let paths = reason_paths(reason);
     claims.iter().any(|(start, end)| {
         // The subject of the claim: the nearest path before it, else the nearest after it — the
         // order a sentence puts "`path` does not exist" and "does not exist yet … `path`" in.
@@ -350,7 +350,7 @@ fn claims_a_path_is_outside(reason: &str, lowered: &str, facts: &[String]) -> bo
     if inside.is_empty() {
         return false;
     }
-    let paths = named_paths(reason);
+    let paths = reason_paths(reason);
     OUTSIDE.iter().any(|phrase| {
         lowered.match_indices(phrase).any(|(start, _)| {
             let end = start + phrase.len();
@@ -370,19 +370,36 @@ fn claims_a_path_is_outside(reason: &str, lowered: &str, facts: &[String]) -> bo
 ///
 /// A fact line names a path and a reason only *mentions* paths, so which one a refusal is about has
 /// to be recovered from the sentence: [`contradicts_facts`] takes the nearest one to the claim.
+///
+/// This reading is for a *command*: `log` is a program, not the file a fact named.
 pub(crate) fn named_paths(reason: &str) -> Vec<(usize, String)> {
+    named_paths_in(reason, false)
+}
+
+/// The paths a *reason* names (`#1374`).
+///
+/// Same scan, one difference: a reason writes the file it is talking about in backticks, and the
+/// name may carry neither a `/` nor a `.` — `Makefile`, `LICENSE`. Dropping those left the absence
+/// claim to be handed to the nearest path that survived the scan, which is a file the denial only
+/// mentioned in passing; cannot patch `src/main.rs` because `Makefile` does not exist then read as
+/// a contradiction of the fact that `src/main.rs` exists.
+fn reason_paths(reason: &str) -> Vec<(usize, String)> {
+    named_paths_in(reason, true)
+}
+
+fn named_paths_in(reason: &str, quoted_is_a_path: bool) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut start = 0;
     for (i, c) in reason.char_indices() {
         if !c.is_whitespace() {
             continue;
         }
-        if let Some(path) = path_token(&reason[start..i]) {
+        if let Some(path) = path_token(&reason[start..i], quoted_is_a_path) {
             out.push((start, path));
         }
         start = i + c.len_utf8();
     }
-    if let Some(path) = path_token(&reason[start..]) {
+    if let Some(path) = path_token(&reason[start..], quoted_is_a_path) {
         out.push((start, path));
     }
     out
@@ -391,8 +408,11 @@ pub(crate) fn named_paths(reason: &str) -> Vec<(usize, String)> {
 /// One word as a path, when it can be one: punctuation trimmed, a leading `./` dropped.
 ///
 /// A word with neither `/` nor `.` is not a path — that is what keeps `catalog` from being the fact
-/// `log` — and a word that is only dots is punctuation wearing a path's clothes.
-fn path_token(word: &str) -> Option<String> {
+/// `log` — unless it is a word in backticks, which is how this tree has always marked a path
+/// (`#1374`; the fact lines themselves are written the same way). A word that is only dots is
+/// punctuation wearing a path's clothes.
+fn path_token(word: &str, quoted_is_a_path: bool) -> Option<String> {
+    let quoted = quoted_is_a_path && word.contains('`');
     let trimmed = word.trim_matches(|c: char| {
         !(c.is_alphanumeric() || c == '/' || c == '.' || c == '_' || c == '-')
     });
@@ -401,7 +421,7 @@ fn path_token(word: &str) -> Option<String> {
         .unwrap_or(trimmed)
         .trim_end_matches('.');
     if path.is_empty()
-        || !(path.contains('/') || path.contains('.'))
+        || !(quoted || path.contains('/') || path.contains('.'))
         || path.chars().all(|c| c == '.')
     {
         return None;
@@ -677,7 +697,10 @@ impl Approver for Judge<'_> {
                 call.tool.clone(),
                 format!("{} — {why}", call.summary),
                 call.args.clone(),
-            );
+            )
+            // `#1381`: the card that reaches the person still says what the filesystem said, which
+            // is what the judge ruled on and what the person is being asked to overrule.
+            .with_facts(call.facts.clone());
             return self.inner.answer(&noted).await;
         }
         let ruling = self.consult(call).await;
@@ -704,7 +727,10 @@ impl Approver for Judge<'_> {
                     call.tool.clone(),
                     format!("{} — {why}", call.summary),
                     call.args.clone(),
-                );
+                )
+                // `#1381`: same card, same facts — an escalation is not a reason to forget what the
+                // filesystem answered about the paths this call names.
+                .with_facts(call.facts.clone());
                 return self.inner.answer(&noted).await;
             }
         };
@@ -1110,6 +1136,85 @@ mod tests {
         );
     }
 
+    /// `#1381`: an escalated call is still the same call, so the card it lands on keeps the facts
+    /// the judge ruled on. Both arms build a fresh `Pending` by hand, and both left the facts out.
+    #[tokio::test]
+    async fn an_escalated_card_keeps_the_facts_the_judge_was_given() {
+        let facts = vec!["`src/main.rs`: exists, 120 bytes, inside the workspace".to_string()];
+        // The judge's own ruling: `escalate` is a working judge doing its job, and the person is
+        // asked to settle what it would not.
+        let aux = std::sync::Arc::new(Scripted(std::sync::Mutex::new(vec![
+            "escalate: the diff is not in front of me".to_string(),
+        ])));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = aux;
+        let front = Front(std::sync::Mutex::new(Vec::new()));
+        let judge = Judge::new(
+            &aux,
+            "fix the failing test",
+            std::time::Duration::from_secs(5),
+            &front,
+        );
+        let mut patch = Pending::new(
+            "call_1",
+            "patch",
+            "patch src/main.rs".to_string(),
+            serde_json::json!({"path": "src/main.rs"}).to_string(),
+        );
+        patch.facts = facts.clone();
+        let answered = crate::tools::Approver::answer(&judge, &patch).await;
+        assert_eq!(answered.by, Decider::User, "{answered:?}");
+        {
+            let seen = front.0.lock().unwrap();
+            assert_eq!(seen.len(), 1, "the escalated call reaches the person once");
+            assert_eq!(
+                seen[0].facts, facts,
+                "the escalated card forgot what the filesystem said"
+            );
+            assert!(
+                seen[0].summary.contains("not in front of me"),
+                "the escalated card says why it is there: {}",
+                seen[0].summary
+            );
+        }
+
+        // The other arm: a standing refusal carried by a second carrier. Same card, same facts.
+        let aux = std::sync::Arc::new(Scripted(std::sync::Mutex::new(vec![
+            "deny: that write is outside the scope of the ask".to_string(),
+        ])));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = aux;
+        let front = Front(std::sync::Mutex::new(Vec::new()));
+        let judge = Judge::new(
+            &aux,
+            "fix the failing test",
+            std::time::Duration::from_secs(5),
+            &front,
+        );
+        let refused = Pending::new(
+            "call_2",
+            "write_file",
+            "write test-harness.js".to_string(),
+            serde_json::json!({"path": "test-harness.js", "content": "x"}).to_string(),
+        );
+        assert!(matches!(
+            crate::tools::Approver::answer(&judge, &refused)
+                .await
+                .decision,
+            Decision::Deny(_)
+        ));
+        let mut shell = Pending::new(
+            "call_3",
+            "shell",
+            "run node".to_string(),
+            serde_json::json!({"command": "node test-harness.js"}).to_string(),
+        );
+        shell.facts = facts.clone();
+        let _ = crate::tools::Approver::answer(&judge, &shell).await;
+        let seen = front.0.lock().unwrap();
+        assert_eq!(seen.len(), 1, "only the escalated call reaches the person");
+        assert_eq!(seen[0].tool, "shell");
+        assert_eq!(seen[0].facts, facts, "the refusal arm forgot the facts too");
+    }
+
     #[test]
     fn the_judge_is_given_the_call_and_the_ask_not_a_transcript() {
         let [system, user] = prompt("fix the failing test", &call());
@@ -1167,6 +1272,28 @@ mod tests {
         assert!(contradicts_facts(
             "`./src/main.rs` has not been created",
             &facts
+        ));
+    }
+
+    /// `#1374`: a reason names the file it is about in backticks, and that file may have no
+    /// extension at all. Dropping `Makefile` from the sentence left the absence claim next to
+    /// `src/main.rs`, a path the denial only mentioned, and escalated a valid refusal.
+    #[test]
+    fn an_extensionless_file_a_reason_names_is_the_subject_of_its_own_absence() {
+        let facts = vec!["`src/main.rs`: exists, 120 bytes".to_string()];
+        assert!(!contradicts_facts(
+            "cannot patch `src/main.rs` because `Makefile` does not exist",
+            &facts
+        ));
+        // The rule still fires when the extensionless file is the one the facts place on disk.
+        assert!(contradicts_facts(
+            "`Makefile` does not exist",
+            &["`Makefile`: exists, 40 bytes".to_string()]
+        ));
+        // ...and only a backticked word is a path: prose is still prose.
+        assert!(!contradicts_facts(
+            "the changelog does not exist",
+            &["`log`: exists, 10 bytes".to_string()]
         ));
     }
 
