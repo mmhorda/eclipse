@@ -2518,11 +2518,6 @@ enum CardKind {
     /// happened yet when this card is on screen — the grants are still there and the row is still
     /// open — and only the first button changes that.
     NewSession { archive: String },
-    /// The read-out a confirmed `/new` leaves behind (`#1463`, `#1476`): the model, provider and
-    /// context the new conversation answers on, and the one it filed. Nothing on it is a pick —
-    /// `✖ Close` is answered above, and every other press is stale — so it carries no state, and
-    /// model choice stays `/model`'s job rather than a step after the confirmation.
-    Session,
 }
 
 static CARDS: OnceLock<Mutex<HashMap<String, PendingCard>>> = OnceLock::new();
@@ -2682,17 +2677,13 @@ fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
 /// decision (`#1476`). No `✖ Close`: Cancel *is* the way out, and two buttons that both did nothing
 /// would be a card with a riddle in it.
 fn confirm_keyboard(token: &str) -> serde_json::Value {
-    keyboard_rows(&[
-        vec![("✅ Start a new session".to_string(), format!("{token}:0"))],
-        vec![("⛔ Cancel".to_string(), format!("{token}:1"))],
-    ])
-}
-
-/// The read-out's keyboard (`#1463`, `#1476`): the way out, and nothing else. The card is a
-/// welcome, not a wizard — a model picker under it is exactly the "chose your model now" step the
-/// confirmation was supposed to end, and `/model` is one command away when it *is* what you want.
-fn session_keyboard(token: &str) -> serde_json::Value {
-    keyboard_rows(&[vec![("✖ Close".to_string(), format!("{token}:x"))]])
+    // One decision, one row (`#1095`): the gate puts ✅ and ⛔ side by side because they answer a
+    // single question, and stacking them reads as two separate choices (`#1480`). The picker's
+    // one-per-row shape is for names, which are long; a yes/no is not.
+    keyboard_rows(&[vec![
+        ("✅ Start a new session".to_string(), format!("{token}:0")),
+        ("⛔ Cancel".to_string(), format!("{token}:1")),
+    ]])
 }
 
 /// A card's body: the header line, a blank line, then one fact per line (`#1463`, `#1476`). No
@@ -2793,31 +2784,29 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
     }
 }
 
-/// What a new conversation answers on (`#1463`): the title, then one fact per line, with the way to
-/// the standard close under it, and nothing else — model choice is `/model`'s job, not a step after
-/// a confirmation (`#1476`).
+/// What a new conversation answers on (`#1463`): the header, then one fact per line. A message,
+/// not a card (`#1480`): a read-out has nothing to press, so it mints no token, holds no slot, and
+/// wears no `✖ Close` — that button's only job was deleting a message Telegram deletes on a long
+/// press anyway.
 ///
 /// `session` is the id in force — `None` right after `/new`, because the message after it is what
 /// starts one — and `filed` is the conversation `/new` put away, named so `/resume` can reach it.
-async fn session_card(
+async fn session_readout(
     state: &Shared,
     bot_name: &str,
-    chat: i64,
     session: Option<&str>,
     filed: Option<&str>,
-) -> LaneAnswer {
+) -> Result<String, String> {
     let bots = state.bots();
     let agent = match bots.agent(bot_name) {
         Some(Ok(agent)) => agent,
-        Some(Err(why)) => return LaneAnswer::Text(format!("bot `{bot_name}` cannot run: {why}")),
-        None => return LaneAnswer::Text(format!("bot `{bot_name}` is not declared")),
+        Some(Err(why)) => return Err(format!("bot `{bot_name}` cannot run: {why}")),
+        None => return Err(format!("bot `{bot_name}` is not declared")),
     };
-    let Some(token) = card_token() else {
-        return LaneAnswer::Text("could not draw a card: no token".to_string());
-    };
-    // The title when the store has one; otherwise the two facts that make this card worth drawing
-    // — that it is a new conversation, and which bot is answering it. The header carries the card's
-    // type glyph, like every other card in the lane (`🔐` asks, `❓` questions, `⌛` expires).
+    // The title when the store has one; otherwise the two facts that make this read-out worth
+    // drawing — that it is a new conversation, and which bot is answering it. The header carries
+    // the type glyph the lane gives every message of a kind (`🔐` asks, `❓` questions, `⌛`
+    // expires), so a glance says which conversation this is.
     let title = format!(
         "🆕 {}",
         session
@@ -2830,21 +2819,7 @@ async fn session_card(
         // else in the lane can say it.
         facts.insert(0, format!("filed: {id} — /resume reaches it"));
     }
-    remember(
-        &token,
-        PendingCard {
-            bot: bot_name.to_string(),
-            kind: CardKind::Session,
-        },
-    );
-    LaneAnswer::Card {
-        text: card_body(&title, &facts),
-        markup: session_keyboard(&token),
-        slot: Some(CardSlot {
-            key: (bot_name.to_string(), chat.to_string()),
-            token,
-        }),
-    }
+    Ok(card_body(&title, &facts))
 }
 
 /// What a press needs to answer in the chat it came from (`#1095`): closing a card deletes it,
@@ -3109,24 +3084,19 @@ async fn press(
                         redraw: Some((said, no_keyboard())),
                     };
                 }
-                // The card that replaces the question is the read-out (`#1463`): one `✖ Close` on it
-                // deletes the last thing the answered card left on screen, so nothing is orphaned.
-                match session_card(&state, &card.bot, chat, None, Some(&archive)).await {
-                    LaneAnswer::Card { text, markup, slot } => {
-                        // The read-out carries buttons of its own, and the slot must name *its*
-                        // token or the `✖ Close` under it deletes nothing (`#1127`).
-                        if let Some(slot) = slot {
-                            retoken(&card.bot, chat, api_base, &slot.token);
-                        }
-                        Pressed {
-                            toast: "new session".to_string(),
-                            redraw: Some((text, markup)),
-                        }
-                    }
-                    LaneAnswer::Text(text) => Pressed {
-                        toast: text.clone(),
-                        redraw: Some((text, no_keyboard())),
-                    },
+                // The message the question left becomes the read-out (`#1463`), and it becomes a
+                // message again: a read-out has nothing to press, so it carries no card and no
+                // keyboard (`#1480`). The slot goes with the card — nothing here can be answered,
+                // and a live `✖ Close` was a button whose only job was deleting the message.
+                forget_card(&card.bot, chat, api_base);
+                let (toast, text) =
+                    match session_readout(&state, &card.bot, None, Some(&archive)).await {
+                        Ok(text) => ("new session".to_string(), text),
+                        Err(why) => (why.clone(), why),
+                    };
+                Pressed {
+                    toast,
+                    redraw: Some((text, no_keyboard())),
                 }
             }
             Some(1) => {
@@ -3146,10 +3116,6 @@ async fn press(
             }
             _ => stale_press(),
         },
-        // The read-out answers to `✖ Close` and nothing else (`#1476`), and that press never
-        // reaches here. A tap on it is a card that has already done what it offered, so it is
-        // stale by construction.
-        CardKind::Session => stale_press(),
     }
 }
 
@@ -8062,20 +8028,24 @@ allowed_chats = []
             "the card must name what it files: {:?}",
             card.text
         );
-        // The gate's glyph grammar, on the gate's kind of question (`#1476`): a yes and a no,
-        // not two lines of text.
+        // The gate's shape, on the gate's kind of question (`#1476`, `#1480`): one row, a yes and a
+        // no side by side — a decision, not two separate choices stacked down the chat.
+        let rows = card.markup.as_ref().expect("two answers under it")["inline_keyboard"]
+            .as_array()
+            .expect("a keyboard");
+        assert_eq!(rows.len(), 1, "the decision is one row: {card:?}");
+        assert_eq!(rows[0].as_array().map(Vec::len), Some(2), "{card:?}");
         assert_eq!(
             button_label(card, 0, 0).as_deref(),
             Some("✅ Start a new session"),
             "the confirm button carries the gate's yes glyph"
         );
         assert_eq!(
-            button_label(card, 1, 0).as_deref(),
+            button_label(card, 0, 1).as_deref(),
             Some("⛔ Cancel"),
             "the cancel carries the gate's no glyph"
         );
-        assert!(card.markup.is_some(), "two answers under it: {card:?}");
-        let cancel = button_in(card, 1, 0).expect("a cancel button");
+        let cancel = button_in(card, 0, 1).expect("a cancel button");
 
         let pressed = press(st.clone(), None, 42, &tg.base_url, &cancel).await;
         assert_eq!(pressed.toast, "the session is untouched");
@@ -8101,8 +8071,9 @@ allowed_chats = []
         forget_grants("nova", 42);
     }
 
-    /// `#1462` + `#1463`: the press that does confirm files the row, drops the grants, and leaves a
-    /// read-out in place of the question — one card, with the model picker and the standard close.
+    /// `#1462` + `#1463` + `#1480`: the press that does confirm files the row, drops the grants, and
+    /// leaves a read-out in place of the question — a message with the facts, and no buttons at all:
+    /// nothing on a read-out can be answered, so there is no card, no token and no close.
     #[tokio::test]
     async fn a_confirmed_new_files_the_row_and_draws_what_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -8163,34 +8134,14 @@ allowed_chats = []
             "the grants given for a filed session outlived it"
         );
 
-        // A welcome, not a wizard (`#1476`): one `✖ Close` and no model entry — choosing a model
-        // stays `/model`'s job, and the confirmation must not open a picker under it.
-        let rows = markup["inline_keyboard"]
-            .as_array()
-            .expect("a keyboard on the read-out");
-        assert_eq!(rows.len(), 1, "the read-out grew a step: {markup}");
-        assert_eq!(
-            rows[0][0]["text"].as_str(),
-            Some("✖ Close"),
-            "the read-out's only answer is the close: {markup}"
-        );
-        let close = rows[0][0]["callback_data"]
-            .as_str()
-            .expect("a Close button");
-        assert!(close.ends_with(":x"), "{close}");
-
-        // And the close under it deletes the message, because the slot followed the redraw.
-        let transport = Transport {
-            client: reqwest::Client::new(),
-            api_base: tg.base_url.clone(),
-            token: "111:test-secret".into(),
-            timeout: Duration::from_secs(2),
-        };
-        let closed = press(st.clone(), Some(transport), 42, &tg.base_url, close).await;
-        assert_eq!(closed.toast, "closed");
+        // A message, not a card (`#1480`): the read-out has nothing to press, so it carries no
+        // buttons at all — not a close, and certainly not a model picker (`#1476`).
         assert!(
-            !tg.deleted.lock().unwrap().is_empty(),
-            "the read-out stayed on screen with a dead button under it"
+            markup["inline_keyboard"]
+                .as_array()
+                .map(|rows| rows.is_empty())
+                .unwrap_or(false),
+            "a read-out grew a button: {markup}"
         );
     }
 
@@ -8200,10 +8151,9 @@ allowed_chats = []
     async fn the_card_says_whether_the_judge_or_the_person_answers_an_ask() {
         let dir = tempfile::tempdir().unwrap();
         let asked = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:1/v1");
-        let told = session_card(&asked, "nox", 42, None, None).await;
-        let LaneAnswer::Card { text: asking, .. } = told else {
-            panic!("no card for a declared bot");
-        };
+        let asking = session_readout(&asked, "nox", None, None)
+            .await
+            .expect("a read-out for a declared bot");
         assert!(
             asking.contains("approvals: ask"),
             "a box that asks the person says so: {asking}"
@@ -8233,10 +8183,9 @@ allowed_chats = []
         cfg.adapter = Some("telegram".into());
         cfg.token_env = Some("TG_TOKEN".into());
         asked.register_bot("judgebot", cfg, Ok(judging));
-        let told = session_card(&asked, "judgebot", 42, None, None).await;
-        let LaneAnswer::Card { text: judged, .. } = told else {
-            panic!("no card for the judged bot");
-        };
+        let judged = session_readout(&asked, "judgebot", None, None)
+            .await
+            .expect("a read-out for the judged bot");
         assert!(
             judged.contains("approvals: judge"),
             "a box whose aux route decides says judge: {judged}"

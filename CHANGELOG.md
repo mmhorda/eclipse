@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.29.2] — 2026-12-10
+
+### Fixed
+
+- `/new`'s confirmation puts `✅ Start a new session` and `⛔ Cancel` on one row — one decision, the
+  gate's shape (`#1095`) — and the read-out that replaces it is a message, not a card: no token, no
+  slot, no live `✖ Close` whose only job was deleting a message Telegram deletes on a long press
+  (`#1480`).
+
 ## [0.29.1] — 2026-12-10
 
 ### Fixed
