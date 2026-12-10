@@ -49,6 +49,23 @@ pub const CODE_NUMBER: (u8, u8, u8) = (222, 176, 112);
 pub const CODE_FUNC: (u8, u8, u8) = (126, 176, 199);
 pub const CODE_TYPE: (u8, u8, u8) = (222, 200, 160);
 
+/// The pane's one colour per kind of file (`#1350`).
+///
+/// A name in a listing is scanned before it is read. Drawn entirely in `--fg`, twelve entries make
+/// a person parse every row to find the one they want; a directory of voice notes and a directory
+/// of renders looked identical. Five kinds get a colour and **everything else keeps `--fg`**,
+/// because a colour per extension is confetti and a colour that means nothing is worse than none.
+///
+/// These are read as a set: each clears 3:1 on the page and on a panel, no two are the same, and
+/// none is the body colour — a name whose kind nobody classifies has to look unremarkable rather
+/// than like a sixth kind. They sit in the palette's own temperature on purpose: a kind colour is
+/// part of this product, not a sticker on it.
+pub const KIND_DIR: (u8, u8, u8) = (150, 176, 196);
+pub const KIND_IMAGE: (u8, u8, u8) = (198, 150, 210);
+pub const KIND_AUDIO: (u8, u8, u8) = (216, 174, 100);
+pub const KIND_VIDEO: (u8, u8, u8) = (206, 132, 132);
+pub const KIND_CODE: (u8, u8, u8) = (145, 188, 150);
+
 /// The dashboard's surfaces: the page, a raised block, a hairline, and the row under the pointer.
 pub const BG: (u8, u8, u8) = (17, 20, 24);
 pub const PANEL: (u8, u8, u8) = (26, 31, 38);
@@ -139,6 +156,40 @@ mod tests {
                     tokens[i].1, tokens[j].1,
                     "{} and {} are the same colour",
                     tokens[i].0, tokens[j].0
+                );
+            }
+        }
+    }
+
+    /// `#1350`: the pane's kind colours are read as a set. Each has to clear the 3:1 mark floor on
+    /// the page and on a panel, no two may be one colour, and none may be the body colour — the
+    /// unknown kind is drawn in `--fg`, so a kind colour that reached `FG` would make "we do not
+    /// know" look like a kind of its own.
+    #[test]
+    fn the_file_kinds_are_readable_and_distinct() {
+        let kinds = [
+            ("dir", KIND_DIR),
+            ("image", KIND_IMAGE),
+            ("audio", KIND_AUDIO),
+            ("video", KIND_VIDEO),
+            ("code", KIND_CODE),
+        ];
+        for (name, colour) in kinds {
+            let on_page = contrast(colour, BG);
+            assert!(on_page >= 3.0, "{name} on the page: {on_page:.2}:1");
+            let on_panel = contrast(colour, PANEL);
+            assert!(on_panel >= 3.0, "{name} on a panel: {on_panel:.2}:1");
+            assert_ne!(
+                colour, FG,
+                "{name} is the body colour, and the body colour is what an unknown kind wears"
+            );
+        }
+        for i in 0..kinds.len() {
+            for j in i + 1..kinds.len() {
+                assert_ne!(
+                    kinds[i].1, kinds[j].1,
+                    "{} and {} are the same colour",
+                    kinds[i].0, kinds[j].0
                 );
             }
         }

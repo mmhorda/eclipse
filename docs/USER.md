@@ -2743,6 +2743,26 @@ time, from `GET /api/fs/list`, with a preview and a download for a file. Nothing
 three routes behind it answer `GET` and nothing else — so a pane that shows a bad edit can be looked
 at without being the place it gets fixed.
 
+**The width is yours.** It opens between a third and a half of the window and the handle on its
+inner edge drags it wider, up to half the screen; the arrow keys move the same handle, and the width
+is remembered per browser beside the open state. On a narrow screen — under 1000 px — it stops
+squeezing the transcript and floats over the page instead, and the handle goes away.
+
+**A row is a line of a table, not a sentence.** Each one carries a mark for what kind of thing it
+is, its name, its size and the date it changed: today is a time, yesterday is a word, the rest of the
+year is a date, and anything older carries its year. Sizes are `726 KB` rather than `743948 B`, and
+the exact byte count and the absolute time are in the row's tooltip. The header under `workspace`
+names the directory the pane is reading and counts what is in it. There is one sort — the
+directories, then the names — because a sort control is not worth a header row that has to be read
+before the listing is.
+
+**A name is coloured by its kind**: a directory, a picture, an audio file, a video, and source or
+config code each have their own colour, and everything else keeps the ordinary body colour — a
+colour per extension would be confetti, and a colour that means nothing is worse than none. The
+mark beside the name says the same thing, so the pane still reads in a greyscale screenshot and for
+a reader who cannot tell two hues apart. The colours are not the page's own: they are entries in the
+same palette table the terminal draws from, which is why a kind looks the same in both.
+
 It refuses more than the workspace boundary: `.env` and its variants, and every path in
 `tools.shell_isolate_hide` (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A **symlink is
 shown as a link and never followed** — the reader resolves the path it actually opens, so a link

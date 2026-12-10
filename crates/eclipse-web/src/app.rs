@@ -2041,7 +2041,8 @@ fn palette_css() -> String {
          --fg:{}; --dim:{}; --faint:{}; --rule:{}; \
          --accent:{}; --user:{}; --ok:{}; --warn:{}; --bad:{}; --ink:{}; \
          --k-keyword:{}; --k-string:{}; --k-comment:{}; --k-number:{}; --k-func:{}; \
-         --k-type:{}; }}",
+         --k-type:{}; \
+         --kind-dir:{}; --kind-image:{}; --kind-audio:{}; --kind-video:{}; --kind-code:{}; }}",
         rgb(p::BG),
         rgb(p::PANEL),
         rgb(p::LINE),
@@ -2065,6 +2066,11 @@ fn palette_css() -> String {
         rgb(p::CODE_NUMBER),
         rgb(p::CODE_FUNC),
         rgb(p::CODE_TYPE),
+        rgb(p::KIND_DIR),
+        rgb(p::KIND_IMAGE),
+        rgb(p::KIND_AUDIO),
+        rgb(p::KIND_VIDEO),
+        rgb(p::KIND_CODE),
     )
 }
 
@@ -11251,6 +11257,59 @@ mod tests {
         assert!(
             html.contains(&format!("class=\"name\" title=\"{long}\">")),
             "the server's own row carries the whole title in the attribute"
+        );
+    }
+
+    /// `#1350`: the pane's five kinds come from `eclipse_core::palette` and are handed to the page as
+    /// custom properties, beside the accent and the token colours. A sixth entry would be a colour
+    /// for "we do not know", so there is none: the unknown kind wears `--fg`.
+    #[test]
+    fn the_pane_kinds_are_a_column_of_the_table() {
+        use eclipse_core::palette as p;
+        let css = palette_css();
+        for (name, c) in [
+            ("dir", p::KIND_DIR),
+            ("image", p::KIND_IMAGE),
+            ("audio", p::KIND_AUDIO),
+            ("video", p::KIND_VIDEO),
+            ("code", p::KIND_CODE),
+        ] {
+            assert!(
+                css.contains(&format!("--kind-{name}:rgb({}, {}, {})", c.0, c.1, c.2)),
+                "--kind-{name} arrives from the table"
+            );
+        }
+        assert!(
+            !css.contains("--kind-other"),
+            "a kind nobody classifies wears the body colour, not a colour of its own"
+        );
+    }
+
+    /// `#1350`: a row says what kind of thing it is twice — in the colour and in a mark — because the
+    /// colour is the one cue a greyscale screenshot and a colour-blind reader both lose. The marks
+    /// are elements rather than `::before` content, so a test (and a screen reader's neighbour) can
+    /// read them back.
+    #[test]
+    fn a_workspace_row_carries_its_kind_twice() {
+        for kind in ["dir", "image", "audio", "video", "code"] {
+            assert!(
+                INDEX_HTML.contains(&format!(
+                    "#filestree .k-{kind} .name {{ color:var(--kind-{kind}); }}"
+                )),
+                "{kind} names are coloured from the table's property"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("mark.className = 'mark';")
+                && INDEX_HTML.contains("mark.setAttribute('aria-hidden', 'true');"),
+            "the mark is a real element with the character in it, not a pseudo-element"
+        );
+        // The size and the date are not coloured: six colours in the right-hand column would stop it
+        // reading as one column.
+        assert!(INDEX_HTML.contains("#filestree .size, #filestree .when { color:var(--faint);"));
+        assert!(
+            !INDEX_HTML.contains(".k-other .name"),
+            "an unclassified file keeps the body colour"
         );
     }
 

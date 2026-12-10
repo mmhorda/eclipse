@@ -206,10 +206,21 @@ fn list_dir(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
             more += 1;
             continue;
         }
+        // `#1350`: the row's date. `DirEntry::metadata` is the link's own (it does not follow), which
+        // is what a listing wants: a row that is about to be refused must not report the target's
+        // time. Seconds, not a formatted string — the page turns it into "08:12" or "yesterday" and
+        // only it knows the reader's clock.
+        let meta = entry.metadata().ok();
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
         entries.push(serde_json::json!({
             "name": name,
             "kind": kind,
-            "size": entry.metadata().map(|m| m.len()).unwrap_or(0),
+            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            "mtime": mtime,
         }));
     }
     entries.sort_by(|a, b| {
@@ -219,6 +230,9 @@ fn list_dir(scope: &Scope, asked: &str) -> Result<serde_json::Value, String> {
     });
     Ok(serde_json::json!({
         "path": asked,
+        // `#1350`: the pane's header names the directory it is reading. A pane that says only
+        // "workspace" cannot answer the first question a person asks it when two installs disagree.
+        "root": scope.root.display().to_string(),
         "entries": entries,
         "more": more,
         "truncated": more > 0,
@@ -679,6 +693,40 @@ mod tests {
             root: dir.to_path_buf(),
             hidden: Vec::new(),
         }
+    }
+
+    /// `#1350`: a row's date, and the root the header names. The page draws "08:12" or "yesterday"
+    /// from a number of seconds, so the listing has to carry one — and the exact bytes stay beside
+    /// it, because a humanised size is a summary and the tooltip is where the figure is proved.
+    #[test]
+    fn a_listing_carries_each_rows_mtime_and_the_root_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
+        let scope = scope_for(dir.path());
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let listing = list_dir(&scope, ".").expect("a listing");
+        let entry = listing["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|e| e["name"] == "note.txt")
+            .expect("the file is listed");
+
+        let mtime = entry["mtime"].as_u64().expect("a mtime in seconds");
+        assert!(
+            mtime >= before - 5 && mtime <= before + 5,
+            "the row's date is the file's, not the build's: {mtime} against {before}"
+        );
+        assert_eq!(entry["size"], 6, "and the exact size is still there");
+        assert_eq!(
+            listing["root"].as_str(),
+            Some(dir.path().display().to_string().as_str()),
+            "the header can name the directory it is reading"
+        );
     }
 
     /// `#943`: the page refuses `.env` by name, so it has to refuse a link that carries the same
