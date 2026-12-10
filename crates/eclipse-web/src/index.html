@@ -1328,7 +1328,7 @@
       <button id="plus" type="button" aria-haspopup="menu" aria-expanded="false"
               aria-label="Attach a file, a path or a link" title="attach: file, path or link">+</button>
       <div id="attachmenu" role="menu" aria-label="Attach" hidden>
-        <button type="button" role="menuitem" data-attach="file"><b>file…</b><span>read here, sent with the turn</span></button>
+        <button type="button" role="menuitem" data-attach="file"><b>file…</b><span>text is read here; a document or a video is stored and sent by path</span></button>
         <button type="button" role="menuitem" data-attach="path"><b>path…</b><span>a file on this machine: the agent reads it</span></button>
         <button type="button" role="menuitem" data-attach="url"><b>link…</b><span>a page: the agent fetches it</span></button>
         <button type="button" role="menuitem" data-attach="image"
@@ -5681,10 +5681,10 @@
     // `#963`/`#1006`: a spreadsheet range, or rich text from a word processor, arrives with an
     // image *beside* `text/plain`. The picture branch used to run first and return, so the text was
     // dropped — take the picture path only when there is no text at all.
-    const pictures = Array.from((data && data.files) || []).filter(f => f.type && f.type.startsWith('image/'));
-    if (pictures.length && !text) {
+    const files = Array.from((data && data.files) || []);
+    if (files.length && !text) {
       e.preventDefault();
-      attachPictures(pictures);
+      attachFiles(files);
       return;
     }
     if (!text || fitsInline(text)) return;   // a path or a sentence lands where the caret is
@@ -5712,6 +5712,17 @@
   // Base64 inflates by 4/3, so 15 MiB stays under CHAT_BODY_LIMIT while longer files on disk use
   // the `transcribe` tool directly.
   const AUDIO_MAX_BYTES = 15 * 1024 * 1024;
+  // `#1349`: a document, an archive or a video is a `file` — the server writes it into the
+  // attachments store and the turn carries its path. 16 MiB decoded is the server's own cap, and
+  // one turn carries at most that much in files, because the base64 body is the real limit.
+  const FILE_MAX_BYTES = 16 * 1024 * 1024;
+  const TURN_FILE_MAX_BYTES = 16 * 1024 * 1024;
+  // A drop or a paste is routed by kind instead of being refused: the four doors a file can take.
+  const AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'opus', 'flac', 'm4a', 'aac', 'weba'];
+  const TEXT_EXTS = ['txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'toml', 'yaml', 'yml', 'ini',
+    'cfg', 'conf', 'log', 'rs', 'py', 'js', 'ts', 'tsx', 'jsx', 'html', 'htm', 'css', 'sh', 'bash',
+    'sql', 'xml', 'go', 'c', 'h', 'cpp', 'hpp', 'java', 'rb', 'php', 'lua', 'zig', 'nix', 'diff',
+    'patch', 'srt', 'vtt'];
   const attached = [];
   const attachFile = document.getElementById('attachfile');
   const pictureInput = document.getElementById('attachpicture');
@@ -5731,6 +5742,7 @@
         ? a.name + ' · ' + a.value.length + ' chars'
         : a.kind === 'image' ? 'picture: ' + a.name
         : a.kind === 'audio' ? 'audio: ' + a.name
+        : a.kind === 'file' ? 'file: ' + a.name
         : a.kind === 'path' ? 'path: ' + a.value : 'link: ' + a.value;
       const x = document.createElement('button');
       x.type = 'button';
@@ -5801,29 +5813,12 @@
     }
   }
 
-  attachFile.addEventListener('change', async e => {
-    const f = e.target.files && e.target.files[0];
+  // `#1349`: the picker is the fourth door, and it routes by kind like the other three — a PDF
+  // chosen here becomes a stored `file` rather than a complaint about text.
+  attachFile.addEventListener('change', e => {
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!f) return;
-    if (f.size > ATTACH_MAX_CHARS) {
-      status.textContent = f.name + ' is ' + f.size + ' bytes and the limit is ' + ATTACH_MAX_CHARS +
-        ' — attach it as a path instead and the agent reads the part it needs';
-      return;
-    }
-    let text;
-    try { text = await f.text(); } catch (err) {
-      status.textContent = f.name + ' could not be read as text: ' + err;
-      return;
-    }
-    if (text.length > ATTACH_MAX_CHARS) {
-      status.textContent = f.name + ' is ' + text.length + ' characters and the limit is ' + ATTACH_MAX_CHARS +
-        ' — attach it as a path instead';
-      return;
-    }
-    attached.push({ kind: 'text', name: f.name, value: text });
-    renderAttached();
-    status.textContent = 'attached ' + f.name + ' · ' + text.length + ' chars';
-    input.focus();
+    attachFiles(files);
   });
 
   // One way in for a picture, three doors (#963): the picker, a file dropped on the composer, and
@@ -5854,88 +5849,160 @@
     if (!carriesFiles(e)) return;
     e.preventDefault();
     markDrop(false);
-    attachPictures(e.dataTransfer.files);
+    attachFiles(e.dataTransfer.files);
   });
 
-  // 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
-  // sentence rather than a request that dies halfway. Several files are all attached, in order.
-  async function attachPictures(files) {
-    // One type check for every door — the picker, a drop and the clipboard — and it runs before the
-    // cap and before `FileReader`, because a non-picture under the cap used to be read whole into a
-    // data URL and only then refused (#984).
-    const offered = Array.from(files || []);
-    const pictures = offered.filter(f => f.type && f.type.startsWith('image/'));
-    if (offered.length && !pictures.length) {
-      status.textContent = (offered[0].name || 'that file') + ' is not a picture; the drop carries ' +
-        PICTURE_TYPES.join(', ');
-    }
+  /// Which door a file takes (`#1349`).
+  ///
+  /// A drop used to reach the picture door and nothing else, so an `.mp3` came back as "is not a
+  /// picture" and a PDF had nowhere to go at all. The type is the browser's; when it has none — a
+  /// dropped `.mp3` from some file managers — the extension decides, because that is the only
+  /// signal left and guessing from content would mean reading the bytes here.
+  function kindOf(f) {
+    const mime = (f.type || '').toLowerCase();
+    const ext = ((f.name || '').split('.').pop() || '').toLowerCase();
+    if (PICTURE_TYPES.includes(mime)) return 'image';
+    if (mime.startsWith('audio/') || AUDIO_EXTS.includes(ext)) return 'audio';
+    if (mime.startsWith('text/') || TEXT_EXTS.includes(ext)) return 'text';
+    return 'file';
+  }
+
+  /// One door for every door: a drop, a paste and each picker route by kind here and nowhere else,
+  /// so a rule cannot drift from its copy. Each `add` pushes one chip and hands back the sentence
+  /// to show, or '' when it already said what went wrong.
+  async function attachFiles(files) {
     let last = '';
-    for (const f of pictures) {
-      // A clipboard screenshot has no name at all, and the chip is what tells a person which
-      // picture they are sending.
-      const name = f.name || 'pasted image';
-      if (f.size > PICTURE_MAX_BYTES) {
-        status.textContent = name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
-          Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
-        continue;
+    let turnFiles = attached
+      .filter(a => a.kind === 'file')
+      .reduce((sum, a) => sum + (a.bytes || 0), 0);
+    for (const f of Array.from(files || [])) {
+      const kind = kindOf(f);
+      if (kind === 'image') last = await addPicture(f);
+      else if (kind === 'audio') last = await addAudio(f);
+      else if (kind === 'text') last = await addText(f);
+      else {
+        const said = await addFile(f, turnFiles);
+        if (typeof said === 'object') last = said.said, turnFiles = said.turnFiles;
+        else last = said;
       }
-      let url;
-      try {
-        url = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = () => reject(reader.error || 'could not read it');
-          reader.readAsDataURL(f);
-        });
-      } catch (err) {
-        status.textContent = name + ' could not be read: ' + err;
-        continue;
-      }
-      const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
-      if (!PICTURE_TYPES.includes(mime)) {
-        status.textContent = name + ' is ' + (mime || 'an unknown type') +
-          '; this build carries ' + PICTURE_TYPES.join(', ');
-        continue;
-      }
-      attached.push({ kind: 'image', name, value: url });
-      last = 'attached picture: ' + name + ' · ' + Math.round(f.size / 1024) + ' KB';
     }
     renderAttached();
     if (last) status.textContent = last;
     input.focus();
   }
 
+  /// The bytes as a `data:` URL, or a sentence. One reader for every kind: the picture, audio and
+  /// file doors differ in what they accept, never in how they read.
+  function readDataUrl(f) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error || 'could not read it');
+      reader.readAsDataURL(f);
+    });
+  }
+
+  /// 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
+  /// sentence rather than a request that dies halfway.
+  async function addPicture(f) {
+    const name = f.name || 'pasted image';
+    if (f.size > PICTURE_MAX_BYTES) {
+      status.textContent = name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
+        Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
+      return '';
+    }
+    let url;
+    try { url = await readDataUrl(f); } catch (err) {
+      status.textContent = name + ' could not be read: ' + err;
+      return '';
+    }
+    const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
+    if (!PICTURE_TYPES.includes(mime)) {
+      status.textContent = name + ' is ' + (mime || 'an unknown type') +
+        '; this build carries ' + PICTURE_TYPES.join(', ');
+      return '';
+    }
+    attached.push({ kind: 'image', name, value: url });
+    return 'attached picture: ' + name + ' · ' + Math.round(f.size / 1024) + ' KB';
+  }
+
+  /// `#648`: audio rides to the transcribe route and comes back as a labelled transcript block.
+  async function addAudio(f) {
+    const name = f.name || 'audio';
+    if (f.size > AUDIO_MAX_BYTES) {
+      status.textContent = name + ' is ' + Math.round(f.size / (1024 * 1024)) +
+        ' MB and a browser audio attach may be ' + Math.round(AUDIO_MAX_BYTES / (1024 * 1024)) +
+        ' MB — use the transcribe tool on a workspace path instead';
+      return '';
+    }
+    let url;
+    try { url = await readDataUrl(f); } catch (err) {
+      status.textContent = name + ' could not be read: ' + err;
+      return '';
+    }
+    attached.push({ kind: 'audio', name, value: url });
+    return 'attached audio: ' + name + ' · ' + Math.round(f.size / 1024) + ' KB';
+  }
+
+  /// Text under the inline cap is read here and travels in the turn; over it, the sentence names
+  /// the cap and the remedy, because a 4 MB log pasted into a message is a turn nobody can afford.
+  async function addText(f) {
+    if (f.size > ATTACH_MAX_CHARS) {
+      status.textContent = f.name + ' is ' + f.size + ' bytes and text read here may be ' +
+        ATTACH_MAX_CHARS + ' — attach it as a path instead and the agent reads the part it needs';
+      return '';
+    }
+    let text;
+    try { text = await f.text(); } catch (err) {
+      status.textContent = f.name + ' could not be read as text: ' + err;
+      return '';
+    }
+    if (text.length > ATTACH_MAX_CHARS) {
+      status.textContent = f.name + ' is ' + text.length + ' characters and the limit is ' +
+        ATTACH_MAX_CHARS + ' — attach it as a path instead';
+      return '';
+    }
+    attached.push({ kind: 'text', name: f.name, value: text });
+    return 'attached ' + f.name + ' · ' + text.length + ' chars';
+  }
+
+  /// `#1349`: everything else — a PDF, a deck, a zip, a video — is a `file`. The bytes go to the
+  /// store once and the turn carries the path, so the bytes are not re-sent with every later turn.
+  async function addFile(f, turnFiles) {
+    const name = f.name || 'file';
+    if (f.size > FILE_MAX_BYTES) {
+      status.textContent = name + ' is ' + Math.round(f.size / (1024 * 1024)) + ' MB and one file may be ' +
+        Math.round(FILE_MAX_BYTES / (1024 * 1024)) + ' MB';
+      return '';
+    }
+    if (turnFiles + f.size > TURN_FILE_MAX_BYTES) {
+      status.textContent = name + ' would put this turn over ' +
+        Math.round(TURN_FILE_MAX_BYTES / (1024 * 1024)) + ' MB of files — send it in its own turn';
+      return '';
+    }
+    let url;
+    try { url = await readDataUrl(f); } catch (err) {
+      status.textContent = name + ' could not be read: ' + err;
+      return '';
+    }
+    attached.push({ kind: 'file', name, value: url, bytes: f.size });
+    return { said: 'attached file: ' + name + ' · ' + Math.round(f.size / 1024) +
+      ' KB — stored when you send it, and the agent gets its path', turnFiles: turnFiles + f.size };
+  }
+
   pictureInput.addEventListener('change', e => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
-    attachPictures(files);
+    attachFiles(files);
   });
 
-  audioInput.addEventListener('change', async e => {
-    const f = e.target.files && e.target.files[0];
+  // The audio door keeps its own `accept` so the picker offers audio first, but the routing is the
+  // same one a drop takes (`#1349`): a person who picks a video from it gets a `file`, not a
+  // complaint.
+  audioInput.addEventListener('change', e => {
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!f) return;
-    if (f.size > AUDIO_MAX_BYTES) {
-      status.textContent = f.name + ' is ' + Math.round(f.size / (1024 * 1024)) + ' MB and a browser audio attach may be ' +
-        Math.round(AUDIO_MAX_BYTES / (1024 * 1024)) + ' MB — use the transcribe tool on a workspace path instead';
-      return;
-    }
-    let url;
-    try {
-      url = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error || 'could not read it');
-        reader.readAsDataURL(f);
-      });
-    } catch (err) {
-      status.textContent = f.name + ' could not be read: ' + err;
-      return;
-    }
-    attached.push({ kind: 'audio', name: f.name, value: url });
-    renderAttached();
-    status.textContent = 'attached audio: ' + f.name + ' · ' + Math.round(f.size / 1024) + ' KB';
-    input.focus();
+    attachFiles(files);
   });
 
   plus.addEventListener('click', () => {
