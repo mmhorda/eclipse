@@ -2518,9 +2518,11 @@ enum CardKind {
     /// happened yet when this card is on screen — the grants are still there and the row is still
     /// open — and only the first button changes that.
     NewSession { archive: String },
-    /// What the new conversation answers on (`#1463`). `facts` is remembered rather than looked up
-    /// again, so the card a press redraws says what the message in the chat already says.
-    Session { title: String, facts: Vec<String> },
+    /// The read-out a confirmed `/new` leaves behind (`#1463`, `#1476`): the model, provider and
+    /// context the new conversation answers on, and the one it filed. Nothing on it is a pick —
+    /// `✖ Close` is answered above, and every other press is stale — so it carries no state, and
+    /// model choice stays `/model`'s job rather than a step after the confirmation.
+    Session,
 }
 
 static CARDS: OnceLock<Mutex<HashMap<String, PendingCard>>> = OnceLock::new();
@@ -2675,30 +2677,32 @@ fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
 }
 
 /// `/new`'s two answers (`#1462`): the press that files the conversation, and the one that leaves
-/// it alone. No `✖ Close`: Cancel *is* the way out, and two buttons that both did nothing would be
-/// a card with a riddle in it.
+/// it alone. Glyphs on both, because this card asks the same kind of question the approval gate
+/// does (`#1095`) and a bare `Cancel` beside a bare `Start` reads as two lines of text, not as a
+/// decision (`#1476`). No `✖ Close`: Cancel *is* the way out, and two buttons that both did nothing
+/// would be a card with a riddle in it.
 fn confirm_keyboard(token: &str) -> serde_json::Value {
     keyboard_rows(&[
-        vec![("Start a new session".to_string(), format!("{token}:0"))],
-        vec![("Cancel".to_string(), format!("{token}:1"))],
+        vec![("✅ Start a new session".to_string(), format!("{token}:0"))],
+        vec![("⛔ Cancel".to_string(), format!("{token}:1"))],
     ])
 }
 
-/// The session card's keyboard (`#1463`): the way to the model picker, and the way out.
+/// The read-out's keyboard (`#1463`, `#1476`): the way out, and nothing else. The card is a
+/// welcome, not a wizard — a model picker under it is exactly the "chose your model now" step the
+/// confirmation was supposed to end, and `/model` is one command away when it *is* what you want.
 fn session_keyboard(token: &str) -> serde_json::Value {
-    keyboard_rows(&[
-        vec![("Models".to_string(), format!("{token}:m"))],
-        vec![("✖ Close".to_string(), format!("{token}:x"))],
-    ])
+    keyboard_rows(&[vec![("✖ Close".to_string(), format!("{token}:x"))]])
 }
 
-/// A card's body: the title line, then one fact per line (`#1463`). No prose — a read-out that
-/// explains itself is a read-out nobody reads twice.
+/// A card's body: the header line, a blank line, then one fact per line (`#1463`, `#1476`). No
+/// prose — a read-out that explains itself is a read-out nobody reads twice — and the blank line is
+/// what makes the glyph'd header read as the card's own line rather than the first fact.
 fn card_body(title: &str, facts: &[String]) -> String {
     let mut out = title.to_string();
-    for fact in facts {
-        out.push('\n');
-        out.push_str(fact);
+    if !facts.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&facts.join("\n"));
     }
     out
 }
@@ -2790,7 +2794,8 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
 }
 
 /// What a new conversation answers on (`#1463`): the title, then one fact per line, with the way to
-/// the model picker and the standard close under it.
+/// the standard close under it, and nothing else — model choice is `/model`'s job, not a step after
+/// a confirmation (`#1476`).
 ///
 /// `session` is the id in force — `None` right after `/new`, because the message after it is what
 /// starts one — and `filed` is the conversation `/new` put away, named so `/resume` can reach it.
@@ -2811,10 +2816,14 @@ async fn session_card(
         return LaneAnswer::Text("could not draw a card: no token".to_string());
     };
     // The title when the store has one; otherwise the two facts that make this card worth drawing
-    // — that it is a new conversation, and which bot is answering it.
-    let title = session
-        .and_then(|id| state.store.title(id).ok().flatten())
-        .unwrap_or_else(|| format!("new session · {bot_name}"));
+    // — that it is a new conversation, and which bot is answering it. The header carries the card's
+    // type glyph, like every other card in the lane (`🔐` asks, `❓` questions, `⌛` expires).
+    let title = format!(
+        "🆕 {}",
+        session
+            .and_then(|id| state.store.title(id).ok().flatten())
+            .unwrap_or_else(|| format!("new session · {bot_name}"))
+    );
     let mut facts = eclipse_web::verb::session_facts(state, agent.as_ref(), session);
     if let Some(id) = filed {
         // First, because it is the one line about the conversation that just ended and nobody
@@ -2825,10 +2834,7 @@ async fn session_card(
         &token,
         PendingCard {
             bot: bot_name.to_string(),
-            kind: CardKind::Session {
-                title: title.clone(),
-                facts: facts.clone(),
-            },
+            kind: CardKind::Session,
         },
     );
     LaneAnswer::Card {
@@ -3131,7 +3137,8 @@ async fn press(
                     toast: "the session is untouched".to_string(),
                     redraw: Some((
                         format!(
-                            "the session is untouched — `{archive}` is still open, and its grants too"
+                            "⛔ cancelled — the session is untouched: `{archive}` is still open, \
+                             and its grants too"
                         ),
                         no_keyboard(),
                     )),
@@ -3139,48 +3146,10 @@ async fn press(
             }
             _ => stale_press(),
         },
-        CardKind::Session { title, facts } => {
-            if choice != "m" {
-                return stale_press();
-            }
-            // `[Models]` draws the lane's existing picker (`#1463`), under a token of its own — and
-            // the conversation's slot follows it, or `✖ Close` deletes nothing (`#1127`).
-            match model_card(&state, &card.bot, chat).await {
-                LaneAnswer::Card { text, markup, slot } => {
-                    if let Some(slot) = slot {
-                        retoken(&card.bot, chat, api_base, &slot.token);
-                    }
-                    Pressed {
-                        toast: String::new(),
-                        redraw: Some((text, markup)),
-                    }
-                }
-                // The picker could not be drawn at all: the read-out stays, with the reason as the
-                // toast. The press took the card's token, so the card is remembered again under a
-                // fresh one — a read-out that turned into a sentence with nothing to press leaves
-                // the person with no way back.
-                LaneAnswer::Text(why) => {
-                    let Some(token) = card_token() else {
-                        return stale_press();
-                    };
-                    remember(
-                        &token,
-                        PendingCard {
-                            bot: card.bot.clone(),
-                            kind: CardKind::Session {
-                                title: title.clone(),
-                                facts: facts.clone(),
-                            },
-                        },
-                    );
-                    retoken(&card.bot, chat, api_base, &token);
-                    Pressed {
-                        toast: why,
-                        redraw: Some((card_body(&title, &facts), session_keyboard(&token))),
-                    }
-                }
-            }
-        }
+        // The read-out answers to `✖ Close` and nothing else (`#1476`), and that press never
+        // reaches here. A tap on it is a card that has already done what it offered, so it is
+        // stale by construction.
+        CardKind::Session => stale_press(),
     }
 }
 
@@ -3360,7 +3329,8 @@ async fn lane_command(
             );
             Some(LaneAnswer::Card {
                 text: format!(
-                    "Start a new session? This files **{named}** and drops the grants given for it."
+                    "🆕 Start a new session?\n\nFiles **{named}** and drops the grants given for \
+                     it; the next message starts the new one."
                 ),
                 markup: confirm_keyboard(&token),
                 slot: Some(CardSlot {
@@ -5417,8 +5387,8 @@ mod tests {
         adapters.shutdown();
 
         assert!(
-            sent[0].text.starts_with("Start a new session?"),
-            "`/new` has to ask first: {}",
+            sent[0].text.starts_with("🆕 Start a new session?"),
+            "`/new` has to ask first, in the lane's card grammar: {}",
             sent[0].text
         );
         assert_eq!(
@@ -5498,6 +5468,14 @@ mod tests {
         rows.get(row)?[col]["callback_data"]
             .as_str()
             .map(str::to_string)
+    }
+
+    /// The label printed on a card's button — what the person reads before pressing it. A card's
+    /// grammar is the label as much as the text (`#1476`), so the tests read both.
+    fn button_label(send: &RecordedSend, row: usize, col: usize) -> Option<String> {
+        let markup = send.markup.as_ref()?;
+        let rows = markup["inline_keyboard"].as_array()?;
+        rows.get(row)?[col]["text"].as_str().map(str::to_string)
     }
 
     /// Wait until the stub has recorded a card being rewritten, and hand back the edits.
@@ -8075,7 +8053,7 @@ allowed_chats = []
 
         let card = sent.last().expect("the answer to `/new`");
         assert!(
-            card.text.starts_with("Start a new session?"),
+            card.text.starts_with("🆕 Start a new session?"),
             "`/new` answered with a line instead of asking: {:?}",
             card.text
         );
@@ -8084,12 +8062,28 @@ allowed_chats = []
             "the card must name what it files: {:?}",
             card.text
         );
+        // The gate's glyph grammar, on the gate's kind of question (`#1476`): a yes and a no,
+        // not two lines of text.
+        assert_eq!(
+            button_label(card, 0, 0).as_deref(),
+            Some("✅ Start a new session"),
+            "the confirm button carries the gate's yes glyph"
+        );
+        assert_eq!(
+            button_label(card, 1, 0).as_deref(),
+            Some("⛔ Cancel"),
+            "the cancel carries the gate's no glyph"
+        );
         assert!(card.markup.is_some(), "two answers under it: {card:?}");
         let cancel = button_in(card, 1, 0).expect("a cancel button");
 
         let pressed = press(st.clone(), None, 42, &tg.base_url, &cancel).await;
         assert_eq!(pressed.toast, "the session is untouched");
         let said = pressed.redraw.expect("the card answers in place").0;
+        assert!(
+            said.starts_with("⛔ cancelled"),
+            "the cancel answers in the card's own grammar: {said}"
+        );
         assert!(said.contains("untouched"), "{said}");
         // Asserted on the store and the grant table, not on the sentence: the sentence is what the
         // code chose to say, and these two are what actually happened. `bot_session` is the lookup
@@ -8133,6 +8127,10 @@ allowed_chats = []
         assert_eq!(pressed.toast, "new session");
         let (text, markup) = pressed.redraw.expect("the card answers in place");
         assert!(
+            text.starts_with("🆕 new session · nox"),
+            "the read-out opens with the card's type glyph: {text}"
+        );
+        assert!(
             text.contains(&format!("filed: {id}")),
             "the confirm names what `/resume` reaches: {text}"
         );
@@ -8165,12 +8163,18 @@ allowed_chats = []
             "the grants given for a filed session outlived it"
         );
 
-        // `[Models]` and `✖ Close`, on the rows the pickers already use.
-        let models = markup["inline_keyboard"][0][0]["callback_data"]
-            .as_str()
-            .expect("a Models button");
-        assert!(models.ends_with(":m"), "{models}");
-        let close = markup["inline_keyboard"][1][0]["callback_data"]
+        // A welcome, not a wizard (`#1476`): one `✖ Close` and no model entry — choosing a model
+        // stays `/model`'s job, and the confirmation must not open a picker under it.
+        let rows = markup["inline_keyboard"]
+            .as_array()
+            .expect("a keyboard on the read-out");
+        assert_eq!(rows.len(), 1, "the read-out grew a step: {markup}");
+        assert_eq!(
+            rows[0][0]["text"].as_str(),
+            Some("✖ Close"),
+            "the read-out's only answer is the close: {markup}"
+        );
+        let close = rows[0][0]["callback_data"]
             .as_str()
             .expect("a Close button");
         assert!(close.ends_with(":x"), "{close}");
