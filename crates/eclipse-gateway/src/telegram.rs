@@ -3678,15 +3678,25 @@ impl Progress {
                 let mut room = room;
                 if *header {
                     let head = eclipse_core::present::line(icon, words);
-                    let mut line = format!("<b>{}</b>", escape(&head));
-                    if *count > 1 {
-                        line.push_str(&format!(" ×{count}"));
-                    }
-                    if line.encode_utf16().count() > room {
-                        return Self::clip_units(&line, room);
-                    }
-                    // The newline under the header is a unit of the message too.
-                    room -= line.encode_utf16().count() + 1;
+                    let suffix = if *count > 1 {
+                        format!(" ×{count}")
+                    } else {
+                        String::new()
+                    };
+                    let line = format!("<b>{}</b>{suffix}", escape(&head));
+                    // `#1410`: the newline under the header is a unit of the message too, so both
+                    // come out of the budget together. Testing the line alone let the *equal* case
+                    // through to `room -= used + 1` — an underflow, which panics in a debug build
+                    // and wraps to `usize::MAX` in a release one, where the `<pre>` clip below then
+                    // had no ceiling at all and Telegram answered `400`.
+                    let Some(left) = room.checked_sub(line.encode_utf16().count() + 1) else {
+                        // The wrapper is kept whole and the *words inside it* are clipped. Clipping
+                        // the rendered line instead cut through `<b>` and left it unclosed, which is
+                        // `400 can't parse entities` and mutes the block to plain for the rest of
+                        // the turn — the rule the `<pre>` arm below already follows.
+                        return Self::header_fitted(&head, &suffix, room);
+                    };
+                    room = left;
                     out.push_str(&line);
                     out.push('\n');
                 }
@@ -3702,6 +3712,25 @@ impl Progress {
             }
             _ => Self::clip_units(&self.piece_text(piece, flavour), room),
         }
+    }
+
+    /// A header too long to sit beside the block it introduces (`#1410`).
+    ///
+    /// `<b>` and `</b>` are seven of the units and they stay whole whatever is left for the words: a
+    /// clip that falls inside a tag is a message Telegram refuses. Below eight units there is no room
+    /// for the wrapper either, and drawing nothing is better than drawing half a tag — the `<pre>`
+    /// block still carries what the call did, which is the part a person reads.
+    fn header_fitted(head: &str, suffix: &str, room: usize) -> String {
+        let Some(inner) = room.checked_sub(7).filter(|left| *left > 0) else {
+            return String::new();
+        };
+        let mut out = format!("<b>{}</b>", Self::clip_units(&escape(head), inner));
+        // `×N` says a retry loop is one row rather than forty. It is kept when it fits beside the
+        // words and dropped when the header has already spent the budget on them.
+        if out.encode_utf16().count() + suffix.encode_utf16().count() <= room {
+            out.push_str(suffix);
+        }
+        out
     }
 }
 
@@ -7570,6 +7599,64 @@ allowed_chats = []
         assert!(html.ends_with("</pre>"), "and the frame is closed");
         assert!(html.contains('…'), "the cut is said");
         assert!(tags_balanced(&html), "{html}");
+    }
+
+    /// `#1410`: `room` was decremented by the header's length plus one *after* a `>` test, so a
+    /// header whose length equalled `room` fell through to `room -= room + 1` — an underflow panic
+    /// in a debug build, `usize::MAX` in a release one, where the `<pre>` clip below had no ceiling.
+    #[test]
+    fn a_header_that_fills_the_room_exactly_does_not_underflow_it() {
+        let head = eclipse_core::present::line("\u{1F4C4}", "Reading a-very-long-file-name.md");
+        let line = format!("<b>{}</b>", escape(&head));
+        let room = line.encode_utf16().count();
+        let piece = Piece::Call {
+            icon: "\u{1F4C4}",
+            words: "Reading a-very-long-file-name.md".to_string(),
+            block: Some("line one\nline two".to_string()),
+            header: true,
+            count: 1,
+        };
+        let block = Progress::default();
+
+        let html = block.piece_clipped(&piece, Flavour::Html, room);
+        assert!(
+            html.encode_utf16().count() <= room,
+            "over the room it was given ({} > {room}): {html}",
+            html.encode_utf16().count()
+        );
+        assert!(tags_balanced(&html), "{html}");
+    }
+
+    /// The other half of the same line: when the header is over the room, the *words inside it* are
+    /// clipped rather than the rendered HTML, which used to leave `<b>` unclosed — `400 can't parse
+    /// entities`, and the block mutes to plain for the rest of the turn.
+    #[test]
+    fn a_header_too_long_for_the_room_is_clipped_inside_its_own_tags() {
+        let piece = Piece::Call {
+            icon: "\u{1F4C4}",
+            words: "Reading a-very-long-file-name-that-does-not-fit.md".to_string(),
+            block: Some("line one".to_string()),
+            header: true,
+            count: 3,
+        };
+        let block = Progress::default();
+        let head = eclipse_core::present::line(
+            "\u{1F4C4}",
+            "Reading a-very-long-file-name-that-does-not-fit.md",
+        );
+        let room = format!("<b>{}</b>", escape(&head)).encode_utf16().count() - 4;
+
+        let html = block.piece_clipped(&piece, Flavour::Html, room);
+        assert!(tags_balanced(&html), "the `<b>` is left open: {html}");
+        assert!(
+            html.contains("<b>"),
+            "the header keeps its own wrapper: {html}"
+        );
+        assert!(
+            html.encode_utf16().count() <= room,
+            "over the room it was given ({} > {room}): {html}",
+            html.encode_utf16().count()
+        );
     }
 
     /// Every tag a block opens, closed - what Telegram's parser needs (`#1292`).

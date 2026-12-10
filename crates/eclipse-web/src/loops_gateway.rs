@@ -101,12 +101,24 @@ async fn sweep_goals(st: &Shared) {
 async fn goal_turn(st: Shared, session: &str, prompt: &str) {
     let agent = match st.agent_for(session) {
         Ok(Some(agent)) => agent,
-        Ok(None) => return,
+        // `#1435`: the same early return the tick had, with the same consequence — the goal kept
+        // `wants_turn()` true with `turns` untouched, so the sweeper claimed the session again five
+        // seconds later, for ever. A turn the goal cannot spend is a turn it has spent.
+        Ok(None) => {
+            record_goal_failure(
+                &st,
+                session,
+                "this session has no agent to run the turn on".into(),
+            )
+            .await;
+            return;
+        }
         Err(why) => {
             // No `tracing` in this crate: the server's own voice is stderr, as in startup.rs. This
             // is the case an operator has to see — a bot that is no longer declared cannot run
             // the goal it left behind, and a silent return would look like a working timer.
             eprintln!("goal turn not run: {why}");
+            record_goal_failure(&st, session, why).await;
             return;
         }
     };
@@ -232,9 +244,23 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
     // `#509` closes everywhere else.
     let agent = match st.agent_for(&session) {
         Ok(Some(agent)) => agent,
-        Ok(None) => return,
+        // `#1435`: a loop whose agent cannot be resolved is not a loop that keeps ticking. The
+        // record used to be left untouched, so `next_due_ms` stayed in the past and the sweeper
+        // fired the same loop on every pass — one `eprintln` per five seconds for the life of the
+        // process, with the row still saying `Running` and a due time already gone.
+        Ok(None) => {
+            record_unrun(
+                root,
+                state,
+                now,
+                "this session has no agent to run the tick on".into(),
+            )
+            .await;
+            return;
+        }
         Err(why) => {
             eprintln!("loop tick not run for {session}: {why}");
+            record_unrun(root, state, now, why).await;
             return;
         }
     };
@@ -257,8 +283,35 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
         Err(TurnEnd::Stopped(why)) => loops::Tick::Stopped(why),
         Err(TurnEnd::Failed(why)) => loops::Tick::Failed(why),
     };
-    if let Err(why) = agent.loop_tick_end(&root, &mut state, now, tick).await {
+    // `#1436`: the clock `State::record` arms `next_due_ms` from has to be the moment the turn
+    // *ended*. Handed the sweep's clock — captured before the turn ran — a loop whose turn outlasted
+    // its interval wrote a due time already in the past, so the next sweep five seconds later fired
+    // at once: turns back to back, token spend continuous, and a row reading "next: now" for ever.
+    // The sweep's clock is still the right one for `loop_tick_begin`'s skipped-tick record.
+    let ended = eclipse_core::session::now_ms() as i64;
+    if let Err(why) = agent.loop_tick_end(&root, &mut state, ended, tick).await {
         eprintln!("loop tick for {session} ran but could not be recorded: {why}");
+    }
+}
+
+/// A tick that could not run at all: recorded as a failed tick, saved, and armed again (`#1435`).
+///
+/// `Outcome::Failed` is the honest one of the three: the run could not be made to happen, which is
+/// what counts towards `MAX_CONSECUTIVE_FAILURES` and ends a loop after
+/// three in a row. A loop whose session has no agent will not acquire one by being asked again every
+/// five seconds, so ending it is the truthful destination as well as the cheap one.
+async fn record_unrun(root: PathBuf, mut state: State, now: i64, why: String) {
+    state.record(now, loops::Outcome::Failed(why));
+    // The write is a file, so it goes to the blocking pool like every other record in this module.
+    let save = state.clone();
+    let done = tokio::task::spawn_blocking(move || loops::save(&root, &save)).await;
+    match done {
+        Ok(Err(e)) => eprintln!("loop tick for {} could not be recorded: {e}", state.session),
+        Err(_) => eprintln!(
+            "loop tick for {} could not be recorded: the blocking pool is gone",
+            state.session
+        ),
+        Ok(Ok(())) => {}
     }
 }
 
@@ -358,7 +411,121 @@ pub fn manage(st: &AppState, session: Option<&str>, arg: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eclipse_core::cron::Schedule;
+
+    /// A provider that answers after `pause`, so a tick's turn has a length the test can measure.
+    struct Quiet(std::time::Duration);
+
+    #[async_trait::async_trait]
+    impl eclipse_core::provider::ChatProvider for Quiet {
+        async fn chat(
+            &self,
+            _: &[eclipse_core::message::Message],
+            _: &[eclipse_core::tools::ToolSpec],
+        ) -> eclipse_core::Result<eclipse_core::message::Message> {
+            tokio::time::sleep(self.0).await;
+            Ok(eclipse_core::message::Message::assistant("done"))
+        }
+    }
     use eclipse_core::goals::{Goal, State as GoalState};
+    use eclipse_core::session::SessionStore;
+    use eclipse_core::tools::ToolRegistry;
+
+    /// A dashboard whose one agent answers after `pause`, with its store and loop records under
+    /// `dir`. Nothing here reaches a network: the provider is a stub, and the store is the temp dir.
+    fn dashboard(dir: &std::path::Path, pause: std::time::Duration) -> Shared {
+        let store = SessionStore::new(dir.join("sessions"));
+        let agent = Agent::new(
+            Arc::new(Quiet(pause)),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        Arc::new(AppState::new(
+            Some(Arc::new(agent)),
+            store,
+            "stub-model".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        ))
+    }
+
+    /// A due one-minute loop for `session`, armed as the sweep would find it.
+    fn due(session: &str, now: i64) -> State {
+        let spec = loops::Spec {
+            prompt: "tick".into(),
+            schedule: Schedule::Every(60),
+            times: None,
+            until: None,
+        };
+        let mut state = State::start(session, spec, Owner::Gateway, now);
+        state.next_due_ms = now;
+        state
+    }
+
+    /// `#1435`: a tick whose agent cannot be resolved returned without writing the record, so
+    /// `next_due_ms` stayed in the past and the sweeper fired the same loop on every pass — one
+    /// `eprintln` per five seconds for the life of the process, with the row still saying `Running`
+    /// and a due time already gone.
+    #[tokio::test]
+    async fn a_tick_whose_agent_is_gone_re_arms_instead_of_firing_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let st = dashboard(&root, std::time::Duration::ZERO);
+        // A `bot:<name>` conversation whose bot is no longer in `[bots]`: `agent_for` answers `Err`.
+        st.store.begin_bot("bot-conv-1", "ghost").unwrap();
+        let now = eclipse_core::session::now_ms() as i64;
+        let state = due("bot-conv-1", now);
+        loops::save(&root, &state).unwrap();
+
+        tick(Arc::clone(&st), root.clone(), state, now).await;
+
+        let stored = loops::load(&root, "bot-conv-1")
+            .expect("the record")
+            .expect("it is still there");
+        assert_eq!(stored.failures, 1, "the tick was recorded: {stored:?}");
+        assert_eq!(stored.status, Status::Running, "{stored:?}");
+        assert!(
+            stored.next_due_ms > now,
+            "the record was not re-armed, so the next sweep fires it again: {} <= {now}",
+            stored.next_due_ms
+        );
+        let note = stored.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("no longer declared"),
+            "the row has to say what is wrong: {note}"
+        );
+    }
+
+    /// `#1436`: `loop_tick_end` was handed the clock captured before the turn ran, and
+    /// `State::record` arms `next_due_ms` from that number. A turn that outlasted its interval
+    /// therefore wrote a due time already in the past, and the next sweep — five seconds later —
+    /// fired at once: turns back to back, and a row whose "next" had always gone by.
+    #[tokio::test]
+    async fn a_tick_is_armed_from_the_moment_its_turn_ended() {
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(1_200);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let st = dashboard(&root, PAUSE);
+        let started = eclipse_core::session::now_ms() as i64;
+        let state = due("long-turn", started);
+
+        tick(Arc::clone(&st), root.clone(), state, started).await;
+
+        let stored = loops::load(&root, "long-turn")
+            .expect("the record")
+            .expect("it is still there");
+        assert_eq!(stored.fired, 1, "the turn ran: {stored:?}");
+        // A one-minute interval, armed from the end of a turn that took over a second. Armed from
+        // the sweep's clock the figure is `started + 60_000` — a moment the turn itself used up.
+        assert!(
+            stored.next_due_ms >= started + 60_000 + 1_000,
+            "armed from the sweep's clock, not the turn's end: {} (started {started})",
+            stored.next_due_ms
+        );
+    }
 
     /// `#1072`: a goal that spent its budget on failures has to end, not sit `Active` at N/N for
     /// the life of the store — `wants_turn()` is already false there, so no turn was ever coming.
