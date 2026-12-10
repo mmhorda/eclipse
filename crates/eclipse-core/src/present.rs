@@ -171,13 +171,22 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
             ),
         )
         .trimmed(),
-        "memory" => Call::new(
-            icon,
-            format!(
-                "Updating memory ({})",
-                arg(&args, "action").unwrap_or("add")
+        // Only one of the four verbs writes (`#1484`): a recall and a reflect that both claimed to
+        // be "Updating memory" told every front that a search had changed the bank.
+        "memory" => match arg(&args, "action") {
+            Some("recall") => match arg(&args, "query") {
+                Some(query) => Call::new(icon, format!("Recalling facts: \"{query}\"")).trimmed(),
+                None => Call::new(icon, "Recalling facts"),
+            },
+            Some("reflect") => Call::new(icon, "Reflecting over memory"),
+            Some("add") => Call::new(icon, "Noting it down"),
+            Some("list") => Call::new(icon, "Listing what the bank holds"),
+            // Absent or unknown: the text this arm has always drawn, which reads right for `add`.
+            other => Call::new(
+                icon,
+                format!("Updating memory ({})", other.unwrap_or("add")),
             ),
-        ),
+        },
         "plan" => match args["items"].as_array() {
             Some(items) if !items.is_empty() => {
                 let live = items
@@ -747,6 +756,52 @@ mod tests {
                 "{name} has no phrase of its own"
             );
         }
+    }
+
+    /// `#1484`: four verbs, one of which writes. A recall drew `Updating memory (recall)`, so every
+    /// front — Telegram, dashboard, TUI, worker log — claimed a search had changed the bank.
+    #[test]
+    fn a_memory_call_says_which_of_its_four_verbs_it_is() {
+        let recall = call(
+            "memory",
+            r#"{"action":"recall","query":"release date"}"#,
+            None,
+        );
+        assert_eq!(recall.words, "Recalling facts: \"release date\"");
+        assert_eq!(recall.plain(), "🧠 Recalling facts: \"release date\"");
+        assert!(
+            !recall.words.contains("Updating"),
+            "a recall is not a write: {}",
+            recall.words
+        );
+        // A recall with no query is still a recall and still says so.
+        assert_eq!(
+            call("memory", r#"{"action":"recall"}"#, None).words,
+            "Recalling facts"
+        );
+        assert_eq!(
+            call(
+                "memory",
+                r#"{"action":"reflect","query":"the budget"}"#,
+                None
+            )
+            .words,
+            "Reflecting over memory"
+        );
+        assert_eq!(
+            call("memory", r#"{"action":"add","text":"x"}"#, None).words,
+            "Noting it down"
+        );
+        assert_eq!(
+            call("memory", r#"{"action":"list"}"#, None).words,
+            "Listing what the bank holds"
+        );
+        // An absent or unknown action keeps the words this arm has always drawn.
+        assert_eq!(call("memory", r#"{}"#, None).words, "Updating memory (add)");
+        assert_eq!(
+            call("memory", r#"{"action":"patch"}"#, None).words,
+            "Updating memory (patch)"
+        );
     }
 
     /// `#1212`: a content search that found nothing answers prose, and a paginated name search

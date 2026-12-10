@@ -1800,6 +1800,12 @@ everything it holds), `add` (retain a fact), and `list` (how much the bank holds
 `remove` do not exist on a bank — a fact is an extracted row, not a line in a file — so the tool says
 so and suggests retaining a correcting fact instead, or editing `MEMORY.md` by hand.
 
+**Each verb reads as itself.** Only one of the four writes, so the call line says which one it is —
+`🧠 Recalling facts: "the compaction budget"`, `🧠 Reflecting over memory`, `🧠 Noting it down`,
+`🧠 Listing what the bank holds` — on every front a call line is drawn: the Telegram progress block,
+the dashboard transcript, the terminal and the worker log. A recall used to read as a write, which
+made a bank that was only being searched look like one that was being changed.
+
 **Privacy is code.** `bank_allow_cloud = false` refuses a `bank_url` that is not on this machine or
 this LAN at load, with the same sentence `[vision]` gives a picture route: retaining a transcript
 off this box is the largest egress the program makes. `bank_retain = "settled"` is the one setting
