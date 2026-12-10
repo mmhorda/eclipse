@@ -2949,9 +2949,9 @@ fn print_plugins(cfg: &Config, style: &Style, json: bool) {
     // Built with the real built-in names, so a plugin that shadows `shell` without
     // `override = true` is reported here exactly as it would be at startup.
     let workspace = cfg.workspace_root(&process_env);
-    let builtin = ToolRegistry::from_config_full(
+    let builtin = ToolRegistry::from_config_roots(
         &cfg.tools,
-        workspace.clone(),
+        eclipse_core::tools::ReadRoots::new(&workspace, cfg.read_roots(&process_env)),
         Vec::new(),
         cfg.scripts_dir(&process_env),
     )
