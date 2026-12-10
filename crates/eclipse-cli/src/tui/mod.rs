@@ -826,7 +826,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             Ok(UiEvent::Paste(text)) => {
                 // `#870`: the composer is not on screen while a card, a question or a picker is up,
                 // so a paste landed in a line nobody could see. It is refused with a note instead.
-                if app.approval.is_some() || app.asking.is_some() || app.picker.is_some() {
+                if app.approval.is_some()
+                    || app.asking.is_some()
+                    || app.picker.is_some()
+                    || app.confirm_new.is_some()
+                {
                     app.note(
                         NoteKind::Info,
                         "a paste arrived while a dialog was open — nothing was inserted",
@@ -1737,6 +1741,52 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     a.jump(c.to_digit(10).unwrap_or(1) as usize);
                 }
             }
+            _ => {}
+        }
+        return Action::None;
+    }
+
+    // `#1462`: `/new` asked, and the answer to it owns the keyboard until it has one. Esc is
+    // Cancel — a modal you cannot leave with Esc is a trap — and so is Enter on the second row.
+    if app.overlay() == Overlay::NewSession {
+        match key.code {
+            KeyCode::Esc => app.confirm_new = None,
+            // `#1008`: a control key is a refusal, not a letter. The modal goes, and the key keeps
+            // the meaning it has everywhere else — the rule the approval card already follows.
+            KeyCode::Char('c') if ctrl => {
+                app.confirm_new = None;
+                return Action::CancelRun;
+            }
+            KeyCode::Char('d') if ctrl => {
+                app.confirm_new = None;
+                return Action::Quit;
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(card) = app.confirm_new.as_mut() {
+                    card.move_by(-1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(card) = app.confirm_new.as_mut() {
+                    card.move_by(1);
+                }
+            }
+            KeyCode::Enter => {
+                let start = app.confirm_new.as_ref().map(|c| c.start).unwrap_or(false);
+                if start {
+                    // Marked, not cleared: `command` takes it, and the mark is what tells the
+                    // answer apart from a second `/new` typed while the modal was up.
+                    if let Some(card) = app.confirm_new.as_mut() {
+                        card.answered = true;
+                    }
+                    return Action::Command("/new".into());
+                }
+                // Enter on Cancel: the session, its transcript and its flare rows are untouched,
+                // and the modal is the only thing that goes.
+                app.confirm_new = None;
+            }
+            // Everything else is a key that would have been typed into the composer behind the
+            // modal, which is not on screen — swallowed rather than inserted.
             _ => {}
         }
         return Action::None;
@@ -2660,7 +2710,26 @@ fn command(app: &mut App, cmd: &str) -> Command {
                 );
                 return Command::Keep;
             }
-            return Command::New;
+            // `#1462`: the switch files the transcript under you and there is nothing to undo it
+            // with, so it asks first — the one keystroke that costs a second and saves a session.
+            // The answer comes back through this same arm: `act` marks the modal answered and
+            // re-enters the word, because the loop owns the switch (clearing the screen is its
+            // decision, not a key handler's).
+            if let Some(card) = app.confirm_new.take() {
+                if card.answered && card.start {
+                    return Command::New;
+                }
+                // Typed again while it was up: redraw the one modal instead of stacking a second
+                // question on the first, the rule `/model` follows (`#1127`).
+                app.confirm_new = Some(crate::tui::app::NewConfirm::new());
+                return Command::Keep;
+            }
+            // Nothing to lose: no id, no transcript, no grants — the promise is the whole answer.
+            if app.session.as_deref().unwrap_or_default().is_empty() {
+                return Command::New;
+            }
+            app.confirm_new = Some(crate::tui::app::NewConfirm::new());
+            return Command::Keep;
         }
         "/id" => {
             let id = app.session.clone().unwrap_or_else(|| "(none yet)".into());
@@ -3250,6 +3319,7 @@ mod tests {
         match overlay {
             Overlay::Question => "question",
             Overlay::Approval => "approval",
+            Overlay::NewSession => "new session",
             Overlay::Picker => "picker",
             Overlay::Menu => "menu",
             Overlay::Running => "running",
@@ -3356,6 +3426,11 @@ mod tests {
             }
             Overlay::Picker => {
                 a.set_sessions(vec![picked("s1", "max horda", "we fixed the search")])
+            }
+            // `#1462`: what `/new` puts up when there is a conversation to file.
+            Overlay::NewSession => {
+                a.session = Some("s1".into());
+                a.confirm_new = Some(app::NewConfirm::new());
             }
             Overlay::Menu => {
                 a.input = "/".into();
@@ -3475,6 +3550,46 @@ mod tests {
             Row {
                 input: Some(""),
                 ..row(Overlay::Approval, alt('x'), "none")
+            },
+            // `/new` asking first (`#1462`): the modal owns every key, and the two that mean
+            // something everywhere else still do — Esc and Enter on `cancel` are the same answer,
+            // a movement key moves the cursor, and a control key is a refusal.
+            Row {
+                input: Some(""),
+                ..row(Overlay::NewSession, plain(KeyCode::Char('x')), "none")
+            },
+            Row {
+                input: Some(""),
+                ..row(Overlay::NewSession, plain(KeyCode::Char('2')), "none")
+            },
+            Row {
+                input: Some(""),
+                ..row(Overlay::NewSession, plain(KeyCode::Char('!')), "none")
+            },
+            Row {
+                input: Some(""),
+                ..row(Overlay::NewSession, plain(KeyCode::Char('/')), "none")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::NewSession, plain(KeyCode::Enter), "none")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::NewSession, plain(KeyCode::Esc), "none")
+            },
+            row(Overlay::NewSession, plain(KeyCode::Up), "none"),
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::NewSession, ctrl('c'), "cancel-run")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::NewSession, ctrl('d'), "quit")
+            },
+            Row {
+                input: Some(""),
+                ..row(Overlay::NewSession, alt('x'), "none")
             },
             // The session list: every printable key narrows it rather than reaching the composer,
             // and Enter picks the row under the cursor.
@@ -3624,6 +3739,7 @@ mod tests {
         for overlay in [
             Overlay::Question,
             Overlay::Approval,
+            Overlay::NewSession,
             Overlay::Picker,
             Overlay::Menu,
             Overlay::Running,
@@ -3952,6 +4068,14 @@ mod tests {
 
         // With nothing in flight both commands do their job.
         a.running = false;
+        // `#1462`: and `/new` asks first, because the session it would file is not recoverable from
+        // here. The answer is the same command again, marked — the loop still owns the switch.
+        assert_eq!(command(&mut a, "/new"), Command::Keep);
+        assert!(a.confirm_new.is_some(), "the switch went through unasked");
+        a.confirm_new = Some(app::NewConfirm {
+            start: true,
+            answered: true,
+        });
         assert_eq!(command(&mut a, "/new"), Command::New);
         assert_eq!(command(&mut a, "/clear"), Command::Keep);
         assert!(a.blocks.is_empty(), "/clear did not clear");
@@ -4012,6 +4136,12 @@ mod tests {
         a.printed = 40; // a long previous session, already in the scrollback
                         // The command only asks; the loop owns the switch, because clearing the screen is a
                         // decision the loop makes once rather than something a key handler does behind its back.
+                        // `#1462`: asking is now two steps — the word, then the answer to the modal it puts up.
+        assert_eq!(command(&mut a, "/new"), Command::Keep);
+        a.confirm_new = Some(app::NewConfirm {
+            start: true,
+            answered: true,
+        });
         assert_eq!(command(&mut a, "/new"), Command::New);
         a.start_new_session();
         assert!(a.session.is_none(), "the id goes");
@@ -4024,6 +4154,73 @@ mod tests {
             a.printed, 0,
             "the watermark belongs to the session it counted"
         );
+    }
+
+    /// `#1462`: `/new` asks first, because the conversation it would file is not recoverable from
+    /// this surface. Esc is the answer that changes nothing — the id, the messages and the flare
+    /// rows are all still there — and the confirm is the same command the loop always ran.
+    #[test]
+    fn new_asks_before_it_files_and_escape_leaves_the_transcript_alone() {
+        let mut a = app();
+        a.session = Some("s-old".into());
+        a.blocks.push(Block::User("the thread I am reading".into()));
+        a.blocks.push(Block::Note {
+            kind: NoteKind::Info,
+            text: "and its rows".into(),
+        });
+        let before = a.blocks.len();
+
+        assert_eq!(command(&mut a, "/new"), Command::Keep);
+        let card = a.confirm_new.expect("`/new` asked");
+        assert!(
+            !card.start,
+            "the cursor rests on the answer that files nothing"
+        );
+        assert_eq!(a.overlay(), Overlay::NewSession, "the modal owns the keys");
+        assert!(a.input.is_empty(), "opening it typed nothing");
+
+        // Esc: the modal goes, and nothing else moves.
+        assert_eq!(act(&mut a, plain(KeyCode::Esc)), Action::None);
+        assert!(a.confirm_new.is_none(), "the modal outlived the answer");
+        assert_eq!(a.overlay(), Overlay::Line);
+        assert_eq!(a.session.as_deref(), Some("s-old"), "the session moved");
+        assert_eq!(a.blocks.len(), before, "the transcript changed");
+        assert!(a.flares.is_empty(), "and no flare row appeared");
+
+        // Enter on the first row is the confirm, and it goes through the arm that always ran it.
+        assert_eq!(command(&mut a, "/new"), Command::Keep);
+        assert_eq!(act(&mut a, plain(KeyCode::Down)), Action::None);
+        assert!(
+            a.confirm_new.is_some_and(|c| c.start),
+            "down did not reach it"
+        );
+        assert_eq!(
+            act(&mut a, plain(KeyCode::Enter)),
+            Action::Command("/new".into())
+        );
+        assert_eq!(command(&mut a, "/new"), Command::New);
+        a.start_new_session();
+        assert!(a.session.is_none(), "the confirm went through");
+        assert!(a.confirm_new.is_none(), "and the modal went with it");
+    }
+
+    /// `#1462`: typing `/new` again while the modal is up draws that one modal again rather than
+    /// stacking a second question — the rule `/model` follows (`#1127`) — and it does **not** count
+    /// as the answer, even with the cursor already on the first row.
+    #[test]
+    fn a_second_new_redraws_the_modal_and_is_not_an_answer() {
+        let mut a = app();
+        a.session = Some("s-old".into());
+        assert_eq!(command(&mut a, "/new"), Command::Keep);
+
+        // The cursor moved to the confirm row; `/new` typed now must ask again, not file anything.
+        assert_eq!(act(&mut a, plain(KeyCode::Down)), Action::None);
+        assert!(a.confirm_new.is_some_and(|c| c.start));
+        assert_eq!(command(&mut a, "/new"), Command::Keep);
+        let card = a.confirm_new.expect("the second `/new` left a modal");
+        assert!(!card.start, "it was redrawn from the top, not answered");
+        assert!(!card.answered, "a typed `/new` was read as an answer");
+        assert_eq!(a.session.as_deref(), Some("s-old"), "it filed the session");
     }
 
     /// The watermark counts lines of *this* transcript. Kept across a switch, it hides the new
