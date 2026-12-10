@@ -856,6 +856,43 @@ pub fn validate_id(id: &str) -> Result<()> {
     }
 }
 
+/// One row of the `sessions` table, read the way every listing reads it: the column order is the
+/// one the `SELECT` in `list_rows` and `nearest` share, so the two cannot describe a row
+/// differently.
+fn session_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
+    let updated: i64 = r.get(4)?;
+    let messages: i64 = r.get(3)?;
+    let pinned: i64 = r.get(6)?;
+    let archived: i64 = r.get(7)?;
+    let cost: Option<String> = r.get(8)?;
+    Ok(SessionInfo {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        preview: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        messages: messages.max(0) as usize,
+        updated_ms: updated.max(0) as u64,
+        origin: r.get(5)?,
+        pinned: pinned != 0,
+        archived: archived != 0,
+        // A blob that will not parse reads as absent: the row then shows `--` rather than a
+        // number nobody can vouch for.
+        cost: cost.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()),
+    })
+}
+
+/// `%` and `_` are what a `LIKE` pattern means, so a typed id that happens to contain one has to
+/// bring its own escape — otherwise `-s 1796000000000-4242-0` would be a pattern.
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// What [`SessionStore::cancel_flare_run`] did (`#1216`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelRun {
@@ -2858,27 +2895,59 @@ impl SessionStore {
             )?;
             let rows = stmt.query_map(
                 params![i64::from(include_archived), i64::from(include_bots)],
-                |r| {
-                let updated: i64 = r.get(4)?;
-                let messages: i64 = r.get(3)?;
-                let pinned: i64 = r.get(6)?;
-                let archived: i64 = r.get(7)?;
-                let cost: Option<String> = r.get(8)?;
-                Ok(SessionInfo {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    preview: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    messages: messages.max(0) as usize,
-                    updated_ms: updated.max(0) as u64,
-                    origin: r.get(5)?,
-                    pinned: pinned != 0,
-                    archived: archived != 0,
-                    // A blob that will not parse reads as absent: the row then shows `--` rather
-                    // than a number nobody can vouch for.
-                    cost: cost.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()),
-                })
-            })?;
+                session_info,
+            )?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// The row a mistyped id most likely meant (`#1495`), for a refused `-s`.
+    ///
+    /// Three shapes, because that is how an id gets mistyped rather than invented: the tail the
+    /// screen shows (`short_session` prints the last eight characters, so an id copied off the
+    /// screen *is* a tail), the millisecond prefix two sessions started in the same second share,
+    /// and a title containing what was typed — a remembered name, not a remembered id. A
+    /// structural match beats a title match and the newest row wins inside either, so the answer
+    /// is one row that can be named in a sentence rather than a wall of candidates.
+    pub fn nearest(&self, typed: &str) -> Result<Option<SessionInfo>> {
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Ok(None);
+        }
+        let tail: String = typed
+            .chars()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        // The typed text is a name, not a pattern: `_` and `%` are matched, not wildcarded.
+        let tail_like = format!("%{}", escape_like(&tail));
+        let prefix_like = format!(
+            "{}-%",
+            escape_like(typed.split('-').next().unwrap_or(typed))
+        );
+        let title_like = format!("%{}%", escape_like(typed));
+        let structural = "id LIKE ?1 ESCAPE '\\' OR id LIKE ?2 ESCAPE '\\'";
+        self.with_db(|db| {
+            let row = db
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived,
+                                last_cost
+                           FROM sessions
+                          WHERE {structural} OR COALESCE(title, '') LIKE ?3 ESCAPE '\\'
+                          ORDER BY CASE WHEN {structural} THEN 0 ELSE 1 END,
+                                   updated_ms DESC, rowid DESC
+                          LIMIT 1"
+                    ),
+                    params![tail_like, prefix_like, title_like],
+                    session_info,
+                )
+                .optional()?;
+            Ok(row)
         })
     }
 
@@ -3995,6 +4064,40 @@ mod tests {
             .append(id, &Message::tool_result("c1", "file contents"))
             .unwrap();
         store.append(id, &Message::assistant("done")).unwrap();
+    }
+
+    /// `#1495`: a refused `-s` names the row it probably meant. The tail is what the header draws,
+    /// so it is the shape an id comes back in; the millisecond prefix is what survives an id
+    /// retyped from memory; the title is what survives when the id is gone entirely.
+    #[test]
+    fn a_mistyped_id_finds_the_row_it_meant() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let real = "1796939987426-1677740-6";
+        transcript(&store, real);
+        store
+            .rename(real, "Telegram session response times")
+            .unwrap();
+        transcript(&store, "1796000000000-4242-0");
+
+        // What `short_session` draws: the last eight characters, typed back.
+        let found = store.nearest("…677740-6").unwrap().expect("the tail");
+        assert_eq!(found.id, real);
+
+        // The millisecond stamp, with the middle of the id invented.
+        let found = store
+            .nearest("1796939987426-9-9")
+            .unwrap()
+            .expect("the prefix");
+        assert_eq!(found.id, real);
+
+        // A word from the title, for an id nobody wrote down.
+        let found = store.nearest("response times").unwrap().expect("the title");
+        assert_eq!(found.id, real);
+
+        // A word that matches nothing is still nothing, rather than the newest row.
+        assert!(store.nearest("no-such-session").unwrap().is_none());
+        assert!(store.nearest("   ").unwrap().is_none());
     }
 
     /// `#447`: the verdict a replayed row draws, kept beside the message rather than inside it. A

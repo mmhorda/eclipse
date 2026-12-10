@@ -992,6 +992,39 @@ fn startup_auto_prune(cfg: &Config, protect: Option<&str>) {
     }
 }
 
+/// `#1495`: `-s` names one session, so a store that does not hold it is an answer the CLI has
+/// before it draws anything.
+///
+/// The blank screen this replaces was indistinguishable from an empty session: the header printed
+/// the id that was typed, the transcript was empty, and nothing said the two were unrelated.
+/// Worse, the first message in it minted a `native` row under that id (`append_seq`), so
+/// everything said there was filed under a conversation it never belonged to. Refusing here —
+/// before either front draws a frame — is what makes "opens or refuses, never creates" true on
+/// both.
+fn open_named_session(store: &SessionStore, cfg: &Config, session: &str) -> Result<()> {
+    if store.exists(session) {
+        return Ok(());
+    }
+    let dir = cfg
+        .sessions_dir(&process_env)
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|_| "the sessions directory".to_string());
+    // One lookup, because an id in hand is usually almost right: a tail copied off the header, a
+    // remembered millisecond stamp, or the title of a conversation. Naming it is the whole fix
+    // from the person's side, and it costs one query.
+    let meant = match store.nearest(session) {
+        Ok(Some(row)) => match row.title.filter(|t| !t.trim().is_empty()) {
+            Some(title) => format!("; did you mean `{}` ({})?", row.id, sanitize(&title, false)),
+            None => format!("; did you mean `{}`?", row.id),
+        },
+        _ => String::new(),
+    };
+    bail!(
+        "no session `{session}` in {dir} — `eclipse sessions list` lists every one, and \
+         `eclipse sessions search <a word you remember>` finds one by what was said in it{meant}"
+    )
+}
+
 /// What one prompt produced.
 /// One request's cost, as the runtime reported it.
 struct TurnSample {
@@ -5944,6 +5977,12 @@ async fn real_main() -> Result<()> {
                 warn_about_plugins(&agent);
                 warn_about_skills(&agent);
             }
+            // `#1495`: before either front draws — a first frame and a first prompt both say
+            // "this session is open" to the person reading them — and before the retention policy
+            // runs, because a command that is going to be refused should delete nothing.
+            if let Some(id) = cli.session.as_deref() {
+                open_named_session(agent.store(), &cfg, id)?;
+            }
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
             // One switch for both front ends and for the spawner. What it starts as is what
@@ -5992,12 +6031,11 @@ async fn real_main() -> Result<()> {
                 let (_, skills_found) = skills_cli::discover(&cfg, agent.plugins());
                 // Resuming means the screen starts where the conversation stopped, so the
                 // transcript is read here, once, rather than by the interface on a blank frame.
+                // `#1495`: a named session has already been proved to exist at boot, so a miss
+                // here is not a case any more — the screen never opens on an unknown id.
                 let history = match cli.session.as_deref() {
-                    Some(id) if agent.store().exists(id) => {
-                        let records = agent.store().load_records(id)?;
-                        Some(tui::app::blocks_from(&records))
-                    }
-                    _ => None,
+                    Some(id) => Some(tui::app::blocks_from(&agent.store().load_records(id)?)),
+                    None => None,
                 };
                 let model = status.model.clone();
                 // Read once: `/settings` names it, `/set` writes it, and `/profile` reports the

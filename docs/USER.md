@@ -4474,6 +4474,16 @@ eclipse sessions prune --keep-days 30       # delete sessions older than 30 days
 used session for this profile — no id to remember. `-s <id>` is still the precise form, and
 `-c run "…"` continues the newest session for a single prompt.
 
+**`-s` opens one session or says which one it means — it never creates.** An id the store does not
+hold stops the CLI before it draws anything: a non-zero exit and one line carrying the id in full,
+the sessions directory it searched, and the two commands that find the right one (`eclipse sessions
+list`, `eclipse sessions search <a word you remember>`). When exactly one row is close it says so —
+`did you mean 1796939987426-1677740-6 (Telegram session response times)` — matched on the tail of the
+id, on the millisecond stamp two sessions started in the same second share, or on a word from the
+title. A session that exists and is genuinely empty still opens, and says
+`this session has no messages yet`. `eclipse run -s <id>` is the front that creates an id it is
+given; the interactive `-s` is for reopening a conversation you already have.
+
 A session a [`delegate`](#subagents-delegate) child ran in is listed too, marked `[subagent of <parent> · <route>]`; `-c` skips it.
 
 Inside the interface, `/resume` lists the recent sessions with their age, size and id;
