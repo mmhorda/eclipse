@@ -74,6 +74,17 @@ pub enum AgentEvent {
     /// are still waiting — a surface that echoed the bubble when it was typed paints it as read
     /// here instead of leaving it "queued" for the rest of the run.
     Steered { text: String, pending: usize },
+    /// `#1485`: the settled memory write, at its two ends. `None` is the start — the turn is stored
+    /// and the bank is being handed its own turn — and `Some` is the bank's answer, carrying the
+    /// [`RetainReport`](crate::memory_bank::RetainReport) the state directory also keeps.
+    ///
+    /// The start goes through the run's own sink; the finish may arrive after the run returned,
+    /// which is why [`RunOptions::retain_events`] exists. The retain is the only memory work in the
+    /// reply path, and before this it had no read-out at all: a chat could not tell a bank that
+    /// stored nothing from one that was down.
+    Retain {
+        report: Option<crate::memory_bank::RetainReport>,
+    },
 }
 
 /// How a run used the session's long-term memory sidecar when it had to trim.
@@ -154,6 +165,33 @@ struct RunProvider {
     router: Option<Arc<crate::router::Router>>,
 }
 
+/// `#1485`: where a backgrounded retain reports when the run has already returned.
+///
+/// A run's `on_event` is a borrowed callback, so the one task a run hands to the bank — a write that
+/// outlives it by design — cannot use it. This is the same sink, owned and cloneable, and only a
+/// front that sets `retain_in_background` needs one. `Debug` by hand because a closure is not
+/// printable, and `RunOptions` prints itself.
+#[derive(Clone)]
+pub struct RetainSink(Arc<dyn Fn(AgentEvent) + Send + Sync>);
+
+impl RetainSink {
+    pub fn new(sink: impl Fn(AgentEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(sink))
+    }
+
+    /// Hand one event to the sink. Public so a front can prove its own sink is the one the run was
+    /// given, without a run.
+    pub fn send(&self, event: AgentEvent) {
+        (self.0)(event);
+    }
+}
+
+impl std::fmt::Debug for RetainSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RetainSink(..)")
+    }
+}
+
 /// What one run may differ in from the agent and the config. `Default` means "nothing
 /// differs" — the agent's own budget and gate.
 #[derive(Debug, Clone)]
@@ -194,6 +232,10 @@ pub struct RunOptions {
     /// that closes while the bank is thinking must not be what cancels a write the turn already
     /// sent — and the answer, not the bookkeeping behind it, is what that page is waiting for.
     pub retain_in_background: bool,
+    /// `#1485`: the same sink as the run's `on_event`, owned, for the one event that may be emitted
+    /// after the run returned — the backgrounded retain's finish. `None` means the run reports
+    /// through `on_event` alone, which is what every front that waits for its retain wants.
+    pub retain_events: Option<RetainSink>,
 }
 
 impl RunOptions {
@@ -213,6 +255,7 @@ impl Default for RunOptions {
             images: Vec::new(),
             steer: crate::steer::Steer::new(),
             retain_in_background: false,
+            retain_events: None,
         }
     }
 }
@@ -3843,6 +3886,15 @@ Rules, and an answer that breaks them is thrown away whole:
                 // `Bank::clone` explicitly: `bank.clone()` on a `&Bank` would clone the reference,
                 // and the spawned task outlives this method.
                 let bank = crate::memory_bank::Bank::clone(bank);
+                // `#1485`: the write says when it starts and how it ended, so no front goes quiet
+                // between the answer and the next message. A front that waits for its retain hears
+                // both here; one that does not hands over `retain_events`, because the finish can
+                // land after this run has returned.
+                let emit = |event: AgentEvent| match opts.retain_events.as_ref() {
+                    Some(sink) => sink.send(event),
+                    None => on_event(event),
+                };
+                emit(AgentEvent::Retain { report: None });
                 if opts.retain_in_background {
                     // `#1344`: the answer is the turn. A front whose process outlives the page
                     // must not hold its stream open for a bank that takes 16 s to think — and must
@@ -3852,8 +3904,14 @@ Rules, and an answer that breaks them is thrown away whole:
                     // received, and record "nothing was sent" two seconds before the write
                     // succeeded. The write now owns what it needs and lands on its own; `problems`
                     // reads the report whenever it arrives.
+                    let later = opts.retain_events.clone();
                     tokio::spawn(async move {
-                        retain_and_record(bank, session, state_dir, items).await;
+                        let report = retain_and_record(bank, session, state_dir, items).await;
+                        if let Some(sink) = later {
+                            sink.send(AgentEvent::Retain {
+                                report: Some(report),
+                            });
+                        }
                     });
                 } else {
                     // `#979`: the bank's timeout bounds the call; it does not make the call
@@ -3866,7 +3924,9 @@ Rules, and an answer that breaks them is thrown away whole:
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => self.report_cancelled_retain(&said_bank, &said_session),
-                        _ = retain_and_record(bank, session, state_dir, items) => {}
+                        report = retain_and_record(bank, session, state_dir, items) => {
+                            emit(AgentEvent::Retain { report: Some(report) })
+                        }
                     }
                 }
             }
@@ -3966,7 +4026,7 @@ async fn retain_and_record(
     session: String,
     state_dir: Option<std::path::PathBuf>,
     items: Vec<crate::memory_bank::RetainItem>,
-) {
+) -> crate::memory_bank::RetainReport {
     let at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -3993,6 +4053,7 @@ async fn retain_and_record(
         }
     };
     write_retain_report(state_dir.as_deref(), &report);
+    report
 }
 
 /// Write one retain's outcome where `doctor` and `problems` read it. Nothing here fails a run: a
@@ -5565,6 +5626,178 @@ mod tests {
             matches!(events.get(1), Some(AgentEvent::ToolCall { name, .. }) if name == "read_file"),
             "{events:?}"
         );
+    }
+
+    /// A one-shot bank that records the moment it was called, then answers `count`.
+    ///
+    /// The record is the point: `#1485` says the write is announced *before* the bank is asked, and
+    /// the only honest way to prove an order is to write both facts into one list as they happen.
+    fn one_shot_bank(
+        log: Arc<Mutex<Vec<&'static str>>>,
+        count: u64,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(at) = text.find("\r\n\r\n") {
+                    let len = text[..at]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= at + 4 + len {
+                        break;
+                    }
+                }
+            }
+            log.lock().unwrap().push("request");
+            let body = format!("{{\"items_count\":{count}}}");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.flush().await;
+        });
+        (url, handle)
+    }
+
+    fn test_bank(url: String) -> crate::memory_bank::Bank {
+        crate::memory_bank::Bank {
+            url,
+            bank: "eclipse".into(),
+            budget_tokens: 800,
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+
+    /// `#1485`: the write is announced before the bank is asked, answered after it, and the finish
+    /// carries the count the bank reported — not the number of items the runner sent.
+    #[tokio::test]
+    async fn a_settled_retain_says_when_it_starts_and_what_the_bank_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let (url, server) = one_shot_bank(Arc::clone(&log), 2);
+        let writer = Arc::clone(&log);
+        let a = agent(
+            Scripted::new(vec![Message::assistant("done")]),
+            dir.path(),
+            3,
+        )
+        .with_memory(
+            Some(test_bank(url)),
+            crate::config::RetainWhen::Settled,
+            Some(dir.path().to_path_buf()),
+        );
+        let events = Mutex::new(Vec::new());
+        let run = a
+            .run(None, "go", &DenyAll, &|event| {
+                if let AgentEvent::Retain { report } = &event {
+                    writer
+                        .lock()
+                        .unwrap()
+                        .push(if report.is_none() { "start" } else { "finish" });
+                }
+                events.lock().unwrap().push(event);
+            })
+            .await
+            .unwrap();
+        assert_eq!(run.reply, "done");
+        server.await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["start", "request", "finish"],
+            "the block announces the write before the bank is asked, and answers after"
+        );
+        let events = events.into_inner().unwrap();
+        let report = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::Retain {
+                    report: Some(report),
+                } => Some(report.clone()),
+                _ => None,
+            })
+            .expect("the write never reported its finish");
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.items, 2, "the count is the bank's, not the runner's");
+        assert_eq!(
+            crate::memory_bank::RetainReport::read(dir.path()).map(|r| r.items),
+            Some(2),
+            "and the same report is where `doctor` and `problems` read it"
+        );
+    }
+
+    /// `#1485`: a front that sets `retain_in_background` hears the finish after the run has returned,
+    /// which is what the owned sink exists for — a borrowed callback cannot outlive the run.
+    #[tokio::test]
+    async fn a_background_retain_reports_through_the_sink_it_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let (url, server) = one_shot_bank(Arc::clone(&log), 1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = agent(
+            Scripted::new(vec![Message::assistant("done")]),
+            dir.path(),
+            3,
+        )
+        .with_memory(
+            Some(test_bank(url)),
+            crate::config::RetainWhen::Settled,
+            Some(dir.path().to_path_buf()),
+        );
+        let opts = RunOptions {
+            retain_in_background: true,
+            retain_events: Some(RetainSink::new(move |event| {
+                let _ = tx.send(event);
+            })),
+            ..RunOptions::default()
+        };
+        let run = a
+            .run_with(None, "go", &DenyAll, &|_event| {}, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            run.reply, "done",
+            "the answer is the turn: the bank does not hold it"
+        );
+        let finish = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut seen = Vec::new();
+            while let Some(event) = rx.recv().await {
+                if let AgentEvent::Retain {
+                    report: Some(report),
+                } = event
+                {
+                    seen.push(report);
+                }
+                if !seen.is_empty() {
+                    break;
+                }
+            }
+            seen
+        })
+        .await
+        .expect("the sink was never told how the write ended");
+        server.await.unwrap();
+        assert_eq!(finish.len(), 1);
+        assert!(finish[0].ok);
+        assert_eq!(finish[0].items, 1);
     }
 
     #[tokio::test]

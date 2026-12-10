@@ -1843,6 +1843,19 @@ write now finishes behind the answer and records its own outcome — a closed ta
 connection is not a person cancelling memory. In the terminal the run still waits for it, because
 `eclipse run` exits as soon as the run returns and a write still in flight would go with it.
 
+**A Telegram turn no longer waits for it either** (`#1485`). The lane was the last front that held
+its reply for the bank — 5–28 s on a local Hindsight — so the model finished, the typing tick kept
+going, and the chat sat empty until the extraction was done. The answer now goes out as soon as the
+run returns and the write finishes behind it.
+
+**And the write says what it did** (`#1485`). The block that a Telegram turn paints gains one last
+line where you read the tool calls: `🧠 retaining…` while the bank has the turn, then `🧠 N facts`,
+or `🧠 bank unreachable` if it could not be reached — a write that stored nothing and a bank that was
+down used to look identical from a chat. The dashboard says the same on its status line, and the
+terminal puts the start on its status row and the count one line under it. The line cannot come
+before the answer: a retain stores a finished turn, so there is nothing to store until the answer
+exists.
+
 **What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
 blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
 `MEMORY.md`, then the skills index (see [Skills](#skills)).

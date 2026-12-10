@@ -193,6 +193,10 @@ impl EventPrinter {
                 }
                 *state = PrintState::default();
             }
+            // `#1485`: nothing here. A REPL or a one-shot run prints the answer and is read for it;
+            // the retain's line belongs to a front that is still open when the bank answers, and
+            // this one has no status row to put it on. The store's record is `memory-retain.json`.
+            AgentEvent::Retain { .. } => {}
             // A printer writes the lines in order, so it needs no id (`#366`).
             AgentEvent::ToolCall {
                 name, arguments, ..
