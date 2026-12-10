@@ -2682,8 +2682,14 @@ the original file — do not conflict, so both are kept.
   [`attachments::COPY_TARGET_BYTES`] (1.5 MiB, so the base64 has headroom). Shrunk to a 2048 px
   longest edge and then by quality, because resolution is what a model reads; PNG stays PNG
   (re-encoding a screenshot as JPEG rings around text, which is what the model was asked about) and
-  JPEG stays JPEG at q88. Under the target there is no second file at all: the original *is* the
-  working copy (`Stored::resized == false`), which is the screenshot case.
+  JPEG stays JPEG at q88. Under the target there is one file and no second one: the original *is*
+  the working copy (`Stored::resized == false`), which is the screenshot case.
+- **Where the folder is**: `[attachments] dir`, else `<state_dir>/attachments`. A relative `dir` is
+  taken under the Eclipse home, not the process's working directory (`#1338`) — the gateway runs
+  from `$HOME` and a shell from wherever the person stood, so `dir = "attachments"` used to be two
+  folders from one config. `config::ensure_layout` creates `<root>/state/attachments` and
+  `Store::ensure_root` creates a configured one, so the folder is there before the first picture
+  rather than appearing with it.
 - **Where the shrink comes from**: `magick`/`convert`, else `python3` with Pillow, else `ffmpeg`,
   probed once per `Store` and named in the refusal when none is installed. A missing helper never
   loses the original — the file is already on disk by the time the copy is attempted.
@@ -2692,9 +2698,9 @@ the original file — do not conflict, so both are kept.
   at request time. Every front comes through there, the dashboard included: `POST /api/chat` builds
   its pictures with `ImagePart::from_data_url` and hands them to the run as `RunOptions::images`, so
   a dashboard attach is settled by the same call as a CLI or gateway one. A picture *under* the
-  target therefore keeps no second file and stays a `data:` URL in the turn it was sent in, which is
-  why `<state_dir>/attachments` stays empty for a screenshot pasted into the composer — that is the
-  pass-through case, not a front that skipped the store. What the store never does is accept a file
+  target is settled there too (`#1338`): `keep` writes it, the turn carries the line naming its
+  path, and the base64 in the session store is a copy of a file that exists rather than the only
+  copy of a picture the transcript says is on disk. What the store never does is accept a file
   over `MAX_UPLOAD_BYTES` (32 MiB); the wire limit is applied to what is sent.
 - **The message says both facts**: one line naming the copy as a copy, the original's path, its
   size in bytes and its pixel dimensions, so `read_file` or `shell` can reach the real thing.

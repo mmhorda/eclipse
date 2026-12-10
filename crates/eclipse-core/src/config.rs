@@ -80,7 +80,9 @@ pub fn state_dir(env: EnvFn) -> Option<PathBuf> {
 /// Nothing is created that Eclipse does not use: `memory/` is where the context files go,
 /// `skills/` and `plugins/` are the user's own, `profiles/` holds named subtrees, `workspace/` is
 /// the default place to point `[tools] workspace_root` when you do not want the current
-/// directory, and `state/` is written from the first run.
+/// directory, and `state/` is written from the first run. `state/attachments` is here for the
+/// reason a folder usually is (`#1338`): a document and a budget both name it, so a fresh install
+/// should have it to look at, rather than a first attach being the thing that conjures it.
 pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
     for dir in [
         "",
@@ -91,6 +93,7 @@ pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
         "profiles",
         "workspace",
         "state",
+        "state/attachments",
     ] {
         let p = if dir.is_empty() {
             root.to_path_buf()
@@ -253,6 +256,24 @@ fn expand_tilde(p: &Path, env: EnvFn) -> PathBuf {
         }
     }
     p.to_path_buf()
+}
+
+/// A directory named in the config file: `~` expanded, and a relative path taken under the Eclipse
+/// home rather than under whatever directory this process happens to have been started in.
+///
+/// `#1338`: `[attachments] dir = "attachments"` reached the store as a bare relative path, so the OS
+/// resolved it against each front's own working directory — the gateway from `$HOME`, a shell from
+/// wherever the person stood — and one config named different folders on different fronts with
+/// nothing to say so. A path in this file is about the agent's own tree, so it is read that way.
+fn expand_dir(p: &Path, env: EnvFn) -> PathBuf {
+    let p = expand_tilde(p, env);
+    if p.is_absolute() {
+        return p;
+    }
+    match home_root(env) {
+        Some(root) => root.join(p),
+        None => p,
+    }
 }
 
 /// What happens when the model asks for a tool.
@@ -1655,6 +1676,8 @@ pub struct AttachmentsConfig {
     /// Where pictures are stored. `None` means `<state_dir>/attachments` — not the workspace,
     /// which the agent writes to (a `write_file` could clobber a photo, and `git status` in a
     /// project should not list someone's holiday snap), and not a temp directory, which is pruned.
+    /// A relative path here is taken under the Eclipse home (`~/.eclipse`), never under the
+    /// process's working directory (`#1338`).
     pub dir: Option<PathBuf>,
     /// Ceiling for everything kept, in bytes. The oldest files are pruned when an attach would
     /// exceed it; only if pruning cannot free enough is the attach refused. 0 = no ceiling, which
@@ -3189,7 +3212,7 @@ impl Config {
 
     pub fn sessions_dir(&self, env: EnvFn) -> Result<PathBuf> {
         if let Some(d) = &self.sessions.dir {
-            return Ok(expand_tilde(d, env));
+            return Ok(expand_dir(d, env));
         }
         Ok(self.state_dir(env)?.join("sessions"))
     }
@@ -3295,7 +3318,7 @@ impl Config {
     /// the caller reports rather than guessing a directory the agent would write to.
     pub fn attachments_dir(&self, env: EnvFn) -> Option<PathBuf> {
         if let Some(dir) = &self.attachments.dir {
-            return Some(expand_tilde(dir, env));
+            return Some(expand_dir(dir, env));
         }
         self.state_dir(env).ok().map(|d| d.join("attachments"))
     }
@@ -7763,6 +7786,64 @@ output_schema = \"schemas/plan.json\"
         let dir = Config::default().scripts_dir(&env).unwrap();
         assert!(dir.is_absolute(), "{}", dir.display());
         assert!(dir.ends_with("rel/scripts"), "{}", dir.display());
+    }
+
+    /// `#1338`: a directory in the config file is the agent's own tree, never the process's working
+    /// directory. `[attachments] dir = "attachments"` used to reach the store as a bare relative
+    /// path, so the gateway (started from `$HOME`) and a shell (started anywhere) read one config as
+    /// two different folders and nothing said so.
+    #[test]
+    fn a_relative_directory_in_the_config_is_taken_under_the_eclipse_home() {
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/m".to_string()),
+            _ => None,
+        };
+        let cfg = Config::from_toml_str("[attachments]\ndir = \"attachments\"\n").unwrap();
+        assert_eq!(
+            cfg.attachments_dir(&env),
+            Some(PathBuf::from("/home/m/.eclipse/attachments"))
+        );
+        // `ECLIPSE_HOME` moves the whole tree, and a relative path moves with it.
+        let moved = |k: &str| match k {
+            "HOME" => Some("/home/m".to_string()),
+            "ECLIPSE_HOME" => Some("/srv/ecl".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            cfg.attachments_dir(&moved),
+            Some(PathBuf::from("/srv/ecl/attachments"))
+        );
+        // An absolute path and `~` are read as written.
+        for (written, want) in [("/data/pics", "/data/pics"), ("~/pics", "/home/m/pics")] {
+            let cfg =
+                Config::from_toml_str(&format!("[attachments]\ndir = \"{written}\"\n")).unwrap();
+            assert_eq!(
+                cfg.attachments_dir(&env),
+                Some(PathBuf::from(want)),
+                "{written}"
+            );
+        }
+        // The default is beside the session store, and the same rule governs a transcript: a
+        // relative `[sessions] dir` is not written into whatever directory a front started from.
+        assert_eq!(
+            Config::default().attachments_dir(&env),
+            Some(PathBuf::from("/home/m/.eclipse/state/attachments"))
+        );
+        let ses = Config::from_toml_str("[sessions]\ndir = \"sessions\"\n").unwrap();
+        assert_eq!(
+            ses.sessions_dir(&env).unwrap(),
+            PathBuf::from("/home/m/.eclipse/sessions")
+        );
+    }
+
+    /// `#1338`: the folder is part of the layout, so `ls ~/.eclipse/state` answers where an attached
+    /// picture goes before there is one — the empty directory was half of what made a stored
+    /// picture look like it had never been stored.
+    #[test]
+    fn the_layout_has_the_attachments_directory_before_the_first_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_layout(dir.path()).unwrap();
+        assert!(dir.path().join("state/attachments").is_dir());
     }
 
     #[test]
