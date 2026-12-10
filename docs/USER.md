@@ -59,15 +59,19 @@ repository; where something is approximate or missing, it says so.
   a complete sandbox: there is no seccomp filter or CPU quota, and without a writable cgroup v2
   hierarchy (or on non-Linux hosts) memory/pids ceilings and `cgroup.kill` do not apply;
 - a multi-channel bot framework (no chat, email or messaging gateways), and it speaks
-  only the OpenAI-compatible protocol (no native Anthropic/Gemini/etc. APIs);
-- published. No crate is on crates.io; the install this document describes is a build from
-  source (`install.sh`). A tagged release does ship a prebuilt `x86_64-unknown-linux-gnu`
-  tarball, but nothing here depends on it.
+  only the OpenAI-compatible protocol (no native Anthropic/Gemini/etc. APIs).
 
 ## Installing
 
 `install.sh` builds the release binaries and puts them where your shell will find them,
-without needing root and without touching a config that already exists.
+without needing root and without touching a config that already exists. It records what it
+placed in `<root>/state/install.json`, and `--uninstall` reads that (or the config) before it
+removes anything.
+
+All four crates are published on crates.io, so `cargo install eclipse-cli` works if you would
+rather not build from the checkout. `install.sh` is what this document describes: it also writes
+the starter config, and it is what installs a tagged release's prebuilt
+`x86_64-unknown-linux-gnu` tarball once you have unpacked it.
 
 `--prefix` is the whole install root, not a bin directory: the binaries go in `<prefix>/bin`, and
 the config, `.env`, memory, skills, plugins, profiles, sessions and workspace live in that same
@@ -345,7 +349,7 @@ order:
 | API key | written to `.env` as `ECLIPSE_API_KEY` — or `OLLAMA_API_KEY` for the Ollama Cloud preset, so a second provider's key cannot overwrite it. The config only names the variable. Empty for a local server that wants none, and a probe that fails is reported, never a reason to write nothing. Typed with terminal echo off, so the key is not printed and stays out of the scrollback |
 | Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
 | Wire profile | `provider.profile` — `openai` for almost everything, `custom` for any local OpenAI-compatible server (llama.cpp, llama-swap, vLLM). It was called `llamacpp` before 0.19.0 and that spelling still works. A preset fills this in and does not ask |
-| Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the four policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Picking a preset writes all four |
+| Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the eight policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Choosing a different preset writes all eight — `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`, `execute_code` and `memory` — because a tool that changes the tree without a prompt is a decision the preset's name makes |
 | SearXNG URL | `search.url`, and with it the `web_search` tool. The wizard probes `GET <url>/search?q=test&format=json`; a URL that does not answer is said plainly and left unwritten, because a search pointed at nothing fails on every call. Empty means no search tool at all |
 | Dashboard | whether the wizard sets up and tells you about `eclipse-web`. The login token goes to `.env` either way, because the starter config refers to it |
 
@@ -840,7 +844,8 @@ this check says nothing about them.
 ```toml
 [cli]
 # color = true        # unset: colour on a terminal, none when piped
-# markdown = true     # unset: follows colour, so piped output keeps its `**`
+# markdown = false    # rendering needs colour: unset follows it, so a pipe keeps its `**`; the key
+#                     # can only ever take rendering away, terminal included
 approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux route first
 # approval_timeout_secs = 120   # how long a card waits for you before it is a refusal; 0 waits forever
 history_size = 1000   # arrow-up entries the REPL keeps
@@ -858,7 +863,7 @@ default and is what every release before the key printed: one line as each serve
 it settles. `summary` replaces the block with `mcp: 4 servers, 92 tools in 2.1 s`, and `off` prints
 nothing at a start that worked. Neither quiet word can hide a server that **failed**: the sentence
 that says why is printed in every mode, because a flag that makes a broken server look like a fast
-one is worse than the noise it removes. The list is always one command away — `eclipse mcp`.
+one is worse than the noise it removes. The list is always one command away — `eclipse mcp list`.
 
 `approval = "auto"` is the `--yes` flag written down, so it is worth being deliberate about:
 it means a tool whose policy is `ask` runs without showing you what it is about to do. With
@@ -1501,15 +1506,20 @@ naming a route that does not exist (the message lists the ones that do), an empt
 # aux: cheap
 # delegate: big
 # roles:
+#   approver → cheap
+#   title → cheap
 #   judgement → cheap
 #   delegate → big
 ```
 
-or, with none, `judgement → default (no aux route set)` and `delegate → default (no delegate
-route set)`. `/status` and the startup panel add a `roles  judgement → cheap, delegate → big` row
-when some role has a route of its own. **Only roles that exist have a row.** `judgement` and
-`delegate` do. There is no `title` role because nothing generates a session title (a title is a `rename`,
-typed by you); that is a decision, not an oversight.
+or, with none set, four rows: `approver → default (no aux route set)`, `title → default (no aux
+route set)`, `judgement → default (no aux route set)` and `delegate → default (no delegate route
+set)`. `/status` and the startup panel add a `roles  approver → cheap, title → cheap, judgement →
+cheap, delegate → big` row for the roles that have a route of their own. **Those four are the roles
+that exist**, one row each: `approver` (the `[cli] approval = "smart"` verdict), `title`,
+`judgement` and `delegate`. `title` is the call that names a new session — one per session at most,
+and `[sessions] autotitle = false` turns it off everywhere — which is why it deserves a route of its
+own: naming is worth the cheapest model on the box, and it is a call you did not type.
 
 ### Subagents: `delegate`
 
@@ -5037,6 +5047,7 @@ xhigh = "high"
 [[hook]]
 event = "before_tool"       # or "after_tool"
 tool = "shell"              # or "*" / absent for every tool
+policy = "deny"             # "deny" keeps it off; "ask"/"allow" run it where `[plugins] trust` agrees
 command = ["./guard.sh"]
 cwd = "plugin"
 timeout_secs = 5
@@ -5044,6 +5055,15 @@ timeout_secs = 5
 
 Unknown keys are an error, not silence: a typo in a manifest is reported instead of being
 ignored.
+
+A hook is the one plugin shape with no card of its own — it runs *around* a call somebody else
+made, so there is no moment to put a question in front of you — and that is why `policy` cannot
+turn one on. `deny` keeps it off; `ask` (the default) and `allow` both mean *runs only where
+`[plugins] trust` names the plugin*. The trust entry is the plugin's name alone
+(`trust = ["guard"]`), not `"guard:hook"`, because a hook is not a name the model ever calls. An
+untrusted `before_tool` hook **refuses the call** and names the line that would let it run; an
+untrusted `after_tool` hook still says on the tool's output that it did not run, because a
+redactor that quietly stops redacting leaves the secret in the text.
 
 ### MCP servers: `[[mcp]]`
 
