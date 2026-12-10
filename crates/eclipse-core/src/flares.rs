@@ -43,8 +43,14 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// The row a flare gets when the run was stopped from another process (`#554`, `#1366`): a
+/// dashboard button, `flares cancel` in a second terminal. One spelling, because the state a run
+/// ends in is decided from these rows.
+const CANCELLED_ELSEWHERE: &str = "cancelled from another process";
 
 /// The tools a flare **does** have (`#548`): the readers, named one at a time.
 ///
@@ -735,7 +741,13 @@ impl Tool for FlareTool {
         let merged = result.merge(merge);
         // The ledger closes even when the run failed: a row left `running` is a run nothing can
         // ever cancel.
-        let state = run_state(&result.lines, scope.run.cancel.is_cancelled());
+        //
+        // `#1366`: a cancel that arrived from the store is a cancel. The parent's token cannot see
+        // one, so `run_state` was told `false` and closed these runs `partial` or `failed`.
+        let state = run_state(
+            &result.lines,
+            scope.run.cancel.is_cancelled() || result.cancelled_by_store,
+        );
         let _ = self.store.finish_flare_run(
             &run,
             state,
@@ -775,6 +787,11 @@ pub struct RunResult {
     pub lines: Vec<FlareLine>,
     /// Summary of the worktree merge-back for write-capable runs, when applicable.
     pub merge_note: Option<String>,
+    /// `#1366`: the store's flag stopped this run. The in-process token cannot say so — it is
+    /// `false` when a person cancels from the dashboard or from `flares cancel` in another
+    /// terminal — and `run_state` reads only that token otherwise, so those runs were recorded
+    /// `partial` or `failed` while the ledger said nobody had cancelled them.
+    pub cancelled_by_store: bool,
 }
 
 impl RunResult {
@@ -999,6 +1016,10 @@ impl FlareTool {
         let spent = Arc::new(Mutex::new(0u64));
         let token_cap = self.cfg.total_tokens;
         let lines: Arc<Mutex<Vec<FlareLine>>> = Arc::new(Mutex::new(Vec::new()));
+        // `#1366`: whether the store's flag, rather than the parent's token, is what stopped this
+        // run. Both sources arm the same per-job cancel, so this is recorded where the difference
+        // is still visible — before the rows are reduced to a state.
+        let cancelled_by_store = Arc::new(AtomicBool::new(false));
         // `#555`: the cap is a cap. `slots.total` was computed and then never spent — the lanes
         // were built from `per_group` alone, so two groups of four ran eight children with
         // `max_concurrent = 2`, and the setting that exists to protect a shared GPU did nothing.
@@ -1013,6 +1034,7 @@ impl FlareTool {
             let spent = Arc::clone(&spent);
             let lines = Arc::clone(&lines);
             let gate = Arc::clone(&gate);
+            let cancelled_by_store = Arc::clone(&cancelled_by_store);
             async move {
                 let no_approvals = NoChildApprovals;
                 for (n, job) in queue {
@@ -1030,10 +1052,11 @@ impl FlareTool {
                     }
                     match store.flare_cancel_requested(run) {
                         Ok(true) => {
+                            cancelled_by_store.store(true, Ordering::SeqCst);
                             push(
                                 &lines,
                                 &store,
-                                FlareLine::dropped(n, &route, "cancelled from another process"),
+                                FlareLine::dropped(n, &route, CANCELLED_ELSEWHERE),
                                 run,
                             );
                             continue;
@@ -1128,6 +1151,19 @@ impl FlareTool {
                     }
                     let (state, text, why) = match outcome.answer {
                         Ok(text) => (State::Done, text, None),
+                        // `#1366`: a child the store's flag stopped was cancelled, not broken.
+                        // `watch_cancel` arms the same per-job token the parent's Esc does, so the
+                        // parent's own token is the one thing that separates them — and while this
+                        // row read `failed`, `run_state` reported the whole run as failed and the
+                        // ledger recorded a cancel nobody had asked for.
+                        Err(_) if job_cancel.is_cancelled() && !cancel.is_cancelled() => {
+                            cancelled_by_store.store(true, Ordering::SeqCst);
+                            (
+                                State::Dropped,
+                                String::new(),
+                                Some(CANCELLED_ELSEWHERE.to_string()),
+                            )
+                        }
                         Err(reason) => (State::Failed, String::new(), Some(reason)),
                     };
                     if let Some(p) = outcome.prompt_tokens {
@@ -1166,6 +1202,7 @@ impl FlareTool {
             run: run.to_string(),
             lines,
             merge_note: None,
+            cancelled_by_store: cancelled_by_store.load(Ordering::SeqCst),
         }
     }
 }
@@ -1744,6 +1781,62 @@ mod tests {
         tokio::time::sleep(CANCEL_POLL * 3).await;
         assert!(child.is_cancelled(), "the parent's token");
         watch.abort();
+    }
+
+    /// `#1366`: a run stopped from another process closes as `cancelled`.
+    ///
+    /// Two children: the first is in flight when the store's flag flips, so `watch_cancel` kills it
+    /// and the parent's token knows nothing about it; the second is dropped at the top of its lane.
+    /// The first row used to read `failed` and the second `dropped`, and `run_state` — told only
+    /// about the in-process token — closed the run as `failed`, which is the ledger saying a run
+    /// broke when somebody had asked it to stop.
+    #[tokio::test]
+    async fn a_run_cancelled_from_another_process_closes_as_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::hanging();
+        let (tool, store) = harness(dir.path(), Arc::clone(&provider), FlaresConfig::default());
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let mut fut = Box::pin(tool.call_scoped(
+            json!({"jobs": [{"prompt": "one"}, {"prompt": "two"}]}),
+            &call,
+        ));
+        assert!(
+            futures_util::poll!(fut.as_mut()).is_pending(),
+            "the first child must be in flight for this to be a cancellation"
+        );
+        // The dashboard's cancel button, or `flares cancel` in a second terminal: a row, not a
+        // token, which is why nothing in this process is `cancelled`.
+        let run = store.flare_runs(10).unwrap()[0].id.clone();
+        assert_eq!(
+            store.cancel_flare_run(&run).unwrap(),
+            crate::session::CancelRun::Requested
+        );
+        assert!(
+            !scope.cancel.is_cancelled(),
+            "the in-process token is untouched"
+        );
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .expect("the run ends when the store says so")
+            .expect("a cancelled run is not a tool error");
+
+        let row = &store.flare_runs(10).unwrap()[0];
+        assert_eq!(
+            row.state, "cancelled",
+            "a cancel from the store is a cancel"
+        );
+        let (_, jobs) = store.flare_run(&run).unwrap().unwrap();
+        assert_eq!(
+            jobs[0].state, "dropped",
+            "the child the flag stopped is not a failure: {jobs:#?}"
+        );
+        assert_eq!(jobs[1].state, "dropped", "{jobs:#?}");
     }
 
     /// Provider keyed by each job's user prompt so concurrent flares deterministically execute

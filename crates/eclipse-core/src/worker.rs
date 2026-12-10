@@ -1247,6 +1247,11 @@ impl Outcome {
 struct Finished {
     ending: Ending,
     exit: Option<i32>,
+    /// `#1373`: `code()` is `None` when a signal killed the process, so `exit` alone cannot tell a
+    /// clean exit from a `SIGKILL` — the status's own answer is kept beside it.
+    success: bool,
+    /// The signal that ended it, where the platform has them.
+    signal: Option<i32>,
     stderr: String,
     calls: usize,
 }
@@ -1304,10 +1309,14 @@ pub async fn run(
             .flatten()
             .or_else(|| worker.child.wait().ok());
         let exit = status.as_ref().and_then(|s| s.code());
+        let success = status.as_ref().is_some_and(|s| s.success());
+        let signal = status.as_ref().and_then(signal_of);
         let stderr = worker.stderr_tail();
         Finished {
             ending,
             exit,
+            success,
+            signal,
             stderr,
             calls,
         }
@@ -1372,17 +1381,40 @@ pub async fn run(
     verdict(&name, finished)
 }
 
+/// The signal that killed a process, where the platform has them.
+#[cfg(unix)]
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(status)
+}
+
+#[cfg(not(unix))]
+fn signal_of(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
 /// The verdict, and the only place it is decided.
 fn verdict(name: &str, finished: Finished) -> Outcome {
     let Finished {
         ending,
         exit,
+        success,
+        signal,
         stderr,
         calls,
     } = finished;
-    // A non-zero exit outranks everything: what the worker claimed on the way out is not an
-    // answer, and saying it was would be the Hermes bug.
-    if let Some(code) = exit.filter(|code| *code != 0) {
+    // A run that did not end cleanly is a failure, whatever the worker claimed on the way out:
+    // what it said is not an answer, and saying it was would be the Hermes bug.
+    //
+    // `#1373`: the test used to be `exit.filter(|code| *code != 0)`, and `code()` is `None` for a
+    // process a signal killed — so a worker with `SIGSEGV`, or one that hung until `Worker::stop()`
+    // sent `SIGKILL`, had already said `done` and was recorded as a success. The status's own
+    // answer decides now; `exit` only supplies the number when there is one.
+    if !success {
+        let how = match (exit, signal) {
+            (Some(code), _) => format!("exited with status {code}"),
+            (None, Some(number)) => format!("was killed by signal {number}"),
+            (None, None) => "ended without an exit status".to_string(),
+        };
         let said = ending
             .failure
             .map(|f| format!(": {}", f.why))
@@ -1393,9 +1425,7 @@ fn verdict(name: &str, finished: Finished) -> Outcome {
             format!("\n{stderr}")
         };
         return Outcome {
-            answer: Err(format!(
-                "worker `{name}` exited with status {code}{said}{tail}"
-            )),
+            answer: Err(format!("worker `{name}` {how}{said}{tail}")),
             calls,
             exit,
         };
@@ -1614,6 +1644,57 @@ for line in sys.stdin:
             "stderr is kept: {why}"
         );
         assert_eq!(outcome.exit, Some(1));
+    }
+
+    /// `#1373`: the same trap one shape further along — the worker says `done`, and is then killed
+    /// by a signal. `status.code()` is `None` for a signal death, so the old
+    /// `exit.filter(|code| *code != 0)` had nothing to test and reported a crashed worker as a
+    /// pass. The pause after the `done` line is the point: the run has read it before the kill.
+    #[cfg(unix)]
+    const KILLED_AFTER_DONE: &str = r#"#!/usr/bin/env python3
+import json, os, signal, sys, time
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("type") != "prompt":
+        continue
+    sys.stdout.write(json.dumps({"type": "done", "text": "everything worked"}) + "\n")
+    sys.stdout.flush()
+    time.sleep(0.3)
+    os.kill(os.getpid(), signal.SIGKILL)
+"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_killed_by_a_signal_is_not_a_pass() {
+        if !python() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = fake(tmp.path(), "killed", KILLED_AFTER_DONE, Protocol::Jsonl);
+        let outcome = run(
+            &spec,
+            "do the job",
+            tmp.path(),
+            &Recorder::new(Decision::Allow),
+            &Cancel::new(),
+            None,
+        )
+        .await;
+        let why = outcome
+            .answer
+            .expect_err("a worker killed by SIGKILL must not report success");
+        assert!(
+            why.contains("was killed by signal 9"),
+            "the sentence names the signal: {why}"
+        );
+        assert!(
+            !why.contains("everything worked"),
+            "what it printed on the way out is not an answer: {why}"
+        );
+        assert_eq!(outcome.exit, None, "there is no exit code to report");
     }
 
     /// The other half: exit 0, but the worker says it failed.
