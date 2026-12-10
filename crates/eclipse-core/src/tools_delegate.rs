@@ -903,7 +903,10 @@ impl DelegateTool {
         // (#845).
         if let Some(policy) = lead_policy("read_file") {
             reg.register(
-                Arc::new(crate::tools::ReadFile::new(canon.clone(), max_bytes)),
+                Arc::new(crate::tools::ReadFile::new(
+                    crate::tools::ReadRoots::new(&canon, []),
+                    max_bytes,
+                )),
                 policy,
             );
         }
@@ -2186,7 +2189,10 @@ for line in sys.stdin:
     fn readers_only(dir: &std::path::Path, policy: Policy) -> DelegateTool {
         let mut tools = crate::tools::ToolRegistry::new(4096);
         tools.register(
-            Arc::new(crate::tools::ReadFile::new(dir.to_path_buf(), 4096)),
+            Arc::new(crate::tools::ReadFile::new(
+                crate::tools::ReadRoots::new(dir, []),
+                4096,
+            )),
             policy,
         );
         tools.register(

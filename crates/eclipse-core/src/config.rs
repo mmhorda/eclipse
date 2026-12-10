@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 17;
+pub const CONFIG_VERSION: u32 = 18;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -92,8 +92,10 @@ pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
         "plugins",
         "profiles",
         "workspace",
+        // `#1360`: the folder a first attach writes into, since the store became
+        // `<workspace>/attachments` (`#1349`) — `state/attachments` made a folder nothing looks in.
+        "workspace/attachments",
         "state",
-        "state/attachments",
     ] {
         let p = if dir.is_empty() {
             root.to_path_buf()
@@ -1285,6 +1287,14 @@ pub struct WebConfig {
     /// default — a mode nobody can see must not be reachable. With it off the header has no
     /// toggle and the socket closes `4404` with a sentence naming this key.
     pub terminal: bool,
+    /// `#1350`: whether the file pane may write — upload a file into the workspace, and remove one.
+    ///
+    /// Off by default, for the same reason `terminal` is: it is a capability the page did not have,
+    /// and the failure it adds is a hostile page rather than a slip of the mouse. With it off the
+    /// pane draws neither control and both routes answer with a sentence naming this key. With it on
+    /// a remove still moves the file to `<state>/trash/<timestamp>/…` rather than unlinking it, and
+    /// an upload refuses to overwrite without being told twice.
+    pub files_write: bool,
 }
 
 impl Default for WebConfig {
@@ -1297,6 +1307,7 @@ impl Default for WebConfig {
             default_profile: None,
             reasoning_display: ReasoningDisplay::default(),
             terminal: false,
+            files_write: false,
         }
     }
 }
@@ -1673,11 +1684,23 @@ impl Default for SearchConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AttachmentsConfig {
-    /// Where pictures are stored. `None` means `<state_dir>/attachments` — not the workspace,
-    /// which the agent writes to (a `write_file` could clobber a photo, and `git status` in a
-    /// project should not list someone's holiday snap), and not a temp directory, which is pruned.
-    /// A relative path here is taken under the Eclipse home (`~/.eclipse`), never under the
-    /// process's working directory (`#1338`).
+    /// Where attachments are stored. `None` means `<workspace>/attachments` (`#1349`).
+    ///
+    /// It used to be `<state_dir>/attachments` (`~/.eclipse/attachments`) — outside the workspace,
+    /// which the file pane, the terminal and every file tool refused by name: a person could attach
+    /// a PDF and then not open it, download it, replace it or see what the model was given. The
+    /// folder the user is meant to work in is the one the workspace pane lists, so the default moved
+    /// there. A `.gitignore` holding `*` is written beside the session folders, so a project's `git
+    /// status` stays clean.
+    ///
+    /// The store being inside the workspace does not widen the *write* root beyond the workspace —
+    /// it is one directory like any other — and `#1348`'s read roots keep a store that an operator
+    /// points elsewhere reachable.
+    ///
+    /// A relative path is taken under the workspace, never under the process's working directory
+    /// (`#1338`) and no longer under the Eclipse home (`#1360`): the store exists so the file pane
+    /// and the terminal can reach it, and neither of them looks at `~/.eclipse`. The value ships as
+    /// `attachments` in a fresh config, which is the same folder as leaving the key out.
     pub dir: Option<PathBuf>,
     /// Ceiling for everything kept, in bytes. The oldest files are pruned when an attach would
     /// exceed it; only if pruning cannot free enough is the attach refused. 0 = no ceiling, which
@@ -1688,7 +1711,10 @@ pub struct AttachmentsConfig {
 impl Default for AttachmentsConfig {
     fn default() -> Self {
         Self {
-            dir: None,
+            // `#1360`: spelled out rather than `None`, so the starter writes a line a person can
+            // see and uncomment into the folder the default already uses. A commented `# dir =`
+            // with no value was a setting that promised nothing and resolved to the Eclipse home.
+            dir: Some(PathBuf::from("attachments")),
             max_total_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
@@ -3312,15 +3338,59 @@ impl Config {
         }
     }
 
-    /// Where attached pictures are kept (`#499`): the override, else `<state_dir>/attachments`.
+    /// Where attachments are kept: the override, else `<workspace>/attachments` (`#1349`).
     ///
-    /// `None` when neither can be worked out — no `HOME`, no `ECLIPSE_HOME` and no override — which
-    /// the caller reports rather than guessing a directory the agent would write to.
+    /// `None` only when neither can be worked out — no `HOME`, no `ECLIPSE_HOME` and no override —
+    /// which the caller reports rather than guessing a directory the agent would write to.
+    ///
+    /// When `[tools] workspace_root` is unset the workspace is the process's working directory, and
+    /// the store cannot follow it there: the dashboard runs from a service directory and the
+    /// terminal from wherever the person stood, so one config would name two folders in one project
+    /// — the failure `#1338` was filed about. The default is the layout's own
+    /// `<home>/workspace/attachments` instead, which is the directory `ensure_layout` already makes
+    /// and the one the workspace pane opens.
     pub fn attachments_dir(&self, env: EnvFn) -> Option<PathBuf> {
-        if let Some(dir) = &self.attachments.dir {
-            return Some(expand_dir(dir, env));
+        let base = self.store_root(env)?;
+        let Some(dir) = &self.attachments.dir else {
+            return Some(base.join("attachments"));
+        };
+        // `#1360`: a relative `dir` is inside the workspace, not under the Eclipse home. `#1338`
+        // pinned it to the home so two fronts could not disagree by cwd — right rule, wrong anchor,
+        // because the store exists so the file pane and the terminal can reach it, and neither of
+        // those looks at `~/.eclipse`. `dir = "attachments"` and no `dir` are the same folder.
+        let p = expand_tilde(dir, env);
+        Some(if p.is_absolute() { p } else { base.join(p) })
+    }
+
+    /// The tree the store lives in: `[tools] workspace_root`, else `<home>/workspace` — the same
+    /// fallback `attachments_dir` has used since `#1349`, never the process's cwd, because a store
+    /// that moves with the directory you started from is the `#1338` bug in a different coat.
+    fn store_root(&self, env: EnvFn) -> Option<PathBuf> {
+        match &self.tools.workspace_root {
+            Some(root) => Some(expand_tilde(root, env)),
+            None => home_root(env).map(|root| root.join("workspace")),
         }
-        self.state_dir(env).ok().map(|d| d.join("attachments"))
+    }
+
+    /// Every directory a *reader* may open (`#1348`), workspace first.
+    ///
+    /// The workspace the tools write into, then the two places a turn is handed files it did not
+    /// write: the attachments store, whose paths the turn's own text spells out, and the Telegram
+    /// lane's inbox, where a document's path is the only handle a bot-chat turn has. Readers used to
+    /// refuse both as "outside the workspace" — including the picture whose path the message had
+    /// just given the model.
+    ///
+    /// The write root is [`Self::workspace_root`] alone: the first entry of this list is what
+    /// `write_file`, `patch` and `speak` are built over, so a photo somebody attached is not the
+    /// agent's to replace. That is the other half of the reason the store lives outside the
+    /// workspace in the first place.
+    pub fn read_roots(&self, env: EnvFn) -> Vec<PathBuf> {
+        let mut roots = vec![self.workspace_root(env)];
+        if let Some(dir) = self.attachments_dir(env) {
+            roots.push(dir);
+        }
+        roots.push(crate::attachments::lane_inbox_root());
+        roots
     }
 
     /// The four answers a person needs when a profile surprises them: which profile, from which
@@ -7788,12 +7858,45 @@ output_schema = \"schemas/plan.json\"
         assert!(dir.ends_with("rel/scripts"), "{}", dir.display());
     }
 
+    /// `#1348`: the roots a reader is handed are the workspace, the store, and the lane's inbox —
+    /// and the workspace is first, because the first one is what every writer is built over.
+    ///
+    /// A picture's original lives in the store and a Telegram document lives in the inbox; both are
+    /// named in a turn's own text, and both were refused by every reader before this list existed.
+    #[test]
+    fn the_read_roots_name_the_store_and_the_lane_inbox() {
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/m".to_string()),
+            _ => None,
+        };
+        let cfg = Config::default();
+        let roots = cfg.read_roots(&env);
+        assert_eq!(
+            roots.first(),
+            Some(&cfg.workspace_root(&env)),
+            "the write root is the first read root: {roots:?}"
+        );
+        assert!(
+            roots.iter().any(|r| r.ends_with("attachments")),
+            "the store is readable: {roots:?}"
+        );
+        assert_eq!(
+            roots.last(),
+            Some(&crate::attachments::lane_inbox_root()),
+            "the lane's inbox is readable: {roots:?}"
+        );
+    }
+
     /// `#1338`: a directory in the config file is the agent's own tree, never the process's working
     /// directory. `[attachments] dir = "attachments"` used to reach the store as a bare relative
     /// path, so the gateway (started from `$HOME`) and a shell (started anywhere) read one config as
     /// two different folders and nothing said so.
+    ///
+    /// `#1360` moved the anchor from the Eclipse home to the workspace: `~/.eclipse/attachments` was
+    /// a folder the file pane and the terminal do not look at, which is the whole reason the store
+    /// is inside the workspace since `#1349`. `dir = "attachments"` and no `dir` are one folder.
     #[test]
-    fn a_relative_directory_in_the_config_is_taken_under_the_eclipse_home() {
+    fn a_relative_attachments_directory_is_taken_under_the_workspace() {
         let env = |k: &str| match k {
             "HOME" => Some("/home/m".to_string()),
             _ => None,
@@ -7801,9 +7904,11 @@ output_schema = \"schemas/plan.json\"
         let cfg = Config::from_toml_str("[attachments]\ndir = \"attachments\"\n").unwrap();
         assert_eq!(
             cfg.attachments_dir(&env),
-            Some(PathBuf::from("/home/m/.eclipse/attachments"))
+            Some(PathBuf::from("/home/m/.eclipse/workspace/attachments")),
+            "a relative store is under the workspace, not under ~/.eclipse"
         );
-        // `ECLIPSE_HOME` moves the whole tree, and a relative path moves with it.
+        // `ECLIPSE_HOME` moves the whole tree, and a relative path moves with it — still inside the
+        // workspace, never at the tree's root.
         let moved = |k: &str| match k {
             "HOME" => Some("/home/m".to_string()),
             "ECLIPSE_HOME" => Some("/srv/ecl".to_string()),
@@ -7811,7 +7916,29 @@ output_schema = \"schemas/plan.json\"
         };
         assert_eq!(
             cfg.attachments_dir(&moved),
-            Some(PathBuf::from("/srv/ecl/attachments"))
+            Some(PathBuf::from("/srv/ecl/workspace/attachments"))
+        );
+        // A configured workspace is the base for both spellings: the key with the default value and
+        // the key left out resolve to one folder, which is what the catalogue promises.
+        for written in ["", "[attachments]\ndir = \"attachments\"\n"] {
+            let cfg = Config::from_toml_str(&format!(
+                "{written}[tools]\nworkspace_root = \"/srv/work\"\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                cfg.attachments_dir(&env),
+                Some(PathBuf::from("/srv/work/attachments")),
+                "{written:?}"
+            );
+        }
+        // A relative path that names a subdirectory keeps it inside the workspace.
+        let cfg = Config::from_toml_str(
+            "[attachments]\ndir = \"media/attachments\"\n[tools]\nworkspace_root = \"/srv/work\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.attachments_dir(&env),
+            Some(PathBuf::from("/srv/work/media/attachments"))
         );
         // An absolute path and `~` are read as written.
         for (written, want) in [("/data/pics", "/data/pics"), ("~/pics", "/home/m/pics")] {
@@ -7823,11 +7950,13 @@ output_schema = \"schemas/plan.json\"
                 "{written}"
             );
         }
-        // The default is beside the session store, and the same rule governs a transcript: a
-        // relative `[sessions] dir` is not written into whatever directory a front started from.
+        // `#1349`: the default is the folder the person works in — the one the workspace pane lists
+        // and the terminal starts in — not a state directory nothing but the agent could reach. A
+        // relative `[sessions] dir` is still not written into whatever directory a front started
+        // from.
         assert_eq!(
             Config::default().attachments_dir(&env),
-            Some(PathBuf::from("/home/m/.eclipse/state/attachments"))
+            Some(PathBuf::from("/home/m/.eclipse/workspace/attachments"))
         );
         let ses = Config::from_toml_str("[sessions]\ndir = \"sessions\"\n").unwrap();
         assert_eq!(
@@ -7836,14 +7965,60 @@ output_schema = \"schemas/plan.json\"
         );
     }
 
-    /// `#1338`: the folder is part of the layout, so `ls ~/.eclipse/state` answers where an attached
-    /// picture goes before there is one — the empty directory was half of what made a stored
-    /// picture look like it had never been stored.
+    /// `#1338`: the folder is part of the layout, so asking where an attachment goes before there is
+    /// one has an answer — the empty directory was half of what made a stored picture look like it
+    /// had never been stored.
+    ///
+    /// `#1349`: the answer moved to `<workspace>/attachments`, so the layout no longer plants a
+    /// store under `state/` — the runtime makes the real one, and it knows the configured path.
     #[test]
-    fn the_layout_has_the_attachments_directory_before_the_first_picture() {
+    fn the_layout_has_the_attachments_directory_before_the_first_attachment() {
         let dir = tempfile::tempdir().unwrap();
         ensure_layout(dir.path()).unwrap();
-        assert!(dir.path().join("state/attachments").is_dir());
+        assert!(dir.path().join("workspace").is_dir());
+        assert!(
+            dir.path().join("workspace/attachments").is_dir(),
+            "`#1360`: the folder a first attach writes into, so it is there to look at"
+        );
+        assert!(
+            !dir.path().join("state/attachments").exists(),
+            "the store is not a state directory any more"
+        );
+    }
+
+    /// `#1360`: the catalogue is the sentence a person reads in the settings pane, so it has to name
+    /// the folder the code resolves. It went on saying `<state_dir>/attachments` for two releases
+    /// after the store moved to the workspace.
+    #[test]
+    fn the_settings_catalogue_names_the_folder_the_store_really_uses() {
+        let said = super::settings::about("attachments.dir");
+        assert!(said.contains("<workspace>/attachments"), "{said}");
+        assert!(
+            !said.contains("state_dir"),
+            "the store is not in the state directory any more: {said}"
+        );
+    }
+
+    /// `#1360`: a fresh install ships the line, with the value the default uses. `# dir =` — no
+    /// value — was a setting that promised nothing and resolved to the Eclipse home if uncommented.
+    #[test]
+    fn a_fresh_config_names_the_attachments_folder_it_will_use() {
+        let text = super::tests::starter();
+        // Inside the section: `[sessions] dir` and `[state] dir` come first, and a bare search for
+        // `dir =` finds those.
+        let section = text
+            .split("[attachments]")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .unwrap_or_default();
+        let line = section
+            .lines()
+            .find(|l| l.trim_start_matches('#').trim_start().starts_with("dir ="))
+            .unwrap_or_default();
+        assert!(
+            line.contains("\"attachments\""),
+            "the starter spells the default out: {line:?} in {section:?}"
+        );
     }
 
     #[test]

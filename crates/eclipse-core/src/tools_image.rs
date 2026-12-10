@@ -12,24 +12,25 @@
 //! silently re-encoded would hand the model something other than the file the run produced.
 
 use crate::message::ImagePart;
-use crate::tools::{confine, path_facts, str_arg, CallScope, Tool, ToolError, ToolOutput};
+use crate::tools::{
+    confine_read, path_facts_in, str_arg, CallScope, ReadRoots, Tool, ToolError, ToolOutput,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
-/// The `view_image` tool, confined to one workspace.
+/// The `view_image` tool: a picture from any directory this run may read (`#1348`).
 pub struct ViewImage {
-    root: PathBuf,
+    roots: ReadRoots,
 }
 
 impl ViewImage {
-    pub(crate) fn new(root: PathBuf) -> Self {
-        Self { root }
+    pub(crate) fn new(roots: ReadRoots) -> Self {
+        Self { roots }
     }
 
     async fn answer(&self, args: Value) -> Result<ToolOutput, ToolError> {
-        let path = confine(&self.root, str_arg(&args, "path")?)?;
+        let path = confine_read(self.roots.as_slice(), str_arg(&args, "path")?)?;
         let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
         // `#1288`: the description promises `MAX_PICTURE_BYTES`, while `ImagePart` only enforces
         // the 32 MiB upload ceiling — so a 20 MiB screenshot was read whole, base64-encoded and
@@ -90,15 +91,16 @@ impl Tool for ViewImage {
     }
 
     fn description(&self) -> &str {
-        "Look at a picture inside the workspace: PNG, JPEG, WebP or GIF, at most 2 MiB. Point it at \
-         a screenshot, a render or a chart the run produced and the picture comes back with the \
-         result, so the next turn can read it. The text gives the path, the type, the pixel size \
-         and the weight; a file that is not one of those four types is refused by its bytes."
+        "Look at a picture this run may read — in the workspace, or an attachment's original whose \
+         path the turn names: PNG, JPEG, WebP or GIF, at most 2 MiB. Point it at a screenshot, a \
+         render or a chart the run produced and the picture comes back with the result, so the next \
+         turn can read it. The text gives the path, the type, the pixel size and the weight; a file \
+         that is not one of those four types is refused by its bytes."
     }
 
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
-            "path":{"type":"string","description":"Path relative to the workspace"}
+            "path":{"type":"string","description":"Path relative to the workspace, or an absolute path under a directory this run may read"}
         },"required":["path"]})
     }
 
@@ -107,7 +109,7 @@ impl Tool for ViewImage {
     }
 
     fn facts(&self, args: &Value) -> Vec<String> {
-        path_facts(&self.root, args.get("path"))
+        path_facts_in(self.roots.as_slice(), args.get("path"))
     }
 
     /// Text-only callers get the description of the picture, never a claim that the model saw it.
@@ -128,13 +130,10 @@ impl Tool for ViewImage {
 /// policy. A workspace that refuses reads has nothing to look at.
 pub fn register(
     registry: &mut crate::tools::ToolRegistry,
-    workspace: &Path,
+    roots: ReadRoots,
     policy: crate::config::Policy,
 ) {
-    registry.register(
-        std::sync::Arc::new(ViewImage::new(workspace.to_path_buf())),
-        policy,
-    );
+    registry.register(std::sync::Arc::new(ViewImage::new(roots)), policy);
 }
 
 #[cfg(test)]
@@ -153,7 +152,7 @@ mod tests {
     async fn view_image_hands_back_the_picture_it_read() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("shot.png"), png()).unwrap();
-        let tool = ViewImage::new(tmp.path().to_path_buf());
+        let tool = ViewImage::new(ReadRoots::new(tmp.path(), []));
         let out = tool
             .answer(json!({"path": "shot.png"}))
             .await
@@ -166,6 +165,24 @@ mod tests {
         assert!(out.text.contains("shot.png"), "{}", out.text);
     }
 
+    /// `#1348`: the picture a message names lives in the store, outside the workspace — and the tool
+    /// that exists to look at it has to open it there. This is the exact call that failed on a real
+    /// turn: `view_image` on the path the turn's own text printed.
+    #[tokio::test]
+    async fn view_image_reads_a_picture_under_a_read_root() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let kept = store.path().join("37ce0a3b-image.png");
+        std::fs::write(&kept, png()).unwrap();
+        let tool = ViewImage::new(ReadRoots::new(ws.path(), [store.path().to_path_buf()]));
+        let out = tool
+            .answer(json!({"path": kept.display().to_string()}))
+            .await
+            .expect("the original is under a read root");
+        assert_eq!(out.images.len(), 1);
+        assert!(out.text.contains("image.png"), "{}", out.text);
+    }
+
     /// The answer has to survive the dispatcher: `dispatch` is what the loop calls, and a field
     /// that only existed on the private path would be a picture the model never sees.
     #[tokio::test]
@@ -173,7 +190,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("shot.png"), png()).unwrap();
         let mut registry = crate::tools::ToolRegistry::new(4096);
-        register(&mut registry, tmp.path(), crate::config::Policy::Allow);
+        register(
+            &mut registry,
+            ReadRoots::new(tmp.path(), []),
+            crate::config::Policy::Allow,
+        );
         let out = registry
             .dispatch(
                 "view_image",
@@ -205,7 +226,7 @@ mod tests {
             b"this is text with a picture's name",
         )
         .unwrap();
-        let tool = ViewImage::new(tmp.path().to_path_buf());
+        let tool = ViewImage::new(ReadRoots::new(tmp.path(), []));
         let err = tool
             .answer(json!({"path": "notes.png"}))
             .await
@@ -216,13 +237,17 @@ mod tests {
     #[tokio::test]
     async fn view_image_will_not_read_outside_the_workspace() {
         let tmp = tempfile::tempdir().unwrap();
-        let tool = ViewImage::new(tmp.path().join("work"));
+        let tool = ViewImage::new(ReadRoots::new(&tmp.path().join("work"), []));
         std::fs::create_dir_all(tmp.path().join("work")).unwrap();
         let err = tool
             .answer(json!({"path": "../../etc/passwd"}))
             .await
             .expect_err("the path escapes the workspace");
-        assert!(err.to_string().contains("outside the workspace"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("outside every directory this run may read"),
+            "{err}"
+        );
     }
 
     /// `#1288`: the description promises 2 MiB and `ImagePart` only guards the 32 MiB upload
@@ -237,7 +262,7 @@ mod tests {
         // Sparse: the file reports the size without a tmpfs ever holding those bytes.
         file.set_len(3 * 1024 * 1024).unwrap();
         drop(file);
-        let tool = ViewImage::new(tmp.path().to_path_buf());
+        let tool = ViewImage::new(ReadRoots::new(tmp.path(), []));
         let err = tool
             .answer(json!({"path": "huge.png"}))
             .await
@@ -263,7 +288,7 @@ mod tests {
         file.set_len((crate::message::MAX_PICTURE_BYTES / 2) as u64)
             .unwrap();
         drop(file);
-        let tool = ViewImage::new(tmp.path().to_path_buf());
+        let tool = ViewImage::new(ReadRoots::new(tmp.path(), []));
         let out = tool
             .answer(json!({"path": "shot.png"}))
             .await
@@ -275,7 +300,7 @@ mod tests {
     /// from the constant is a promise the model cannot trust.
     #[test]
     fn the_description_names_the_limit_the_tool_enforces() {
-        let tool = ViewImage::new(std::env::temp_dir());
+        let tool = ViewImage::new(ReadRoots::new(&std::env::temp_dir(), []));
         let limit = crate::message::MAX_PICTURE_BYTES / (1024 * 1024);
         assert!(
             tool.description().contains(&format!("at most {limit} MiB")),

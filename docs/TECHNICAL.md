@@ -82,12 +82,12 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
 | `tools_web_search` | `web_search` (`ask`): one `GET <url>/search?format=json` to the SearXNG in `[search]`, rows out (title, URL, snippet, published when given). Registered only when `[search] url` is non-empty; `probe` is the same request `setup` and `doctor` make. See *`web_search`*. |
 | `audio` | `#648`: OpenAI-compatible audio client (`transcribe_bytes` via hand-built RFC 7578 multipart POST to `/audio/transcriptions`, `speak_bytes` via JSON POST to `/audio/speech`), zero-dep container duration inspection (WAV, M4A/MP4 `moov`/`mvhd`, FLAC, OGG, MP3), pre-upload byte/duration caps, 1-second silent WAV probe (`probe_transcribe`), secret redaction + output capping (`sanitize_transcript`), labelled transcript block (`transcript_block`), and chat-endpoint route diagnostics (`check_routes`). |
-| `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes, with workspace confinement naming both paths on escape (`confine_workspace`). |
+| `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes. `transcribe` reads through `tools::confine_read` over the run's read roots; `speak` writes through `tools::confine` against the one write root. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
 | `problems` | `#505`: one `Report` of everything the loaders complained about — plugin manifests, broken skills, the context notes a request is built from — each with a kind and the file it names. A re-read, not a cache: `collect` runs the same `plugins::load` / `skills::discover` / `context_files::for_config` a run does, so a fixed file disappears from the next answer. Read by `GET /api/problems` and the dashboard's problems pane. See *The loaders' report*. |
-| `attachments` | `#499`: pictures on disk — the original at full size under `<state_dir>/attachments/<session>/<sha256[:16]>-<name>.<ext>` and a working copy at or under 1.5 MiB for the wire, the header-only size reader for PNG/JPEG/WebP/GIF, the ImageMagick/Pillow/ffmpeg probe and its three command lines, and the least-recently-used byte budget. See *A picture keeps both its facts*. |
+| `attachments` | `#499`: files on disk — the original at full size under `<workspace>/attachments/<session>/<sha256[:16]>-<name>.<ext>` (`#1349`) and a working copy at or under 1.5 MiB for the wire, the header-only size reader for PNG/JPEG/WebP/GIF, the ImageMagick/Pillow/ffmpeg probe and its three command lines, the least-recently-used byte budget, and `keep_file` for the kinds with no picture in them. See *A picture keeps both its facts*. |
 | `goals` | `/goal` (`#172`): the typed line as a `Request`, the `Goal` record, the three-word judgement (`continue` / `done` / `blocked`), its prompt and its strict reader, and `manage` — the verb handling every front shares. Pure: the judgement call is `Agent::goal_after_turn`, the row is in `sessions.db`. See *`/goal`*. |
 | `plans` | `#657`: the list a session keeps. `Item` / `Plan` / `Status` and the four rules a surface would otherwise re-invent — `validate` (an empty step is refused, naming it), `merge` (patched by `id`, in place, because position *is* priority), `one_in_progress` (the first kept, the rest demoted and named), and `summary` / `render_text` (`plan 3/8 · next #550`, the one line all three surfaces print). Pure: the rows are in `sessions.db` (`plans`, `plan_items`) and the tool is `tools_plan`. |
 | `tools_plan` | The `plan` tool: `{items: [{id, content, status, parent?}], merge?}` — omit `items` to read. No `Policy` key and registered unconditionally, because it writes one row in the store the session already owns. See *A plan the session keeps*. |
@@ -1261,7 +1261,8 @@ request rebuilds the session history.
 
 Three rules hold this together. A picture a tool produces goes through `ImagePart::from_bytes`,
 which validates with the same function the attach path uses — a tool must not hand the model
-something `eclipse run --image` would have refused. `view_image` is confined to the workspace and
+something `eclipse run --image` would have refused. `view_image` reads through `confine_read` over
+the run's read roots — the workspace, the attachments store and a lane's inbox (`#1348`) — and
 follows `read_file`'s policy; it judges a file by its bytes, never its extension, and refuses one
 over the wire limit rather than re-encoding it. And the text half still goes through the hooks and
 the output cap, so a redactor sees what the model sees of the words.
@@ -2675,21 +2676,30 @@ the original file — do not conflict, so both are kept.
 - **Attach** accepts up to 32 MiB ([`message::MAX_UPLOAD_BYTES`]); the wire limit is applied to what
   is *sent*, not to what is *accepted*.
 - **The store** (`attachments::Store`) writes the upload byte-for-byte under
-  `<state_dir>/attachments/<session>/<sha256[:16]>-<name>.<ext>`: mode 0600 in a 0700 directory, the
-  hash in the name so a re-sent picture costs a touch and two sessions' copies stay distinct. The
-  original is never modified — the test compares the stored bytes with the upload.
+  `<workspace>/attachments/<session>/<sha256[:16]>-<name>.<ext>`: mode 0600 in a 0700 directory, the
+  hash in the name so a re-sent file costs a touch and two sessions' copies stay distinct. The
+  original is never modified — the test compares the stored bytes with the upload. `keep_file`
+  (`#1349`) is the same write without the picture half: no size probe, no working copy, and the
+  extension taken from the name or, when it has none, from the type — `.bin` when the type is one
+  this build cannot name, because a wrong extension is worse than a dull one.
 - **The working copy** is derived beside it (`…-2048.png`) when the upload is over
   [`attachments::COPY_TARGET_BYTES`] (1.5 MiB, so the base64 has headroom). Shrunk to a 2048 px
   longest edge and then by quality, because resolution is what a model reads; PNG stays PNG
   (re-encoding a screenshot as JPEG rings around text, which is what the model was asked about) and
   JPEG stays JPEG at q88. Under the target there is one file and no second one: the original *is*
   the working copy (`Stored::resized == false`), which is the screenshot case.
-- **Where the folder is**: `[attachments] dir`, else `<state_dir>/attachments`. A relative `dir` is
-  taken under the Eclipse home, not the process's working directory (`#1338`) — the gateway runs
-  from `$HOME` and a shell from wherever the person stood, so `dir = "attachments"` used to be two
-  folders from one config. `config::ensure_layout` creates `<root>/state/attachments` and
-  `Store::ensure_root` creates a configured one, so the folder is there before the first picture
-  rather than appearing with it.
+- **Where the folder is**: `[attachments] dir`, else `<workspace>/attachments` (`#1349`). It used to
+  be `<state_dir>/attachments`, which nothing but the agent could reach: the file pane, the terminal
+  and every file tool refused it, so a person could attach a PDF and then not open, download,
+  replace or even see it. The default is now the folder the workspace pane lists.
+  `Config::store_root` is the one place the base is decided — `[tools] workspace_root`, else
+  `<home>/workspace` — and a relative `dir` is joined to it (`#1360`). `#1338`'s rule was that a
+  relative path must never follow the process's cwd, because the gateway starts in `$HOME` and a
+  shell starts wherever the person stood; it anchored the path at the Eclipse home, which was right
+  while the store lived under `state/` and wrong the moment it moved into the workspace.
+  `Store::ensure_root` creates the folder before the first attachment and writes a `.gitignore`
+  holding `*` beside the session directories, so a project's `git status` does not list the store;
+  `config::ensure_layout` plants `workspace/attachments`, and no longer `state/attachments`.
 - **Where the shrink comes from**: `magick`/`convert`, else `python3` with Pillow, else `ffmpeg`,
   probed once per `Store` and named in the refusal when none is installed. A missing helper never
   loses the original — the file is already on disk by the time the copy is attempted.
@@ -2884,10 +2894,15 @@ file the page read (a `File` object, which is bytes and not a path), `path` and 
 implementations of those rules and a web route that read a path itself would be a second, weaker
 one, and `image` is the one kind that is neither a reference nor text — it travels as the message's
 own part (`#346`), with a one-line block saying so in its place, and `audio` (`#648`) is decoded
-and transcribed via `compose_attachments_with_audio` against `[audio] transcribe` into a labelled
-transcript block (`transcript of <file>, written by <model>`) persisted on the user message (or
-refused by name with 400 when `[audio] transcribe` is unset). Any unknown kind is still refused by
-name rather than accepted and dropped. Two caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and
+and transcribed via `compose_turn` against `[audio] transcribe` into a labelled transcript block
+(`transcript of <file>, written by <model>`) persisted on the user message (or refused by name with
+400 when `[audio] transcribe` is unset). `file` (`#1349`) is the fifth kind and the only one the
+server writes: the page sends the bytes once as a data URL, `compose_turn` decodes them under
+`MAX_FILE_BYTES`, `Store::keep_file` puts them on disk and the turn carries one line with the name,
+the type, the size and the path — never the bytes, because a 20 MB video inlined as base64 is 27 MB
+of text re-sent with every later turn. `MAX_TURN_FILE_BYTES` bounds the turn's files as a whole; the
+body limit (`CHAT_BODY_LIMIT`) carries room for them. Any unknown kind is still refused by name
+rather than accepted and dropped. Two caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and
 `MAX_ATTACHED_CHARS`
 (192 KiB per turn) — and every refusal is a 400 with a sentence naming the item, because each is
 something the page could have caught. A command line carrying an attachment is refused instead of

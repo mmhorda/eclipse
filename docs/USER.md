@@ -1809,6 +1809,15 @@ catalogue and `doctor` exist to catch.
 `eclipse doctor` shows one row, and the problems pane carries one line about the last retain that
 did not land. A memory server is not a dependency of a run.
 
+**A slow bank is not a down bank, and the line says which** (`#1358`). A retain on a CPU-only bank
+routinely runs 7–20 s, so the client's `bank_timeout_secs` can expire while the bank is still working
+— and, because `reqwest` words a timeout and a refused connection identically, that used to arrive
+as *the bank did not answer*, which reads as an outage about work the bank went on to store. The
+timeout case now says how long it waited, names the key, and says the request was abandoned from
+this side; a refused connection says nothing is listening at that address. If you see the timeout
+one on a healthy bank, raise the key — 20 s is the default and a busy Hindsight on this class of box
+can need more.
+
 **The answer is not held open for the bank.** A bank takes 7–16 s to extract what a turn decided,
 and the dashboard used to keep the turn running for all of it — the reply painted, the page still
 busy. Worse, the page closing after that reply is how the stream ends, and that was cancelling the
@@ -2513,28 +2522,35 @@ A picture you attach is kept at full size — always, whatever its size — and 
 smaller copy only when the picture needs one, so a photo straight off a camera works and nothing
 about it is lost.
 
-- **What is kept**: the file exactly as you sent it, under
-  `~/.eclipse/state/attachments/<session>/`. Every picture lands there, a 40 KB screenshot as much
-  as an 18 MB photo, and the folder is part of the layout from the first run. Nothing rewrites it,
-  ever: a later turn can crop it at full resolution, hand it to a render as a reference, or send it
-  as a file.
+- **What is kept**: the file exactly as you sent it, under `<workspace>/attachments/<session>/` — by
+  default `~/.eclipse/workspace/attachments/<session>/`. Every picture lands there, a 40 KB
+  screenshot as much as an 18 MB photo. Nothing rewrites it, ever: a later turn can crop it at full
+  resolution, hand it to a render as a reference, or send it as a file. The folder is the one the
+  workspace pane lists and the terminal starts in, so an attachment is a file you can open,
+  download, replace and delete — which was the whole point of having a workspace pane (`#1349`).
+  It carries a `.gitignore` holding `*`, so a project's `git status` stays clean.
 - **What the model sees**: a copy at or under 1.5 MB (2048 px on the long edge, and smaller if that
   is not enough). PNG stays PNG — a screenshot re-encoded as JPEG gets ringing artefacts right
   around the text the model was asked to read — and JPEG stays JPEG. A picture already under the
   limit is sent as it is: it is kept as one file, which is both the original and what the model is
   sent, so there is no second copy on disk.
 - **What it is told**: one line in the message, giving the original's path, size and pixel
-  dimensions — and naming the copy a copy when there is one — so `read_file` or a shell command can
-  reach the real thing.
+  dimensions — and naming the copy a copy when there is one — so `read_file`, `view_image`,
+  `transcribe` or a shell command can reach the real thing. A store an operator points elsewhere
+  with `[attachments] dir` is still reachable: readers take a list of roots, the workspace first and
+  then the store and a lane's inbox, while `write_file` and `patch` are built over the one write
+  root (`#1348`).
 - **What shrinks it**: ImageMagick, Pillow (`python3 -m pip install pillow`) or `ffmpeg` —
   whichever is installed. If none is, the original is still kept and the refusal names the three.
 - **The ceiling**: 32 MB per picture (past that the refusal stands), and 2 GiB of pictures on disk
   in total. When that fills, the oldest files go first; an attach is only refused if pruning cannot
   make room.
-- `[attachments] dir` puts them somewhere else, and `[attachments] max_total_bytes` raises or
-  lowers the disk budget. A relative `dir` is taken under `~/.eclipse`, never under the directory
-  you happened to start Eclipse from — `dir = "attachments"` is `~/.eclipse/attachments` for the
-  dashboard and the terminal alike. Deleting a session removes its pictures with it, whichever
+- `[attachments] dir` puts them somewhere else — the default is `<workspace>/attachments`, and the
+  alternative is a directory of your own, not a hidden state folder. `[attachments] max_total_bytes`
+  raises or lowers the disk budget. A relative `dir` is taken **under the workspace**, never under
+  the directory you happened to start Eclipse from and no longer under `~/.eclipse`: `dir =
+  "attachments"` and leaving the key out are the same folder, which is the one the file pane lists,
+  for the dashboard and the terminal alike. Deleting a session removes its files with it, whichever
   surface did the deleting — `eclipse sessions delete <id>`, the dashboard, or a prune pass.
 - A shrink is given 30 seconds. A helper that has not finished by then is killed and the attach is
   refused by name, rather than leaving the turn blocked on a process that will never return.
@@ -2736,12 +2752,43 @@ badge in the top right while `behind` is true, which opens a small panel naming 
 the second is what makes the dashboard run it. An answer older than a week is not a claim the page
 repeats, and `check = "off"` produces `behind: false` no matter what the cache holds.
 
-## The files pane: what the agent wrote, read-only
+## The files pane: what the agent wrote
 
-`Ctrl+Shift+F` (or the folder button beside the model) opens the workspace beside the chat: one directory level at a
-time, from `GET /api/fs/list`, with a preview and a download for a file. Nothing in it writes — the
-three routes behind it answer `GET` and nothing else — so a pane that shows a bad edit can be looked
-at without being the place it gets fixed.
+`Ctrl+Shift+F` (or the folder button beside the model) opens the workspace beside the chat: one
+directory level at a time, from `GET /api/fs/list`. **Clicking a file previews it** — a picture is
+drawn, text is read up to 256 KiB, and anything else says how big it is and offers the download; a
+preview that hit the cap says so rather than ending mid-sentence. Beside every row are the verbs
+that follow: **download** and **copy path**.
+
+**Upload and remove are behind one key.** `[web] files_write = false` is the default, and with it off
+the pane draws neither control and both routes answer with a sentence naming the key. Turn it on and
+an **↑** appears in the header — it puts a file into the directory the pane is showing — and each row
+gains an **✕**. A remove never deletes: the file moves to `<state>/trash/<timestamp>/` and is still
+readable there, so a misclick costs a search rather than the file. It refuses the workspace itself,
+`.git`, a secret file and anything the reader would refuse, and a directory that is not empty only
+goes when the page passes the entry count it drew — a confirmation, not a silent `rm -r`. An upload
+will not replace a file that is already there unless it is told to. Both routes carry the session's
+`X-Eclipse-CSRF` header like every other write on the page.
+
+**The width is yours.** It opens between a third and a half of the window and the handle on its
+inner edge drags it wider, up to half the screen; the arrow keys move the same handle, and the width
+is remembered per browser beside the open state. On a narrow screen — under 1000 px — it stops
+squeezing the transcript and floats over the page instead, and the handle goes away.
+
+**A row is a line of a table, not a sentence.** Each one carries a mark for what kind of thing it
+is, its name, its size and the date it changed: today is a time, yesterday is a word, the rest of the
+year is a date, and anything older carries its year. Sizes are `726 KB` rather than `743948 B`, and
+the exact byte count and the absolute time are in the row's tooltip. The header under `workspace`
+names the directory the pane is reading and counts what is in it. There is one sort — the
+directories, then the names — because a sort control is not worth a header row that has to be read
+before the listing is.
+
+**A name is coloured by its kind**: a directory, a picture, an audio file, a video, and source or
+config code each have their own colour, and everything else keeps the ordinary body colour — a
+colour per extension would be confetti, and a colour that means nothing is worse than none. The
+mark beside the name says the same thing, so the pane still reads in a greyscale screenshot and for
+a reader who cannot tell two hues apart. The colours are not the page's own: they are entries in the
+same palette table the terminal draws from, which is why a kind looks the same in both.
 
 It refuses more than the workspace boundary: `.env` and its variants, and every path in
 `tools.shell_isolate_hide` (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A **symlink is
@@ -3576,7 +3623,7 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   (`model`, `input`, `voice`, `response_format`) to `<route>/audio/speech` and writes a playable
   audio file inside the workspace, reporting bytes and duration. Any `path` outside the workspace
   (including symlinks pointing outside) is refused before any network request, naming both the
-  requested path and the workspace root.
+  requested path and the workspace root: `speak` writes, so it is confined to the one write root.
 - **Its own route, not `[provider] aux`.** A transcription endpoint is not a chat endpoint:
   `[provider] aux` stays the summariser/compaction lane, and `[audio] transcribe` names a route
   whose `base_url` serves `/audio/transcriptions`. `eclipse config check` and `eclipse doctor` warn
@@ -5924,8 +5971,11 @@ the top of this file).
   outside the root, and a symlink that leaves it are refused. `.env` (and `.env.*`, `.envrc`)
   is never listed or read, and neither is anything under `[tools] shell_isolate_hide`
   (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A preview is capped at 256 KiB
-  and a download at 64 MiB; a binary file says so rather than showing you mojibake. The
-  attachments you sent are not reachable this way: they live outside the workspace.
+  and a download at 64 MiB; a binary file says so rather than showing you mojibake. A request may
+  also name a file under the attachments store or a lane's inbox, by its absolute path — the same
+  list of read roots the file tools use, so the picture a turn was handed can be previewed and
+  downloaded here rather than being a path nothing could open. Those roots are read-only: nothing on
+  this page writes, and `.env` inside a store is still a secret.
 - The page lists your sessions, lets you open one, and starts new chats. An answer is drawn
   as markdown, by the same parse the terminal uses: headings, bullets, quotes, bold and
   italic, links, and fenced code blocks with the language in a header row, a **copy** button,
@@ -5970,6 +6020,20 @@ the top of this file).
   it needs). What the model receives is your words, then one block per item — `--- attached file:
   trace.txt (27 chars) ---`, the text, `--- end of trace.txt ---` — so it can tell the file from
   your sentence, and a `path` or `link` block carries the reference and says which tool owns it.
+- **A drop is routed by kind, not refused.** `#1349`: dropping a file used to reach the picture door
+  and nothing else, so an `.mp3` came back as "is not a picture" and a PDF had nowhere to go. Now the
+  file's type decides the door, and all three doors (drop, paste, picker) use the same rule:
+  `image/png|jpeg|webp|gif` is a picture; `audio/*` — or an `.mp3`, `.wav`, `.ogg`, `.opus`, `.flac`,
+  `.m4a`, `.aac` — is transcribed through `[audio] transcribe`; `text/*` and the source and config
+  types (`.md`, `.csv`, `.json`, `.toml`, `.yaml`, `.rs`, `.py`, `.js`, `.sh`, …) are read here and
+  travel in the turn under the 64 KiB rule; **everything else** is a `file`. A `file` is a document,
+  a deck, an archive or a video: the page sends the bytes once, the server writes them into the
+  attachments store and the turn carries one line with the name, the type, the size and the path —
+  not the bytes, because a 20 MB video inlined as base64 would be 27 MB of text re-sent with every
+  later turn of the session. `read_file` opens it, `ffmpeg` runs on it, and a video is bytes for a
+  tool rather than something the model watches; the line says so, so the model does not invent what
+  is in it. Caps, each refused by the name of the file it is about: 16 MB per file and 16 MB of
+  files per turn.
 - **Settings is a window now.** The button opens a dialog over the page: **PROVIDERS** (`providers &
   routes`) at the top of the rail, **SETTINGS** ordered by the server's `section_order` (`provider`,
   `agent`, `tools`, …, with `all` last), and **CONTEXT FILES** below. The header shows the active

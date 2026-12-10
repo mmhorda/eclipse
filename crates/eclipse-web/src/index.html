@@ -36,6 +36,14 @@
   #filesbtn:hover, #filesbtn:focus-visible,
   #termbtn:hover, #termbtn:focus-visible { color:var(--fg); }
   #filesbtn svg, #termbtn svg { display:block; }
+  /* `#1350`: one close control, everywhere. It used to be two — a faint glyph on the gateway card
+     and a browser-default box on the workspace pane, because that button had no rule at all — and
+     the second is what a reader takes as "this surface was not finished". A 24 px hit box around a
+     13 px glyph: clickable, and not a target anybody hits by accident. */
+  .x { background:transparent; border:0; color:var(--faint); cursor:pointer; padding:0;
+    width:24px; height:24px; flex:none; display:inline-flex; align-items:center;
+    justify-content:center; border-radius:6px; font:13px/1 ui-monospace, monospace; }
+  .x:hover, .x:focus-visible { color:var(--fg); background:var(--hover); }
   /* Below the breakpoint a column that pushes the transcript is unusable whatever its width
      (390 px of phone, 260 px of rail), so the rail floats over the page instead and closes on
      `Escape`, a tap outside it, or its own button. */
@@ -182,8 +190,7 @@
   #setchanged { accent-color:var(--accent); cursor:pointer; }
   #setappliesbar { padding:6px 18px; border-bottom:1px solid var(--line); color:var(--dim);
     font-size:11.5px; flex:0 0 auto; }
-  #setclose { background:transparent; border:1px solid var(--line); color:var(--dim); border-radius:6px;
-    width:28px; height:28px; cursor:pointer; font-size:14px; line-height:1; }
+  /* The settings panel's close is `.x` too (`#1350`); it had a 28 px bordered box of its own. */
   #setbody { display:flex; gap:0; flex:1; min-height:0; }
   #setsections { width:200px; flex:0 0 auto; border-right:1px solid var(--line); overflow-y:auto;
     padding:12px 8px; }
@@ -447,27 +454,83 @@
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
-  /* `#811`: the workspace pane. A right-hand column, collapsed by default, toggled from the stats
-     row. Fixed width like the left aside — the transcript keeps its gutter rather than reflowing —
-     and the open state is remembered per browser. Read-only: the tree comes from /api/fs/list. */
-  aside.files { width:300px; background:var(--panel); border-left:1px solid var(--line);
+  /* `#811`, `#1350`: the workspace pane. A right-hand column, collapsed by default, toggled from the
+     stats row. Its width is a suggestion a person can overrule: it opens at `clamp(320px, 26vw,
+     480px)`, drags from its inner edge to half the window, and the width is remembered per browser
+     beside the open state — the pane used to be 300 px for ever, which is a listing you scroll
+     rather than read. Below 1000 px a column that squeezes the transcript is unusable whatever its
+     width, so it floats over the page instead. Read-only: the tree comes from /api/fs/list. */
+  aside.files { width:clamp(320px, 26vw, 480px); min-width:240px; max-width:50vw; position:relative;
+    background:var(--panel); border-left:1px solid var(--line);
     display:flex; flex-direction:column; min-height:0; }
   aside.files[hidden] { display:none; }
-  aside.files header { display:flex; align-items:center; gap:8px; padding:12px 14px;
+  /* The drag handle is the pane's own inner edge. A separator, not a button: a width a person set
+     with the pointer has to be a width a person can set with the arrow keys. */
+  #filesgrip { position:absolute; left:-1px; top:0; bottom:0; width:7px; cursor:col-resize;
+    background:transparent; z-index:1; }
+  #filesgrip:hover, #filesgrip:focus-visible { background:var(--accent); opacity:.45; outline:none; }
+  @media (max-width: 999px) {
+    aside.files { position:fixed; top:0; right:0; bottom:0; z-index:40; width:min(420px, 86vw);
+      max-width:none; box-shadow:0 0 24px rgb(0 0 0 / .45); }
+    #filesgrip { display:none; }
+  }
+  aside.files header { display:flex; align-items:flex-start; gap:8px; padding:11px 12px 10px 14px;
     border-bottom:1px solid var(--line); }
   aside.files header h2 { font-size:13px; margin:0; letter-spacing:.04em; text-transform:uppercase;
     color:var(--dim); }
   aside.files header .grow { flex:1; }
+  /* What the pane is looking at, and how much of it: the header used to be the word "workspace" and
+     nothing else, so a person could not tell one root from another or how much was there. */
+  #filesmeta { color:var(--faint); font:11px/1.45 ui-monospace, monospace; margin-top:2px;
+    overflow-wrap:anywhere; }
+  /* `#1350`: the header carries the verbs and the filter carries the box. A pane with one verb hides
+     it behind the row itself, so refresh, upload and close are controls a person can see. */
+  aside.files header button.x { font:13px/1 ui-monospace, monospace; }
+  aside.files header button.x:disabled { opacity:.35; cursor:default; }
+  #filesfilter { width:100%; background:var(--bg); border:1px solid var(--line); border-radius:4px;
+    color:var(--fg); font:12px/1.4 ui-monospace, monospace; padding:3px 7px; }
+  #filesfilter:focus-visible { outline:1px solid var(--accent); border-color:var(--accent); }
+  #filesbar { padding:7px 10px 6px 14px; border-bottom:1px solid var(--line); }
+  #filesbar[hidden] { display:none; }
+  /* A row's verbs: hidden until the row is hovered or focused, so the listing stays a listing. */
+  #filestree .verbs { display:flex; gap:2px; opacity:0; }
+  #filestree button.entry:hover .verbs, #filestree button.entry:focus-within .verbs { opacity:1; }
+  #filestree .verbs button { background:transparent; border:0; color:var(--faint); cursor:pointer;
+    font:12px/1 ui-monospace, monospace; padding:1px 3px; border-radius:3px; }
+  #filestree .verbs button:hover { color:var(--fg); background:var(--rule); }
+  /* The preview sits under the tree, in the pane, so a person can look without losing the listing. */
+  #filepreview { border-top:1px solid var(--line); max-height:45%; display:flex; flex-direction:column; }
+  #filepreview[hidden] { display:none; }
+  #filepreview .pvhead { display:flex; align-items:center; gap:8px; padding:7px 10px 6px 14px; }
+  #filepreview .pvhead span { flex:1; color:var(--dim); font:12px/1.3 ui-monospace, monospace;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #filepreview img { max-width:100%; max-height:38vh; object-fit:contain; display:block;
+    margin:0 auto 8px; }
+  #filepreview pre { margin:0; padding:0 12px 10px; overflow:auto; font:12px/1.45 ui-monospace, monospace;
+    color:var(--fg); }
+  #filepreview .note { padding:0 12px 10px; color:var(--faint); font:12px/1.45 ui-monospace, monospace; }
   #filestree { flex:1; overflow:auto; padding:6px 6px 12px; font:13px/1.5 ui-monospace, monospace; }
   #filestree ul { list-style:none; margin:0; padding-left:14px; }
   #filestree ul.root { padding-left:0; }
-  #filestree button.entry { display:block; width:100%; text-align:left; background:transparent;
-    border:0; color:var(--fg); font:inherit; padding:2px 6px; border-radius:4px; cursor:pointer;
-    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* `#1350`: a row is a table line, not a sentence. The mark says what kind of thing a row is before
+     the name is read, and the size and the date sit in columns of their own so the eye can run down
+     either one. Everything but the name stays `--faint`: colour belongs to the name. */
+  #filestree button.entry { display:grid; grid-template-columns:14px minmax(0,1fr) auto auto auto;
+    align-items:baseline; gap:0 8px; width:100%; text-align:left; background:transparent;
+    border:0; color:var(--fg); font:inherit; padding:2px 6px; border-radius:4px; cursor:pointer; }
   #filestree button.entry:hover { background:var(--rule); }
-  #filestree button.entry.dir::before { content:'\25B8 '; color:var(--dim); }
-  #filestree button.entry.dir.open::before { content:'\25BE '; }
-  #filestree .size { color:var(--faint); margin-left:6px; }
+  #filestree .mark { color:var(--faint); text-align:center; white-space:nowrap; }
+  #filestree .name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #filestree .size, #filestree .when { color:var(--faint); text-align:right; white-space:nowrap; }
+  /* Five kinds, five colours; a sixth kind does not exist — everything nobody classifies keeps the
+     body colour, because a colour that means nothing is worse than no colour. The values come from
+     `eclipse_core::palette` as `--kind-*`, never from here: a literal in this sheet is a second
+     definition of the brand, which is what `the_page_cannot_spell_a_colour_of_its_own` refuses. */
+  #filestree .k-dir .name { color:var(--kind-dir); }
+  #filestree .k-image .name { color:var(--kind-image); }
+  #filestree .k-audio .name { color:var(--kind-audio); }
+  #filestree .k-video .name { color:var(--kind-video); }
+  #filestree .k-code .name { color:var(--kind-code); }
   #filestree .err { color:var(--bad); padding:2px 6px; }
   #filesbtn[aria-expanded="true"], #termbtn[aria-expanded="true"] { color:var(--accent); }
   /* The update badge: a standing line at the top of the transcript column, opposite the header's
@@ -758,9 +821,8 @@
   #gwpanel[hidden] { display:none; }
   #gwpanel h2 { margin:0 0 10px; font:600 13px/1.4 system-ui, sans-serif; color:var(--fg);
     display:flex; align-items:center; justify-content:space-between; gap:12px; }
-  #gwclose { background:transparent; border:0; color:var(--faint); cursor:pointer; padding:0 2px;
-    font:13px/1 ui-monospace, monospace; }
-  #gwclose:hover { color:var(--fg); }
+  /* The card's close control is `.x`, shared with the workspace pane and the settings panel
+     (`#1350`) — three surfaces, one rule, so a fifth popover cannot invent a fourth box. */
   #gwrows { display:grid; grid-template-columns:auto minmax(0, 1fr); gap:6px 16px; margin:0;
     font:12px/1.5 ui-monospace, monospace; }
   #gwrows dt { color:var(--dim); }
@@ -1053,7 +1115,7 @@
       <label id="setchangedwrap" title="show only keys whose value differs from the default">
         <input id="setchanged" type="checkbox"> changed only
       </label>
-      <button type="button" id="setclose" aria-label="close settings">&times;</button>
+      <button type="button" id="setclose" class="x" aria-label="close settings">&#10005;</button>
     </header>
     <div id="setappliesbar">a write applies to the next message; the marked keys need the process restarted</div>
     <div id="setbody">
@@ -1216,7 +1278,7 @@
     <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
          same answer the old line read; this is a presentation change and adds no endpoint. -->
     <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
-      <h2>This gateway<button id="gwclose" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
+      <h2>This gateway<button id="gwclose" class="x" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
       <dl id="gwrows"></dl>
       <p id="gwerr"></p>
       <p id="gwfoot"></p>
@@ -1292,7 +1354,7 @@
       <button id="plus" type="button" aria-haspopup="menu" aria-expanded="false"
               aria-label="Attach a file, a path or a link" title="attach: file, path or link">+</button>
       <div id="attachmenu" role="menu" aria-label="Attach" hidden>
-        <button type="button" role="menuitem" data-attach="file"><b>file…</b><span>read here, sent with the turn</span></button>
+        <button type="button" role="menuitem" data-attach="file"><b>file…</b><span>text is read here; a document or a video is stored and sent by path</span></button>
         <button type="button" role="menuitem" data-attach="path"><b>path…</b><span>a file on this machine: the agent reads it</span></button>
         <button type="button" role="menuitem" data-attach="url"><b>link…</b><span>a page: the agent fetches it</span></button>
         <button type="button" role="menuitem" data-attach="image"
@@ -1316,12 +1378,32 @@
   <section id="terminal" hidden aria-label="your shell"></section>
 </main>
 <aside id="files" class="files" hidden aria-label="workspace files">
+  <div id="filesgrip" role="separator" aria-orientation="vertical" tabindex="0"
+       aria-label="resize the workspace pane (arrow keys)"></div>
   <header>
-    <h2>workspace</h2>
+    <div>
+      <h2>workspace</h2>
+      <div id="filesmeta"></div>
+    </div>
     <span class="grow"></span>
-    <button id="filesclose" type="button" aria-label="close the workspace pane">&times;</button>
+    <!-- `#1350`: three verbs and a close. Upload is drawn only where `[web] files_write` is on —
+         the listing's own `write` field decides, so a control never appears that the server would
+         refuse. -->
+    <button id="filesupload" class="x" type="button" hidden aria-label="upload a file here"
+            title="upload a file into this directory">&#8593;</button>
+    <button id="filesrefresh" class="x" type="button" aria-label="reload the listing"
+            title="reload">&#8635;</button>
+    <button id="filesclose" class="x" type="button" aria-label="close the workspace pane">&#10005;</button>
   </header>
+  <div id="filesbar"><input id="filesfilter" type="search" placeholder="filter" autocomplete="off"
+       aria-label="filter this listing by name"></div>
   <div id="filestree" role="tree" aria-label="the workspace the agent writes into"></div>
+  <div id="filepreview" hidden>
+    <div class="pvhead"><span id="pvname"></span>
+      <button id="pvclose" class="x" type="button" aria-label="close the preview">&#10005;</button></div>
+    <div id="pvbody"></div>
+  </div>
+  <input id="filesuploadinput" type="file" hidden>
 </aside>
 <!-- `#813`: the terminal's renderer and its fit addon, deferred so they load after the document
      and before any click can reach them — the page's own script is inline and runs while the
@@ -1934,6 +2016,10 @@
     }
     return 'file';
   }
+  // `#1350`: the workspace pane lives in the page's second script block and cannot see this closure,
+  // so the classifier is published rather than copied. One table, two scripts — a copied extension
+  // list is exactly how a name becomes an audio file in the tree and a plain one in a call card.
+  window.eclipseMediaKind = mediaKind;
 
   function fileBox(file) {
     if (!file) return document.createElement('div');
@@ -5636,10 +5722,10 @@
     // `#963`/`#1006`: a spreadsheet range, or rich text from a word processor, arrives with an
     // image *beside* `text/plain`. The picture branch used to run first and return, so the text was
     // dropped — take the picture path only when there is no text at all.
-    const pictures = Array.from((data && data.files) || []).filter(f => f.type && f.type.startsWith('image/'));
-    if (pictures.length && !text) {
+    const files = Array.from((data && data.files) || []);
+    if (files.length && !text) {
       e.preventDefault();
-      attachPictures(pictures);
+      attachFiles(files);
       return;
     }
     if (!text || fitsInline(text)) return;   // a path or a sentence lands where the caret is
@@ -5667,6 +5753,17 @@
   // Base64 inflates by 4/3, so 15 MiB stays under CHAT_BODY_LIMIT while longer files on disk use
   // the `transcribe` tool directly.
   const AUDIO_MAX_BYTES = 15 * 1024 * 1024;
+  // `#1349`: a document, an archive or a video is a `file` — the server writes it into the
+  // attachments store and the turn carries its path. 16 MiB decoded is the server's own cap, and
+  // one turn carries at most that much in files, because the base64 body is the real limit.
+  const FILE_MAX_BYTES = 16 * 1024 * 1024;
+  const TURN_FILE_MAX_BYTES = 16 * 1024 * 1024;
+  // A drop or a paste is routed by kind instead of being refused: the four doors a file can take.
+  const AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'opus', 'flac', 'm4a', 'aac', 'weba'];
+  const TEXT_EXTS = ['txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'toml', 'yaml', 'yml', 'ini',
+    'cfg', 'conf', 'log', 'rs', 'py', 'js', 'ts', 'tsx', 'jsx', 'html', 'htm', 'css', 'sh', 'bash',
+    'sql', 'xml', 'go', 'c', 'h', 'cpp', 'hpp', 'java', 'rb', 'php', 'lua', 'zig', 'nix', 'diff',
+    'patch', 'srt', 'vtt'];
   const attached = [];
   const attachFile = document.getElementById('attachfile');
   const pictureInput = document.getElementById('attachpicture');
@@ -5686,6 +5783,7 @@
         ? a.name + ' · ' + a.value.length + ' chars'
         : a.kind === 'image' ? 'picture: ' + a.name
         : a.kind === 'audio' ? 'audio: ' + a.name
+        : a.kind === 'file' ? 'file: ' + a.name
         : a.kind === 'path' ? 'path: ' + a.value : 'link: ' + a.value;
       const x = document.createElement('button');
       x.type = 'button';
@@ -5756,29 +5854,12 @@
     }
   }
 
-  attachFile.addEventListener('change', async e => {
-    const f = e.target.files && e.target.files[0];
+  // `#1349`: the picker is the fourth door, and it routes by kind like the other three — a PDF
+  // chosen here becomes a stored `file` rather than a complaint about text.
+  attachFile.addEventListener('change', e => {
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!f) return;
-    if (f.size > ATTACH_MAX_CHARS) {
-      status.textContent = f.name + ' is ' + f.size + ' bytes and the limit is ' + ATTACH_MAX_CHARS +
-        ' — attach it as a path instead and the agent reads the part it needs';
-      return;
-    }
-    let text;
-    try { text = await f.text(); } catch (err) {
-      status.textContent = f.name + ' could not be read as text: ' + err;
-      return;
-    }
-    if (text.length > ATTACH_MAX_CHARS) {
-      status.textContent = f.name + ' is ' + text.length + ' characters and the limit is ' + ATTACH_MAX_CHARS +
-        ' — attach it as a path instead';
-      return;
-    }
-    attached.push({ kind: 'text', name: f.name, value: text });
-    renderAttached();
-    status.textContent = 'attached ' + f.name + ' · ' + text.length + ' chars';
-    input.focus();
+    attachFiles(files);
   });
 
   // One way in for a picture, three doors (#963): the picker, a file dropped on the composer, and
@@ -5809,88 +5890,160 @@
     if (!carriesFiles(e)) return;
     e.preventDefault();
     markDrop(false);
-    attachPictures(e.dataTransfer.files);
+    attachFiles(e.dataTransfer.files);
   });
 
-  // 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
-  // sentence rather than a request that dies halfway. Several files are all attached, in order.
-  async function attachPictures(files) {
-    // One type check for every door — the picker, a drop and the clipboard — and it runs before the
-    // cap and before `FileReader`, because a non-picture under the cap used to be read whole into a
-    // data URL and only then refused (#984).
-    const offered = Array.from(files || []);
-    const pictures = offered.filter(f => f.type && f.type.startsWith('image/'));
-    if (offered.length && !pictures.length) {
-      status.textContent = (offered[0].name || 'that file') + ' is not a picture; the drop carries ' +
-        PICTURE_TYPES.join(', ');
-    }
+  /// Which door a file takes (`#1349`).
+  ///
+  /// A drop used to reach the picture door and nothing else, so an `.mp3` came back as "is not a
+  /// picture" and a PDF had nowhere to go at all. The type is the browser's; when it has none — a
+  /// dropped `.mp3` from some file managers — the extension decides, because that is the only
+  /// signal left and guessing from content would mean reading the bytes here.
+  function kindOf(f) {
+    const mime = (f.type || '').toLowerCase();
+    const ext = ((f.name || '').split('.').pop() || '').toLowerCase();
+    if (PICTURE_TYPES.includes(mime)) return 'image';
+    if (mime.startsWith('audio/') || AUDIO_EXTS.includes(ext)) return 'audio';
+    if (mime.startsWith('text/') || TEXT_EXTS.includes(ext)) return 'text';
+    return 'file';
+  }
+
+  /// One door for every door: a drop, a paste and each picker route by kind here and nowhere else,
+  /// so a rule cannot drift from its copy. Each `add` pushes one chip and hands back the sentence
+  /// to show, or '' when it already said what went wrong.
+  async function attachFiles(files) {
     let last = '';
-    for (const f of pictures) {
-      // A clipboard screenshot has no name at all, and the chip is what tells a person which
-      // picture they are sending.
-      const name = f.name || 'pasted image';
-      if (f.size > PICTURE_MAX_BYTES) {
-        status.textContent = name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
-          Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
-        continue;
+    let turnFiles = attached
+      .filter(a => a.kind === 'file')
+      .reduce((sum, a) => sum + (a.bytes || 0), 0);
+    for (const f of Array.from(files || [])) {
+      const kind = kindOf(f);
+      if (kind === 'image') last = await addPicture(f);
+      else if (kind === 'audio') last = await addAudio(f);
+      else if (kind === 'text') last = await addText(f);
+      else {
+        const said = await addFile(f, turnFiles);
+        if (typeof said === 'object') last = said.said, turnFiles = said.turnFiles;
+        else last = said;
       }
-      let url;
-      try {
-        url = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = () => reject(reader.error || 'could not read it');
-          reader.readAsDataURL(f);
-        });
-      } catch (err) {
-        status.textContent = name + ' could not be read: ' + err;
-        continue;
-      }
-      const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
-      if (!PICTURE_TYPES.includes(mime)) {
-        status.textContent = name + ' is ' + (mime || 'an unknown type') +
-          '; this build carries ' + PICTURE_TYPES.join(', ');
-        continue;
-      }
-      attached.push({ kind: 'image', name, value: url });
-      last = 'attached picture: ' + name + ' · ' + Math.round(f.size / 1024) + ' KB';
     }
     renderAttached();
     if (last) status.textContent = last;
     input.focus();
   }
 
+  /// The bytes as a `data:` URL, or a sentence. One reader for every kind: the picture, audio and
+  /// file doors differ in what they accept, never in how they read.
+  function readDataUrl(f) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error || 'could not read it');
+      reader.readAsDataURL(f);
+    });
+  }
+
+  /// 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
+  /// sentence rather than a request that dies halfway.
+  async function addPicture(f) {
+    const name = f.name || 'pasted image';
+    if (f.size > PICTURE_MAX_BYTES) {
+      status.textContent = name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
+        Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
+      return '';
+    }
+    let url;
+    try { url = await readDataUrl(f); } catch (err) {
+      status.textContent = name + ' could not be read: ' + err;
+      return '';
+    }
+    const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
+    if (!PICTURE_TYPES.includes(mime)) {
+      status.textContent = name + ' is ' + (mime || 'an unknown type') +
+        '; this build carries ' + PICTURE_TYPES.join(', ');
+      return '';
+    }
+    attached.push({ kind: 'image', name, value: url });
+    return 'attached picture: ' + name + ' · ' + Math.round(f.size / 1024) + ' KB';
+  }
+
+  /// `#648`: audio rides to the transcribe route and comes back as a labelled transcript block.
+  async function addAudio(f) {
+    const name = f.name || 'audio';
+    if (f.size > AUDIO_MAX_BYTES) {
+      status.textContent = name + ' is ' + Math.round(f.size / (1024 * 1024)) +
+        ' MB and a browser audio attach may be ' + Math.round(AUDIO_MAX_BYTES / (1024 * 1024)) +
+        ' MB — use the transcribe tool on a workspace path instead';
+      return '';
+    }
+    let url;
+    try { url = await readDataUrl(f); } catch (err) {
+      status.textContent = name + ' could not be read: ' + err;
+      return '';
+    }
+    attached.push({ kind: 'audio', name, value: url });
+    return 'attached audio: ' + name + ' · ' + Math.round(f.size / 1024) + ' KB';
+  }
+
+  /// Text under the inline cap is read here and travels in the turn; over it, the sentence names
+  /// the cap and the remedy, because a 4 MB log pasted into a message is a turn nobody can afford.
+  async function addText(f) {
+    if (f.size > ATTACH_MAX_CHARS) {
+      status.textContent = f.name + ' is ' + f.size + ' bytes and text read here may be ' +
+        ATTACH_MAX_CHARS + ' — attach it as a path instead and the agent reads the part it needs';
+      return '';
+    }
+    let text;
+    try { text = await f.text(); } catch (err) {
+      status.textContent = f.name + ' could not be read as text: ' + err;
+      return '';
+    }
+    if (text.length > ATTACH_MAX_CHARS) {
+      status.textContent = f.name + ' is ' + text.length + ' characters and the limit is ' +
+        ATTACH_MAX_CHARS + ' — attach it as a path instead';
+      return '';
+    }
+    attached.push({ kind: 'text', name: f.name, value: text });
+    return 'attached ' + f.name + ' · ' + text.length + ' chars';
+  }
+
+  /// `#1349`: everything else — a PDF, a deck, a zip, a video — is a `file`. The bytes go to the
+  /// store once and the turn carries the path, so the bytes are not re-sent with every later turn.
+  async function addFile(f, turnFiles) {
+    const name = f.name || 'file';
+    if (f.size > FILE_MAX_BYTES) {
+      status.textContent = name + ' is ' + Math.round(f.size / (1024 * 1024)) + ' MB and one file may be ' +
+        Math.round(FILE_MAX_BYTES / (1024 * 1024)) + ' MB';
+      return '';
+    }
+    if (turnFiles + f.size > TURN_FILE_MAX_BYTES) {
+      status.textContent = name + ' would put this turn over ' +
+        Math.round(TURN_FILE_MAX_BYTES / (1024 * 1024)) + ' MB of files — send it in its own turn';
+      return '';
+    }
+    let url;
+    try { url = await readDataUrl(f); } catch (err) {
+      status.textContent = name + ' could not be read: ' + err;
+      return '';
+    }
+    attached.push({ kind: 'file', name, value: url, bytes: f.size });
+    return { said: 'attached file: ' + name + ' · ' + Math.round(f.size / 1024) +
+      ' KB — stored when you send it, and the agent gets its path', turnFiles: turnFiles + f.size };
+  }
+
   pictureInput.addEventListener('change', e => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
-    attachPictures(files);
+    attachFiles(files);
   });
 
-  audioInput.addEventListener('change', async e => {
-    const f = e.target.files && e.target.files[0];
+  // The audio door keeps its own `accept` so the picker offers audio first, but the routing is the
+  // same one a drop takes (`#1349`): a person who picks a video from it gets a `file`, not a
+  // complaint.
+  audioInput.addEventListener('change', e => {
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!f) return;
-    if (f.size > AUDIO_MAX_BYTES) {
-      status.textContent = f.name + ' is ' + Math.round(f.size / (1024 * 1024)) + ' MB and a browser audio attach may be ' +
-        Math.round(AUDIO_MAX_BYTES / (1024 * 1024)) + ' MB — use the transcribe tool on a workspace path instead';
-      return;
-    }
-    let url;
-    try {
-      url = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(reader.error || 'could not read it');
-        reader.readAsDataURL(f);
-      });
-    } catch (err) {
-      status.textContent = f.name + ' could not be read: ' + err;
-      return;
-    }
-    attached.push({ kind: 'audio', name: f.name, value: url });
-    renderAttached();
-    status.textContent = 'attached audio: ' + f.name + ' · ' + Math.round(f.size / 1024) + ' KB';
-    input.focus();
+    attachFiles(files);
   });
 
   plus.addEventListener('click', () => {
@@ -7760,6 +7913,72 @@
   if (!pane || !btn || !tree) return;
   const KEY = 'eclipse.workspace.open';
   const join = (dir, name) => (dir === '.' || dir === '' ? name : dir.replace(/\/$/, '') + '/' + name);
+  const meta = document.getElementById('filesmeta');
+  // `#1350`: the pane's other chrome — the filter, the two verbs in the header, the hidden picker and
+  // the preview. Any of them missing leaves the pane as it was rather than throwing on load.
+  // The pane is its own script block, so the composer's `post` is not in scope. Same contract: every
+  // request that changes something carries the session's CSRF token, which the guard requires.
+  const csrf = (document.querySelector('meta[name=csrf]') || {}).content || '';
+  const post = (url, body) => fetch(url, {
+    method: 'POST',
+    headers: { 'X-Eclipse-CSRF': csrf, 'content-type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  const uploadBtn = document.getElementById('filesupload');
+  const refreshBtn = document.getElementById('filesrefresh');
+  const filterBox = document.getElementById('filesfilter');
+  const uploadInput = document.getElementById('filesuploadinput');
+  const previewBox = document.getElementById('filepreview');
+  const previewName = document.getElementById('pvname');
+  const previewBody = document.getElementById('pvbody');
+  // `#1350`: what kind of thing a row is. The three media kinds come from the same map the call
+  // cards classify with — `window.eclipseMediaKind`, published by the page's first script block,
+  // because this pane is the second one and cannot see that closure. A build that served only one
+  // of the two treats every file as unclassified rather than colouring blind.
+  const mediaKind = typeof window.eclipseMediaKind === 'function'
+    ? window.eclipseMediaKind
+    : () => 'file';
+  const CODE_EXTS = ['rs', 'py', 'js', 'mjs', 'cjs', 'ts', 'jsx', 'tsx', 'go', 'c', 'h', 'cc', 'cpp',
+    'hpp', 'java', 'sh', 'bash', 'zsh', 'fish', 'css', 'html', 'htm', 'toml', 'yaml', 'yml', 'json',
+    'jsonc', 'sql', 'lua', 'rb', 'php', 'swift', 'kt', 'zig', 'ex', 'exs', 'nix', 'dockerfile', 'mk',
+    'tf', 'ini', 'conf'];
+  // A mark is the cue that survives colour: a greyscale screenshot, a colour-blind reader and a
+  // terminal-style pipe all get the kind of a row from this character, not from its hue.
+  const MARK = { dir: '\u25B8', image: '\u25A6', audio: '\u266A', video: '\u25B6', code: '<>' };
+  const kindOf = (path, kind) => {
+    if (kind === 'dir') return 'dir';
+    const media = mediaKind(path);
+    if (media === 'audio' || media === 'video' || media === 'image') return media;
+    const base = String(path || '').split(/[\\/]/).pop().toLowerCase();
+    const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1) : base;
+    return CODE_EXTS.includes(ext) ? 'code' : 'other';
+  };
+  // `743948 B` is a number the reader has to divide. Nothing here rounds a size up into a lie: the
+  // exact byte count stays in the row's tooltip.
+  const bytes = (n) => {
+    if (n == null) return '';
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = n / 1024, i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+    return (v >= 10 ? Math.round(v) : v.toFixed(1)) + ' ' + units[i];
+  };
+  // A date is read at a glance or not at all: today is a time, yesterday is a word, the rest of the
+  // year is a date, and anything older carries its year. The absolute time is the tooltip.
+  const when = (secs) => {
+    if (!secs) return '';
+    const d = new Date(secs * 1000), now = new Date();
+    if (d.toDateString() === now.toDateString()) {
+      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    }
+    const y = new Date(now);
+    y.setDate(now.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return 'yesterday';
+    const sameYear = d.getFullYear() === now.getFullYear();
+    return d.toLocaleDateString(undefined, sameYear
+      ? { month: 'short', day: 'numeric' }
+      : { year: 'numeric', month: 'short', day: 'numeric' });
+  };
   // One line for what went wrong, replaced rather than stacked: a refusal is a sentence, never a
   // saved file (`#944`).
   const say = (text) => {
@@ -7828,6 +8047,54 @@
     }
   });
   try { if (localStorage.getItem(KEY) === '1') setOpen(true); } catch (e) {}
+
+  // `#1350`: the width a person drags is a width they keep. Clamped to the same range the stylesheet
+  // opens at — a remembered 900 px from a wide window must not make the transcript unusable on a
+  // narrow one — and the handle is a separator so the arrow keys work where the pointer does not
+  // exist. The pane's right edge is the window's, so its width is what is left of it.
+  const grip = document.getElementById('filesgrip');
+  const WKEY = 'eclipse.workspace.width';
+  const MIN_W = 240;
+  const maxW = () => Math.round(window.innerWidth / 2);
+  const clampW = (w) => Math.max(MIN_W, Math.min(maxW(), Math.round(w)));
+  const setWidth = (w, remember) => {
+    const width = clampW(w);
+    pane.style.width = width + 'px';
+    if (remember) { try { localStorage.setItem(WKEY, String(width)); } catch (e) {} }
+  };
+  try {
+    const saved = parseInt(localStorage.getItem(WKEY) || '', 10);
+    if (saved) setWidth(saved, false);
+  } catch (e) {}
+  if (grip) {
+    let dragging = false;
+    grip.addEventListener('pointerdown', (e) => {
+      // Under the breakpoint the pane is an overlay at a fixed width; there is nothing to drag.
+      if (window.innerWidth <= 999) return;
+      dragging = true;
+      try { grip.setPointerCapture(e.pointerId); } catch (err) {}
+      e.preventDefault();
+    });
+    grip.addEventListener('pointermove', (e) => {
+      if (dragging) setWidth(window.innerWidth - e.clientX, false);
+    });
+    const stopDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      try { localStorage.setItem(WKEY, String(parseInt(pane.style.width, 10) || 0)); } catch (err) {}
+      try { if (grip.hasPointerCapture(e.pointerId)) grip.releasePointerCapture(e.pointerId); } catch (err) {}
+    };
+    grip.addEventListener('pointerup', stopDrag);
+    grip.addEventListener('pointercancel', stopDrag);
+    grip.addEventListener('keydown', (e) => {
+      const step = e.shiftKey ? 40 : 12;
+      const now = pane.getBoundingClientRect().width;
+      // The pane hangs off the right edge, so moving its inner edge left makes it wider.
+      if (e.key === 'ArrowLeft') { e.preventDefault(); setWidth(now + step, true); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); setWidth(now - step, true); }
+      else if (e.key === 'Home') { e.preventDefault(); setWidth(MIN_W, true); }
+    });
+  }
 
   // `#813`: the terminal — the chat column's last child, opened from the header and nowhere else.
   // Created on first open and thrown away on close, because closing also kills the shell: a
@@ -7971,6 +8238,169 @@
     railShow(saved === null ? !narrowRail.matches : saved === '1');
   }
 
+  // `#1350`: what the pane knows about itself between requests — whether the server would honour a
+  // write, and which directory the root listing is showing (a refresh reloads that one).
+  let paneWrite = false;
+  let rootPath = '.';
+
+  // ---- `#1350`: the pane's verbs ---------------------------------------------------------------
+  //
+  // A row's click previews, and the three things a person does next are buttons: download it, copy
+  // its path, or — only where `[web] files_write` is on — move it to the trash. Nothing here writes
+  // directly: the two write verbs go through `POST /api/fs/put|remove`, which check the key and the
+  // CSRF header again.
+  function copyPath(dir, name) {
+    const path = join(dir, name);
+    const said = () => { say('copied ' + path); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(path).then(said, () => say('could not reach the clipboard'));
+      return;
+    }
+    // A pane served over plain http on a LAN name has no `navigator.clipboard`: the older selection
+    // API is the fallback, and a path in a prompt is the last resort rather than a dead button.
+    try {
+      const box = document.createElement('textarea');
+      box.value = path;
+      document.body.appendChild(box);
+      box.select();
+      document.execCommand('copy');
+      box.remove();
+      said();
+    } catch (e) {
+      window.prompt('copy this path', path);
+    }
+  }
+
+  function previewClose() {
+    if (previewBox) previewBox.hidden = true;
+    if (previewBody) previewBody.textContent = '';
+  }
+
+  /// Open a file in the pane: a picture is drawn, text is read under the server's 256 KiB cap, and
+  /// anything else says what it is and offers the download rather than showing mojibake.
+  async function preview(path, name, kind) {
+    if (!previewBox || !previewBody) { download(path, name); return; }
+    previewName.textContent = name;
+    previewBody.textContent = '';
+    previewBox.hidden = false;
+    const url = '/api/fs/download?path=' + encodeURIComponent(path);
+    if (kind === 'image') {
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = name;
+      previewBody.appendChild(img);
+      return;
+    }
+    const note = (text) => {
+      const p = document.createElement('div');
+      p.className = 'note';
+      p.textContent = text;
+      previewBody.appendChild(p);
+    };
+    let said = null;
+    try {
+      const r = await fetch('/api/fs/read-text?path=' + encodeURIComponent(path),
+        { credentials: 'same-origin' });
+      said = await r.json().catch(() => null);
+      if (!r.ok || !said) {
+        previewBody.textContent = '';
+        note((said && said.error) || (name + ' could not be read'));
+        return;
+      }
+    } catch (e) {
+      note(name + ' could not be read: ' + e);
+      return;
+    }
+    if (said.binary) {
+      note(bytes(said.bytes) + ' of ' + (kind === 'audio' || kind === 'video' ? kind : 'binary') +
+        ' — download it to open it');
+      return;
+    }
+    const pre = document.createElement('pre');
+    pre.textContent = said.text;
+    previewBody.appendChild(pre);
+    if (said.bytes >= 256 * 1024) note('the preview reads the first 256 KiB of ' + bytes(said.bytes));
+  }
+
+  async function removeEntry(path, name, kind) {
+    const ask = 'move ' + name + ' to the trash?';
+    if (!window.confirm(ask)) return;
+    let body = {};
+    if (kind === 'dir') {
+      // The server takes the count the row showed as the confirmation: a directory that is not
+      // empty only goes when the page can say how much was in it.
+      const li = [...tree.querySelectorAll('li')].find(n => n.querySelector('.name') &&
+        n.querySelector('.name').textContent === name);
+      const rows = li ? li.querySelectorAll(':scope > ul > li').length : 0;
+      if (rows > 0 && !window.confirm(name + ' holds ' + rows + ' entries — move all of it?')) return;
+      body = { entries: rows };
+    }
+    try {
+      const r = await post('/api/fs/remove?path=' + encodeURIComponent(path), body);
+      const said = await r.json().catch(() => null);
+      if (!r.ok) { say((said && said.error) || 'could not remove ' + name); return; }
+      say('moved to ' + said.moved);
+      reloadRoot();
+    } catch (e) { say('could not remove ' + name + ': ' + e); }
+  }
+
+  /// Re-read the whole tree from the root. A refresh, an upload and a remove all leave the pane
+  /// looking at something that is no longer true, and a level cached as loaded would not ask again.
+  function reloadRoot() {
+    if (!tree) return;
+    tree.textContent = '';
+    const root = document.createElement('div');
+    tree.appendChild(root);
+    load(rootPath, root, true).then(ok => { if (!ok) reloadRoot(); });
+  }
+
+  if (filterBox) {
+    filterBox.addEventListener('input', () => {
+      const needle = filterBox.value.trim().toLowerCase();
+      for (const li of tree.querySelectorAll('li')) {
+        const name = li.dataset.name;
+        if (name === undefined) continue;
+        li.hidden = needle !== '' && !name.includes(needle);
+      }
+    });
+  }
+  if (refreshBtn) refreshBtn.addEventListener('click', reloadRoot);
+  if (previewBox) {
+    const pvClose = document.getElementById('pvclose');
+    if (pvClose) pvClose.addEventListener('click', previewClose);
+  }
+  if (uploadBtn && uploadInput) {
+    uploadBtn.addEventListener('click', () => uploadInput.click());
+    uploadInput.addEventListener('change', async e => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!f) return;
+      // The picker hands the page bytes and never a path, so the file goes up as the same base64
+      // data URL the composer sends — one decoder, one cap, on the server.
+      if (f.size > 16 * 1024 * 1024) {
+        say(f.name + ' is over 16 MB, the most one upload may carry');
+        return;
+      }
+      let value;
+      try {
+        value = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(reader.error || 'could not read it');
+          reader.readAsDataURL(f);
+        });
+      } catch (err) { say(f.name + ' could not be read: ' + err); return; }
+      try {
+        const r = await post('/api/fs/put?path=' + encodeURIComponent(rootPath),
+          { name: f.name, value });
+        const said = await r.json().catch(() => null);
+        if (!r.ok) { say((said && said.error) || f.name + ' could not be uploaded'); return; }
+        say('uploaded ' + f.name + ' \u00b7 ' + bytes(said.bytes));
+        reloadRoot();
+      } catch (err) { say('could not upload ' + f.name + ': ' + err); }
+    });
+  }
+
   // Resolves true when the level is on screen, so the caller can mark it loaded — and only then.
   async function load(path, container, isRoot) {
     let listed = null;
@@ -7996,15 +8426,46 @@
       const ad = a.kind === 'dir' ? 0 : 1, bd = b.kind === 'dir' ? 0 : 1;
       return ad !== bd ? ad - bd : a.name.localeCompare(b.name);
     });
-    for (const entry of entries) {
+    // `#1350`: the header says what the pane is looking at and how much of it, from the root listing
+    // only — a count of everything under a subdirectory is a second walk nobody asked for.
+    if (isRoot) {
+      rootPath = path;
+      paneWrite = !!listed.write;
+      if (uploadBtn) uploadBtn.hidden = !paneWrite;
+    }
+    if (isRoot && meta) {
+      const dirs = entries.filter(e => e.kind === 'dir').length;
+      const files = entries.length - dirs;
+      const total = entries.reduce((sum, e) => sum + (e.kind === 'dir' ? 0 : (e.size || 0)), 0);
+      const count = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+      meta.textContent = [listed.root || '', count(files, 'file', 'files'), count(dirs, 'dir', 'dirs'),
+        bytes(total)].filter(Boolean).join(' \u00b7 ');
+    }
+    // A row is built once, here, so the mark, the name, the size and the date are one shape whatever
+    // the kind — and the class the stylesheet colours by is the same word the mark is drawn from.
+    const build = (entry) => {
       const li = document.createElement('li');
       const row = document.createElement('button');
       row.type = 'button';
-      row.className = 'entry ' + (entry.kind === 'dir' ? 'dir' : 'file');
-      row.textContent = entry.name;
+      const kind = kindOf(join(path, entry.name), entry.kind);
+      row.className = 'entry ' + (entry.kind === 'dir' ? 'dir' : 'file') + ' k-' + kind;
+      const mark = document.createElement('span');
+      mark.className = 'mark';
+      // The mark repeats what the colour says, so the colour is never the only cue.
+      mark.setAttribute('aria-hidden', 'true');
+      mark.textContent = MARK[kind] || '';
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = entry.name;
+      row.append(mark, name);
+      return { li, row, mark, kind };
+    };
+    for (const entry of entries) {
+      const { li, row, mark } = build(entry);
       if (entry.kind === 'dir') {
         row.addEventListener('click', () => {
           const open = row.classList.toggle('open');
+          mark.textContent = open ? '\u25BE' : '\u25B8';
           let child = li.querySelector('ul');
           if (!child) {
             child = document.createElement('ul');
@@ -8024,16 +8485,42 @@
         // A link is its own kind. Drawn as a file it offered a download whose path the reader
         // refuses, so the click saved an error body (`#944`).
         row.className = 'entry link';
-        row.textContent = entry.name;
         row.title = entry.name + ' is a symlink; the page does not follow it';
         row.setAttribute('aria-disabled', 'true');
+        mark.textContent = '\u2192';
       } else {
         const size = document.createElement('span');
         size.className = 'size';
-        size.textContent = entry.size != null ? entry.size + ' B' : '';
-        row.appendChild(size);
-        row.title = 'download ' + join(path, entry.name);
-        row.addEventListener('click', () => download(join(path, entry.name), entry.name));
+        size.textContent = bytes(entry.size);
+        const stamp = document.createElement('span');
+        stamp.className = 'when';
+        stamp.textContent = when(entry.mtime);
+        const path_ = join(path, entry.name);
+        // `#1350`: the click is the first verb — a preview in the pane, which is what a person wants
+        // from a listing. Download, copy-path and remove are buttons beside it, hidden until the row
+        // is hovered so the listing stays a listing.
+        const verbs = document.createElement('span');
+        verbs.className = 'verbs';
+        const verb = (label, title, act) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          b.title = title;
+          b.setAttribute('aria-label', title + ' ' + entry.name);
+          b.addEventListener('click', ev => { ev.stopPropagation(); act(); });
+          verbs.appendChild(b);
+        };
+        verb('\u2193', 'download', () => download(path_, entry.name));
+        verb('\u29c9', 'copy path', () => copyPath(path_, entry.name));
+        if (paneWrite) verb('\u2715', 'remove', () => removeEntry(path_, entry.name, entry.kind));
+        row.append(verbs, size, stamp);
+        // The exact bytes and the absolute time are one hover away: a humanised figure is a summary,
+        // and a summary that cannot be opened is a number a person has to trust.
+        row.title = [path_, entry.size != null ? entry.size + ' B' : '',
+          entry.mtime ? new Date(entry.mtime * 1000).toLocaleString() : '']
+          .filter(Boolean).join(' \u00b7 ');
+        li.dataset.name = entry.name.toLowerCase();
+        row.addEventListener('click', () => preview(path_, entry.name, kind));
       }
       li.appendChild(row);
       ul.appendChild(li);

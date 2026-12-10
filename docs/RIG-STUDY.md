@@ -12,8 +12,8 @@ The docs are current for the rig 0.44–0.47 line; the reference examples pin
 `rig = "0.44.0"`, and the GitHub README points at a 0.47.0 guide. Treat exact API names as
 theirs and subject to change, and treat the *concepts* as stable.
 
-This file is the comparison and the argument. The work it produces lives in
-[TODO.md](TODO.md) as milestones **M9–M15**.
+This file is the comparison and the argument. The work it produced is recorded in
+[HISTORY.md](HISTORY.md) as milestones **M9–M15**.
 
 ## Verdict in one paragraph
 

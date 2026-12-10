@@ -105,8 +105,8 @@ unless there is something new, which is what it is for in cron.
 - **Linux x86_64 is what is built and tested.** The release tarball targets
   `x86_64-unknown-linux-gnu`; there is no Windows/ConPTY path.
 
-The honest, longer version of this list is in [docs/USER.md](docs/USER.md) and the head of
-[docs/TODO.md](docs/TODO.md).
+The honest, longer version of this list is in [docs/USER.md](docs/USER.md) under *Caveats*, and
+[docs/TECHNICAL.md](docs/TECHNICAL.md) for why each one is shaped that way.
 
 ## Documentation
 
@@ -114,7 +114,8 @@ The honest, longer version of this list is in [docs/USER.md](docs/USER.md) and t
 |---|---|
 | [docs/USER.md](docs/USER.md) | how it behaves: setup, configuration, `run`, the REPL, sessions, the dashboard, caveats |
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | how it is built: crate layout, data flow, config resolution, storage, the security model, the test map |
-| [docs/TODO.md](docs/TODO.md) | the plan and the handoff: what exists, what is next, which decisions are already made |
+| [docs/TODO.md](docs/TODO.md) | the live plan and the handoff: where the tree stands, what is next, which decisions are already made |
+| [docs/HISTORY.md](docs/HISTORY.md) | the record: every milestone M1–M27 with its design and its deliberate gaps, the audit sweep, `eclipse verify` |
 | [docs/RIG-STUDY.md](docs/RIG-STUDY.md) | the gap analysis against rig.rs that some of the milestones came from |
 
 ## Working on it

@@ -662,7 +662,7 @@ pub fn about(path: &str) -> &'static str {
         // [attachments]
         (
             "attachments.dir",
-            "Where attached pictures are stored; defaults to `<state_dir>/attachments`"
+            "Where attached files are stored: a relative path is under the workspace, and the default is `<workspace>/attachments`"
         ),
         (
             "attachments.max_total_bytes",
@@ -774,6 +774,7 @@ pub fn about(path: &str) -> &'static str {
         ("web.reasoning_display", "How reasoning is drawn in the page: `folded` (default), `full` or `hidden`"),
         ("web.session_ttl_hours", "Hours a browser session stays signed in; 0 = default (12 hours)"),
         ("web.terminal", "Whether the dashboard draws a terminal pane: the reader's own shell in the workspace, off unless asked for"),
+        ("web.files_write", "Whether the file pane may upload into the workspace and move files to the trash; off unless asked for"),
     ];
     ABOUT
         .iter()

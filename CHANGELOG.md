@@ -6,6 +6,101 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.5] — 2026-12-10
+
+The release that ends the attachments chapter: a file a turn was handed is a file the agent can
+open, a drop is routed by kind instead of refused, the store lives under the workspace where the
+pane and the terminal can reach it, and the pane previews, filters and can write behind a key it
+names. Two things it says about itself were wrong and are fixed with it: a retain that times out no
+longer reads as an outage, and `[attachments] dir` no longer means a folder outside the workspace.
+
+### Docs
+
+- `docs/TODO.md` is the live plan again, and the record moved to `docs/HISTORY.md`. The file had been
+  patched at the head (0.28.0, sizes, test count) while its middle stayed at the 0.13.4 cut: `Now`
+  announced a release fifteen versions old, *The audit backlog* listed 12 majors as open that are
+  all closed (the tree has no open issue at all), and `Later` still called audio "nothing" after the
+  `[audio]` lanes shipped. 2 472 of its 2 888 lines were the M1–M27 milestone record and the audit
+  sweep — a finished history sitting in front of the queue, which is why the queue stopped being
+  read. The milestone record, its `state` sections and the audit sweep now live in
+  `docs/HISTORY.md`, moved verbatim, and `TODO.md` is ~260 lines: where the tree is, what exists, the
+  five most recent releases, the later list, the loop, the release recipe, and the decisions.
+
+### Attachments
+
+- A relative `[attachments] dir` is under the workspace, not under `~/.eclipse` (`#1360`). The store
+  moved into the workspace in `#1349`, but a relative value was still anchored at the Eclipse home by
+  `#1338`'s rule, so `dir = "attachments"` — the spelling the catalogue's own default suggests — put
+  files in `~/.eclipse/attachments/`, a folder the file pane and the terminal do not look at. The
+  base is decided in one place (`Config::store_root`: `[tools] workspace_root`, else
+  `<home>/workspace`), an absolute `dir` is read as written, and `dir = "attachments"` is now the
+  same folder as leaving the key out.
+- The catalogue says what the code does (`#1360`): the settings pane's line for `attachments.dir`
+  claimed the default was `<state_dir>/attachments` for two releases after it changed. A fresh install also ships the
+  line with its value — `dir = "attachments"`, live — where it used to write `# dir =` with no value,
+  a setting that promised nothing and resolved to the Eclipse home if a person uncommented it.
+  `ensure_layout` plants `workspace/attachments` instead of `state/attachments`.
+
+### Memory
+
+- A retain that times out is no longer reported as a bank that "did not answer" (`#1358`). The bank
+  was healthy, a retain on it took 20.019 s against the 20 s `[memory] bank_timeout_secs`, and the
+  document was stored — but the client hung up 19 ms early and wrote a ledger line that read as an
+  outage, because `reqwest` prints a timeout and a refused connection the same way. The timeout now
+  says how long it waited, names the key, and says what a timeout means: the request was abandoned
+  from this side, so a bank that was busy with it may still have stored it. A refused connection
+  says nothing is listening at that address, which is a different place to go looking. `ready()`
+  says the same three things, because `doctor` reads it.
+
+### Agent
+
+- A file a turn was handed is one the agent can open (`#1348`). A picture's original is kept in the
+  attachments store and the turn's message prints its absolute path, and every reader refused it —
+  `read_file`, `view_image`, `transcribe` and the dashboard's file routes — with "outside the
+  workspace"; on a real turn `view_image` was called on exactly that path and answered with that
+  sentence. Readers now take a list of roots, the workspace first and then the store and a lane's
+  inbox, and `write_file`, `patch` and `speak` keep the single write root, so an attach's original is
+  readable and not replaceable. One rule, `tools::confine`, resolves each root; a refusal names every
+  directory it searched and the root it left.
+- A dropped document, archive or video is an attachment now (`#1349`). The composer had one door for
+  pictures and nothing else: an `.mp3` came back as "is not a picture; the drop carries image/png,
+  …", and a PDF had no kind to travel as at all. A drop, a paste and every picker now route by kind —
+  picture, audio (transcribed through `[audio] transcribe`), text read here under the 64 KiB rule, and
+  everything else as a new `file` kind that the server writes into the attachments store while the
+  turn carries one line with the name, the type, the size and the path. Never the bytes: a 20 MB
+  video inlined as base64 would be 27 MB of text re-sent with every later turn of the session.
+- Attachments live under the workspace now (`#1349`): `[attachments] dir`, else
+  `<workspace>/attachments`, and `<home>/workspace/attachments` when `[tools] workspace_root` is
+  unset, so the dashboard and the terminal agree on one folder. The old `<state_dir>/attachments` was
+  a directory nothing but the agent could reach — the file pane, the terminal and every file tool
+  refused it — so a person could attach a PDF and then not open it, download it, replace it or see
+  what the model was given, which is the opposite of what the workspace pane exists for. A
+  `.gitignore` holding `*` is written beside the session folders, so a project's `git status` stays
+  clean; deleting a session removes its files through the configured path, not a guessed sibling.
+
+### Dashboard
+
+- The workspace pane draws a close control like every other card's, opens at a width the person can
+  drag to half the window, and gives each row a mark, a date and a humanised size (`#1350`). The
+  pane's button carried no rule at all, so it drew as the browser's own grey box beside the gateway
+  card's faint glyph; the column was 300 px for ever; and a row was a name and `743948 B` with one
+  verb behind it, which was the click. `GET /api/fs/list` carries `mtime` and the resolved root now,
+  so a row can say `08:12`, `yesterday` or `Dec 5` — and the header names the directory and counts
+  what is in it.
+- A file's name is drawn in its kind's colour — directory, picture, audio, video, code — from the
+  same palette table the terminal reads, and everything else keeps the body colour (`#1350`). A mark
+  beside the name says the same thing, so the kind survives a greyscale screenshot and a colour-blind
+  reader, and the size and the date stay faint: the right-hand columns still have to read as columns.
+- The pane previews a file and can write, behind a key of its own (`#1350`). A click draws a picture,
+  reads text up to 256 KiB, and says how big anything else is instead of drawing mojibake; download
+  and copy-path sit beside it, a filter box and a refresh under the header. `[web] files_write` is
+  off by default: with it off no upload or remove control is drawn and both routes answer with the
+  key's name; with it on an **↑** puts a file into the directory the pane is showing and a row's
+  **✕** moves it to `<state>/trash/<timestamp>/` — never an unlink, so a misclick costs a search
+  rather than the file. An upload does not replace an existing file unless told twice, and a remove
+  refuses the workspace itself, `.git`, a secret file, a hidden root and an unconfirmed directory.
+  `CONFIG_VERSION` 17 → 18.
+
 ## [0.28.4] — 2026-12-10
 
 ### Agent

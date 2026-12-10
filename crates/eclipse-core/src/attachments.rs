@@ -29,6 +29,20 @@ use std::process::Stdio;
 /// The wire limit a picture has to fit: what rides in the request body and in the history.
 pub const WIRE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Where the Telegram lane lands a file somebody sent it (`#1348`): one directory per chat under the
+/// platform's temp root, ephemeral on purpose — what the transcript keeps is the path.
+///
+/// It is named here, in the module that already owns "where a file lands", because two crates need
+/// the same word: the lane writes it and the run's read roots hand it to the file tools. A document
+/// arrives with no bytes in the message, so its path is the only handle the agent gets; while
+/// `read_file` refused everything outside the workspace, that handle pointed nowhere.
+pub const LANE_INBOX: &str = "eclipse-telegram";
+
+/// The root of every chat's inbox.
+pub fn lane_inbox_root() -> PathBuf {
+    std::env::temp_dir().join(LANE_INBOX)
+}
+
 /// What a working copy aims for, so it has headroom under [`WIRE_LIMIT_BYTES`] rather than exactly
 /// touching it — base64 padding and a header's own overhead are not worth a refusal.
 pub const COPY_TARGET_BYTES: usize = 3 * 1024 * 1024 / 2;
@@ -117,13 +131,24 @@ impl Store {
     /// Idempotent, mode 0700 on a directory this call creates; an existing one keeps its own mode,
     /// because it may be a mount or a directory the person made and shared deliberately.
     pub fn ensure_root(&self) -> Result<(), String> {
-        if self.root.is_dir() {
-            return Ok(());
+        if !self.root.is_dir() {
+            std::fs::create_dir_all(&self.root)
+                .map_err(|e| format!("could not make {}: {e}", self.root.display()))?;
+            restrict(&self.root, 0o700);
         }
-        std::fs::create_dir_all(&self.root)
-            .map_err(|e| format!("could not make {}: {e}", self.root.display()))?;
-        restrict(&self.root, 0o700);
+        self.write_ignore();
         Ok(())
+    }
+
+    /// `#1349`: the store's default home is `<workspace>/attachments`, and a project is a git
+    /// repository more often than not. A `.gitignore` holding `*` keeps `git status` clean without
+    /// asking the project to know the folder exists. Written once, best effort, and never pruned:
+    /// `by_age` reads the session directories and this file sits beside them.
+    fn write_ignore(&self) {
+        let ignore = self.root.join(".gitignore");
+        if !ignore.exists() {
+            let _ = std::fs::write(&ignore, "*\n");
+        }
     }
 
     /// The same store with a named helper — a test's only way to exercise the Pillow branch on a
@@ -165,44 +190,7 @@ impl Store {
             .map_err(|e| format!("could not make {}: {e}", dir.display()))?;
         restrict(&dir, 0o700);
         if !original.exists() {
-            let need = bytes.len() as u64;
-            // `#861`: a picture bigger than the whole budget used to be "made room for" by pruning
-            // every other file — including the ones live transcripts point at — and then refused
-            // anyway, because it could never fit. Refusing first costs nothing and deletes nothing.
-            if need > self.max_total_bytes {
-                return Err(format!(
-                    "the picture is {} MB and the whole `[attachments] max_total_bytes` budget is \
-                     {} MB — it cannot fit at any age, so nothing was deleted. Raise the budget or \
-                     shrink the picture",
-                    (need / (1024 * 1024)).max(1),
-                    (self.max_total_bytes / (1024 * 1024)).max(1)
-                ));
-            }
-            let total = self.total_bytes();
-            if total + need > self.max_total_bytes {
-                let freed = self.prune(need)?;
-                if self.total_bytes() + need > self.max_total_bytes {
-                    // `total_bytes()` already excludes what `prune` freed, so subtracting it again
-                    // underflowed: a debug panic, and about 17 trillion MB in a release build
-                    // (`#774`). And `/attachments` is not a command — the remedy has to be one that
-                    // exists.
-                    return Err(format!(
-                        "the pictures on disk already hold {} MB of the {} MB budget{}; \
-                         `eclipse sessions delete <id>` (which removes that session's pictures) or \
-                         a bigger `[attachments] max_total_bytes` makes room",
-                        self.total_bytes() / (1024 * 1024),
-                        self.max_total_bytes / (1024 * 1024),
-                        if freed > 0 {
-                            format!(
-                                ", and pruning {} MB of the oldest was not enough",
-                                freed / (1024 * 1024)
-                            )
-                        } else {
-                            String::new()
-                        }
-                    ));
-                }
-            }
+            self.make_room(bytes.len() as u64, "picture")?;
             write_private(&original, bytes)?;
         } else {
             touch(&original);
@@ -285,6 +273,86 @@ impl Store {
         })
     }
 
+    /// Keep a file as it arrived (`#1349`): no working copy, no resize, the same per-session digest
+    /// name and the same budget as a picture.
+    ///
+    /// A document, an archive or a video is not something the model looks at — it is bytes a tool
+    /// runs on. So this stores the bytes and hands back a path; nothing here decodes or validates
+    /// the content, because a `.zip` is a `.zip` and a video is whatever `ffmpeg` says it is.
+    pub fn keep_file(
+        &self,
+        session: &str,
+        name: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<Kept, String> {
+        if bytes.is_empty() {
+            return Err("the file carries no bytes".to_string());
+        }
+        let ext = file_ext(name, mime);
+        let name = sanitise(name, &ext);
+        let digest = hex16(bytes);
+        let dir = self.root.join(sanitise_segment(session));
+        let path = dir.join(format!("{digest}-{name}"));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+        restrict(&dir, 0o700);
+        if !path.exists() {
+            self.make_room(bytes.len() as u64, "file")?;
+            write_private(&path, bytes)?;
+        } else {
+            touch(&path);
+        }
+        Ok(Kept {
+            path,
+            bytes: bytes.len(),
+        })
+    }
+
+    /// Make room for `need` bytes, or say why not (`#861`).
+    ///
+    /// `noun` names what is being kept — a picture or a file — because these sentences are the only
+    /// place the person learns which budget ran out.
+    fn make_room(&self, need: u64, noun: &str) -> Result<(), String> {
+        // A file bigger than the whole budget used to be "made room for" by pruning every other
+        // file — including the ones live transcripts point at — and then refused anyway, because it
+        // could never fit. Refusing first costs nothing and deletes nothing.
+        if need > self.max_total_bytes {
+            return Err(format!(
+                "the {noun} is {} MB and the whole `[attachments] max_total_bytes` budget is {} MB \
+                 — it cannot fit at any age, so nothing was deleted. Raise the budget or shrink \
+                 the {noun}",
+                (need / (1024 * 1024)).max(1),
+                (self.max_total_bytes / (1024 * 1024)).max(1)
+            ));
+        }
+        if self.total_bytes() + need > self.max_total_bytes {
+            let freed = self.prune(need)?;
+            if self.total_bytes() + need > self.max_total_bytes {
+                // `total_bytes()` already excludes what `prune` freed, so subtracting it again
+                // underflowed: a debug panic, and about 17 trillion MB in a release build
+                // (`#774`). And `/attachments` is not a command — the remedy has to be one that
+                // exists.
+                return Err(format!(
+                    "the attachments on disk already hold {} MB of the {} MB budget{}; \
+                     `eclipse sessions delete <id>` (which removes that session's files) or a \
+                     bigger `[attachments] max_total_bytes` makes room",
+                    self.total_bytes() / (1024 * 1024),
+                    self.max_total_bytes / (1024 * 1024),
+                    if freed > 0 {
+                        format!(
+                            ", and pruning {} MB of the oldest was not enough",
+                            freed / (1024 * 1024)
+                        )
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Every file and directory this store holds, oldest first — the pruning order.
     fn by_age(&self) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
         let mut out = Vec::new();
@@ -352,9 +420,12 @@ impl Store {
 
 /// Remove a session's pictures when all the caller knows is where the sessions live.
 ///
-/// The attachment root is `<state_dir>/attachments` and the sessions are `<state_dir>/sessions`, so
-/// the default location is a sibling. A configured `[attachments] dir` elsewhere is not guessed at:
-/// the CLI's own `sessions delete` builds the real store and calls `forget` on it.
+/// Before `#1349` the attachment root was `<state_dir>/attachments`, a sibling of
+/// `<state_dir>/sessions`, so a caller holding only the sessions directory could find it. The store
+/// lives under the workspace now (`#1349`, `#1360`), which is not a sibling of anything the sessions
+/// directory knows: this stays as the old layout's cleanup and returns quietly when that directory
+/// is absent, which on a current install it always is. `sessions delete` builds the real store and
+/// calls `forget` on it.
 pub fn forget_beside(sessions_dir: &Path, session: &str) -> Result<(), String> {
     let Some(state) = sessions_dir.parent() else {
         return Ok(());
@@ -689,6 +760,124 @@ fn hex16(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// A file kept as it arrived — a document, an archive, a video (`#1349`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// Where the bytes are, exactly as they arrived.
+    pub path: PathBuf,
+    /// Bytes on disk.
+    pub bytes: usize,
+}
+
+impl Kept {
+    /// The line the turn carries (`#1349`).
+    ///
+    /// One sentence: what the file is, how big, and where. It also says what the file is *not* — a
+    /// video is bytes for a tool, not something this model watches — because a model that has been
+    /// handed a path will otherwise describe what it imagines is in it.
+    pub fn note(&self, name: &str, mime: &str) -> String {
+        format!(
+            "--- attached file: {name} ({mime}, {} KB) — stored at {}. `read_file` opens it; a video \
+             or an audio file is bytes for a tool, not something this model watches. ---",
+            self.bytes / 1024,
+            self.path.display()
+        )
+    }
+}
+
+/// Decode a `data:` URL a page built (`#1349`).
+///
+/// A file's bytes never ride in the message: a 20 MB video would be 27 MB of base64 re-sent with
+/// every turn of the session, so the page sends it once and the store keeps it. The cap is checked
+/// against the declared payload length *before* decoding — a body that cannot decode to something
+/// under the limit is refused without allocating it — and again afterwards, because the declaration
+/// is only a claim.
+pub fn decode_data_url(url: &str, max_bytes: usize) -> Result<(String, Vec<u8>), String> {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return Err("a file attachment has to be a base64 data: URL".to_string());
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return Err("that data URL has no body".to_string());
+    };
+    let mut bits = meta.split(';');
+    let declared = bits.next().unwrap_or("").trim().to_ascii_lowercase();
+    let mime = if declared.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        declared
+    };
+    if !bits.any(|bit| bit.eq_ignore_ascii_case("base64")) {
+        return Err("only base64 data URLs are accepted".to_string());
+    }
+    // Base64 is 4 characters per 3 payload bytes.
+    let about = payload.len() / 4 * 3;
+    if about > max_bytes + 3 {
+        return Err(format!(
+            "the file is about {} MB and a single attachment may be {} MB",
+            (about / (1024 * 1024)).max(1),
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let decoded = crate::message::decode_base64(payload)
+        .ok_or_else(|| "that data URL is not valid base64".to_string())?;
+    if decoded.is_empty() {
+        return Err("that attachment is empty".to_string());
+    }
+    if decoded.len() > max_bytes {
+        return Err(format!(
+            "the file is {} MB and a single attachment may be {} MB",
+            (decoded.len() / (1024 * 1024)).max(1),
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok((mime, decoded))
+}
+
+/// The extension a kept file lands under (`#1349`).
+///
+/// The name's own extension when it has a usable one — that is what the person will look for — and
+/// otherwise one derived from the type, so a picker that sent `photo` with `image/jpeg` still lands
+/// as `.jpg`. Anything else is `.bin`: a wrong extension is worse than a dull one, because a tool
+/// trusts it.
+fn file_ext(name: &str, mime: &str) -> String {
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        let kept: String = ext.chars().take(8).collect();
+        if kept.chars().count() == ext.chars().count()
+            && !kept.is_empty()
+            && kept.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return kept.to_ascii_lowercase();
+        }
+    }
+    let from_mime = match mime {
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "application/gzip" | "application/x-gzip" => "gz",
+        "application/x-tar" => "tar",
+        "application/json" => "json",
+        "application/xml" | "text/xml" => "xml",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/x-matroska" => "mkv",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "bin",
+    };
+    from_mime.to_string()
 }
 
 /// A name safe to put on disk: no separators, no dots at the front, nothing shell-special.
@@ -1282,6 +1471,92 @@ mod tests {
             .keep("s1", "notes.png", "image/png", b"plain text")
             .expect_err("not a picture");
         assert!(why.contains("not a picture"), "{why}");
+    }
+
+    /// `#1349`: a file is kept as it arrived, under the session directory, named by its digest and
+    /// its own extension — no working copy, nothing decoded, nothing resized.
+    #[test]
+    fn a_file_is_kept_with_its_extension_and_its_bytes_intact() {
+        let (_dir, store) = store();
+        let kept = store
+            .keep_file("s1", "Q4 report.PDF", "application/pdf", b"%PDF-1.7\n")
+            .unwrap();
+        assert_eq!(kept.bytes, 9);
+        assert_eq!(std::fs::read(&kept.path).unwrap(), b"%PDF-1.7\n");
+        assert_eq!(
+            kept.path.extension(),
+            Some("pdf".as_ref()),
+            "{:?}",
+            kept.path
+        );
+        assert!(
+            kept.path.starts_with(store.root().join("s1")),
+            "{:?}",
+            kept.path
+        );
+        // The same name and the same bytes twice is one file: the digest is in the name, so a
+        // re-sent PDF is a touch rather than a second copy.
+        let again = store
+            .keep_file("s1", "Q4 report.PDF", "application/pdf", b"%PDF-1.7\n")
+            .unwrap();
+        assert_eq!(again.path, kept.path);
+    }
+
+    /// A name with no usable extension borrows one from its type; an unknown type lands as `.bin`,
+    /// because a wrong extension is worse than a dull one — a tool trusts it (`#1349`).
+    #[test]
+    fn a_kept_file_without_an_extension_borrows_one_from_its_type() {
+        assert_eq!(file_ext("photo", "image/jpeg"), "jpg");
+        assert_eq!(file_ext("clip", "video/mp4"), "mp4");
+        assert_eq!(file_ext("thing", "application/octet-stream"), "bin");
+        assert_eq!(file_ext("weird.toolongextension", "application/pdf"), "pdf");
+        assert_eq!(file_ext("../../etc/passwd.pdf", "application/pdf"), "pdf");
+    }
+
+    /// `#1349`: the store writes a `.gitignore` holding `*`, so a project's `git status` stays clean
+    /// now that the default home is `<workspace>/attachments`. Written once — a person who edits it
+    /// keeps their edit.
+    #[test]
+    fn the_store_makes_itself_invisible_to_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("attachments"), 1 << 20);
+        store.ensure_root().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(store.root().join(".gitignore"))
+                .unwrap()
+                .trim(),
+            "*"
+        );
+        std::fs::write(store.root().join(".gitignore"), "!keep.me\n").unwrap();
+        store.ensure_root().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(store.root().join(".gitignore")).unwrap(),
+            "!keep.me\n"
+        );
+    }
+
+    /// `#1349`: a data URL over the cap is refused by size *before* it is decoded, and one that is
+    /// not a base64 `data:` URL is refused by name rather than guessed at.
+    #[test]
+    fn a_data_url_over_the_cap_is_refused_before_it_is_decoded() {
+        let ok = "data:application/pdf;base64,JVBERi0=".to_string();
+        let (mime, bytes) = decode_data_url(&ok, 1024).unwrap();
+        assert_eq!(mime, "application/pdf");
+        assert_eq!(bytes, b"%PDF-");
+
+        let big = format!(
+            "data:application/pdf;base64,{}",
+            "A".repeat(4 * 1024 * 1024)
+        );
+        let why = decode_data_url(&big, 1024).unwrap_err();
+        assert!(why.contains("MB"), "{why}");
+
+        let why = decode_data_url("/tmp/x.pdf", 1024).unwrap_err();
+        assert!(why.contains("data: URL"), "{why}");
+        let why = decode_data_url("data:text/plain,hello", 1024).unwrap_err();
+        assert!(why.contains("base64"), "{why}");
+        let why = decode_data_url("data:application/pdf;base64,", 1024).unwrap_err();
+        assert!(why.contains("empty"), "{why}");
     }
 
     #[test]

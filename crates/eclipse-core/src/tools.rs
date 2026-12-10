@@ -643,11 +643,24 @@ impl ToolRegistry {
         skill_roots: Vec<crate::skills::Root>,
         scripts_dir: Option<PathBuf>,
     ) -> Self {
-        let root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
+        let roots = ReadRoots::new(&workspace_root, Vec::new());
+        Self::from_config_roots(cfg, roots, skill_roots, scripts_dir)
+    }
+
+    /// As [`Self::from_config_full`], with the directories a *reader* may open (`#1348`): the
+    /// workspace, and the store a turn was handed files from. The write root is still the first of
+    /// [`ReadRoots`], so `write_file`, `patch` and `speak` cannot reach a photo somebody attached.
+    pub fn from_config_roots(
+        cfg: &ToolsConfig,
+        roots: ReadRoots,
+        skill_roots: Vec<crate::skills::Root>,
+        scripts_dir: Option<PathBuf>,
+    ) -> Self {
+        let root = roots.write_root().to_path_buf();
         let mut r = Self::new(cfg.max_output_bytes);
         r.register(
             Arc::new(ReadFile {
-                root: root.clone(),
+                roots: roots.clone(),
                 max_bytes: cfg.max_output_bytes,
             }),
             cfg.read_file,
@@ -1337,20 +1350,81 @@ pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
         .map_err(|e| ToolError::Failed(format!("cannot resolve path: {e}")))?;
     if !canon.starts_with(root) {
         return Err(ToolError::Failed(format!(
-            "path `{requested}` is outside the workspace"
+            "path `{requested}` is outside the workspace `{}`",
+            root.display()
         )));
     }
     Ok(joined)
 }
 
+/// The directories a *reader* may open, in the order a refusal names them (`#1348`).
+///
+/// The workspace the tools write into is always the first. The rest are the places a run is handed
+/// files it did not write: the attachments store, where an attached picture's original lives and
+/// whose path the turn's own text spells out, and the Telegram lane's inbox, where a document's
+/// path is the only handle a bot-chat turn gets. Before this, the message named a path that
+/// `read_file`, `view_image`, `transcribe` and the dashboard's file routes all refused as "outside
+/// the workspace" — a documented promise no reader could keep.
+///
+/// **Reads only.** `write_file`, `patch` and `speak` keep the one write root at [`Self::write_root`]:
+/// a photo somebody attached is not the agent's to replace, which is why the store was put outside
+/// the workspace in the first place.
+#[derive(Debug, Clone)]
+pub struct ReadRoots(Vec<PathBuf>);
+
+impl ReadRoots {
+    /// The workspace, canonical where it exists, then every other directory that differs from it.
+    pub fn new(workspace: &Path, others: impl IntoIterator<Item = PathBuf>) -> Self {
+        let workspace =
+            std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut roots = vec![workspace];
+        for root in others {
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        Self(roots)
+    }
+
+    /// Every read root, workspace first.
+    pub fn as_slice(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    /// The one directory a tool may write into.
+    pub fn write_root(&self) -> &Path {
+        &self.0[0]
+    }
+}
+
+/// Resolve `requested` against each read root in turn, or refuse naming every directory searched.
+///
+/// Each root is tried with [`confine`]'s own rule, so a second root cannot be weaker than the first:
+/// `..`, an absolute path outside and a symlink that leaves the tree are refused exactly as they are
+/// inside the workspace. A relative path resolves against the workspace first, which is what every
+/// existing caller meant.
+pub fn confine_read(roots: &[PathBuf], requested: &str) -> Result<PathBuf, ToolError> {
+    for root in roots {
+        if let Ok(path) = confine(root, requested) {
+            return Ok(path);
+        }
+    }
+    let named: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    Err(ToolError::Failed(format!(
+        "path `{requested}` is outside every directory this run may read ({})",
+        named.join(", ")
+    )))
+}
+
 pub struct ReadFile {
-    root: PathBuf,
+    roots: ReadRoots,
     max_bytes: usize,
 }
 
 impl ReadFile {
-    pub(crate) fn new(root: PathBuf, max_bytes: usize) -> Self {
-        Self { root, max_bytes }
+    pub(crate) fn new(roots: ReadRoots, max_bytes: usize) -> Self {
+        Self { roots, max_bytes }
     }
 
     /// `#1113`: lines `first..` up to `count` of them, or to the byte cap, with a notice saying
@@ -1440,13 +1514,15 @@ impl Tool for ReadFile {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Read a UTF-8 text file inside the workspace. The answer is cut at `tools.max_output_bytes`; \
-         pass `offset` (the line to start at) and `limit` (how many lines) to read the rest. The \
-         result says which lines it covered and how many lines the file has."
+        "Read a UTF-8 text file inside the workspace — or a file a turn was handed, such as an \
+         attached document, whose path the message names. The answer is cut at \
+         `tools.max_output_bytes`; pass `offset` (the line to start at) and `limit` (how many \
+         lines) to read the rest. The result says which lines it covered and how many lines the \
+         file has."
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{
-            "path":{"type":"string","description":"Path relative to the workspace"},
+            "path":{"type":"string","description":"Path relative to the workspace, or an absolute path under a directory this run may read (an attachment's original, a lane inbox file)"},
             "offset":{"type":"integer","description":"The line to start at, counting from 1. Omit to start at the beginning."},
             "limit":{"type":"integer","description":"How many lines to return. Omit to read to the byte cap."}
         },"required":["path"]})
@@ -1459,10 +1535,10 @@ impl Tool for ReadFile {
         }
     }
     fn facts(&self, args: &Value) -> Vec<String> {
-        crate::tools::path_facts(&self.root, args.get("path"))
+        crate::tools::path_facts_in(self.roots.as_slice(), args.get("path"))
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
-        let path = confine(&self.root, str_arg(&args, "path")?)?;
+        let path = confine_read(self.roots.as_slice(), str_arg(&args, "path")?)?;
         let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
         // `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes, so the check came
         // after the one call that could never return — the tool call and the turn hung, and a pool
@@ -1636,18 +1712,6 @@ directory ({})",
     }
 }
 
-/// `#1112`: one line about the path an argument names — `exists, 39527 bytes` or `absent`.
-///
-/// Nothing is created, followed out of the root, or opened: a `symlink_metadata` on
-/// `<root>/<path>` is enough to answer the question a denial used to guess at, and it cannot block
-/// on a FIFO the way an `open` can (`#416`).
-pub(crate) fn path_facts(root: &Path, named: Option<&Value>) -> Vec<String> {
-    match named.and_then(Value::as_str) {
-        Some(raw) => vec![path_fact(root, raw)],
-        None => Vec::new(),
-    }
-}
-
 /// The facts for the paths a call names in its own text (`#1271`).
 ///
 /// `shell` and `execute_code` have no `path` argument: the targets are words in a command, a
@@ -1655,9 +1719,10 @@ pub(crate) fn path_facts(root: &Path, named: Option<&Value>) -> Vec<String> {
 /// reported denial — "an arbitrary path outside the working directory" about a file inside it —
 /// was unanswerable.
 pub(crate) fn path_facts_from_text(root: &Path, text: &str) -> Vec<String> {
+    let roots = [root.to_path_buf()];
     let mut out: Vec<String> = Vec::new();
     for (_, path) in crate::judge::named_paths(text) {
-        let fact = path_fact(root, &path);
+        let fact = path_fact(&roots, &path);
         if !out.contains(&fact) {
             out.push(fact);
         }
@@ -1669,38 +1734,45 @@ pub(crate) fn path_facts_from_text(root: &Path, text: &str) -> Vec<String> {
     out
 }
 
-/// One path's fact line: whether it exists, and — `#1271` — whether it is inside the workspace, so
-/// a refusal that claims it is not can be settled by the page the judge was given.
-fn path_fact(root: &Path, raw: &str) -> String {
+/// The fact for a tool's own `path` argument, against the one root that tool writes through.
+pub(crate) fn path_facts(root: &Path, named: Option<&Value>) -> Vec<String> {
+    let roots = [root.to_path_buf()];
+    path_facts_in(&roots, named)
+}
+
+/// The same fact against every directory a reader may open (`#1348`): the workspace, and the store a
+/// turn was handed files from. A reader that can open a path must not have its facts call that path
+/// "outside the workspace" — the judge reads these lines to settle exactly that question (`#1271`).
+pub(crate) fn path_facts_in(roots: &[PathBuf], named: Option<&Value>) -> Vec<String> {
+    match named.and_then(Value::as_str) {
+        Some(raw) => vec![path_fact(roots, raw)],
+        None => Vec::new(),
+    }
+}
+
+/// One path's fact line: whether it exists, and — `#1271` — which of the roots it is inside, so a
+/// refusal that claims it is not can be settled by the page the judge was given.
+fn path_fact(roots: &[PathBuf], raw: &str) -> String {
     let shown = if raw.chars().count() > 120 {
         format!("{}…", raw.chars().take(120).collect::<String>())
     } else {
         raw.to_string()
     };
+    let first = roots.first().cloned().unwrap_or_default();
     let target = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
-        root.join(raw)
+        first.join(raw)
     };
     // Lexical, because `root/../x` starts with `root` as a string and does not as a path. A
     // symlink out of the tree is not resolved here: the fact says where the *word* points, and a
     // resolved tree would be a new filesystem claim between the ruling and the call.
-    let inside = {
-        let mut clean = PathBuf::new();
-        for part in target.components() {
-            match part {
-                std::path::Component::ParentDir => {
-                    clean.pop();
-                }
-                other => clean.push(other),
-            }
-        }
-        clean.starts_with(root)
-    };
-    let where_ = if inside {
-        "inside the workspace"
-    } else {
-        "outside the workspace"
+    let clean = normalize(&target);
+    let inside = roots.iter().find(|root| clean.starts_with(root));
+    let where_ = match inside {
+        Some(root) if *root == first => "inside the workspace",
+        Some(_) => "inside a directory this run may read",
+        None => "outside every directory this run may read",
     };
     match std::fs::symlink_metadata(&target) {
         Ok(meta) if meta.is_dir() => {
@@ -3605,15 +3677,63 @@ mod tests {
             "{facts:?}"
         );
         assert!(
-            facts
-                .iter()
-                .any(|f| f.contains("`/etc/passwd`") && f.contains("outside the workspace")),
+            facts.iter().any(|f| f.contains("`/etc/passwd`")
+                && f.contains("outside every directory this run may read")),
             "{facts:?}"
         );
         // A word that is not path-shaped is not a fact: the page names what the call names.
         assert!(
             !facts.iter().any(|f| f.contains("`cat`")),
             "a bare word became a path: {facts:?}"
+        );
+    }
+
+    /// `#1348`: a path a turn was handed is readable, and the same path is not writable.
+    ///
+    /// The store lives outside the workspace on purpose — a `write_file` could clobber a photo, and
+    /// `git status` in a project should not list somebody's holiday snap — so the fix for a message
+    /// that names the original is a **read** root, not a wider workspace. Both directions in one
+    /// test, because widening one must not widen the other.
+    #[tokio::test]
+    async fn a_reader_opens_the_store_and_a_writer_still_refuses_it() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let original = store.path().join("37ce-original.png");
+        std::fs::write(&original, "the original, not a picture\n").unwrap();
+        let roots = crate::tools::ReadRoots::new(ws.path(), [store.path().to_path_buf()]);
+        let r = ToolRegistry::from_config_roots(
+            &crate::config::ToolsConfig::default(),
+            roots,
+            Vec::new(),
+            None,
+        );
+
+        let read = r
+            .dispatch(
+                "read_file",
+                &json!({"path": original.display().to_string()}).to_string(),
+                &DenyAll,
+            )
+            .await;
+        assert!(!read.is_error, "{}", read.output);
+        assert!(read.output.contains("the original"), "{}", read.output);
+
+        let write = r
+            .dispatch(
+                "write_file",
+                &json!({"path": original.display().to_string(), "content": "clobbered"})
+                    .to_string(),
+                &DenyAll,
+            )
+            .await;
+        assert!(
+            write.is_error,
+            "a file somebody attached is not the agent's to replace: {}",
+            write.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(&original).unwrap(),
+            "the original, not a picture\n"
         );
     }
 
