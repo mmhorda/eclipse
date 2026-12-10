@@ -733,7 +733,10 @@ impl Server {
     ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure(&mut guard)?;
+        // `#1426`: the handshake a dead connection needs is part of *this* call's wait, so a
+        // `/stop` that lands while the server is being respawned has to reach it. It used to be
+        // handed a fresh `Cancel`, which is the same as being told nothing.
+        self.ensure(&mut guard, cancel)?;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let (outcome, poison) = match guard.as_mut().expect("ensure left a connection") {
             Conn::Pipe(pipe) => self.exchange_pipe(pipe, id, method, &message, cancel),
@@ -994,7 +997,11 @@ impl Server {
 
     /// A connection, or a new one: a server that died (crashed, was killed) is replaced here, which
     /// is what makes "crash restarts on next call" true without any supervision thread.
-    fn ensure(&self, slot: &mut Option<Conn>) -> Result<(), String> {
+    fn ensure(
+        &self,
+        slot: &mut Option<Conn>,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<(), String> {
         let alive = match slot.as_mut() {
             // A process that exited — crash, kill, `sh -c` that never started the real server — is
             // replaced here, which is what makes "a crash costs one call" true without a supervisor.
@@ -1008,25 +1015,25 @@ impl Server {
             *slot = None;
         }
         if slot.is_none() {
-            *slot = Some(self.connect()?);
+            *slot = Some(self.connect(cancel)?);
         }
         Ok(())
     }
 
     /// Open the connection the entry asks for — a process, or an HTTP session — and say hello on
     /// it. A connection is only published once it has answered `initialize`.
-    fn connect(&self) -> Result<Conn, String> {
+    fn connect(&self, cancel: &crate::cancel::Cancel) -> Result<Conn, String> {
         self.spec.validate()?;
         match self.spec.transport {
-            Transport::Stdio => Ok(Conn::Pipe(self.start_pipe()?)),
-            Transport::Http => Ok(Conn::Http(self.start_http()?)),
+            Transport::Stdio => Ok(Conn::Pipe(self.start_pipe(cancel)?)),
+            Transport::Http => Ok(Conn::Http(self.start_http(cancel)?)),
         }
     }
 
     /// The Streamable HTTP handshake (`#502`): `initialize`, keep the session id it hands out, then
     /// `notifications/initialized` — carried *with* that id, because a server that issued one
     /// rejects the next post without it.
-    fn start_http(&self) -> Result<Http, String> {
+    fn start_http(&self, cancel: &crate::cancel::Cancel) -> Result<Http, String> {
         let url = self
             .spec
             .url
@@ -1111,7 +1118,7 @@ impl Server {
                 "clientInfo": { "name": "eclipse", "version": env!("CARGO_PKG_VERSION") },
             }
         });
-        let reply = self.post(&mut http, &init, Some(id), &crate::cancel::Cancel::new())?;
+        let reply = self.post(&mut http, &init, Some(id), cancel)?;
         // Before anything else: a server that handed out a session id wants it on every later
         // post, the notification included.
         if let Some(session) = reply.session {
@@ -1147,7 +1154,7 @@ impl Server {
             }
         }
         let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        self.post(&mut http, &ready, None, &crate::cancel::Cancel::new())?;
+        self.post(&mut http, &ready, None, cancel)?;
         Ok(http)
     }
 
@@ -1210,7 +1217,7 @@ impl Server {
     /// Start the process and say hello to it. The handshake lives here rather than in `request`
     /// because `request` holds the state mutex and taking it again from inside `ensure` would
     /// deadlock (std mutexes are not reentrant).
-    fn start_pipe(&self) -> Result<Pipe, String> {
+    fn start_pipe(&self, cancel: &crate::cancel::Cancel) -> Result<Pipe, String> {
         let mut cmd = Command::new(&self.spec.command);
         cmd.args(&self.spec.args)
             .current_dir(self.cwd())
@@ -1322,19 +1329,14 @@ impl Server {
                 "clientInfo": { "name": "eclipse", "version": env!("CARGO_PKG_VERSION") },
             }
         });
-        self.write_stdin(
-            &mut pipe.stdin,
-            &init.to_string(),
-            self.timeout,
-            &crate::cancel::Cancel::new(),
-        )
-        .map_err(|e| {
-            format!(
-                "could not send `initialize`: {e}{}",
-                self.stderr_tail_soon()
-            )
-        })?;
-        let answer = wait_for(&mut pipe, id, self.timeout, &self.stderr)?;
+        self.write_stdin(&mut pipe.stdin, &init.to_string(), self.timeout, cancel)
+            .map_err(|e| {
+                format!(
+                    "could not send `initialize`: {e}{}",
+                    self.stderr_tail_soon()
+                )
+            })?;
+        let answer = wait_for(&mut pipe, id, self.timeout, &self.stderr, cancel)?;
         if let Some(result) = answer.get("result") {
             if result
                 .get("protocolVersion")
@@ -1348,13 +1350,8 @@ impl Server {
         // Required by the protocol once the client is satisfied, and servers do wait for it before
         // answering `tools/list`.
         let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        self.write_stdin(
-            &mut pipe.stdin,
-            &ready.to_string(),
-            self.timeout,
-            &crate::cancel::Cancel::new(),
-        )
-        .map_err(|e| format!("could not finish the handshake: {e}"))?;
+        self.write_stdin(&mut pipe.stdin, &ready.to_string(), self.timeout, cancel)
+            .map_err(|e| format!("could not finish the handshake: {e}"))?;
         Ok(pipe)
     }
 
@@ -1695,10 +1692,21 @@ fn wait_for(
     id: i64,
     timeout: Duration,
     stderr: &Arc<Mutex<String>>,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        // `#1426`: a handshake is a wait like any other, so it wakes on the same tick the request
+        // paths use and answers the same flag. Without this, a run that stopped during a respawn
+        // held `state` for up to `[mcp] timeout_secs` and every later call queued behind it.
+        if cancel.is_cancelled() {
+            return Err(
+                "cancelled while the server was starting: `initialize` was never answered".into(),
+            );
+        }
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CANCEL_TICK);
         match pipe.rx.recv_timeout(left) {
             Ok(value) => {
                 // `#872`: this printed on every server start and crash-respawn, and inside the TUI's
@@ -1720,6 +1728,11 @@ fn wait_for(
                 return Ok(value);
             }
             Err(RecvTimeoutError::Timeout) => {
+                // A tick, not the deadline: the loop woke to look at `cancel`, which it does at the
+                // top. Only the whole window running out is an answer about the server.
+                if Instant::now() < deadline {
+                    continue;
+                }
                 let tail = stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 return Err(format!(
                     "the server did not answer `initialize` within {}s{}",
@@ -4077,6 +4090,55 @@ sys.exit(3)
             .call_tool("echo_text", &json!({"text": "after"}))
             .unwrap();
         assert_eq!(out, "echo: after");
+    }
+
+    /// `#1426`: the (re)connect handshake is part of the call that needed it, so `/stop` has to
+    /// reach it. A server that is being respawned and never answers `initialize` used to hold the
+    /// call — and `state` with it — for the whole `[mcp] timeout_secs`.
+    #[test]
+    fn a_cancelled_run_stops_waiting_for_the_handshake() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // A server that starts and then says nothing: the handshake waits, which is the window.
+        let path = script(
+            dir.path(),
+            "deaf.py",
+            "import sys\nfor line in sys.stdin:\n    pass\n",
+        );
+        let server = Arc::new(Server {
+            spec: spec(&path, 20),
+            plugin_dir: dir.path().to_path_buf(),
+            workspace: dir.path().to_path_buf(),
+            timeout: Duration::from_secs(20),
+            secrets: Secrets::new(),
+            token_dir: None,
+            next_id: AtomicI64::new(1),
+            state: Mutex::new(None),
+            handshake: Mutex::new(None),
+            stderr: Arc::new(Mutex::new(String::new())),
+        });
+        let cancel = crate::cancel::Cancel::new();
+        let flag = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = server
+            .request("tools/list", json!({}), &cancel)
+            .unwrap_err();
+        canceller.join().unwrap();
+        assert!(
+            err.contains("cancelled"),
+            "the reason is the cancel, not a timeout: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the handshake waited out its own window instead of the cancel: {:.2}s",
+            started.elapsed().as_secs_f32()
+        );
     }
 
     #[test]

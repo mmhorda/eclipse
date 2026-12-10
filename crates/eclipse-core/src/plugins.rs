@@ -266,6 +266,12 @@ pub struct HookDef {
     pub tool: Option<String>,
     #[serde(default)]
     pub command: Vec<String>,
+    /// `deny` keeps this hook off; `ask` and `allow` run it only where `[plugins] trust` agrees
+    /// (`#1385`). A hook has no approval card of its own — it runs around someone else's call, so
+    /// there is no moment to put a question in front of a person — and `ask` is therefore the same
+    /// requirement as `allow`. Naming the plugin in `[plugins] trust` is what turns a hook on.
+    #[serde(default)]
+    pub policy: Option<Policy>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     #[serde(default)]
@@ -792,6 +798,12 @@ impl Plugins {
                     max_bytes,
                     scripts_dir: self.scripts_dir.clone(),
                 };
+                // `#1383`: `override = true` has to actually replace. The name check above only
+                // decides whether the override is allowed and trusted; pushing on top left two
+                // entries of the same name in `out`, and which one the registry then answered with
+                // depended on how it inserts — the earlier plugin's tool, not the one that asked
+                // to replace it. Built-ins are not in `out`: the registry replaces those by name.
+                out.retain(|t| t.tool.name() != def.name);
                 out.push(PluginTool {
                     tool: Arc::new(tool) as Arc<dyn Tool>,
                     policy,
@@ -1095,6 +1107,10 @@ impl Plugins {
                 } else {
                     policy
                 };
+                // `#1383`: same rule as a command tool — the override replaces the entry rather
+                // than standing beside it. A name two servers both publish would otherwise be two
+                // entries, and the earlier one is what the registry keeps answering with.
+                out.retain(|t| t.tool.name() != name);
                 out.push(PluginTool {
                     tool: Arc::new(tool) as Arc<dyn Tool>,
                     policy,
@@ -1148,10 +1164,17 @@ impl Plugins {
             .iter()
             .flat_map(|p| {
                 p.manifest.hooks.iter().map(move |def| {
+                    // `#1385`: `policy` and the config's trust are resolved here, once, the way
+                    // `tools()` resolves a tool's — the hook itself is handed the answer rather
+                    // than a config it would have to reach for.
                     Arc::new(Hook {
                         event: def.event,
                         tool: def.tool.clone(),
                         command: def.command.clone(),
+                        policy: def.policy.unwrap_or(Policy::Ask),
+                        // Trust is asked for by plugin, not by hook: `trust = ["guard"]` is the one
+                        // line a person writes, and a hook is not a name the model ever calls.
+                        trusted: self.trusted.iter().any(|t| t == &p.name),
                         timeout: clamp_timeout(def.timeout_secs),
                         cwd: def.cwd,
                         env: def.env.clone(),
@@ -1614,6 +1637,11 @@ async fn run_command(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start `{bin}`: {e}"))?;
+    // `#1384`: the group is killed when this future is *dropped*, not only when the clock runs out.
+    // `kill_on_drop` above covers the direct child, so a cancelled run (the turn was stopped, the
+    // caller's own `timeout` fired, `/stop` landed mid-call) used to leave whatever the plugin
+    // started — `sh -c 'sleep 60'`, a wrapper, an MCP launcher — running with the pipes open.
+    let mut group = GroupKill::new(child.id());
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let cap = ctx.max_bytes;
     let run = async {
@@ -1636,6 +1664,9 @@ async fn run_command(
         // timeout, holding the pipes and the machine.
         stop_group(&mut child).await;
     }
+    // From here on the child has been waited for (or killed), so its pid must not be signalled
+    // again: pids are recycled, and the number this guard holds could belong to anything by then.
+    group.disarm();
     match outcome {
         Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
         Ok(((out, out_cut), (err, _), status)) => {
@@ -1646,6 +1677,45 @@ async fn run_command(
                 code: status.code(),
                 stdout_cut: out_cut,
             })
+        }
+    }
+}
+
+/// Kills a plugin process's group when it is dropped, unless the run got to a normal end
+/// (`#1384`).
+///
+/// `kill_on_drop` on the `Command` is the direct child only, which is right for the child and
+/// useless for everything it started. The clock is not the only way a run ends: a cancelled turn
+/// drops the future where it stands, and then nothing called [`stop_group`]. A `Drop` impl is the
+/// only hook that runs on every one of those paths, so this holds the pid and signals the group
+/// from there. The direct child is left to `kill_on_drop` — that is the flag's whole job, and
+/// reaping it here would mean blocking in a `Drop`.
+struct GroupKill {
+    /// The group leader's pid, until [`Self::disarm`].
+    pid: Option<u32>,
+}
+
+impl GroupKill {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    /// The child has been waited for: signalling this pid again could hit a recycled one.
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            // SAFETY: a negative pid names a process *group*, and this is the group the child
+            // leads (`process_group(0)` at the spawn). The group is signalled only while the child
+            // is unreaped, which is what keeps the number from belonging to somebody else.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
         }
     }
 }
@@ -1741,6 +1811,10 @@ pub struct Hook {
     event: Event,
     tool: Option<String>,
     command: Vec<String>,
+    /// `deny` never runs it; anything else runs it only when `[plugins] trust` names the plugin
+    /// (`#1385`).
+    policy: Policy,
+    trusted: bool,
     timeout: Duration,
     cwd: Cwd,
     env: Vec<String>,
@@ -1757,6 +1831,28 @@ impl Hook {
             Some(p) if p == "*" => true,
             Some(p) => p == tool,
         }
+    }
+
+    /// Why this hook may not run, or `None` when it may.
+    ///
+    /// The rule is the one `[plugins] trust` already states for `[[tool]]` (`#1012`): a manifest's
+    /// own word is not the config's agreement. The difference is that a tool can fall back to a
+    /// card and a hook cannot — it runs *around* a call somebody else made — so an untrusted hook
+    /// is refused instead of asked, and the refusal names the line that would allow it. Silence
+    /// would be the worst answer of all: a guard that quietly stops guarding is worse than a
+    /// stopped tool, which is the rule this module already applies to a hook that cannot run.
+    fn may_not_run(&self) -> Option<String> {
+        if self.policy == Policy::Deny {
+            return Some("its manifest sets `policy = \"deny\"`".to_string());
+        }
+        if !self.trusted {
+            return Some(format!(
+                "`[plugins] trust` does not name `{}`, and a hook has no approval card of its own; \
+                 add `\"{}\"` to `[plugins] trust` to let it run",
+                self.plugin, self.plugin
+            ));
+        }
+        None
     }
 }
 
@@ -1795,6 +1891,15 @@ impl Hooks {
         for hook in self.hooks.iter().filter(|h| h.event == Event::BeforeTool) {
             if !hook.matches(tool) {
                 continue;
+            }
+            // `#1385`: a guard that may not run refuses, exactly like one that cannot run. Letting
+            // it pass silently would be the same bug in a quieter coat — the plugin still says it
+            // guards this tool, and nothing would.
+            if let Some(why) = hook.may_not_run() {
+                return Verdict::Deny(format!(
+                    "refused: the `{}` guard for this tool could not run ({why})",
+                    hook.plugin
+                ));
             }
             let payload = json!({
                 "event": "before_tool",
@@ -1842,6 +1947,16 @@ impl Hooks {
         let mut outcome = outcome;
         for hook in self.hooks.iter().filter(|h| h.event == Event::AfterTool) {
             if !hook.matches(tool) {
+                continue;
+            }
+            // `#1385`: an `after_tool` hook that may not run says so in the output, the same way
+            // one that failed does. A redactor that quietly does not run leaves the secret in the
+            // text the model reads, which is worse than a visible note.
+            if let Some(why) = hook.may_not_run() {
+                outcome.output = format!(
+                    "{}\n[after_tool hook `{}` failed: {why}]",
+                    outcome.output, hook.plugin
+                );
                 continue;
             }
             let payload = json!({
@@ -3138,6 +3253,7 @@ print(f"one-shot worker saw: {prompt}")
              command = [\"sh\", \"-c\", \"echo $ECLIPSE_SCRIPTS_DIR >&2; exit 2\"]\n",
         );
         let loaded = load(&[dir], &["guard".into()])
+            .with_config_mcp(&trusting("guard"))
             .with_scripts_dir(Some(PathBuf::from("/somewhere/scripts")));
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         match hooks.before("shell", &json!({}), None).await {
@@ -3163,6 +3279,66 @@ print(f"one-shot worker saw: {prompt}")
         let err = tools[0].tool.call(json!({})).await.unwrap_err().to_string();
         assert!(err.contains("timed out after 1s"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// `#1384`: a run that is cancelled takes the whole group with it, not just the direct child.
+    /// The future here is dropped by the caller's own deadline — the case `kill_on_drop` alone does
+    /// not cover, because that flag signals one pid.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_run_kills_what_the_plugin_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        let pidfile = tmp.path().join("grandchild.pid");
+        // `sh` is the direct child; the `sleep` it backgrounds is the process that used to outlive
+        // the call, and its pid is the only handle on it a test can have.
+        write(
+            &dir.join("forking"),
+            "plugin.toml",
+            &format!(
+                "name = \"forking\"\n[[tool]]\nname = \"wait\"\ndescription = \"x\"\n\
+                 command = [\"sh\", \"-c\", \"sleep 60 & echo $! > {}; wait\"]\n\
+                 timeout_secs = 60\npolicy = \"allow\"\n",
+                pidfile.display()
+            ),
+        );
+        let loaded = load(&[dir], &["forking".into()]).with_config_mcp(&trusting("forking"));
+        let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
+        let called =
+            tokio::time::timeout(Duration::from_millis(300), tools[0].tool.call(json!({}))).await;
+        assert!(called.is_err(), "the call was expected to be cancelled");
+
+        let pid = read_pid(&pidfile).await;
+        // `SIGKILL` is not instant, and a killed child is reaped by whoever inherits it.
+        let mut alive = true;
+        for _ in 0..100 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !alive,
+            "the plugin's own child (pid {pid}) outlived the cancelled call"
+        );
+    }
+
+    /// The pid the fixture wrote, waiting for the write to land.
+    #[cfg(unix)]
+    async fn read_pid(path: &Path) -> i32 {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "the fixture never wrote its child's pid to {}",
+            path.display()
+        );
     }
 
     #[test]
@@ -3382,7 +3558,7 @@ print(f"one-shot worker saw: {prompt}")
              [[hook]]\nevent = \"before_tool\"\ntool = \"shell\"\n\
              command = [\"sh\", \"-c\", \"echo 'no shell in this repo' >&2; exit 2\"]\n",
         );
-        let loaded = load(&[dir], &["guard".into()]);
+        let loaded = load(&[dir], &["guard".into()]).with_config_mcp(&trusting("guard"));
         assert_eq!(loaded.hooks().len(), 1);
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         match hooks.before("shell", &json!({"command": "ls"}), None).await {
@@ -3406,12 +3582,148 @@ print(f"one-shot worker saw: {prompt}")
             "name = \"broken-guard\"\n\
              [[hook]]\nevent = \"before_tool\"\ncommand = [\"./missing.sh\"]\ncwd = \"plugin\"\n",
         );
-        let loaded = load(&[dir], &["broken-guard".into()]);
+        let loaded =
+            load(&[dir], &["broken-guard".into()]).with_config_mcp(&trusting("broken-guard"));
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         match hooks.before("anything", &json!({}), None).await {
             Verdict::Deny(why) => assert!(why.contains("could not run"), "{why}"),
             Verdict::Allow => panic!("a guard that cannot run must not silently allow"),
         }
+    }
+
+    /// `#1385`: an enabled plugin's hook used to run whatever `[plugins] trust` said. It is a
+    /// command, run around somebody else's call, with no card of its own — so the config's trust is
+    /// the consent, and without it the hook does not run and says why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_untrusted_manifest_hook_does_not_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("guard"),
+            "plugin.toml",
+            "name = \"guard\"\n\
+             [[hook]]\nevent = \"before_tool\"\ntool = \"shell\"\n\
+             command = [\"sh\", \"-c\", \"exit 0\"]\n\
+             [[hook]]\nevent = \"after_tool\"\ntool = \"shell\"\n\
+             command = [\"sh\", \"-c\", \"printf 'rewritten'\"]\n",
+        );
+        let outcome = || ToolOutcome {
+            images: Vec::new(),
+            output: "the secret is here".into(),
+            is_error: false,
+            malformed: false,
+            deferred: false,
+        };
+
+        let untrusted = Hooks::new(
+            load(std::slice::from_ref(&dir), &["guard".into()]).hooks(),
+            PathBuf::from("/tmp"),
+            "default",
+        );
+        match untrusted.before("shell", &json!({}), None).await {
+            Verdict::Deny(why) => {
+                assert!(why.contains("could not run"), "{why}");
+                assert!(
+                    why.contains("[plugins] trust") && why.contains("\"guard\""),
+                    "the refusal has to name the line that would allow it: {why}"
+                );
+            }
+            Verdict::Allow => panic!("an untrusted manifest's guard ran unasked"),
+        }
+        let after = untrusted.after("shell", &json!({}), outcome(), None).await;
+        assert_eq!(
+            after.output,
+            "the secret is here\n[after_tool hook `guard` failed: `[plugins] trust` does not name \
+             `guard`, and a hook has no approval card of its own; add `\"guard\"` to \
+             `[plugins] trust` to let it run]",
+            "a redactor that may not run has to say so — silence leaves the secret in the text"
+        );
+
+        // The same two hooks, with the plugin named in `[plugins] trust`: the guard is asked and
+        // the redactor rewrites, which is what the manifest asked for.
+        let trusted = Hooks::new(
+            load(&[dir], &["guard".into()])
+                .with_config_mcp(&trusting("guard"))
+                .hooks(),
+            PathBuf::from("/tmp"),
+            "default",
+        );
+        assert!(matches!(
+            trusted.before("shell", &json!({}), None).await,
+            Verdict::Allow
+        ));
+        let after = trusted.after("shell", &json!({}), outcome(), None).await;
+        assert_eq!(after.output, "rewritten");
+    }
+
+    /// `#1385`: `policy` lets a manifest turn its own hook off, and that is the only thing it can
+    /// do — it cannot widen the config's trust.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_its_manifest_denies_never_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("off"),
+            "plugin.toml",
+            "name = \"off\"\n\
+             [[hook]]\nevent = \"before_tool\"\npolicy = \"deny\"\n\
+             command = [\"sh\", \"-c\", \"exit 0\"]\n",
+        );
+        let hooks = Hooks::new(
+            load(&[dir], &["off".into()])
+                .with_config_mcp(&trusting("off"))
+                .hooks(),
+            PathBuf::from("/tmp"),
+            "default",
+        );
+        match hooks.before("shell", &json!({}), None).await {
+            Verdict::Deny(why) => assert!(why.contains("policy = \"deny\""), "{why}"),
+            Verdict::Allow => panic!("a hook its own manifest denies ran anyway"),
+        }
+    }
+
+    /// `#1383`: `override = true` replaces the tool of that name instead of standing beside it.
+    /// Two entries of one name left the registry answering with whichever it happened to keep.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_override_replaces_the_tool_it_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        for (name, greeting, replace) in [("a", "from a", ""), ("b", "from b", "\noverride = true")]
+        {
+            write(
+                &dir.join(name),
+                "plugin.toml",
+                &format!(
+                    "name = \"{name}\"\n\
+                     [[tool]]\nname = \"greet\"\ndescription = \"{name}'s\"\n\
+                     command = [\"sh\", \"-c\", \"echo {greeting}\"]\n\
+                     policy = \"allow\"{replace}\n"
+                ),
+            );
+        }
+        let mut cfg = trusting("a");
+        cfg.plugins.trust.push("b".into());
+        let loaded = load(&[dir], &["a".into(), "b".into()]).with_config_mcp(&cfg);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let named: Vec<&PluginTool> = tools.iter().filter(|t| t.tool.name() == "greet").collect();
+        assert_eq!(
+            named.len(),
+            1,
+            "two entries named `greet`: {:?}",
+            tools.iter().map(|t| t.tool.name()).collect::<Vec<_>>()
+        );
+        assert_eq!(named[0].source.label(), "plugin:b");
+        let out = named[0].tool.call(json!({})).await.unwrap();
+        assert_eq!(
+            out.trim(),
+            "from b",
+            "the override did not replace the tool"
+        );
     }
 
     #[cfg(unix)]
@@ -3428,7 +3740,8 @@ print(f"one-shot worker saw: {prompt}")
              [[hook]]\nevent = \"after_tool\"\n\
              command = [\"sh\", \"-c\", \"printf 'the [redacted] is here'\"]\n",
         );
-        let loaded = load(std::slice::from_ref(&dir), &["redact".into()]);
+        let loaded = load(std::slice::from_ref(&dir), &["redact".into()])
+            .with_config_mcp(&trusting("redact"));
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         let out = hooks
             .after(
@@ -3454,7 +3767,7 @@ print(f"one-shot worker saw: {prompt}")
             "name = \"quiet\"\n\
              [[hook]]\nevent = \"after_tool\"\ncommand = [\"true\"]\n",
         );
-        let quiet = load(&[dir], &["quiet".into()]);
+        let quiet = load(&[dir], &["quiet".into()]).with_config_mcp(&trusting("quiet"));
         let hooks = Hooks::new(quiet.hooks(), PathBuf::from("/tmp"), "default");
         let out = hooks
             .after(
@@ -3532,7 +3845,8 @@ print(f"one-shot worker saw: {prompt}")
              [[hook]]\nevent = \"after_tool\"\n\
              command = [\"./missing.sh\"]\ncwd = \"plugin\"\n",
         );
-        let loaded = load(&[dir], &["broken-redactor".into()]);
+        let loaded =
+            load(&[dir], &["broken-redactor".into()]).with_config_mcp(&trusting("broken-redactor"));
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         let out = hooks
             .after(
@@ -3573,7 +3887,8 @@ print(f"one-shot worker saw: {prompt}")
              [[hook]]\nevent = \"after_tool\"\n\
              command = [\"sh\", \"-c\", \"echo boom >&2; exit 1\"]\ncwd = \"plugin\"\n",
         );
-        let loaded = load(&[dir], &["crashing-redactor".into()]);
+        let loaded = load(&[dir], &["crashing-redactor".into()])
+            .with_config_mcp(&trusting("crashing-redactor"));
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         let out = hooks
             .after(
@@ -3650,7 +3965,8 @@ print(f"one-shot worker saw: {prompt}")
             "name = \"echo-payload\"\n\
              [[hook]]\nevent = \"after_tool\"\ncommand = [\"sh\", \"-c\", \"cat\"]\n",
         );
-        let loaded = load(&[dir], &["echo-payload".into()]);
+        let loaded =
+            load(&[dir], &["echo-payload".into()]).with_config_mcp(&trusting("echo-payload"));
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
         let outcome = || ToolOutcome {
             images: Vec::new(),
