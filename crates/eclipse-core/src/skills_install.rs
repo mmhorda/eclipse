@@ -734,21 +734,47 @@ pub fn install(
             Err(e) => {
                 // A set is one install: a third skill that fails must not leave the first two
                 // behind, because the receipt the person reads never happened.
-                for entry in &placed {
-                    let _ = std::fs::remove_dir_all(&entry.dir);
-                }
+                unplace(&placed);
                 return Err(e);
             }
         }
     }
+    // `#1386`: the same rule for everything after the last `place`. `files_of` and
+    // `ledger.save` can both fail, and either one used to return with the skills already
+    // renamed into `dest`: on disk, discovered by `skills::discover`, and named by no ledger
+    // entry — so `update` refuses it as unmanaged and a retried `install` refuses it as
+    // already installed. One bad byte count cost the person the ability to install at all.
     let mut done = Vec::new();
-    for entry in placed {
-        let files = files_of(Path::new(&entry.dir))?;
-        ledger.record(entry.clone());
-        done.push(Done { entry, files });
+    for entry in placed.iter() {
+        match files_of(Path::new(&entry.dir)) {
+            Ok(files) => {
+                ledger.record(entry.clone());
+                done.push(Done {
+                    entry: entry.clone(),
+                    files,
+                });
+            }
+            Err(e) => {
+                unplace(&placed);
+                return Err(e);
+            }
+        }
     }
-    ledger.save(ledger_path)?;
+    if let Err(e) = ledger.save(ledger_path) {
+        unplace(&placed);
+        return Err(e);
+    }
     Ok(done)
+}
+
+/// Remove every directory this install put in `dest` (`#1386`).
+///
+/// Best-effort on purpose: this runs on the error path, and a directory that will not go must not
+/// replace the error that made the install fail with a different one.
+fn unplace(placed: &[Installed]) {
+    for entry in placed {
+        let _ = std::fs::remove_dir_all(&entry.dir);
+    }
 }
 
 /// A path inside the source that cannot escape it.
@@ -1217,6 +1243,52 @@ mod tests {
         assert!(!dest.join("broken").exists(), "nothing was installed");
         assert!(!dest.join(".broken.installing").exists(), "no staging left");
         assert!(Ledger::load(&ledger).unwrap().installed.is_empty());
+    }
+
+    /// `#1386`: everything after the last `place` can still fail, and a skill that is on disk with
+    /// no ledger entry is one nobody can install again — the next `install` refuses it as already
+    /// installed and `update` refuses it as unmanaged. The ledger write is made to fail here by
+    /// pointing it at a directory this process may read but not write.
+    #[cfg(unix)]
+    #[test]
+    fn a_ledger_that_cannot_be_written_leaves_no_skill_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp();
+        let source = root.0.join("library/one");
+        skill(&source, "one");
+        let dest = root.0.join("skills");
+        // The lock file has to exist already: `flock` is a write-open of an existing file, which a
+        // read-only directory still allows, so the install gets all the way to the ledger write
+        // before it fails. That is the window `#1386` is about.
+        let state = root.0.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let ledger = state.join("installed.json");
+        std::fs::write(state.join("installed.json.lock"), "").unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = install(
+            &Origin::Path(source),
+            Pick::Root,
+            Kind::Skill,
+            &dest,
+            &ledger,
+        )
+        .unwrap_err();
+        // Put the directory back before asserting, so a failure reports the error and not a
+        // `TempDir` that could not clean itself up.
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            err.to_string().contains("installed.json"),
+            "the install should have failed on the ledger write: {err}"
+        );
+        assert!(
+            !dest.join("one").exists(),
+            "the skill was left in dest with no ledger entry: nobody can install it again"
+        );
+        assert!(
+            !dest.join(".one.installing").exists(),
+            "the staging directory was left behind"
+        );
     }
 
     /// `#1199`: a set is one install — what `skills.json` names is copied, and a member that does

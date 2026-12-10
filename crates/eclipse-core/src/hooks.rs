@@ -116,6 +116,11 @@ impl RequestPatch {
         if self.history.is_some() {
             set.push("history");
         }
+        // `#1382`: the same list the merge honours — a field that merges but is not described is
+        // a patch an error message says nothing about.
+        if self.tool_images.is_some() {
+            set.push("tool_images");
+        }
         set.join(", ")
     }
 
@@ -148,6 +153,12 @@ impl RequestPatch {
         self.documents.extend(later.documents);
         if later.history.is_some() {
             self.history = later.history;
+        }
+        // `#1382`: `tool_images` is a per-turn override like the rest of them, so a hook that sets
+        // it and is folded into an earlier patch was having the setting dropped on the floor —
+        // `LoopHooks::completion_call` then saw `None` and followed the config instead.
+        if later.tool_images.is_some() {
+            self.tool_images = later.tool_images;
         }
     }
 }
@@ -1410,6 +1421,39 @@ mod tests {
         assert_eq!(p.describe(), "documents, history");
     }
 
+    /// `#1382`: `tool_images` is a per-turn override, so a later hook's patch has to survive the
+    /// fold — the run reads the merged patch and nothing else.
+    #[test]
+    fn a_later_patch_carries_its_tool_images_over() {
+        let mut a = RequestPatch {
+            tool_images: Some(crate::config::ToolImages::Followup),
+            ..Default::default()
+        };
+        a.merge(RequestPatch {
+            tool_images: Some(crate::config::ToolImages::Native),
+            ..Default::default()
+        });
+        assert_eq!(
+            a.tool_images,
+            Some(crate::config::ToolImages::Native),
+            "the later hook's `tool_images` was dropped by the merge"
+        );
+        // An absent one leaves the earlier setting alone, like every other field here.
+        let mut b = RequestPatch {
+            tool_images: Some(crate::config::ToolImages::Followup),
+            ..Default::default()
+        };
+        b.merge(RequestPatch::default());
+        assert_eq!(b.tool_images, Some(crate::config::ToolImages::Followup));
+
+        // And the field a patch sets is named by `describe`, which is what an error quotes.
+        let d = RequestPatch {
+            tool_images: Some(crate::config::ToolImages::Followup),
+            ..Default::default()
+        };
+        assert_eq!(d.describe(), "tool_images");
+    }
+
     #[tokio::test]
     async fn a_dispatch_repair_is_returned_and_stop_still_ends_the_chain() {
         struct Repair;
@@ -1454,6 +1498,43 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    /// `#1382`: two hooks that patch, and the later one's `tool_images` reaching the turn. The
+    /// merge is what `completion_call` hands the run, so this is the path that was losing it.
+    #[tokio::test]
+    async fn a_later_hook_can_set_tool_images_for_the_turn() {
+        struct First;
+        #[async_trait]
+        impl LoopHook for First {
+            async fn on_completion_call(&self, _ev: CallEvent<'_>) -> CallAction {
+                CallAction::Patch(RequestPatch {
+                    tool_images: Some(crate::config::ToolImages::Followup),
+                    ..Default::default()
+                })
+            }
+        }
+        struct Second;
+        #[async_trait]
+        impl LoopHook for Second {
+            async fn on_completion_call(&self, _ev: CallEvent<'_>) -> CallAction {
+                CallAction::Patch(RequestPatch {
+                    tool_images: Some(crate::config::ToolImages::Native),
+                    ..Default::default()
+                })
+            }
+        }
+        let hooks = LoopHooks::new(vec![
+            Arc::new(First) as Arc<dyn LoopHook>,
+            Arc::new(Second) as Arc<dyn LoopHook>,
+        ]);
+        let merged = hooks.completion_call("s", 1, &[], &[]).await.unwrap();
+        assert_eq!(
+            merged.tool_images,
+            Some(crate::config::ToolImages::Native),
+            "the turn was sent with the first hook's shape, or none at all"
+        );
+        assert_eq!(merged.describe(), "tool_images");
     }
 
     #[tokio::test]
