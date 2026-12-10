@@ -22,6 +22,16 @@ pub enum Delta {
 /// Receives each piece of the reply as it arrives.
 pub type DeltaFn<'a> = &'a (dyn Fn(Delta) + Send + Sync);
 
+/// The most one line of a stream may hold before it is refused, and the most one reply may
+/// assemble from its deltas (`#1423`).
+///
+/// A server is free to send bytes with no `\n` in them, or one line per byte: the caller counts
+/// what arrived and compares it to nothing, and the idle timeout never fires while bytes keep
+/// coming, so the heap grows to the size of the stream and the process is OOM-killed mid-turn,
+/// losing the session. The stdio transport already refuses a line this long (`#568`, `mcp.rs`'s
+/// `MAX_LINE`); this is the same figure, for the same reason, on the SSE path.
+pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
+
 /// Incremental SSE decoder. Feed it raw bytes in arbitrary chunks (a chunk may end in
 /// the middle of a line or of a UTF-8 character); it returns each completed event's
 /// `data` payload.
@@ -29,17 +39,61 @@ pub type DeltaFn<'a> = &'a (dyn Fn(Delta) + Send + Sync);
 pub struct SseParser {
     buf: Vec<u8>,
     data: Vec<String>,
+    /// The line being skipped right now because it went over [`MAX_STREAM_BYTES`].
+    skipping: bool,
+    /// A line was refused at some point; see [`SseParser::truncated`].
+    refused: bool,
 }
 
 impl SseParser {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-        self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(nl) = self.buf.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=nl).collect();
-            self.line(&line[..line.len() - 1], &mut events);
+        let mut rest = bytes;
+        loop {
+            if self.skipping {
+                // Resynchronise on the next newline: the refused line is gone, whole.
+                match rest.iter().position(|b| *b == b'\n') {
+                    Some(nl) => {
+                        rest = &rest[nl + 1..];
+                        self.skipping = false;
+                    }
+                    None => return events,
+                }
+            }
+            let Some(nl) = rest.iter().position(|b| *b == b'\n') else {
+                // Still no newline: this is the tail of the line being read, and it may not grow
+                // past the ceiling. A refused tail is dropped rather than kept.
+                if self.buf.len() + rest.len() > MAX_STREAM_BYTES {
+                    self.buf = Vec::new();
+                    self.skipping = true;
+                    self.refused = true;
+                } else {
+                    self.buf.extend_from_slice(rest);
+                }
+                return events;
+            };
+            let mut line = std::mem::take(&mut self.buf);
+            let (bytes, tail) = rest.split_at(nl);
+            rest = &tail[1..];
+            if line.len() + bytes.len() > MAX_STREAM_BYTES {
+                self.refused = true;
+                continue;
+            }
+            line.extend_from_slice(bytes);
+            self.line(&line, &mut events);
         }
-        events
+    }
+
+    /// Whether a line was refused for exceeding [`MAX_STREAM_BYTES`]. What assembled is then not
+    /// the reply the server sent, so a caller must refuse it rather than report a short one.
+    pub fn truncated(&self) -> bool {
+        self.refused
+    }
+
+    /// How many bytes of an unfinished line the parser is holding — never more than
+    /// [`MAX_STREAM_BYTES`].
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
     }
 
     /// Flush at end of stream: a final line or event that lacks its terminating newline
@@ -82,6 +136,18 @@ struct PartialCall {
     id: String,
     name: String,
     arguments: String,
+}
+
+/// The failure a reply over [`MAX_STREAM_BYTES`] becomes (`#1423`): a truncated stream, on the
+/// same terms as a connection that dropped — retryable, and never a finished reply.
+fn over_the_ceiling(assembled: &str) -> Error {
+    Error::Provider(ProviderFailure::Truncated {
+        message: format!(
+            "the reply went over the {} MiB a stream may assemble and was refused",
+            MAX_STREAM_BYTES / (1024 * 1024)
+        ),
+        streamed_chars: assembled.chars().count(),
+    })
 }
 
 /// Folds `chat.completion.chunk` payloads into one assistant message.
@@ -136,6 +202,9 @@ impl StreamAccumulator {
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
         {
+            if self.content.len() + text.len() > MAX_STREAM_BYTES {
+                return Err(over_the_ceiling(&self.content));
+            }
             self.content.push_str(text);
             on_delta(Delta::Text(text.to_string()));
         }
@@ -144,6 +213,9 @@ impl StreamAccumulator {
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
         {
+            if self.reasoning.len() + reasoning.len() > MAX_STREAM_BYTES {
+                return Err(over_the_ceiling(&self.reasoning));
+            }
             self.reasoning.push_str(reasoning);
             on_delta(Delta::Reasoning(reasoning.to_string()));
         }
@@ -152,7 +224,7 @@ impl StreamAccumulator {
             .and_then(Value::as_array)
         {
             for call in calls {
-                self.push_tool_call(call, on_delta);
+                self.push_tool_call(call, on_delta)?;
             }
         }
         if let Some(f) = choice
@@ -166,7 +238,7 @@ impl StreamAccumulator {
         Ok(())
     }
 
-    fn push_tool_call(&mut self, call: &Value, on_delta: DeltaFn<'_>) {
+    fn push_tool_call(&mut self, call: &Value, on_delta: DeltaFn<'_>) -> Result<()> {
         let id = call.get("id").and_then(Value::as_str).unwrap_or("");
         // Some servers omit `index`; a fresh id then starts a new call and anything
         // else continues the latest one.
@@ -204,8 +276,14 @@ impl StreamAccumulator {
                     json: args.to_string(),
                 });
             }
+            // A server can stream one argument fragment at a time for as long as it likes; the
+            // assembled arguments are the same unbounded buffer as the reply text (`#1423`).
+            if entry.arguments.len() + args.len() > MAX_STREAM_BYTES {
+                return Err(over_the_ceiling(&entry.arguments));
+            }
             entry.arguments.push_str(args);
         }
+        Ok(())
     }
 
     /// The assembled message. Fails if the stream ended before the model signalled
@@ -396,6 +474,46 @@ mod tests {
         assert_eq!(m.tool_calls[1].id, "c2");
         assert_eq!(m.tool_calls[0].function.arguments, r#"{"a":"#);
         assert_eq!(m.tool_calls[1].function.arguments, r#"{"b":"#);
+    }
+
+    /// `#1423`: a `base_url` — a local llama.cpp, or a hostile endpoint — is free to send bytes
+    /// with no `\n` in them. Nothing bounded the buffer they went into, and the idle timeout
+    /// never fires while bytes keep arriving, so the heap grew to the size of the stream and the
+    /// process was OOM-killed mid-turn, losing the session.
+    #[test]
+    fn a_line_that_never_ends_is_refused_at_the_ceiling() {
+        let mut p = SseParser::default();
+        let chunk = vec![b'x'; 1024 * 1024];
+        for _ in 0..(MAX_STREAM_BYTES / chunk.len() + 4) {
+            p.push(&chunk);
+        }
+        assert!(
+            p.buffered() <= MAX_STREAM_BYTES,
+            "the parser held {} bytes of a line that never ended",
+            p.buffered()
+        );
+        assert!(p.truncated(), "a refused line is not an empty one");
+        // It resynchronises on the next newline instead of swallowing the rest of the stream.
+        assert_eq!(p.push(b"junk\ndata: after\n\n"), ["after"]);
+    }
+
+    /// The same ceiling on the assembled reply: a server sending one short `data:` line per byte
+    /// stays under the line cap and still grows the reply without limit.
+    #[test]
+    fn a_reply_that_never_stops_growing_is_refused() {
+        let sink = |_: Delta| {};
+        let mut acc = StreamAccumulator::default();
+        let piece = "x".repeat(1024 * 1024);
+        let event = format!(r#"{{"choices":[{{"delta":{{"content":"{piece}"}}}}]}}"#);
+        let mut refused = None;
+        for _ in 0..(MAX_STREAM_BYTES / piece.len() + 4) {
+            if let Err(e) = acc.push_event(&event, &sink) {
+                refused = Some(e.to_string());
+                break;
+            }
+        }
+        let text = refused.expect("a reply over the ceiling is refused, not assembled");
+        assert!(text.contains("went over the 8 MiB"), "{text}");
     }
 }
 
