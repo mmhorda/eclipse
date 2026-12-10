@@ -1786,6 +1786,9 @@ bank_budget_tokens = 1200                     # what one recall may answer with
 bank_allow_cloud = false                      # a bank off this machine and this LAN is refused
 bank_retain = "off"                           # `settled` also sends each finished run's turn
 bank_timeout_secs = 20
+bank_recall = false                           # `true` opens every turn with what the bank found
+bank_recall_tokens = 800                      # what that recall may put in the prompt
+bank_recall_indicator = true                  # draw `🧠 recalled N memories` when it did
 ```
 
 **Two layers, not one store.** `MEMORY.md` stays what it is: the identity layer, on disk, in every
@@ -1793,6 +1796,20 @@ prompt, still printed by `eclipse context show`. The bank is the archive layer, 
 model decides to look, with a query it writes. That is why nothing from the bank appears in a fresh
 session on its own — the same reasoning that keeps `recall-sessions` off by default (see
 [Memory across sessions](#memory-across-sessions-recall-sessions)).
+
+**A turn can also open with the bank** (`#1486`). `bank_recall = true` is the exception to that
+rule, and it is off until you ask: every turn then starts with the facts the bank ranks for the
+*previous* message, merged into that turn's system prompt under `## Recalled from the memory bank`
+and marked as recollection rather than instruction — a fact is somebody's note about the world, and
+the agent may disagree with it. The line `🧠 recalled N memories` says so before the tools do, on
+the dashboard, in the terminal and in the Telegram block, and `bank_recall_indicator = false` keeps
+the facts and drops the line. The recall is paid for in the background when the previous turn ends,
+so no answer ever waits for it: a cross-encoder rerank in front of a reply is 5–10 s on a busy box.
+That is also the one honest oddity — the count describes the *previous* message, not this one. A
+recall that found nothing says nothing, and one more than fifteen minutes old is dropped rather than
+attached to a question nobody asked. `bank_recall_tokens` is its own budget (800 by default) and not
+`bank_budget_tokens`: a retain hands a whole transcript over once, while a recall goes into a live
+prompt where it competes with the window and the verbatim tail.
 
 **The verbs.** With a bank, the `memory` tool offers `recall` (ranked facts, with the score that
 ranked them and the date each was mentioned), `reflect` (the bank's own synthesised answer over

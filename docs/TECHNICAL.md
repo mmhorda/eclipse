@@ -577,7 +577,8 @@ literal appears in no list.
 `CONFIG_VERSION` is stamped as `config_version = 3` at the top of the file — the shape of the file,
 not the release, and metadata rather than a setting (`config set` refuses it). It moved to 2 when
 0.16.0 added `[search]`, to 3 when `#509` slice 3 added `[gateway] telegram_poll_timeout_secs`, and
-to 19 when `#1487` gave a bot `reactions`; `tests/config_shape.rs` freezes the shipped key list per
+to 19 when `#1487` gave a bot `reactions` and `#1486` gave `[memory]` its three `bank_recall` keys —
+one bump for both, because they shipped together (`tests/config_shape.rs` freezes the shipped key list per
 version, so a key
 added without the bump fails the suite instead of shipping as a no-op (`#702`).
 `plan(ours, base, theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
@@ -3388,6 +3389,24 @@ set it: the dashboard (feeding its SSE channel), the Telegram lane (feeding the 
 nobody else, because `eclipse run` waits for its retain and the OpenAI route has no surface to draw
 on. `Debug` is written by hand for `RetainSink` since a closure is not printable and `RunOptions`
 prints itself.
+
+**The recall is paid for at the end of one turn and read at the start of the next** (`#1486`). A
+synchronous recall would put a cross-encoder rerank in front of every answer — 5–10 s on this box —
+so the work is split. `run_cancellable_with` queues it when the run settles: `Agent::queue_recall`
+spawns a task holding its own `Bank` clone and writes the facts into `Agent::prefetched`, an
+`Arc<Mutex<HashMap<session, Prefetched>>>` (an `Arc` because the task outlives the run, a map because
+two conversations must not read each other's). `drive` takes the entry once, before the loop, and
+merges `memory_bank::render_recall` into that run's system message — never into the transcript,
+because it describes the turn and not the conversation. Three consequences are deliberate rather
+than incidental: the count a front draws describes the *previous* message — the one-turn staleness
+is the price of not waiting, and the block itself says "for the previous message" rather than
+pretending otherwise; an entry older than
+`RECALL_FRESH` (15 min) is dropped, since a recall of a question nobody is asking any more is worse
+than none; and an empty result is stored as nothing at all, so a bank with no opinion produces no
+line and no heading. `AgentEvent::Recalled { facts }` is emitted only when something was merged, and
+carries what *went into the prompt* rather than what the bank returned — a budget can hold facts
+back. The TUI draws it as a note and not as an `Activity`, because by the time it is read the
+archive has already answered.
 
 **A front that answers first must not be held by the block either** (`#1485`). Telegram's progress
 message was settled before the answer went out (`#1170`), which is right for a turn with nothing

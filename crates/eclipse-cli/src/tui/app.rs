@@ -1766,6 +1766,18 @@ impl App {
                     self.note(NoteKind::Info, words);
                 }
             },
+            // `#1486`: the recall happened before the first request, so it is a line rather than an
+            // activity — `Activity` is for what is happening now, and by the time this is read the
+            // archive has already answered. It lands above the run's first tool row because the
+            // event does.
+            AgentEvent::Recalled { facts } => {
+                let words = if facts == 1 {
+                    "🧠 recalled 1 memory".to_string()
+                } else {
+                    format!("🧠 recalled {facts} memories")
+                };
+                self.note(NoteKind::Info, words);
+            }
         }
     }
 
@@ -2451,6 +2463,33 @@ pub fn context_passed(status: &Status) -> bool {
 mod tests {
     use super::*;
     use crate::status;
+
+    /// `#1486`: a recall is a line, not an activity — by the time it is read the archive has already
+    /// answered, and the run's own status takes the status row straight back.
+    #[test]
+    fn a_recall_is_one_line_above_what_the_turn_did() {
+        let mut a = app();
+        a.on_event(AgentEvent::Recalled { facts: 3 });
+        assert!(
+            a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text == "🧠 recalled 3 memories")),
+            "the block does not say it was recalled for: {:?}",
+            a.blocks
+        );
+        assert!(
+            matches!(a.activity, Activity::Idle),
+            "a finished recall must not leave the status row busy"
+        );
+        a.on_event(AgentEvent::Recalled { facts: 1 });
+        assert!(
+            a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text == "🧠 recalled 1 memory")),
+            "one memory reads as one memory: {:?}",
+            a.blocks
+        );
+    }
 
     /// `#1485`: the memory write is a status while it runs and one line when it ends — a bank that
     /// stored nothing and a bank that was down must not look the same.

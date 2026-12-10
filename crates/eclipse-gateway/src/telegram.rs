@@ -2350,6 +2350,9 @@ impl Stage {
 fn touches_memory(event: &AgentEvent) -> bool {
     match event {
         AgentEvent::Retain { .. } => true,
+        // `#1486`: a per-turn recall *is* the bank being consulted, so 🧠 is as true of it as of a
+        // retain or a `memory` call.
+        AgentEvent::Recalled { .. } => true,
         AgentEvent::ToolCall { name, .. } => name == "memory",
         _ => false,
     }
@@ -3803,6 +3806,10 @@ enum Piece {
     /// `#1485`: the settled memory write, as its own last line — the only line in the block that is
     /// about the turn rather than about what the model did with it.
     Retain(String),
+    /// `#1486`: what the turn opened with, from the bank. Its own kind rather than a `Retain` line
+    /// because it belongs at the *top*: it is the first thing the turn did, and a block that read
+    /// the recall last would say the archive was consulted after the answer.
+    Recall(String),
 }
 
 /// Which rendering of the block is being drawn (`#1174`).
@@ -3939,6 +3946,27 @@ impl Progress {
                 }
                 true
             }
+            // `#1486`: the recall the turn opened with, at the top of the block and once. A second
+            // one in the same turn (a retry, a resumed call) does not stack: it is the same fact.
+            AgentEvent::Recalled { facts } => {
+                let words = if facts == 1 {
+                    "🧠 recalled 1 memory".to_string()
+                } else {
+                    format!("🧠 recalled {facts} memories")
+                };
+                if !self
+                    .pieces
+                    .iter()
+                    .any(|piece| matches!(piece, Piece::Recall(_)))
+                {
+                    self.pieces.insert(0, Piece::Recall(words));
+                    // A verdict is placed by the index of its call, and everything moved up one.
+                    for index in self.calls.values_mut() {
+                        *index += 1;
+                    }
+                }
+                true
+            }
             // `#1485`: the memory write. The start appends its line at the bottom of the block and
             // the finish replaces that line, so the block says what the bank is doing for as long
             // as it is doing it and ends with what it kept — one line, never two.
@@ -4039,6 +4067,17 @@ impl Progress {
             (Piece::Said(text), Flavour::Plain) => out.push_str(text),
             (Piece::Retain(text), Flavour::Html) => out.push_str(&escape(text)),
             (Piece::Retain(text), Flavour::Plain) => out.push_str(text),
+            // `#1486`: one italic line, above everything the model did — it is what the turn
+            // started with, not a step in it.
+            (Piece::Recall(text), Flavour::Html) => {
+                out.push_str("<i>");
+                out.push_str(&escape(text));
+                out.push_str("</i>\n");
+            }
+            (Piece::Recall(text), Flavour::Plain) => {
+                out.push_str(text);
+                out.push('\n');
+            }
             (
                 Piece::Call {
                     icon,
@@ -8299,6 +8338,43 @@ allowed_chats = []
         });
         let html = block.render(Flavour::Html);
         assert!(html.trim_end().ends_with("🧠 bank unreachable"), "{html}");
+    }
+
+    /// `#1486`: the recall is the block's *first* line — it is what the turn opened with — and it is
+    /// one line however many times the run says it.
+    #[test]
+    fn the_recall_is_the_blocks_first_line_and_is_written_once() {
+        let mut block = Progress::default();
+        assert!(block.apply(AgentEvent::Recalled { facts: 4 }));
+        let html = block.render(Flavour::Html);
+        assert!(
+            html.trim_end().starts_with("<i>🧠 recalled 4 memories</i>"),
+            "{html}"
+        );
+
+        // A call comes after it, and the recall stays at the top: the turn started with the
+        // archive, and a block that read it last would say the bank was consulted after the work.
+        block.apply(call_event("c1", "read_file", r#"{"path":"plan.md"}"#));
+        assert!(block.apply(AgentEvent::Recalled { facts: 4 }));
+        let html = block.render(Flavour::Html);
+        assert!(
+            html.trim_start()
+                .starts_with("<i>🧠 recalled 4 memories</i>"),
+            "{html}"
+        );
+        assert_eq!(
+            html.matches("recalled 4 memories").count(),
+            1,
+            "the same recall twice is one line: {html}"
+        );
+
+        // One memory is one memory, and the plain rendering carries the words with no tag.
+        let mut plain = Progress::default();
+        plain.apply(AgentEvent::Recalled { facts: 1 });
+        assert_eq!(
+            plain.render(Flavour::Plain).trim_end(),
+            "🧠 recalled 1 memory"
+        );
     }
 
     /// `#1485`: the lane hands its retain to the background and keeps a sink that outlives the run —

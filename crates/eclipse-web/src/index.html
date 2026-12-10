@@ -5666,6 +5666,14 @@
       case 'done':
         if (busy) { busy = false; setGo('idle'); runId = null; paintStop(false); }
         break;
+      // `#1486`: the turn opens with what the previous one's background recall found. It arrives
+      // before the first request, so it is the first thing the status line says about a turn — and
+      // the run's own `thinking…` takes the line back as soon as it starts, which is right: the
+      // archive has already answered.
+      case 'recall':
+        status.textContent = '🧠 recalled ' + data.facts +
+          (data.facts === 1 ? ' memory' : ' memories');
+        break;
       // `#1485`: the settled memory write. `thinking…` becomes `retaining…` while the bank has the
       // turn, and N facts — or the refusal — when it answers. This arrives after the answer, so it
       // is the last thing the status line says about a turn.

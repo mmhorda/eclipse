@@ -52,6 +52,9 @@ memory.backend
 memory.bank
 memory.bank_allow_cloud
 memory.bank_budget_tokens
+memory.bank_recall
+memory.bank_recall_indicator
+memory.bank_recall_tokens
 memory.bank_retain
 memory.bank_timeout_secs
 memory.bank_url
