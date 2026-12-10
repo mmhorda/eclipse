@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.4] — 2026-12-10
+
 ### Agent
 
 - An attached picture is kept on disk whatever its size (`#1338`). A picture already under the
