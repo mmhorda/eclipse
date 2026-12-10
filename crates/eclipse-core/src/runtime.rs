@@ -2380,7 +2380,10 @@ impl Agent {
         let route_cell: Arc<Mutex<Option<String>>> = Arc::default();
         // The store comes before the hooks: `recall-sessions` reads the archive, and the hook
         // built here is the one the agent and every subagent run with.
-        let store = SessionStore::new(cfg.sessions_dir(env)?);
+        let store = SessionStore::new(cfg.sessions_dir(env)?)
+            // `#1396`: the pictures live under the workspace, not beside the sessions, so the
+            // store is told where they are instead of guessing it at delete time.
+            .with_attachments_root(cfg.attachments_dir(env));
         let loop_hooks = crate::hooks::from_config_reporting(cfg, &store, reporting)?;
         let mut registry = registry_sharing_model(
             cfg,

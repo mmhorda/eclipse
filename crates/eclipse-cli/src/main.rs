@@ -971,6 +971,9 @@ fn startup_auto_prune(cfg: &Config, protect: Option<&str>) {
         .map_err(anyhow::Error::from)
         .and_then(|dir| {
             SessionStore::new(dir)
+                // `#1396`: a pruned session's pictures go with it, and they live under the
+                // workspace — the store cannot find that root from the sessions directory.
+                .with_attachments_root(cfg.attachments_dir(&process_env))
                 .auto_prune(
                     cfg.sessions.retention_keep_days,
                     cfg.sessions.retention_keep_count,
@@ -5238,7 +5241,10 @@ async fn real_main() -> Result<()> {
         }
         Some(Cmd::Sessions { action }) => {
             let cfg = load_config(&cli)?;
-            let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+            let store = SessionStore::new(cfg.sessions_dir(&process_env)?)
+                // `#1396`: `delete` and `prune` take a session's pictures with them, and the
+                // store has to be told where those live.
+                .with_attachments_root(cfg.attachments_dir(&process_env));
             match action {
                 SessionsCmd::List { archived } => {
                     // `--archived` is the same listing with the filed-away rows back in it, marked:

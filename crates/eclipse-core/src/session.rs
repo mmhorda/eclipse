@@ -475,6 +475,15 @@ pub struct SessionStore {
     /// Opened on first use and kept for the life of the store. `None` until then, so
     /// constructing a store cannot fail.
     db: Arc<Mutex<Option<Db>>>,
+    /// Where the pictures live, when the caller knows (`#1396`).
+    ///
+    /// `delete` takes a session's attachments with it, and the store cannot work that root out
+    /// from its own directory: since `#1349` the pictures sit under the *workspace*
+    /// (`[tools] workspace_root`, `[attachments] dir`) while the sessions sit under the state
+    /// directory, and they are not siblings. A caller that has a `Config` hands it over with
+    /// [`SessionStore::with_attachments_root`]; without it `delete` falls back to the legacy
+    /// sibling guess, which is all a bare store can honestly do.
+    attachments_root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for SessionStore {
@@ -744,6 +753,21 @@ pub struct StaleLock {
 /// answers "which leftovers can be cleaned up". A file whose `flock` is free is a file whose
 /// holder died, because the kernel releases the lock then and nothing removes the file.
 pub fn stale_locks(dir: &Path) -> Vec<StaleLock> {
+    stale_locks_with(dir, cfg!(unix))
+}
+
+/// [`stale_locks`] with "this platform can ask who holds the file" passed in.
+///
+/// `#1400`: the answer is a property of the platform, not of the directory, so the rule that
+/// depends on it is written once and tested on the box that runs the tests.
+fn stale_locks_with(dir: &Path, can_probe: bool) -> Vec<StaleLock> {
+    // A platform whose lock probe cannot answer must not be read as "nobody holds this": on the
+    // non-Unix build `is_locked_by_another` is a stub returning `false`, so every `<id>.lock` —
+    // including a running session's — was reported stale and `remove_stale_lock` would unlink it.
+    // `held_locks` already answers empty there for the same reason.
+    if !can_probe {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -848,7 +872,17 @@ impl SessionStore {
         Self {
             dir: dir.into(),
             db: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            attachments_root: None,
         }
+    }
+
+    /// Tell the store where the pictures live, so `delete` can take them with it (`#1396`).
+    ///
+    /// Takes the `Config`'s answer, which is `None` when there is no state directory at all; a
+    /// store with no root keeps the legacy behaviour rather than inventing one.
+    pub fn with_attachments_root(mut self, root: Option<PathBuf>) -> Self {
+        self.attachments_root = root;
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -2592,7 +2626,16 @@ impl SessionStore {
         // After the commit, because a delete that fails on the lock must not take the pictures with
         // it; and not fatal, because the row is already gone and a second attempt would find no
         // session at all.
-        if let Err(e) = crate::attachments::forget_beside(&self.dir, id) {
+        //
+        // `#1396`: through the root the caller handed over, not the legacy sibling guess. On a
+        // current install the store lives under the workspace and the guess names a directory that
+        // does not exist, so `sessions prune` and the hourly API sweep deleted transcripts and left
+        // their pictures on disk until the LRU prune got round to them.
+        let forgotten = match &self.attachments_root {
+            Some(root) => crate::attachments::forget_in(root, id),
+            None => crate::attachments::forget_beside(&self.dir, id),
+        };
+        if let Err(e) = forgotten {
             eprintln!("warning: session {id} was deleted but its pictures were not: {e}");
         }
         // The lock file is not in the database, and a stale one would keep naming a
@@ -3412,7 +3455,7 @@ impl Db {
         }
         files.sort();
         let mut warnings = Vec::new();
-        let tx = self.conn.transaction().map_err(db_err(dir))?;
+        let tx = import_tx(&mut self.conn, dir)?;
         for path in files {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
@@ -3693,6 +3736,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 
 fn db_err(path: &Path) -> impl Fn(rusqlite::Error) -> Error + '_ {
     move |e| Error::Session(format!("{}: {e}", path.display()))
+}
+
+/// The transaction [`Db::import_legacy`] runs in: `IMMEDIATE`, so the write lock is taken before
+/// the first read rather than at the first `INSERT`.
+///
+/// `#1395`: a `DEFERRED` transaction reads under a snapshot and only asks for the write lock when
+/// it inserts. In WAL mode that upgrade fails *instantly* with `SQLITE_BUSY` when another process
+/// committed in between — the busy timeout is not consulted for a snapshot that can no longer be
+/// extended — so two `Db::open` calls racing on the same state directory left the loser with a
+/// failed open instead of a queued one. `IMMEDIATE` takes the lock up front, where the timeout does
+/// apply.
+fn import_tx<'c>(conn: &'c mut Connection, dir: &Path) -> Result<rusqlite::Transaction<'c>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_err(dir))
 }
 
 /// Whether `table` already has `column`. Used by the migration steps above, which cannot lean
@@ -6707,5 +6764,81 @@ mod tests {
         );
         // A session that delegated nothing answers an empty list, not an error.
         assert!(store.children(&second).unwrap().is_empty());
+    }
+
+    /// `#1395`: the import takes its write lock at `BEGIN`, not at its first `INSERT`.
+    ///
+    /// A `DEFERRED` transaction reads under a snapshot and asks for the write lock late, where a
+    /// committed concurrent write makes the upgrade fail instantly — `busy_timeout` is not consulted
+    /// for a snapshot that can no longer be extended, so the loser's whole `Db::open` failed. The
+    /// probe is another connection, which can only start a write transaction if nobody holds the
+    /// write lock yet.
+    #[test]
+    fn the_import_holds_the_write_lock_before_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(dir.path()).unwrap();
+        let other = Connection::open(dir.path().join(DB_FILE)).unwrap();
+        let tx = import_tx(&mut db.conn, dir.path()).unwrap();
+        assert!(
+            other.execute_batch("BEGIN IMMEDIATE").is_err(),
+            "the import's lock is taken before its first read"
+        );
+        drop(tx);
+        assert!(
+            other.execute_batch("BEGIN IMMEDIATE").is_ok(),
+            "and released with the transaction"
+        );
+    }
+
+    /// `#1396`: a store told where the pictures are takes them with the transcript.
+    ///
+    /// The sibling guess `forget_beside` makes is the *legacy* layout — `<state_dir>/attachments`
+    /// beside `<state_dir>/sessions` — and since `#1349` the store lives under the workspace, so
+    /// `sessions prune` and the hourly API sweep left the files behind.
+    #[test]
+    fn deleting_a_session_takes_the_pictures_from_the_root_the_store_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let pictures = dir.path().join("workspace").join("attachments");
+        let store = SessionStore::new(dir.path().join("state").join("sessions"))
+            .with_attachments_root(Some(pictures.clone()));
+        let id = store.new_id();
+        store.append(&id, &Message::user("read this")).unwrap();
+        let kept = crate::attachments::Store::new(pictures.clone(), u64::MAX)
+            .keep_file(&id, "report.txt", "text/plain", b"the bytes")
+            .unwrap();
+        assert!(kept.path.exists());
+
+        store.delete(&id).unwrap();
+        assert!(
+            !kept.path.exists(),
+            "the file went with the session: {}",
+            kept.path.display()
+        );
+        assert!(
+            !pictures.join(&id).exists(),
+            "and so did the directory it was in"
+        );
+    }
+
+    /// `#1400`: a platform that cannot ask who holds a lock reports nothing as stale.
+    ///
+    /// On the non-Unix build the probe is a stub returning `false`, so every `<id>.lock` — a
+    /// running session's included — looked like a leftover and `remove_stale_lock` would unlink it.
+    /// This platform *can* probe, so the same file is a leftover here; both halves are asserted so
+    /// the rule cannot be satisfied by returning nothing everywhere.
+    #[test]
+    fn a_lock_nobody_can_probe_is_not_reported_as_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("s1.lock");
+        std::fs::write(&lock, "pid 4711\n").unwrap();
+        assert!(
+            stale_locks_with(dir.path(), false).is_empty(),
+            "unknown is not stale"
+        );
+        assert_eq!(
+            stale_locks(dir.path()).len(),
+            1,
+            "the same file is a leftover where the probe answers"
+        );
     }
 }
