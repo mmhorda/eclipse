@@ -229,11 +229,17 @@ pub fn clean(text: &str, limit: usize) -> String {
 
 /// At most `limit` chars, cut on word boundaries: a mid-word cut leaves a fragment ("meo")
 /// that looks like a separate fact and cannot be grounded against the source row.
+///
+/// `limit`, `head` and `tail` are counts in *characters*, like every other budget number here, so
+/// the slice offsets are converted before they are used (`#1401`). They used to be handed to
+/// `floor_boundary`/`ceil_boundary` as byte offsets, which is silently the same thing for ASCII and
+/// about a third of the intended excerpt for Czech, Cyrillic or CJK.
 pub fn elide(text: &str, limit: usize) -> String {
     if limit == 0 {
         return String::new();
     }
-    if text.chars().count() <= limit {
+    let chars = text.chars().count();
+    if chars <= limit {
         return text.to_string();
     }
     if limit < 24 {
@@ -243,7 +249,7 @@ pub fn elide(text: &str, limit: usize) -> String {
     }
     let head = (limit * 2) / 3;
     let tail = limit.saturating_sub(head + 3);
-    let head_end = floor_boundary(text, head);
+    let head_end = byte_at(text, head);
     let mut left = text[..head_end].to_string();
     // A cut within 60 chars of a space snaps back to that space.
     if let Some(space) = left.rfind(' ') {
@@ -251,7 +257,7 @@ pub fn elide(text: &str, limit: usize) -> String {
             left.truncate(space);
         }
     }
-    let tail_start = ceil_boundary(text, text.len().saturating_sub(tail));
+    let tail_start = byte_at(text, chars.saturating_sub(tail));
     let mut right = text[tail_start..].to_string();
     if let Some(space) = right.find(' ') {
         if space < 60 {
@@ -259,6 +265,16 @@ pub fn elide(text: &str, limit: usize) -> String {
         }
     }
     format!("{} … {}", left.trim_end(), right.trim_start())
+}
+
+/// The byte offset of the `chars`th character, or the end of the text. A character count is what
+/// every budget in this module is written in; a slice needs a byte offset, and this is the one
+/// conversion between them.
+fn byte_at(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map(|(at, _)| at)
+        .unwrap_or(text.len())
 }
 
 fn floor_boundary(text: &str, mut at: usize) -> usize {
@@ -1027,6 +1043,10 @@ struct Line {
     text: String,
     kind: Kind,
     keep: bool,
+    /// `#1402`: the group a tool `Call` shares with its `Result`, assigned when the call is walked.
+    /// Trimming gives up a group whole — a call with no answer, or an answer to a call that was
+    /// dropped, reads as a fact the session never had.
+    pair: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1089,13 +1109,18 @@ impl Projection {
         &mut self.outcomes.last_mut().expect("just pushed").1
     }
 
-    fn add_line(&mut self, text: String, kind: Kind) {
+    fn add_line(&mut self, text: String, kind: Kind, pair: Option<u32>) {
         let key = format!("{kind:?}:{text}");
         if !self.seen_lines.insert(key) {
             return; // an exact duplicate: merges stay idempotent
         }
         let keep = kind == Kind::User;
-        self.lines.push(Line { text, kind, keep });
+        self.lines.push(Line {
+            text,
+            kind,
+            keep,
+            pair,
+        });
     }
 }
 
@@ -1285,11 +1310,19 @@ fn first_matching_line(text: &str, words: &[&str], limit: usize) -> String {
     String::new()
 }
 
+/// One tool call the walk has seen but not yet seen answered: its id, the call itself, the log ref
+/// it came from, the paths it names, and the group id it shares with the result that answers it
+/// (`#1402`).
+type Pending = (String, Call, String, Vec<String>, Option<u32>);
+
 /// Everything the projection needs to know about one message while walking the transcript.
 struct Walker<'a> {
     proj: Projection,
     limits: &'a Limits,
-    pending: Vec<(String, Call, String, Vec<String>)>,
+    pending: Vec<Pending>,
+    /// `#1402`: the next group id. A call and the tool result that answers it share one, so the
+    /// fitter can give them up together.
+    next_pair: u32,
     first_user: String,
     last_user: String,
 }
@@ -1300,15 +1333,16 @@ impl<'a> Walker<'a> {
             proj: Projection::default(),
             limits,
             pending: Vec::new(),
+            next_pair: 0,
             first_user: String::new(),
             last_user: String::new(),
         }
     }
 
-    fn take_pending(&mut self, id: &str) -> Option<(Call, String, Vec<String>)> {
+    fn take_pending(&mut self, id: &str) -> Option<(Call, String, Vec<String>, Option<u32>)> {
         let index = self.pending.iter().position(|(pid, ..)| pid == id)?;
-        let (_, call, call_ref, paths) = self.pending.remove(index);
-        Some((call, call_ref, paths))
+        let (_, call, call_ref, paths, pair) = self.pending.remove(index);
+        Some((call, call_ref, paths, pair))
     }
 
     fn commit_paths(&mut self, call: &Call, paths: &[String], ok: Option<bool>) {
@@ -1336,7 +1370,7 @@ impl<'a> Walker<'a> {
             }
         }
         let drained: Vec<_> = std::mem::take(&mut self.pending);
-        for (_, call, _, paths) in drained {
+        for (_, call, _, paths, _) in drained {
             self.commit_paths(&call, &paths, None);
         }
         if !focus.is_empty() {
@@ -1374,7 +1408,7 @@ impl<'a> Walker<'a> {
         }
         self.last_user = raw.to_string();
         self.proj
-            .add_line(format!("{reference} user: {text}"), Kind::User);
+            .add_line(format!("{reference} user: {text}"), Kind::User, None);
         let hit = first_matching_line(raw, &CONSTRAINT_WORDS, self.limits.constraint_chars);
         if !hit.is_empty() {
             add_once(
@@ -1389,8 +1423,11 @@ impl<'a> Walker<'a> {
         let raw = strip_think(message.content.as_deref().unwrap_or_default());
         let text = clean(&raw, self.limits.assistant_chars);
         if !text.is_empty() {
-            self.proj
-                .add_line(format!("{reference} assistant: {text}"), Kind::Assistant);
+            self.proj.add_line(
+                format!("{reference} assistant: {text}"),
+                Kind::Assistant,
+                None,
+            );
         }
         if !raw.is_empty() {
             let thread = first_matching_line(&raw, &THREAD_WORDS, self.limits.thread_chars);
@@ -1409,11 +1446,20 @@ impl<'a> Walker<'a> {
             } else {
                 format!("{reference} → {}: `{target}`", call.name)
             };
-            self.proj.add_line(line, Kind::Call);
+            // A call that carries an id will be answered, so it opens a group; one that does not
+            // never will, and a group of one is exactly right for it.
+            let pair = if tc.id.is_empty() {
+                None
+            } else {
+                let id = self.next_pair;
+                self.next_pair += 1;
+                Some(id)
+            };
+            self.proj.add_line(line, Kind::Call, pair);
             let paths = call.paths();
             if !tc.id.is_empty() {
                 // A repeated id means the previous call never got a result: commit it blind.
-                if let Some((old_call, _, old_paths)) = self.take_pending(&tc.id) {
+                if let Some((old_call, _, old_paths, _)) = self.take_pending(&tc.id) {
                     self.commit_paths(&old_call, &old_paths, None);
                 }
                 self.pending.push((
@@ -1421,6 +1467,7 @@ impl<'a> Walker<'a> {
                     call.clone(),
                     reference.to_string(),
                     paths.clone(),
+                    pair,
                 ));
                 for path in &paths {
                     self.proj.file_verbs(path);
@@ -1441,11 +1488,14 @@ impl<'a> Walker<'a> {
         } else {
             self.take_pending(id)
         };
-        let (call, call_ref, call_target) = match &consumed {
-            Some((call, call_ref, _)) => {
-                (Some(call.clone()), call_ref.clone(), call.target.clone())
-            }
-            None => (None, String::new(), String::new()),
+        let (call, call_ref, call_target, pair) = match &consumed {
+            Some((call, call_ref, _, pair)) => (
+                Some(call.clone()),
+                call_ref.clone(),
+                call.target.clone(),
+                *pair,
+            ),
+            None => (None, String::new(), String::new(), None),
         };
         let name = call
             .as_ref()
@@ -1454,7 +1504,7 @@ impl<'a> Walker<'a> {
         let raw = message.content.as_deref().unwrap_or_default();
         let result = result_from(raw, self.limits);
 
-        if let Some((call, paths, ..)) = consumed.as_ref().map(|(c, r, p)| (c, p, r)) {
+        if let Some((call, paths, ..)) = consumed.as_ref().map(|(c, r, p, _)| (c, p, r)) {
             self.commit_paths(call, paths, Some(result.ok));
         }
         let verb = file_verb(&name).unwrap_or("touched");
@@ -1490,7 +1540,7 @@ impl<'a> Walker<'a> {
             } else {
                 format!("{reference} ← {name} {}: {}", result.status, result.excerpt)
             };
-            self.proj.add_line(line, Kind::Result);
+            self.proj.add_line(line, Kind::Result, pair);
             if call.is_some() && !self.proj.resolved.iter().any(|(k, _)| k == &key) {
                 self.proj
                     .resolved
@@ -1504,7 +1554,7 @@ impl<'a> Walker<'a> {
             }
         } else {
             let line = format!("{reference} ← {name} {}: {}", result.status, result.excerpt);
-            self.proj.add_line(line, Kind::Result);
+            self.proj.add_line(line, Kind::Result, pair);
             let where_ = if call.is_some() {
                 format!("{call_ref} {name} `{call_target}`")
             } else {
@@ -1780,6 +1830,7 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
                             text,
                             kind: Kind::Note,
                             keep: false,
+                            pair: None,
                         });
                     }
                 }
@@ -2312,6 +2363,7 @@ fn omission_note(dropped: usize) -> Line {
         text: format!("… {dropped} older log line(s) omitted; use session_search to read them."),
         kind: Kind::Note,
         keep: false,
+        pair: None,
     }
 }
 
@@ -2343,6 +2395,50 @@ fn prose_len(text: &str) -> usize {
 /// the room it was given.
 fn spent(text: &str) -> usize {
     text.chars().count()
+}
+
+/// The oldest log lines, given up whole groups, oldest first, until the overflow is paid.
+///
+/// `#1402`: a tool call and the result that answers it are one fact, and the log is trimmed a row
+/// at a time by an overflow that lands anywhere — so the old loop could drop a `→` and keep its
+/// `←`, or (with a `focus` keyword pinning the call) keep the request and drop the answer. Either
+/// way the model read something the session never said. A group goes together or not at all, and
+/// one protected member (`keep`, or the newest user line) protects both: a `focus` term that names
+/// a command is a reason to keep what that command returned.
+fn trim_oldest(
+    lines: &[Line],
+    overflow: &mut i64,
+    may_drop: impl Fn(usize, &Line) -> bool,
+) -> (Vec<Line>, usize) {
+    let mut gone = vec![false; lines.len()];
+    let mut dropped = 0;
+    let mut index = 0;
+    while index < lines.len() && *overflow > 0 {
+        let group: Vec<usize> = match lines[index].pair {
+            Some(id) => (index..lines.len())
+                .filter(|at| lines[*at].pair == Some(id))
+                .collect(),
+            None => vec![index],
+        };
+        if group.iter().all(|at| may_drop(*at, &lines[*at])) {
+            *overflow -= group
+                .iter()
+                .map(|at| spent(&lines[*at].text) as i64 + 1)
+                .sum::<i64>();
+            for at in &group {
+                gone[*at] = true;
+            }
+            dropped += group.len();
+        }
+        index = group.last().copied().unwrap_or(index) + 1;
+    }
+    let kept = lines
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !gone[*at])
+        .map(|(_, line)| line.clone())
+        .collect();
+    (kept, dropped)
 }
 
 fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> String {
@@ -2378,18 +2474,10 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
     }
     text = tight;
 
-    // 4. Then the oldest log lines, which is the pass that used to run first.
+    // 4. Then the oldest log lines, which is the pass that used to run first — a call and its
+    // result going together, so neither survives the other (`#1402`).
     let mut overflow = spent(&text) as i64 - budget as i64 + omitted_room(&working.lines) as i64;
-    let mut dropped = 0;
-    let mut kept: Vec<Line> = Vec::new();
-    for line in &working.lines {
-        if overflow > 0 && !line.keep {
-            overflow -= spent(&line.text) as i64 + 1;
-            dropped += 1;
-            continue;
-        }
-        kept.push(line.clone());
-    }
+    let (mut kept, dropped) = trim_oldest(&working.lines, &mut overflow, |_, line| !line.keep);
     if dropped > 0 {
         kept.insert(0, omission_note(dropped));
     }
@@ -2408,6 +2496,7 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
                     text: elide(&line.text, 160),
                     kind: line.kind,
                     keep: true,
+                    pair: line.pair,
                 }
             } else {
                 line.clone()
@@ -2425,16 +2514,9 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
         .iter()
         .rposition(|line| line.kind == Kind::User)
         .unwrap_or(usize::MAX);
-    let mut final_lines: Vec<Line> = Vec::new();
-    let mut removed = 0;
-    for (index, line) in working.lines.iter().enumerate() {
-        if overflow > 0 && index != newest_user && line.kind != Kind::Note {
-            overflow -= spent(&line.text) as i64 + 1;
-            removed += 1;
-            continue;
-        }
-        final_lines.push(line.clone());
-    }
+    let (mut final_lines, removed) = trim_oldest(&working.lines, &mut overflow, |index, line| {
+        index != newest_user && line.kind != Kind::Note
+    });
     if removed > 0 {
         // One note, not two: a stack of "omitted" lines reads like the document lost track of
         // itself, and the count is the only thing a reader needs.

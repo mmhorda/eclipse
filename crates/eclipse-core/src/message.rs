@@ -252,6 +252,19 @@ impl ImagePart {
                 PICTURE_TYPES.join(", ")
             ));
         }
+        // `#1398`: the size question is asked of the *encoded* text, before the decoder runs.
+        // Base64 is four characters per three payload bytes and `decode_base64` allocates what it
+        // decodes, so asking afterwards (`#381`) meant an oversized payload was turned into a
+        // second, larger buffer and then refused for being that big. `attachments::decode_data_url`
+        // has always measured first; this validator is the same file's other door.
+        let about = payload.len() / 4 * 3;
+        if about > MAX_UPLOAD_BYTES + 3 {
+            return Err(format!(
+                "{name}: about {} KB, and a picture may be at most {} MB",
+                about / 1024,
+                MAX_UPLOAD_BYTES / (1024 * 1024)
+            ));
+        }
         // The payload is decoded once, here, rather than measured as base64: the length of the
         // encoded text says the size only roughly, and it says nothing at all about whether these
         // bytes are a picture. A bad payload used to be stored for good and re-sent on every turn
@@ -671,6 +684,23 @@ mod picture_tests {
         // And the honest one is accepted, sized from the decoded bytes.
         let ok = ImagePart::from_data_url("x.png", "data:image/png;base64,iVBORw0KGgo=").unwrap();
         assert_eq!(ok.mime, "image/png");
+    }
+
+    /// `#1398`: the ceiling is asked of the encoded length, before the decoder allocates. The
+    /// fixture is deliberately *not* base64 — a build that decodes first answers "that data URL is
+    /// not valid base64" for it, so the wording is what tells the two orders apart. It also means
+    /// the red run allocates only the string, never a decoded buffer.
+    #[test]
+    fn an_oversized_payload_is_refused_for_its_size_before_it_is_decoded() {
+        // Four characters per three bytes, and a quarter more than the 32 MiB ceiling.
+        let encoded = MAX_UPLOAD_BYTES / 3 * 4 + 64;
+        let url = format!("data:image/png;base64,{}", "!".repeat(encoded));
+        let err = ImagePart::from_data_url("big.png", &url).unwrap_err();
+        assert!(err.contains("may be at most"), "{err}");
+        assert!(
+            !err.contains("not valid base64"),
+            "the payload was decoded before it was measured: {err}"
+        );
     }
 
     #[test]
