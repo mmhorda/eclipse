@@ -576,8 +576,9 @@ literal appears in no list.
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
 `CONFIG_VERSION` is stamped as `config_version = 3` at the top of the file — the shape of the file,
 not the release, and metadata rather than a setting (`config set` refuses it). It moved to 2 when
-0.16.0 added `[search]`, and to 3 when `#509` slice 3 added `[gateway] telegram_poll_timeout_secs`;
-`tests/config_shape.rs` freezes the shipped key list per version, so a key
+0.16.0 added `[search]`, to 3 when `#509` slice 3 added `[gateway] telegram_poll_timeout_secs`, and
+to 19 when `#1487` gave a bot `reactions`; `tests/config_shape.rs` freezes the shipped key list per
+version, so a key
 added without the bump fails the suite instead of shipping as a no-op (`#702`).
 `plan(ours, base, theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
 
@@ -4788,6 +4789,26 @@ cannot be trimmed at all: every chunk would need its buttons and a press resolve
 sits on, so a card over 4096 UTF-16 units went out whole, and the 400 that came back is not retried —
 the card never appeared. It is clipped at a character boundary with `… (clipped)` in the body, where
 the person deciding under a button can see that something was dropped (`#1293`).
+
+**The message wears the stage it is in (`#1487`).** `setMessageReaction` is one more call beside
+`sendMessage`, `editMessageText` and `deleteMessage` — same transport, same bounded timeout, same
+`sanitize` on a refusal — and it exists because a turn with a 5–28 s bank write in it leaves a chat
+with exactly one question: *did it land?* The Bot API gives a bot **one reaction per message**, so
+`Reactor` is a stage machine over a single slot rather than a log of glyphs: `Accepted` (⚡, painted
+in the turn's task before `ingest`, so a 300 s download never delays the one mark that says the
+message arrived), `Memory` (🧠, from `touches_memory` over the run's own events —
+`AgentEvent::Retain`, which `#1485` added, or a `memory` call), and the outcome, 🔥 with `is_big`
+set or 💀. The outcome is painted by `run_bot_turn`, the one frame that can tell a `/stop`
+(`cancel.is_cancelled()`) from a failure: a stopped turn keeps whatever stage it was wearing,
+because 💀 would blame the model for somebody's cancellation. A terminal stage is the last word —
+necessary, not decorative, since `#1485`'s background retain can settle *after* the run returned and
+a late 🧠 must not paint over 🔥. Each stage is one replace call and never remove-then-add: Telegram
+replaces a bot's own reaction on a message, and two calls per stage is a lane spending its rate
+limit on itself. A refused reaction mutes the machine for the rest of the turn and says so once,
+the rule `progress_block` already follows for an edit it cannot make. The switch is per bot
+(`[bots.<name>] reactions`, default on, carried on `LaneSpec::reactions`) because a bot is what has
+a token and a chat list — and two bots can share one token under the single-lead rule, where a
+lane-wide flag could not tell them apart.
 
 **The thread and timeout model — why a wedged poll cannot take the dashboard down.**
 

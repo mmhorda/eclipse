@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 18;
+pub const CONFIG_VERSION: u32 = 19;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1910,7 +1910,7 @@ impl FlaresConfig {
 /// the list, with the agent's ordinary prompt. What each key overrides is *only* that bot's run —
 /// the instructions are added to the system prompt rather than replacing it, and nothing here
 /// changes what the human's own sessions see.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BotConfig {
     /// The file this bot's instructions are read from, relative to this profile's directory
@@ -1941,10 +1941,35 @@ pub struct BotConfig {
     /// the owner's model budget and ran the bot's allow-policy tools. A bot that answers in a
     /// group needs that group's (negative) id here as well.
     pub allowed_chats: Vec<i64>,
+    /// Whether this bot puts a reaction on the message it answers (`#1487`). On by default.
+    ///
+    /// A reaction costs no message, no notification and no scroll, and it is the only thing on
+    /// this lane that says *it landed* while a turn with a 5–28 s memory write in it is still
+    /// running. The switch exists because a reaction lands on **a person's own message**, which is
+    /// not quite the consent `allowed_chats` gives: a chat can want answers and no marks.
+    pub reactions: bool,
     /// Deliberately rejected by [`Config::validate_bots`]: bot tokens live in `.env` only, never
     /// in `config.toml`.
     #[serde(default, skip_serializing)]
     pub(crate) token: Option<String>,
+}
+
+/// A bot that declares nothing is still a bot — and it reacts, because [`BotConfig::reactions`]
+/// is on unless the file says otherwise. Written out rather than derived for that one `true`
+/// (`#[serde(default)]` on the struct fills every absent key from this).
+impl Default for BotConfig {
+    fn default() -> Self {
+        Self {
+            instructions: None,
+            skills: None,
+            memory: None,
+            adapter: None,
+            token_env: None,
+            allowed_chats: Vec::new(),
+            reactions: true,
+            token: None,
+        }
+    }
 }
 
 /// The adapters this build can actually drive (`#509`). A name that is not here is reported by
@@ -6090,6 +6115,30 @@ total_iterations = 2
             !path.starts_with("/srv/notes"),
             "the absolute path is not a bot's memory: {}",
             path.display()
+        );
+    }
+
+    /// `#1487`: a bot marks the messages it answers unless the file says otherwise.
+    ///
+    /// The key is per bot rather than per lane because a bot is what has a token and a chat list —
+    /// and two bots can share one token, where "this one reacts, that one does not" has to be
+    /// sayable.
+    #[test]
+    fn a_bot_reacts_unless_the_file_says_otherwise() {
+        let declared = "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\n\
+                        allowed_chats = [42]\n";
+        let cfg = Config::from_toml_str(declared).expect("a bot with no opinion loads");
+        assert!(
+            cfg.bots["nox"].reactions,
+            "an absent key must be on: a chat that says nothing wants the mark"
+        );
+        assert!(BotConfig::default().reactions);
+
+        let cfg = Config::from_toml_str(&format!("{declared}reactions = false\n"))
+            .expect("the switch loads");
+        assert!(
+            !cfg.bots["nox"].reactions,
+            "`reactions = false` was not read, so a chat that asked for no marks gets them"
         );
     }
 

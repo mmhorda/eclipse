@@ -4040,6 +4040,7 @@ skills = ["youtube-content"]             # narrows the index to these; unset = e
 memory = "~/.eclipse/bots/nox/MEMORY.md" # unset = <profile>/memory/bots/nox/MEMORY.md
 adapter = "telegram"                     # declared lane; unset = web only
 token_env = "NOX_TELEGRAM_TOKEN"         # .env variable name holding the bot token — never the token itself
+reactions = true                         # mark the message a turn came from; unset = on
 ```
 
 The name is the key: lowercase letters, digits, `-` and `_`, at most 32 characters — it ends up in
@@ -4091,6 +4092,15 @@ surfaces the reason in `GET /api/problems` and stderr rather than taking the das
 
 Every Telegram message routed to `<name>` runs on that bot's agent and reuses its single
 `origin = "bot:<name>"` session — the same transcript you see in the Bots tab.
+
+**The lane marks the message it answers.** ⚡ the moment the lane accepts it — before anything is
+downloaded, so it answers *did it land* no matter how long the turn takes — then 🧠 once the turn
+touches the memory bank (`recall`, `reflect`, or the write a settled turn hands over), and 🔥 when
+the answer is out, 💀 if the turn died. One reaction per message is all Telegram allows a bot, so
+each stage replaces the last: a turn that never goes near memory skips 🧠 rather than claiming it,
+a turn you stop with `/stop` keeps whatever it was wearing, and a message that was deleted (or a
+bot without the right) costs one refused call, not one per stage. `reactions = false` under
+`[bots.<name>]` is for a chat that wants answers and no marks on its own messages.
 
 **A call that needs a person is a card.** Three answers, on one row: `✅ Allow`, `🟢 Allow for
 this session`, `⛔ Deny`. The turn waits for the press; the model is told which it was, and the
