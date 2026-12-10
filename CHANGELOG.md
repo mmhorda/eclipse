@@ -18,6 +18,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `docs/HISTORY.md`, moved verbatim, and `TODO.md` is ~260 lines: where the tree is, what exists, the
   five most recent releases, the later list, the loop, the release recipe, and the decisions.
 
+### Attachments
+
+- A relative `[attachments] dir` is under the workspace, not under `~/.eclipse` (`#1360`). The store
+  moved into the workspace in `#1349`, but a relative value was still anchored at the Eclipse home by
+  `#1338`'s rule, so `dir = "attachments"` — the spelling the catalogue's own default suggests — put
+  files in `~/.eclipse/attachments/`, a folder the file pane and the terminal do not look at. The
+  base is decided in one place (`Config::store_root`: `[tools] workspace_root`, else
+  `<home>/workspace`), an absolute `dir` is read as written, and `dir = "attachments"` is now the
+  same folder as leaving the key out.
+- The catalogue says what the code does (`#1360`): the settings pane's line for `attachments.dir`
+  claimed the default was `<state_dir>/attachments` for two releases after it changed. A fresh install also ships the
+  line with its value — `dir = "attachments"`, live — where it used to write `# dir =` with no value,
+  a setting that promised nothing and resolved to the Eclipse home if a person uncommented it.
+  `ensure_layout` plants `workspace/attachments` instead of `state/attachments`.
+
 ### Memory
 
 - A retain that times out is no longer reported as a bank that "did not answer" (`#1358`). The bank

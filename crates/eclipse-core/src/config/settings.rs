@@ -662,7 +662,7 @@ pub fn about(path: &str) -> &'static str {
         // [attachments]
         (
             "attachments.dir",
-            "Where attached pictures are stored; defaults to `<state_dir>/attachments`"
+            "Where attached files are stored: a relative path is under the workspace, and the default is `<workspace>/attachments`"
         ),
         (
             "attachments.max_total_bytes",

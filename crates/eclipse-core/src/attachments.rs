@@ -420,9 +420,12 @@ impl Store {
 
 /// Remove a session's pictures when all the caller knows is where the sessions live.
 ///
-/// The attachment root is `<state_dir>/attachments` and the sessions are `<state_dir>/sessions`, so
-/// the default location is a sibling. A configured `[attachments] dir` elsewhere is not guessed at:
-/// the CLI's own `sessions delete` builds the real store and calls `forget` on it.
+/// Before `#1349` the attachment root was `<state_dir>/attachments`, a sibling of
+/// `<state_dir>/sessions`, so a caller holding only the sessions directory could find it. The store
+/// lives under the workspace now (`#1349`, `#1360`), which is not a sibling of anything the sessions
+/// directory knows: this stays as the old layout's cleanup and returns quietly when that directory
+/// is absent, which on a current install it always is. `sessions delete` builds the real store and
+/// calls `forget` on it.
 pub fn forget_beside(sessions_dir: &Path, session: &str) -> Result<(), String> {
     let Some(state) = sessions_dir.parent() else {
         return Ok(());
