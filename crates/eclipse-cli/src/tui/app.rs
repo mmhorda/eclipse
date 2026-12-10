@@ -9,6 +9,7 @@ use crate::status::Status;
 use eclipse_core::commands::{self, Command, Completion, Front};
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::AgentEvent;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// One entry in the scrollback.
 #[derive(Debug, Clone, PartialEq)]
@@ -2320,8 +2321,13 @@ pub fn tokens_per_sec_text(u: &TurnUsage) -> String {
     }
 }
 
-/// `$HOME/x` as `~/x`, cut to `room` characters. The header is one line and the workspace
-/// is the least important thing on it.
+/// `$HOME/x` as `~/x`, cut to `room` cells. The header is one line and the workspace is the least
+/// important thing on it.
+///
+/// Cells, not chars (`#1466`), and the cut keeps whole clusters: a CJK path is two columns per
+/// `char`, so a `char` budget cut it late and the header overflowed, while a combining-mark path
+/// cut it early and threw away room it had. `room` is what the row has left, so the ellipsis is
+/// budgeted inside it rather than added on top.
 pub fn short_path(path: &str, room: usize) -> String {
     let shown = match std::env::var("HOME") {
         // A *path* prefix, not a string one (`#777`): `HOME=/home/bob` made `/home/bobby/proj`
@@ -2331,19 +2337,23 @@ pub fn short_path(path: &str, room: usize) -> String {
         }
         _ => path.to_string(),
     };
-    if shown.chars().count() <= room {
+    if unicode_width::UnicodeWidthStr::width(shown.as_str()) <= room {
         return shown;
     }
-    // Keep the tail — the last directories identify a workspace better than the root does.
-    let tail: String = shown
-        .chars()
-        .rev()
-        .take(room.saturating_sub(2))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("…{tail}")
+    // Keep the tail — the last directories identify a workspace better than the root does. Walk
+    // back a cluster at a time, so one cell is held for the ellipsis and a wide cluster that does
+    // not fit is dropped whole instead of being drawn as half a glyph.
+    let mut left = room.saturating_sub(1);
+    let mut at = shown.len();
+    for (i, cluster) in shown.grapheme_indices(true).rev() {
+        let w = unicode_width::UnicodeWidthStr::width(cluster);
+        if w > left {
+            break;
+        }
+        left -= w;
+        at = i;
+    }
+    format!("…{}", &shown[at..])
 }
 
 /// The context line: used/window, a bar with the compaction threshold marked, and the share of
@@ -3257,6 +3267,34 @@ mod tests {
         assert_eq!(
             a.answer(),
             Some(Answer::Answered(vec!["a".to_string(), "b".to_string()]))
+        );
+    }
+
+    /// `#1466`: the header hands `short_path` the columns it has left, so the cut is cells and it
+    /// lands on a cluster. A CJK path is two columns per `char`: a ten-cell budget came back as
+    /// seventeen cells of path, which the header then drew past the pane. The other direction is
+    /// the combining mark — two `char`s, one cell — which a `char` count cut early, throwing away
+    /// room the row had and putting an ellipsis in a path that fitted.
+    #[test]
+    fn short_path_cuts_in_cells_and_keeps_whole_clusters() {
+        let wide = "/work/项目/深层目录";
+        let cut = short_path(wide, 12);
+        assert!(
+            unicode_width::UnicodeWidthStr::width(cut.as_str()) <= 12,
+            "{} cells of path in twelve: {cut:?}",
+            unicode_width::UnicodeWidthStr::width(cut.as_str())
+        );
+        assert!(cut.starts_with('…'), "the tail is what is kept: {cut:?}");
+        assert!(
+            cut.ends_with("深层目录"),
+            "whole glyphs, not half of one: {cut:?}"
+        );
+
+        let marked = format!("/w/{}", "e\u{301}".repeat(9));
+        assert_eq!(
+            short_path(&marked, 14),
+            marked,
+            "twelve cells fit fourteen, whatever the char count says"
         );
     }
 }

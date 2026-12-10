@@ -165,6 +165,10 @@ fn panel_lines(app: &App, width: usize, budget: usize) -> Vec<Line<'static>> {
 
 /// Each column's width in a section: as wide as its widest cell, so a table of rows lines up
 /// without any front hard-coding a number that a longer session id would break.
+///
+/// In cells (`#1466`): the number is spent as a *cell* width by [`cells_line`]'s padding and by
+/// [`truncate`], so measuring it in `char`s sized a CJK column at half the room it needs and let
+/// the table's second column start at a different cell on every row.
 fn column_widths(rows: &[eclipse_core::panel::PanelRow], room: usize) -> Vec<usize> {
     let cols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
     let cap = room / cols.max(1);
@@ -172,7 +176,7 @@ fn column_widths(rows: &[eclipse_core::panel::PanelRow], room: usize) -> Vec<usi
         .map(|i| {
             rows.iter()
                 .filter_map(|r| r.cells.get(i))
-                .map(|c| c.chars().count())
+                .map(|c| UnicodeWidthStr::width(c.as_str()))
                 .max()
                 .unwrap_or(0)
                 .min(cap)
@@ -193,7 +197,7 @@ fn cells_line(cells: &[String], widths: &[usize], room: usize) -> String {
                 .get(i)
                 .copied()
                 .unwrap_or(0)
-                .saturating_sub(cell.chars().count());
+                .saturating_sub(UnicodeWidthStr::width(cell.as_str()));
             out.push_str(&" ".repeat(pad));
         }
     }
@@ -208,7 +212,9 @@ fn badge(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
     let text = behind.line();
-    let pad = (area.width as usize).saturating_sub(text.chars().count());
+    // Cells, not chars (`#1466`): the badge is right-aligned on the row, so one wide glyph in the
+    // version line — the endpoint reports what it likes — used to push the tail past the pane.
+    let pad = (area.width as usize).saturating_sub(UnicodeWidthStr::width(text.as_str()));
     let spans = vec![
         Span::raw(" ".repeat(pad)),
         Span::styled(
@@ -243,8 +249,13 @@ pub fn header_line(app: &App, width: usize) -> Line<'static> {
         Style::default().fg(DIM),
     ));
     spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
-    // Keep the head of the line intact and let the workspace shrink into what is left.
-    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    // Keep the head of the line intact and let the workspace shrink into what is left. The spend
+    // is in cells (`#1466`): a CJK session id is two columns per `char`, so a `char` budget handed
+    // `short_path` more room than the row had and the header ran off the edge.
+    let used: usize = spans
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
     let room = width.saturating_sub(used + 1);
     if room > 8 {
         spans.push(Span::styled(
@@ -1216,11 +1227,11 @@ fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)
 }
 
 /// Widest label plus a two-space gutter, so `workspace` lines up with `model` rather than
-/// sitting one space off.
+/// sitting one space off. Widest in cells, because the gutter it feeds is a padding (`#1466`).
 fn label_width(facts: &[(&str, String)]) -> usize {
     facts
         .iter()
-        .map(|(l, _)| l.chars().count())
+        .map(|(l, _)| UnicodeWidthStr::width(*l))
         .max()
         .unwrap_or(0)
         + 2
@@ -1273,8 +1284,11 @@ fn hints(width: usize) -> Vec<(String, Style)> {
             (" quits", faint),
         ],
     ];
-    let fits =
-        |t: &[(&str, Style)]| -> usize { t.iter().map(|(text, _)| text.chars().count()).sum() };
+    let fits = |t: &[(&str, Style)]| -> usize {
+        t.iter()
+            .map(|(text, _)| UnicodeWidthStr::width(*text))
+            .sum()
+    };
     let chosen = tiers
         .iter()
         .find(|t| fits(t) <= width)
@@ -1382,7 +1396,9 @@ fn wrapped_group(out: &mut Vec<Line<'static>>, source: &str, names: &[String], w
         } else {
             format!(", {name}")
         };
-        if line.chars().count() + piece.chars().count() > width.saturating_sub(1) {
+        if UnicodeWidthStr::width(line.as_str()) + UnicodeWidthStr::width(piece.as_str())
+            > width.saturating_sub(1)
+        {
             // A wrapped line does not start with the separator: `, skill_view` at the left edge
             // reads as a typo, and the indent already says the line continues.
             out.push(Line::from(Span::styled(
@@ -1606,7 +1622,7 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
     let label_width = menu
         .items
         .iter()
-        .map(|c| c.label().chars().count())
+        .map(|c| UnicodeWidthStr::width(c.label().as_str()))
         .max()
         .unwrap_or(0);
     let first = menu.cursor.saturating_sub(rows.saturating_sub(1));
@@ -1618,8 +1634,12 @@ fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
         .map(|(i, c)| {
             let current = i == menu.cursor;
             let mark = if current { "› " } else { "  " };
+            // Pad by the difference in cells rather than with `{:<label_width$}`, which pads by
+            // `char`s (`#1466`): one CJK label made its own row two columns longer than the rest
+            // and the help column stepped sideways on exactly that row.
+            let pad = label_width.saturating_sub(UnicodeWidthStr::width(c.label().as_str()));
             let text = truncate(
-                &format!("{mark}{:<label_width$}  {}", c.label(), c.help),
+                &format!("{mark}{}{}  {}", c.label(), " ".repeat(pad), c.help),
                 width,
             );
             if current {
@@ -2083,7 +2103,7 @@ fn asking(f: &mut Frame, area: Rect, a: &crate::tui::app::Asking) {
     } else {
         "↑↓ · enter answer · e type · esc"
     };
-    let hint = if full.chars().count() <= inner {
+    let hint = if UnicodeWidthStr::width(full) <= inner {
         full
     } else {
         short
@@ -2724,6 +2744,212 @@ mod tests {
                 .collect::<String>()
         );
         assert!(drawn(&line) <= 3, "{} cells in three", drawn(&line));
+    }
+
+    fn panel_row(cells: &[&str]) -> eclipse_core::panel::PanelRow {
+        eclipse_core::panel::PanelRow {
+            cells: cells.iter().map(|c| c.to_string()).collect(),
+            session: None,
+            run: None,
+            bad: false,
+            current: false,
+        }
+    }
+
+    /// Where in cells the given text starts on a drawn row.
+    fn cell_of(line: &Line, needle: &str) -> usize {
+        let text = text_of(std::slice::from_ref(line));
+        let byte = text
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is not on {text:?}"));
+        UnicodeWidthStr::width(&text[..byte])
+    }
+
+    fn cells_of(line: &Line) -> usize {
+        line.spans
+            .iter()
+            .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+            .sum()
+    }
+
+    /// `#1466`: the facts table's gutter is a padding, so the widest label is measured in cells.
+    #[test]
+    fn a_fact_label_is_measured_in_cells_so_its_column_stays_put() {
+        let facts = vec![("model", "m".to_string()), ("会话一", "x".to_string())];
+        assert_eq!(
+            label_width(&facts),
+            8,
+            "three CJK glyphs are six cells, wider than `model`, plus the two-cell gutter"
+        );
+    }
+
+    /// `#1466`: `column_widths`' number is spent as a *cell* width by the padding and by
+    /// `truncate`, so a `char` count sizes the column at half the room a CJK cell needs.
+    #[test]
+    fn a_panel_column_is_as_wide_as_its_widest_cell_in_cells() {
+        let rows = vec![panel_row(&["中文", "ok"]), panel_row(&["ab", "fine"])];
+        assert_eq!(
+            column_widths(&rows, 80),
+            vec![4, 4],
+            "two CJK glyphs are four cells, and `fine` is four"
+        );
+    }
+
+    /// The other half of the seam: the width is *spent* by the padding, so a `char` count there
+    /// pushed the second column two cells right on the CJK row and nowhere else — which is the
+    /// thing a table exists not to do.
+    #[test]
+    fn a_panel_rows_second_column_starts_at_the_same_cell_on_every_row() {
+        let rows = vec![panel_row(&["中文", "ok"]), panel_row(&["ab", "fine"])];
+        let widths = column_widths(&rows, 80);
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|r| cells_line(&r.cells, &widths, 80))
+            .collect();
+        let at = |line: &str, cell: &str| -> usize {
+            let byte = line
+                .find(cell)
+                .unwrap_or_else(|| panic!("{cell:?} is not in {line:?}"));
+            UnicodeWidthStr::width(&line[..byte])
+        };
+        assert_eq!(
+            at(&lines[0], "ok"),
+            at(&lines[1], "fine"),
+            "the second column moves between rows: {lines:?}"
+        );
+        assert_eq!(at(&lines[0], "ok"), 6, "four cells of column, two of gap");
+    }
+
+    /// `#1466`: the badge is right-aligned by padding its row, so the padding is cells. The version
+    /// comes from the endpoint and can say anything; four CJK glyphs are four `char`s and eight
+    /// columns, which the old count billed four cells short and the tail fell past the pane.
+    #[test]
+    fn the_update_badge_ends_at_the_panes_last_cell_when_the_version_is_wide() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.update = Some(eclipse_core::update::Behind {
+            installed: "0.1.0".into(),
+            latest: "中文版本".into(),
+        });
+        let mut term = ratatui::Terminal::new(TestBackend::new(60, 1)).expect("term");
+        term.draw(|f| badge(f, &app, f.area())).expect("draw");
+        let row = rows_of(&term).remove(0);
+        assert!(
+            row.trim_end().ends_with("eclipse upgrade"),
+            "the tail of the badge was pushed past the pane: {row:?}"
+        );
+        // The badge is `↑ 中文版本 available · eclipse upgrade`: thirty-eight cells, so the padding
+        // is twenty-two. Read from the buffer, because a wide glyph's second cell holds a blank
+        // symbol and a summed string is not the row's width.
+        let buffer = term.backend().buffer();
+        let first = (0..60)
+            .find(|x| buffer[(*x, 0)].symbol() != " ")
+            .expect("the badge is drawn");
+        assert_eq!(
+            first, 22,
+            "the badge starts where twenty-two cells of padding put it: {row:?}"
+        );
+        assert_ne!(
+            buffer[(59, 0)].symbol(),
+            " ",
+            "and it ends on the pane's last cell, not past it: {row:?}"
+        );
+    }
+
+    /// `#1466`: `header_line` spends its budget on the prefix and hands what is left to
+    /// `short_path`. A CJK session id is two columns per `char`, so a `char` count left the
+    /// workspace twelve cells of room on a row that had nine, and the header ran off the edge.
+    #[test]
+    fn the_headers_workspace_gets_the_room_the_row_has_left_in_cells() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/mnt/sandbox/projects/eclipse",
+            None,
+        );
+        app.session = Some("会话一".into());
+        let line = header_line(&app, 40);
+        assert!(
+            cells_of(&line) <= 40,
+            "{} cells in a forty-cell header: {:?}",
+            cells_of(&line),
+            text_of(std::slice::from_ref(&line))
+        );
+        assert!(
+            line.spans
+                .last()
+                .is_some_and(|s| s.content.starts_with('…')),
+            "the workspace is on the row, cut to what was left: {:?}",
+            text_of(std::slice::from_ref(&line))
+        );
+    }
+
+    /// `#1466`: `wrapped_group` breaks a `source: a, b, c` line when it would pass the width, and
+    /// the width is cells. Three wide names fitted a twenty-three-cell budget as twelve `char`s and
+    /// drew twenty-six columns instead.
+    #[test]
+    fn a_wrapped_group_stays_inside_the_pane_with_wide_names() {
+        let names: Vec<String> = vec!["中文".into(), "中文".into(), "中文".into()];
+        let mut out = Vec::new();
+        wrapped_group(&mut out, "skills", &names, 24);
+        for line in &out {
+            assert!(
+                cells_of(line) < 24,
+                "{} cells in a twenty-four-cell pane: {:?}",
+                cells_of(line),
+                text_of(std::slice::from_ref(line))
+            );
+        }
+        assert_eq!(
+            text_of(&out).matches("中文").count(),
+            3,
+            "every name is still on the rows: {:?}",
+            text_of(&out)
+        );
+    }
+
+    /// `#1466`: the help column starts after the widest label, padded by the difference —
+    /// `{:<width$}` pads by `char`s, so a CJK label made its own row two columns longer than the
+    /// rest and the help column stepped sideways on exactly that row.
+    #[test]
+    fn the_menus_help_column_starts_at_the_same_cell_on_every_row() {
+        use eclipse_core::commands::{Args, Command, Front};
+        let wide: &'static Command = Box::leak(Box::new(Command {
+            name: "/中文命令",
+            aliases: &[],
+            args: Args::None,
+            help: "a wide label",
+            fronts: &[Front::Tui],
+        }));
+        let narrow: &'static Command = Box::leak(Box::new(Command {
+            name: "/bg",
+            aliases: &[],
+            args: Args::None,
+            help: "the work that outlives the turn",
+            fronts: &[Front::Tui],
+        }));
+        let menu = Menu {
+            items: vec![wide, narrow],
+            cursor: 0,
+        };
+        let lines = menu_lines(&menu, 8, 60);
+        assert_eq!(lines.len(), 2, "{:?}", text_of(&lines));
+        let cols = [
+            cell_of(&lines[0], "a wide label"),
+            cell_of(&lines[1], "the work"),
+        ];
+        assert_eq!(
+            cols[0],
+            cols[1],
+            "the help column stepped between rows: {:?}",
+            text_of(&lines)
+        );
+        assert_eq!(cols[0], 13, "two cells of mark, nine of label, two of gap");
     }
 
     /// `#1411`: the status bar's two ends are held apart by a measured gap, so the gap is measured
