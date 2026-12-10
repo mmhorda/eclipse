@@ -504,12 +504,17 @@ fn build(
 
 /// The five counts, from the same five sources and the same functions the sections are built
 /// from. Both fronts show these numbers; neither computes its own.
+///
+/// `#1393`: the flare count is `flare_section`'s own filter, not `flares.len()` — a finished run
+/// belonging to another session is drawn nowhere under `Scope::Session`, so counting it left a
+/// header saying `flares 1` above a section that was not there.
 pub fn counts(
     plan: Option<&Plan>,
     tasks: &[Task],
     queued: &[String],
     children: &[ChildRun],
     flares: &[FlareRunRow],
+    scope: Scope<'_>,
 ) -> Counts {
     Counts {
         // `#1337`: the panel's own count, so it cannot disagree with the section: no section, nothing
@@ -521,7 +526,10 @@ pub fn counts(
         background: tasks.len(),
         queued: queued.len(),
         delegates: children.len(),
-        flares: flares.len(),
+        flares: flares
+            .iter()
+            .filter(|r| r.state == "running" || scope.owns(r))
+            .count(),
     }
 }
 
@@ -1014,7 +1022,7 @@ mod tests {
             plan_section(Some(&finished), Some(PLAN_ROWS)).is_none(),
             "nothing is left to do, so there is no section to draw"
         );
-        let c = counts(Some(&finished), &[], &[], &[], &[]);
+        let c = counts(Some(&finished), &[], &[], &[], &[], Scope::All);
         assert_eq!(c.plan, (0, 0), "and the count agrees with the section");
         // A cancelled step is finished too: the plan is over, not merely done well.
         let mut cancelled = plan_with(2, 0);
@@ -1141,7 +1149,7 @@ mod tests {
         let queued = vec!["one".to_string()];
         let children = vec![child("fast", "s", false)];
         let flares = vec![flare("run-1", "running")];
-        let c = counts(Some(&plan), &tasks, &queued, &children, &flares);
+        let c = counts(Some(&plan), &tasks, &queued, &children, &flares, Scope::All);
         assert_eq!(c.plan, (3, 8));
         assert_eq!(c.background, 2);
         assert_eq!(c.queued, 1);
@@ -1164,5 +1172,34 @@ mod tests {
         assert!(header(Kind::Flare).contains(&c.flares.to_string()));
         assert!(header(Kind::Queued).contains(&c.queued.to_string()));
         assert!(header(Kind::Delegates).contains(&c.delegates.to_string()));
+    }
+
+    /// `#1393`: the count is the section's own filter, not the ledger's length. A finished run that
+    /// fired from another session is drawn nowhere in a terminal panel, so counting it left a
+    /// `flares 1` header over a section that was not there.
+    #[test]
+    fn a_finished_flare_from_another_session_is_not_counted_where_it_is_not_drawn() {
+        let mine = flare("run-mine", "done");
+        let mut theirs = flare("run-theirs", "done");
+        theirs.parent = Some("111-1-0".to_string());
+        let mut going = flare("run-going", "running");
+        going.parent = Some("111-1-0".to_string());
+        let flares = vec![mine, theirs, going];
+
+        let scope = Scope::Session(Some("999-9-0"));
+        let c = counts(None, &[], &[], &[], &flares, scope);
+        let drawn = flare_section(&flares, scope)
+            .map(|s| s.rows.len())
+            .unwrap_or(0);
+        assert_eq!(
+            drawn, 2,
+            "mine, and the run still going wherever it started"
+        );
+        assert_eq!(
+            c.flares, drawn,
+            "the count and the section say the same number"
+        );
+        // The dashboard owns the whole ledger, so it still counts all three.
+        assert_eq!(counts(None, &[], &[], &[], &flares, Scope::All).flares, 3);
     }
 }

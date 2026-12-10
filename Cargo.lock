@@ -502,6 +502,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing-subscriber",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

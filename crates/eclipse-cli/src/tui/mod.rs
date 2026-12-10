@@ -1639,6 +1639,26 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     // one of them can be up. The typed line takes every printable key — a label that begins with
     // `e` must be typeable — and escape leaves the line rather than the question.
     if app.overlay() == Overlay::Question {
+        // `#1414`: the two control keys mean here what they mean everywhere else — refuse this and
+        // stop the run, or leave. A question used to swallow both, so a person at a modal had to
+        // find Escape before anything could be cancelled; that is the hole `#870` closed at an
+        // approval card, one overlay over. The question is declined on the way out (the card is a
+        // request nobody answered), which is what Escape does.
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                app.answer_asking(eclipse_core::question::Answer::Declined(
+                    "ctrl-c was pressed in the panel".to_string(),
+                ));
+                return Action::CancelRun;
+            }
+            KeyCode::Char('d') if ctrl => {
+                app.answer_asking(eclipse_core::question::Answer::Declined(
+                    "ctrl-d was pressed in the panel".to_string(),
+                ));
+                return Action::Quit;
+            }
+            _ => {}
+        }
         let typing = app.asking.as_ref().is_some_and(|a| a.text.is_some());
         if typing {
             match key.code {
@@ -1857,6 +1877,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     // Every printable key narrows the list, so `j` and `k` type rather than move — arrows and Tab
     // are the movement keys here, because a filter you cannot type "json" into is not a filter.
     if app.overlay() == Overlay::Picker {
+        // `#1414`: a list does not keep the quit keys either. Escape closes it, so these close it
+        // too — and then mean what they mean everywhere else rather than nothing at all.
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                app.picker = None;
+                return Action::CancelRun;
+            }
+            KeyCode::Char('d') if ctrl => {
+                app.picker = None;
+                return Action::Quit;
+            }
+            _ => {}
+        }
         match key.code {
             KeyCode::Up | KeyCode::BackTab => {
                 if let Some(p) = app.picker.as_mut() {
@@ -3392,7 +3425,14 @@ mod tests {
                 ..row(Overlay::Question, plain(KeyCode::Esc), "none")
             },
             row(Overlay::Question, plain(KeyCode::Up), "none"),
-            row(Overlay::Question, ctrl('c'), "none"),
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Question, ctrl('c'), "cancel-run")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Question, ctrl('d'), "quit")
+            },
             Row {
                 input: Some(""),
                 ..row(Overlay::Question, alt('x'), "none")
@@ -3448,7 +3488,14 @@ mod tests {
                 ..row(Overlay::Picker, plain(KeyCode::Esc), "none")
             },
             row(Overlay::Picker, plain(KeyCode::Up), "none"),
-            row(Overlay::Picker, ctrl('c'), "none"),
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Picker, ctrl('c'), "cancel-run")
+            },
+            Row {
+                after: Overlay::Line,
+                ..row(Overlay::Picker, ctrl('d'), "quit")
+            },
             Row {
                 input: Some(""),
                 ..row(Overlay::Picker, alt('x'), "none")
@@ -3612,6 +3659,50 @@ mod tests {
                 r.after,
                 "{case}: the wrong surface owns the keyboard afterwards"
             );
+        }
+    }
+
+    /// `#1414`: a question and a list do not keep the quit keys. Both used to answer a Ctrl-C with
+    /// nothing at all, so the only way out of a modal was to find Escape first — a person who had
+    /// just pressed Ctrl-C to stop a run sat looking at a panel that had not heard them.
+    #[test]
+    fn a_question_and_a_list_hand_back_the_quit_keys() {
+        // The question, with the model's rows in front of the cursor: Ctrl-C declines and cancels,
+        // Ctrl-D declines and leaves.
+        for (key, want, name) in [
+            (ctrl('c'), Action::CancelRun, "ctrl-c"),
+            (ctrl('d'), Action::Quit, "ctrl-d"),
+        ] {
+            let mut a = over(Overlay::Question);
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            if let Some(asking) = a.asking.as_mut() {
+                asking.reply = tx;
+            }
+            assert_eq!(act(&mut a, key), want, "the question + {name}");
+            assert_eq!(a.overlay(), Overlay::Line, "{name} closes the question");
+            let answer = rx.try_recv().expect("{name} answers the card it closes");
+            assert!(
+                matches!(answer, eclipse_core::question::Answer::Declined(_)),
+                "{name} declines rather than picking a row: {answer:?}"
+            );
+        }
+        // ... and with the free-text row open, where a printable key is being typed: the control
+        // keys are still the interface's, not the text box's.
+        let mut a = over(Overlay::Question);
+        if let Some(asking) = a.asking.as_mut() {
+            asking.text = Some("half an answer".to_string());
+        }
+        assert_eq!(act(&mut a, ctrl('c')), Action::CancelRun);
+        assert_eq!(a.overlay(), Overlay::Line);
+
+        // The list closes on its way out, the way Escape closes it.
+        for (key, want, name) in [
+            (ctrl('c'), Action::CancelRun, "ctrl-c"),
+            (ctrl('d'), Action::Quit, "ctrl-d"),
+        ] {
+            let mut a = over(Overlay::Picker);
+            assert_eq!(act(&mut a, key), want, "the list + {name}");
+            assert_eq!(a.overlay(), Overlay::Line, "{name} closes the list");
         }
     }
 
