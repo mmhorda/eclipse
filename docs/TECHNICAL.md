@@ -3366,6 +3366,16 @@ asks for it. An ambient recall would anchor a fresh topic on last week's, which 
   run that re-sends the same exchange names the same document, so the bank consolidates instead of
   filing it twice; an id that changed per attempt would defeat its own dedup.
 
+**One verb writes, and the call line says which.** `present::call`'s `memory` arm gives each of the
+four verbs its own phrase — `Recalling facts`, with the query appended and trimmed exactly as the
+`question` arm does it; `Reflecting over memory`; `Noting it down`; `Listing what the bank holds` —
+and only an absent or unknown `action` keeps the older `Updating memory (…)` text, which is what an
+`add` used to draw and what a future verb falls back to. The face is not part of it: `tools::icon`
+already maps `memory | recall` to 🧠, so this is one arm in core and the four surfaces that draw a
+call line (Telegram's progress block, the dashboard transcript through `calls.rs`, the TUI, the
+worker plugin's log) inherit the words without a change of their own. That is the reason the mapping
+lives in `present.rs` and not in any front.
+
 **The probe is not the client.** `doctor` is a synchronous report over a config that may be broken,
 so `memory_bank::probe` is one HTTP/1.1 status line over a `TcpStream` with the caller's timeout: it
 asks `/health/ready`, then the bank id itself, because a 404 on the second is the one answer that
