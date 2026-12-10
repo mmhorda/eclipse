@@ -257,7 +257,7 @@ async fn a_camera_sized_picture_runs_and_the_original_stays_whole() {
 }
 
 #[tokio::test]
-async fn a_picture_under_the_wire_limit_is_sent_as_it_is_and_copied_nowhere() {
+async fn a_picture_under_the_wire_limit_is_kept_whole_and_sent_as_it_is() {
     let fx = fixture().await;
     let picture = png(120, 90);
     assert!(picture.len() < WIRE);
@@ -280,11 +280,42 @@ async fn a_picture_under_the_wire_limit_is_sent_as_it_is_and_copied_nowhere() {
         )
         .await
         .unwrap();
-    // Nothing kept: a small picture is its own working copy, so the store stays empty.
-    let stored = Store::new(fx.root.clone(), u64::MAX);
-    assert_eq!(stored.total_bytes(), 0, "no copy for a picture that fits");
+    // `#1338`: one file, and it is the original. A screenshot is not a case that keeps nothing —
+    // that pass-through left `<state_dir>/attachments` empty for every attach under the target, so
+    // the folder a config and the docs both name did not exist, and the only copy of the picture was
+    // the base64 in the session store.
+    let session_dir = fx.root.join("s1");
+    let files: Vec<_> = std::fs::read_dir(&session_dir)
+        .expect("the session's own directory")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "one file: the original is its own working copy: {files:?}"
+    );
+    assert_eq!(std::fs::read(&files[0]).unwrap(), picture);
+    assert_eq!(
+        Store::new(fx.root.clone(), u64::MAX).total_bytes(),
+        picture.len() as u64,
+        "the budget counts it"
+    );
+    // The request carries the picture itself, and the turn says where the file is.
     let bodies = fx.seen.lock().unwrap().clone();
-    assert!(!bodies.last().unwrap().contains("attached:"), "and no note");
+    let body = bodies.last().expect("the turn made a request");
+    assert!(
+        body.contains("attached: screenshot.png"),
+        "the turn names the file"
+    );
+    assert!(
+        body.contains("This is the original"),
+        "and says it is not a copy"
+    );
+    assert!(
+        body.contains(&files[0].display().to_string()),
+        "with its path"
+    );
     drop(fx.dir);
 }
 

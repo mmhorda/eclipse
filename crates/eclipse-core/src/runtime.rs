@@ -2488,10 +2488,16 @@ impl Agent {
         // `#499`: the picture store lives beside the session store, under the same state directory.
         // A state directory that cannot be worked out leaves it `None`, and an attach then says so
         // instead of pretending the original was kept.
-        .with_attachments(
-            cfg.attachments_dir(env)
-                .map(|dir| crate::attachments::Store::new(dir, cfg.attachments.max_total_bytes)),
-        )
+        .with_attachments(cfg.attachments_dir(env).map(|dir| {
+            let store = crate::attachments::Store::new(dir, cfg.attachments.max_total_bytes);
+            // `#1338`: the folder exists from the first run, not from the first picture big
+            // enough to need a copy beside it. Best effort — `keep` reports a root that cannot
+            // be made when there is a picture to keep, and a run with no pictures costs nothing.
+            if let Err(e) = store.ensure_root() {
+                tracing::debug!("{e}");
+            }
+            store
+        }))
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(selected.context_budget_tokens)
@@ -3232,19 +3238,19 @@ Rules, and an answer that breaks them is thrown away whole:
         Ok(Some(goal))
     }
 
-    /// `#499`: keep the originals, and swap in a copy small enough for the wire.
+    /// `#499` `#1338`: keep every picture the turn was handed, and swap in a copy small enough for
+    /// the wire.
     ///
     /// Returns the parts the request should carry, plus the sentence the user message gains — the
-    /// one that says it is looking at a copy and where the real file is. A picture already under the
-    /// wire limit is passed through untouched and uncopied: it *is* its own working copy, and the
-    /// store says so (`resized: false`).
+    /// one that says where the file is and whether the model is looking at it or at a copy.
     ///
-    /// `#499`: keep the originals, and swap in a copy small enough for the wire.
-    ///
-    /// Returns the parts the request should carry, plus the sentence the user message gains — the
-    /// one that says the model is looking at a copy and where the real file is. A picture already
-    /// under the target is passed through untouched and uncopied: it *is* its own working copy, and
-    /// the store says so (`resized: false`).
+    /// Every picture is kept, whatever its size. A picture at or under the target is its own working
+    /// copy, so keeping it costs one file and no second one (`resized: false`) — but it is kept, and
+    /// the message names its path. The smaller alternative was to skip the store for a screenshot,
+    /// and it made two promises false at once: `~/.eclipse/state/attachments` stayed empty for every
+    /// attach under 1.5 MB (so a folder a config and a document both name did not exist), and the
+    /// only copy of that picture was the base64 in the session store, which is not a file anything
+    /// can be handed.
     ///
     /// A picture that cannot be kept — no state directory, over the disk budget with nothing left to
     /// prune, no helper installed to shrink an 18 MB photo — fails the turn with the store's own
@@ -3266,12 +3272,6 @@ Rules, and an answer that breaks them is thrown away whole:
         let mut kept = Vec::with_capacity(images.len());
         let mut notes = String::new();
         for image in images {
-            // Already small: nothing to keep, nothing to say. This is the screenshot case, and it
-            // has to stay a no-op — otherwise every picture costs two copies on disk.
-            if image.payload_len() <= crate::attachments::COPY_TARGET_BYTES {
-                kept.push(image.clone());
-                continue;
-            }
             let bytes = image.bytes().ok_or_else(|| {
                 Error::Vision(format!(
                     "{}: the picture's data URL does not decode, so it cannot be kept or sent",
@@ -4835,6 +4835,10 @@ mod tests {
         replies: Mutex<Vec<Message>>,
         seen: Mutex<Vec<Vec<Message>>>,
         patches: Mutex<Vec<crate::hooks::RequestPatch>>,
+        /// `#346`: a scripted double cannot read a picture unless a test says it can. `sight` asks
+        /// the provider this before a turn carrying one, and refuses rather than send bytes into a
+        /// void, so a test about pictures has to say what it is standing in for.
+        sees: bool,
     }
 
     impl Scripted {
@@ -4844,12 +4848,28 @@ mod tests {
                 replies: Mutex::new(replies),
                 patches: Mutex::default(),
                 seen: Mutex::new(Vec::new()),
+                sees: false,
+            })
+        }
+
+        /// The same script behind a provider that claims it can see, for a test that has to get a
+        /// picture past `sight` (`#346`, `#1338`).
+        fn seeing(mut replies: Vec<Message>) -> Arc<Self> {
+            replies.reverse();
+            Arc::new(Self {
+                replies: Mutex::new(replies),
+                patches: Mutex::default(),
+                seen: Mutex::new(Vec::new()),
+                sees: true,
             })
         }
     }
 
     #[async_trait]
     impl ChatProvider for Scripted {
+        fn can_see(&self) -> bool {
+            self.sees
+        }
         async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> Result<Message> {
             self.seen.lock().unwrap().push(messages.to_vec());
             self.replies
@@ -5524,6 +5544,51 @@ mod tests {
                 },
             }],
         )
+    }
+
+    /// `#1338`: a picture attached on any front is a file under the attachment store, whatever its
+    /// size — and the turn says where it is. The old pass-through for a picture already under the
+    /// wire target kept nothing, so `~/.eclipse/state/attachments` stayed empty and the only copy of
+    /// the picture was the base64 in the session store, which is not a file anything can be handed.
+    #[tokio::test]
+    async fn a_picture_under_the_wire_target_is_kept_on_disk_and_named_in_the_turn() {
+        const ONE_PIXEL_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("attachments");
+        let a = agent_with(
+            Scripted::seeing(vec![Message::assistant("seen")]),
+            dir.path(),
+            3,
+        )
+        .with_attachments(Some(crate::attachments::Store::new(root.clone(), 1 << 20)));
+        let picture = crate::message::ImagePart::from_data_url("shot.png", ONE_PIXEL_PNG).unwrap();
+        let opts = RunOptions {
+            images: vec![picture],
+            ..RunOptions::default()
+        };
+        a.run_with(Some("kept"), "what is this", &DenyAll, &|_| {}, &opts)
+            .await
+            .unwrap();
+        let files: Vec<_> = std::fs::read_dir(root.join("kept"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "one file: the original is its own working copy"
+        );
+        let stored = SessionStore::new(dir.path().join("sessions"))
+            .load("kept")
+            .unwrap();
+        let said = stored[0].content.clone().unwrap_or_default();
+        assert!(said.contains("This is the original"), "{said}");
+        assert!(
+            said.contains(&files[0].display().to_string()),
+            "the turn names the file: {said}"
+        );
+        assert_eq!(stored[0].images.len(), 1, "the turn still carries it");
     }
 
     fn agent(provider: Arc<Scripted>, dir: &std::path::Path, max: usize) -> Agent {

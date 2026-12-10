@@ -109,6 +109,23 @@ impl Store {
         }
     }
 
+    /// Make the store's root exist, before there is a picture to keep (`#1338`).
+    ///
+    /// The folder used to appear only when a picture big enough to need a separate copy landed in
+    /// it, so a store named by `[attachments] dir` and by the docs did not exist on a fresh install
+    /// — and an empty `find` read as "the attach was never stored", which is how #1338 was filed.
+    /// Idempotent, mode 0700 on a directory this call creates; an existing one keeps its own mode,
+    /// because it may be a mount or a directory the person made and shared deliberately.
+    pub fn ensure_root(&self) -> Result<(), String> {
+        if self.root.is_dir() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| format!("could not make {}: {e}", self.root.display()))?;
+        restrict(&self.root, 0o700);
+        Ok(())
+    }
+
     /// The same store with a named helper — a test's only way to exercise the Pillow branch on a
     /// machine that also has ImageMagick (`#499` acceptance 6).
     pub fn with_helper(mut self, helper: Option<Helper>) -> Self {
@@ -904,6 +921,30 @@ mod tests {
         jpeg.extend_from_slice(&[0u8; 12]);
         assert_eq!(dimensions(&jpeg), Some((500, 300)));
         assert_eq!(dimensions(b"not a picture"), None);
+    }
+
+    /// `#1338`: the folder exists before the first picture, and a directory that is already there
+    /// keeps the mode its owner gave it — the store may be a mount someone shared on purpose.
+    #[test]
+    fn the_store_makes_its_root_private_and_leaves_an_existing_one_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("attachments");
+        let store = Store::new(root.clone(), 1 << 20);
+        store.ensure_root().unwrap();
+        assert!(root.is_dir());
+        // A root this call created is 0700: it will hold the originals.
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Twice is a no-op, and an existing directory is not re-moded behind its owner's back.
+        restrict(&root, 0o755);
+        store.ensure_root().unwrap();
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 
     #[test]
