@@ -13,6 +13,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block as Box_, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const ACCENT: Color = rgb(eclipse_core::palette::ACCENT);
@@ -1139,7 +1140,11 @@ fn fitting(pairs: Vec<(String, Style)>, width: usize) -> Line<'static> {
             break;
         }
         let text = truncate(&text, room);
-        let n = text.chars().count();
+        // `#1412`: the width that was spent is the width that was drawn. `truncate` measures in
+        // cells, so a `char` count here under-billed every wide glyph (two cells, one `char`) and
+        // over-billed every combining mark (one cell, two `char`s): the line then ran past the
+        // pane, or gave up on a span that would have fitted.
+        let n = UnicodeWidthStr::width(text.as_str());
         if n == 0 {
             break;
         }
@@ -1694,30 +1699,32 @@ const PROMPT_ROWS: u16 = 10;
 /// How many rows the composer draws: the line soft-wrapped to the pane in cells, capped at ten
 /// rows or a third of the frame, whichever is smaller, and never below one row.
 fn prompt_height(input: &str, width: u16, frame: u16) -> u16 {
-    let chars: Vec<char> = input.chars().collect();
     let room = width.saturating_sub(PROMPT_GUTTER) as usize;
-    let rows = prompt_rows(&chars, room).len() as u16;
+    let rows = prompt_rows(input, room).len() as u16;
     rows.min((frame / 3).clamp(1, PROMPT_ROWS))
 }
 
 /// Where each drawn row of the composer begins, in characters: a *soft* wrap at `room` cells, so
 /// no newline is inserted and `Enter` still submits exactly what was typed.
 ///
-/// Counted in cells, never `char`s (`#409`): a CJK character or an emoji is one `char` and two
-/// cells, and a wrap that counted characters would put twice the pane on a row of them. A glyph
-/// wider than the whole room still goes on a row rather than being dropped — it cannot be split,
-/// and a row one cell too wide is clipped by the frame instead of losing a character.
-pub(crate) fn prompt_rows(chars: &[char], room: usize) -> Vec<usize> {
+/// Counted in cells, never `char`s (`#409`), and in **grapheme clusters** rather than in single
+/// `char`s (`#1413`): a CJK character or an emoji is one `char` and two cells, and a ZWJ sequence
+/// such as `👩‍🔬` is three `char`s that the terminal draws as one glyph — a walk that steps per
+/// `char` breaks between the join and the glyph it joins. The offsets stay *character* indices,
+/// because that is the unit the cursor and every slice in the composer is counted in.
+pub(crate) fn prompt_rows(text: &str, room: usize) -> Vec<usize> {
     let room = room.max(1);
     let mut starts = vec![0];
     let mut used = 0usize;
-    for (at, ch) in chars.iter().enumerate() {
-        let w = unicode_width::UnicodeWidthChar::width(*ch).unwrap_or(0);
+    let mut at = 0usize;
+    for cluster in text.graphemes(true) {
+        let w = UnicodeWidthStr::width(cluster);
         if used + w > room && used > 0 {
             starts.push(at);
             used = 0;
         }
         used += w;
+        at += cluster.chars().count();
     }
     starts
 }
@@ -1755,7 +1762,7 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
     let room = area.width.saturating_sub(PROMPT_GUTTER) as usize;
     let chars: Vec<char> = app.input.chars().collect();
     let cursor = app.cursor.min(chars.len());
-    let starts = prompt_rows(&chars, room);
+    let starts = prompt_rows(&app.input, room);
     // The row the cursor is on: the last row that begins at or before it. A cursor exactly at a
     // row's end belongs to the next row, which is where a terminal would draw it.
     let at = starts.partition_point(|&s| s <= cursor).saturating_sub(1);
@@ -1937,14 +1944,22 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     // Right-align by measuring: a Paragraph has no "two ends" mode.
     let left_text: String = left.iter().map(|s| s.content.as_ref()).collect();
     let right_text: String = right.iter().map(|s| s.content.as_ref()).collect();
-    let width = area.width as usize;
-    let pad = width
-        .saturating_sub(left_text.chars().count() + right_text.chars().count())
-        .max(1);
+    let pad = readout_pad(&left_text, &right_text, area.width);
     let mut spans = left;
     spans.push(Span::raw(" ".repeat(pad)));
     spans.extend(right);
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The gap between the readout's two ends, in cells (`#1411`).
+///
+/// The two ends are right-aligned by hand because a `Paragraph` has no "two ends" mode, so the
+/// padding has to be measured in the unit the terminal draws in: a `char` count short-changes every
+/// wide glyph — the cache share's `⚡` is one `char` and two cells — and the line then overflows
+/// `width` and wraps, pushing the status bar onto a second row.
+fn readout_pad(left: &str, right: &str, width: u16) -> usize {
+    let used = UnicodeWidthStr::width(left) + UnicodeWidthStr::width(right);
+    (width as usize).saturating_sub(used).max(1)
 }
 
 /// `#714`: the model's question, in the approval's shape and the approval's frame.
@@ -2175,20 +2190,19 @@ fn prompt_window(chars: &[char], cursor: usize, room: usize) -> (usize, usize) {
 }
 
 /// The longest prefix of `s` that fits in `width` cells, and the rest.
-fn split_at_cells(s: &str, width: usize) -> (String, String) {
-    let mut head = String::new();
+///
+/// Cut on a cluster boundary (`#1413`): half of a `👩‍🔬` is not a glyph the terminal can draw, so a
+/// cut between the join and the glyph it joins would leave a mojibake prefix under the ellipsis.
+pub(crate) fn split_at_cells(s: &str, width: usize) -> (String, String) {
     let mut used = 0;
-    let mut at = s.len();
-    for (i, ch) in s.char_indices() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+    for (at, cluster) in s.grapheme_indices(true) {
+        let w = UnicodeWidthStr::width(cluster);
         if used + w > width {
-            at = i;
-            break;
+            return (s[..at].to_string(), s[at..].to_string());
         }
-        head.push(ch);
         used += w;
     }
-    (head, s[at..].to_string())
+    (s.to_string(), String::new())
 }
 
 /// Cut to `width` terminal cells with an ellipsis, on a character boundary.
@@ -2664,6 +2678,118 @@ mod tests {
         assert_eq!(truncate("abcdef", 4), "abc…");
         // An emoji is two cells as well.
         assert_eq!(UnicodeWidthStr::width(truncate("🙂🙂🙂", 3).as_str()), 3);
+    }
+
+    /// `#1412`: `truncate` cuts in cells, so the width it spent has to be counted in cells too.
+    /// `中文` is two `char`s and four cells: a `char` count billed two, left three cells of room,
+    /// and `abc` took all three — seven cells drawn into a five-cell pane.
+    #[test]
+    fn fitting_advances_by_cells_so_a_wide_pair_cannot_overflow_the_pane() {
+        let style = Style::default();
+        let drawn = |line: &Line| -> usize {
+            line.spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum()
+        };
+        let line = fitting(
+            vec![("中文".to_string(), style), ("abc".to_string(), style)],
+            5,
+        );
+        assert!(
+            drawn(&line) <= 5,
+            "{} cells in a five-cell pane: {:?}",
+            drawn(&line),
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        );
+        // The other half: `e\u{301}` is two `char`s and ONE cell, so a `char` count spent four
+        // cells on a two-cell word and then dropped a span that still had a cell to fill.
+        let line = fitting(
+            vec![
+                ("e\u{301}e\u{301}".to_string(), style),
+                ("xx".to_string(), style),
+            ],
+            3,
+        );
+        assert_eq!(
+            line.spans.len(),
+            2,
+            "the second span had a cell left to spend: {:?}",
+            line.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        );
+        assert!(drawn(&line) <= 3, "{} cells in three", drawn(&line));
+    }
+
+    /// `#1411`: the status bar's two ends are held apart by a measured gap, so the gap is measured
+    /// in cells. `⚡40%` is four `char`s and five cells: three cells of padding instead of two put
+    /// the bar one cell past the pane, and the terminal wrapped the status line onto a second row.
+    #[test]
+    fn the_readout_pads_by_cells_so_a_wide_glyph_does_not_wrap_the_bar() {
+        let (left, right) = ("⚡40%", "x");
+        let pad = readout_pad(left, right, 12);
+        assert_eq!(
+            UnicodeWidthStr::width(left) + pad + UnicodeWidthStr::width(right),
+            12,
+            "the bar is exactly the pane wide"
+        );
+        assert_eq!(pad, 6, "five cells of text and one, in a twelve-cell bar");
+        // Narrow text is unchanged, and the one-cell floor holds when the ends collide.
+        assert_eq!(readout_pad("ab", "cd", 10), 6);
+        assert_eq!(readout_pad("aaaa", "bbbb", 4), 1);
+        assert_eq!(readout_pad("", "", 0), 1);
+    }
+
+    /// `#1413`: `👩\u{200d}🔬` is three `char`s drawn as one glyph — the crate measures the joined
+    /// sequence at two cells where the sum of its `char`s is four. A per-`char` walk both overcounted
+    /// the cells and put a row boundary between the join and the glyph it joins, so the composer drew
+    /// half an emoji at the end of one row and the other half at the start of the next.
+    #[test]
+    fn the_prompt_wraps_on_clusters_and_never_splits_a_joined_glyph() {
+        let text = "👩\u{200d}🔬x👩\u{200d}🔬";
+        // Two cells of room: the glyph, then the `x` and the second glyph. The second row starts at
+        // char 3 — the `x` — never at char 2, which is the microscope half of the first glyph.
+        assert_eq!(prompt_rows(text, 2), vec![0, 3, 4]);
+        // Room for the `x` beside the first glyph: it rides with it, and the second glyph takes the
+        // second row. Counting `char`s had already spent four cells on one two-cell glyph.
+        assert_eq!(prompt_rows(text, 3), vec![0, 4]);
+        // Every row boundary is a cluster boundary, whatever the room.
+        let boundaries: Vec<usize> = text
+            .grapheme_indices(true)
+            .map(|(at, _)| text[..at].chars().count())
+            .collect();
+        for room in 1..=8 {
+            for start in prompt_rows(text, room) {
+                assert!(
+                    boundaries.contains(&start),
+                    "room {room}: a row starts at char {start}, inside a glyph ({boundaries:?})"
+                );
+            }
+        }
+        // A combining mark rides with its base character, and the offsets stay in characters.
+        assert_eq!(prompt_rows("e\u{301}f", 1), vec![0, 2]);
+        assert_eq!(prompt_rows("", 4), vec![0]);
+    }
+
+    /// The cut `truncate` makes is the same walk (`#1413`): a head that ends mid-glyph leaves a lone
+    /// join under the ellipsis, which some terminals draw as a box.
+    #[test]
+    fn a_cut_never_lands_inside_a_joined_glyph() {
+        let text = "ab👩\u{200d}🔬cd";
+        // Four cells hold `ab` and the whole glyph; the `c` is the character that does not fit.
+        let (head, rest) = split_at_cells(text, 4);
+        assert_eq!(head, "ab👩\u{200d}🔬");
+        assert_eq!(rest, "cd");
+        // Three cells do not hold the glyph at all, so the head stops before it rather than leaving
+        // the join dangling under the ellipsis.
+        let (head, rest) = split_at_cells(text, 3);
+        assert_eq!(head, "ab");
+        assert_eq!(rest, "👩\u{200d}🔬cd");
     }
 
     /// The cursor is placed from this, so it is the bug in `#409` in its purest form: with the

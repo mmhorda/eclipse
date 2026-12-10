@@ -2115,8 +2115,7 @@ impl App {
         if self.prompt_room == 0 {
             return vec![0];
         }
-        let chars: Vec<char> = self.input.chars().collect();
-        crate::tui::view::prompt_rows(&chars, self.prompt_room)
+        crate::tui::view::prompt_rows(&self.input, self.prompt_room)
     }
 
     /// The index of the row `cursor` is drawn on; a cursor at a row's end belongs to the next one.

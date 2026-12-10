@@ -4252,7 +4252,7 @@ fn panel_json(
     flares: &[FlareRunRow],
     scope: eclipse_core::panel::Scope<'_>,
 ) -> serde_json::Value {
-    let counts = eclipse_core::panel::counts(plan, tasks, queued, children, flares);
+    let counts = eclipse_core::panel::counts(plan, tasks, queued, children, flares, scope);
     // `#1183`/`#1191`: whose rows this is. The page draws one session's panel, so the scope is
     // that session — not `All`, which drew the box's ledger and made another session's old
     // failure open the section.
@@ -20454,6 +20454,7 @@ adapter = "telegram"
             &["check the tests first".to_string()],
             &st.store.children(&id).unwrap(),
             &st.store.flare_runs(PANEL_FLARES).unwrap(),
+            eclipse_core::panel::Scope::Session(Some(&id)),
         );
         assert_eq!(counts.plan, (1, 2));
         assert_eq!(counts.background, 1);
