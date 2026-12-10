@@ -329,7 +329,11 @@ fn url_password(b: &[u8], i: usize) -> Option<Hit> {
     let user_end = run(b, user_start, |c| {
         !stop(c) && !matches!(c, b':' | b'@' | b'[' | b']')
     });
-    if user_end == user_start || b.get(user_end) != Some(&b':') {
+    // The user may be empty: `scheme://:password@host` is the basic-auth form git, curl and
+    // Nexus all accept, and refusing it whole left an ordinary password in the text — the
+    // placeholder and prefix rules rescue a token of that shape, not a password (`#1425`).
+    // `run` above already stopped on the colon, so it is still the delimiter of the password.
+    if b.get(user_end) != Some(&b':') {
         return None;
     }
     let pass_start = user_end + 1;
@@ -788,6 +792,26 @@ mod tests {
             "mongodb+srv://u:p@ss@cluster0.example.net/db",
             "mongodb+srv://u:[redacted:password]@cluster0.example.net/db",
         );
+    }
+
+    /// `#1425`: the empty-user form `scheme://:password@host` is the basic-auth shape git, curl
+    /// and Nexus all accept. The rule refused a URL whose userinfo had no user in it, so an
+    /// ordinary password reached the model and the transcript while the module promised "the
+    /// password goes, the user stays".
+    #[test]
+    fn a_url_with_an_empty_user_still_loses_its_password() {
+        fires(
+            "postgres://:hunter2@db.internal:5432/app",
+            "postgres://:[redacted:password]@db.internal:5432/app",
+        );
+        fires(
+            "https://:s3cretPW@registry.corp/v2/library/nginx/manifests",
+            "https://:[redacted:password]@registry.corp/v2/library/nginx/manifests",
+        );
+        // The same URL with its placeholder already in place is untouched, and a port is not a
+        // password: no `@`, no userinfo.
+        passes("postgres://:[redacted:password]@db.internal:5432/app");
+        passes("https://db.internal:5432/app");
     }
 
     #[test]

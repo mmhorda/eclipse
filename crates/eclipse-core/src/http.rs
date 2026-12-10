@@ -104,12 +104,61 @@ pub async fn get(
     Ok(request.send().await?)
 }
 
+/// The most hops a release download may take. GitHub answers a release asset URL with a `302` to
+/// a signed CDN address by design, so one hop is normal; five is the limit this followed before.
+const MAX_HOPS: usize = 5;
+
+/// Why a `download` hop must not be made, or `Ok(())` when it may (`#1424`).
+///
+/// The URL the caller passed is the one the release document published — or the mirror its owner
+/// configured — and which host that is, is the caller's business, the same way [`Reach::Anywhere`]
+/// is. Every URL *after* it is chosen by that server, so each hop is vetted like an address a
+/// model picked: `http(s)` only, no `https`→`http` downgrade, and no loopback, LAN or link-local
+/// host. Without this a release document (or a `302 Location` on a mirror) can aim the request at
+/// `http://169.254.169.254/…`, and the SHA256 only refuses the *content* — after the request has
+/// been made, which is too late for an endpoint with a side effect on `GET`.
+fn check_hop(start: &reqwest::Url, next: &reqwest::Url) -> Result<(), String> {
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(format!(
+            "refused a redirect to {next}: only http(s) is followed"
+        ));
+    }
+    if start.scheme() == "https" && next.scheme() == "http" {
+        return Err(format!(
+            "refused a redirect from https to {next}: a downgrade to plain http"
+        ));
+    }
+    netguard::check_url_host(next).map(|_| ())
+}
+
+/// A client for one vetted hop: the name is resolved and the addresses are pinned here, so a
+/// second DNS answer cannot swap an internal address in after the check — the rule [`get`] uses.
+async fn hop_client(url: &reqwest::Url, timeout: Duration) -> Result<reqwest::Client, String> {
+    let host = netguard::check_url_host(url)?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addrs = netguard::resolve_public(&host, port, timeout).await?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host, &addrs)
+        .no_proxy();
+    // A resolver override is keyed by the string in the URL, and `check_url_host` trims a
+    // trailing dot, so both spellings are pinned (`#422`).
+    if let Some(named) = url.host_str() {
+        if named != host {
+            builder = builder.resolve_to_addrs(named, &addrs);
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 /// Stream one `GET` into a file, refusing anything over `cap` bytes.
 ///
 /// This is the only request here that follows redirects, and the reason is narrow: a release
 /// asset URL on GitHub answers `302` to a signed CDN address by design, so refusing the hop
-/// would refuse every download. What vouches for the bytes is not the host that served them —
-/// it is the SHA256 the release published, checked after this returns.
+/// would refuse every download. What vouches for the *bytes* is not the host that served them —
+/// it is the SHA256 the release published, checked after this returns — but the hop itself still
+/// has to be an address somebody would have approved, so every one is vetted and pinned.
 pub async fn download(
     raw: &str,
     timeout: Duration,
@@ -117,22 +166,53 @@ pub async fn download(
     path: &std::path::Path,
 ) -> Result<u64, String> {
     use tokio::io::AsyncWriteExt;
-    let url = reqwest::Url::parse(raw).map_err(|e| format!("{raw:?}: {e}"))?;
-    if !matches!(url.scheme(), "http" | "https") {
+    let start = reqwest::Url::parse(raw).map_err(|e| format!("{raw:?}: {e}"))?;
+    if !matches!(start.scheme(), "http" | "https") {
         return Err("only http(s) URLs are allowed".into());
     }
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|e| e.to_string())?;
     let user_agent = format!("eclipse/{}", env!("CARGO_PKG_VERSION"));
-    let mut resp = client
-        .get(url.clone())
-        .header("User-Agent", user_agent)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    // Followed by hand rather than by reqwest's policy, because a hop has to be vetted *before* it
+    // is requested and a redirect policy cannot resolve a name to see where it points (`#1424`).
+    let mut url = start.clone();
+    let mut answer = None;
+    for hop in 0..=MAX_HOPS {
+        let client = if hop == 0 {
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| e.to_string())?
+        } else {
+            hop_client(&url, timeout).await?
+        };
+        let resp = client
+            .get(url.clone())
+            .header("User-Agent", &user_agent)
+            .send()
+            .await
+            .map_err(|e| format!("{url}: {e}"))?;
+        if !resp.status().is_redirection() {
+            answer = Some(resp);
+            break;
+        }
+        if hop == MAX_HOPS {
+            return Err(format!(
+                "{url} answered {} and the {MAX_HOPS}-hop limit is reached",
+                resp.status()
+            ));
+        }
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| format!("{url} answered {} with no Location", resp.status()))?;
+        let next = url
+            .join(location)
+            .map_err(|e| format!("{url} redirected to {location:?}, which is not a URL: {e}"))?;
+        check_hop(&start, &next)?;
+        url = next;
+    }
+    let mut resp = answer.ok_or_else(|| format!("{raw} gave no answer"))?;
     if !resp.status().is_success() {
         return Err(format!("{url} answered {}", resp.status()));
     }
@@ -155,4 +235,115 @@ pub async fn download(
         .await
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(s: &str) -> reqwest::Url {
+        reqwest::Url::parse(s).unwrap()
+    }
+
+    /// `#1424`: the release document (or a mirror's `302`) names where the next request goes, and
+    /// nothing vetted it — so a document could aim the download at a LAN, loopback or link-local
+    /// address, and the SHA256 only refuses the *content* after the request has already been made.
+    #[test]
+    fn a_hop_is_vetted_before_it_is_requested() {
+        let https = url("https://github.com/o/r/releases/download/v1/t.tgz");
+        let plain = url("http://github.com/o/r/releases/download/v1/t.tgz");
+
+        // The ordinary case, and the reason redirects are followed at all: a signed CDN address.
+        check_hop(
+            &https,
+            &url("https://objects.githubusercontent.com/blob?sig=1"),
+        )
+        .unwrap();
+
+        // A downgrade to plain http.
+        let err = check_hop(&https, &url("http://mirror.example.com/x")).unwrap_err();
+        assert!(err.contains("downgrade"), "{err}");
+        // The same target is fine when nothing is being downgraded.
+        check_hop(&plain, &url("http://mirror.example.com/x")).unwrap();
+
+        // A scheme that is not http(s) at all.
+        for scheme in ["file:///etc/passwd", "ftp://mirror.example.com/x"] {
+            let err = check_hop(&plain, &url(scheme)).unwrap_err();
+            assert!(err.contains("only http(s) is followed"), "{err}");
+        }
+
+        // Loopback, link-local, and a private address written as a literal.
+        for blocked in [
+            "http://127.0.0.1:8787/api/x",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.10/t.tgz",
+            "http://localhost/t.tgz",
+        ] {
+            let err = check_hop(&plain, &url(blocked)).unwrap_err();
+            assert!(err.contains("blocked"), "{blocked}: {err}");
+        }
+    }
+
+    /// A one-shot HTTP server on a loopback port: it reads the request, writes this response, and
+    /// closes. Enough to make `download` see a redirect without a network.
+    fn serve(status: &str, headers: &[(&str, &str)]) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut head = format!("HTTP/1.1 {status}\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("Content-Length: 0\r\n\r\n");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_download_refuses_a_hop_to_a_link_local_address() {
+        let addr = serve(
+            "302 Found",
+            &[("Location", "http://169.254.169.254/latest/meta-data/")],
+        );
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("t.tgz");
+        let err = download(
+            &format!("http://{addr}/t.tgz"),
+            Duration::from_secs(5),
+            1024,
+            &path,
+        )
+        .await
+        .expect_err("a hop to a link-local address must be refused");
+        assert!(err.contains("blocked"), "{err}");
+        assert!(err.contains("169.254.169.254"), "{err}");
+        assert!(
+            !path.exists(),
+            "nothing is written for a hop that was refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_refuses_a_hop_to_a_lan_address() {
+        let addr = serve("301 Moved", &[("Location", "http://10.0.0.7/t.tgz")]);
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("t.tgz");
+        let err = download(
+            &format!("http://{addr}/t.tgz"),
+            Duration::from_secs(5),
+            1024,
+            &path,
+        )
+        .await
+        .expect_err("a hop into the LAN must be refused");
+        assert!(err.contains("blocked"), "{err}");
+        assert!(err.contains("10.0.0.7"), "{err}");
+    }
 }

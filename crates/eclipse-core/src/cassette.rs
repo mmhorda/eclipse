@@ -52,6 +52,17 @@ pub const CASSETTE_VERSION: u32 = 2;
 pub struct Cassette {
     pub version: u32,
     pub name: String,
+    /// Whether the model the run was recorded against could read a picture (`#1409`).
+    ///
+    /// A replay is the same run, so it has to answer [`ChatProvider::can_see`] the way the
+    /// recorded provider did: `vision::Choice::plan` asks before the turn is built, so a cassette
+    /// recorded against a vision model was refused before `ReplayProvider` was ever called, and
+    /// no native-vision run could be replayed.
+    ///
+    /// Absent in a cassette written before the field existed, and `false` is what that build did,
+    /// so it stays loadable: no version bump, because the field only *adds* a claim.
+    #[serde(default)]
+    pub can_see: bool,
     pub requests: Vec<RecordedRequest>,
 }
 
@@ -199,6 +210,7 @@ impl RecordingProvider {
         let cassette = Cassette {
             version: CASSETTE_VERSION,
             name: name.to_string(),
+            can_see: self.inner.can_see(),
             requests: effects,
         };
         cassette.save(path)
@@ -372,12 +384,29 @@ impl ChatProvider for ReplayProvider {
         messages: &[Message],
         tools: &[ToolSpec],
         on_delta: DeltaFn<'_>,
-        _patch: &crate::hooks::RequestPatch,
+        patch: &crate::hooks::RequestPatch,
     ) -> Result<(Message, Option<TurnUsage>)> {
-        // A recorded run was a no-patch run; a patched replay cannot be the same run. A recording
-        // carries no usage numbers, so this one is honest and says so.
+        // A recorded run was a no-patch run, and this provider cannot apply one — so refusing is
+        // the whole of the honest answer. Dropping it returned the unpatched reply, which hides a
+        // live-only patch failure and makes the model look irrational for a reason nothing in the
+        // transcript records (`#1408`); `ChatProvider`'s default refuses for the same reason.
+        if !patch.is_empty() {
+            return Err(Error::provider(format!(
+                "a cassette replay cannot apply a request patch ({} set); record the run again \
+                 with the hook that sets it, or make the hook observe only",
+                patch.describe()
+            )));
+        }
+        // A recording carries no usage numbers, so this one is honest and says so.
         let reply = self.chat_stream(messages, tools, on_delta).await?;
         Ok((reply, None))
+    }
+
+    /// The cassette's own answer (`#1409`): a replay is the recorded run, so it sees what the
+    /// provider that was recorded saw. Without this the default `false` made
+    /// `vision::Choice::plan` refuse a replayed picture turn before this provider was asked.
+    fn can_see(&self) -> bool {
+        self.cassette.can_see
     }
 }
 
@@ -534,6 +563,7 @@ mod tests {
         let replay = ReplayProvider::new(Cassette {
             version: CASSETTE_VERSION,
             name: "c".into(),
+            can_see: false,
             requests: effects,
         });
         replay.chat(&messages, &[]).await.unwrap();
@@ -551,6 +581,7 @@ mod tests {
         let cassette = Cassette {
             version: CASSETTE_VERSION,
             name: "d".into(),
+            can_see: false,
             requests: recorder.effects(),
         };
         let replay = ReplayProvider::new(cassette);
@@ -587,6 +618,7 @@ mod tests {
         let cassette = Cassette {
             version: CASSETTE_VERSION,
             name: "d".into(),
+            can_see: false,
             requests: recorder.effects(),
         };
         let replay = ReplayProvider::new(cassette);
@@ -619,6 +651,7 @@ mod tests {
         let cassette = Cassette {
             version: CASSETTE_VERSION,
             name: "e".into(),
+            can_see: false,
             requests: recorder.effects(),
         };
         assert_eq!(cassette.requests[0].reply.tool_calls.len(), 1);
@@ -654,6 +687,7 @@ mod tests {
         let cassette = Cassette {
             version: CASSETTE_VERSION,
             name: "p".into(),
+            can_see: false,
             requests: recorder.effects(),
         };
 
@@ -681,5 +715,102 @@ mod tests {
             crate::message::ImagePart::from_data_url("shot.png", &stub(png)).is_err(),
             "a stubbed part is not a data URL"
         );
+    }
+
+    /// A provider that claims vision, so a recording has something to record (`#1409`).
+    struct VisionStub;
+
+    #[async_trait]
+    impl ChatProvider for VisionStub {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            Ok(msg("a red square"))
+        }
+
+        fn can_see(&self) -> bool {
+            true
+        }
+    }
+
+    /// `#1409`: `ReplayProvider` inherited the default `can_see() == false`, so
+    /// `vision::Choice::plan` refused a replayed picture turn *before* the provider was asked,
+    /// and a run recorded against a vision model could not be replayed at all. The cassette now
+    /// carries what the recorded provider said, and the replay answers with it.
+    #[tokio::test]
+    async fn a_replay_sees_what_the_recording_could_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.cassette.json");
+        let recorder = RecordingProvider::new(Arc::new(VisionStub));
+        recorder.chat(&[Message::user("look")], &[]).await.unwrap();
+        recorder.save(&path, "v").unwrap();
+
+        let recorded = Cassette::load(&path).unwrap();
+        assert!(recorded.can_see, "the recording says what made it");
+        assert!(
+            ReplayProvider::new(recorded).can_see(),
+            "a replayed vision run is not refused for being a replay"
+        );
+
+        // A cassette written before the field existed still loads, with the answer that build
+        // gave — which is what it did.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("can_see");
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+        let old = Cassette::load(&path).unwrap();
+        assert!(!old.can_see, "an absent claim is not a claim");
+        assert!(!ReplayProvider::new(old).can_see());
+    }
+
+    /// `#1408`: a patched replay dropped the patch and returned the unpatched reply, so a
+    /// patch that only fails live was hidden and the replayed run was not the run it replayed.
+    /// It refuses instead, on the same terms as `ChatProvider`'s default.
+    #[tokio::test]
+    async fn a_patched_replay_refuses_the_patch_it_cannot_apply() {
+        let recorder = RecordingProvider::new(Arc::new(Stub {
+            replies: vec![msg("hello")],
+        }));
+        recorder.chat(&[Message::user("hi")], &[]).await.unwrap();
+        let effects = recorder.effects();
+        let sink = |_: crate::stream::Delta| {};
+        let patch = crate::hooks::RequestPatch {
+            temperature: Some(0.2),
+            ..Default::default()
+        };
+
+        let replay = ReplayProvider::new(Cassette {
+            version: CASSETTE_VERSION,
+            name: "patched".into(),
+            can_see: false,
+            requests: effects.clone(),
+        });
+        let err = replay
+            .chat_stream_patched(&[Message::user("hi")], &[], &sink, &patch)
+            .await
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("cannot apply a request patch"), "{text}");
+        assert!(
+            text.contains("temperature"),
+            "it names what was set: {text}"
+        );
+
+        // An empty patch *is* an unpatched run, and a recorded run was exactly that.
+        let replay = ReplayProvider::new(Cassette {
+            version: CASSETTE_VERSION,
+            name: "patched".into(),
+            can_see: false,
+            requests: effects,
+        });
+        let (reply, usage) = replay
+            .chat_stream_patched(
+                &[Message::user("hi")],
+                &[],
+                &sink,
+                &crate::hooks::RequestPatch::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.content.as_deref(), Some("hello"));
+        assert!(usage.is_none(), "a recording carries no usage");
     }
 }

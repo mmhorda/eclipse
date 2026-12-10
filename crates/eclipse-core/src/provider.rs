@@ -1361,6 +1361,17 @@ impl OpenAiProvider {
         for event in parser.finish() {
             acc.push_event(&event, on_delta)?;
         }
+        // `#1423`: a line that went over the ceiling was refused, so what assembled is not the
+        // reply the server sent. Refuse it as a truncated stream rather than hand back a short one.
+        if parser.truncated() {
+            return Err(Error::Provider(ProviderFailure::Truncated {
+                message: format!(
+                    "a line of the stream went over the {} MiB ceiling and the reply was refused",
+                    crate::stream::MAX_STREAM_BYTES / (1024 * 1024)
+                ),
+                streamed_chars: received,
+            }));
+        }
         let usage_body = acc.usage_body();
         let msg = acc.finish()?;
         Ok((
