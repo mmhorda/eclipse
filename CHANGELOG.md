@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-10
+
 The 0.28.5 audit sweep: 82 issues filed against one tree and closed in sixteen batches, one of
 them critical. Nothing was added. Every change is one of three things. A surface that said
 something the tree did not do — `eclipse mcp` offered for a command that needs a subcommand, a
