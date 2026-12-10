@@ -233,10 +233,45 @@ impl Store {
             let tmp = temp_beside(&working);
             match shrink(helper, &original, &tmp, ext) {
                 Ok(edge) => {
+                    // `#1397`: the copy is a second file out of the same budget, and it went in
+                    // without the original's `make_room` — so a store already near
+                    // `max_total_bytes` went over it by up to `WIRE_LIMIT_BYTES`. The question
+                    // here is not "make room for N more" but "am I still inside the budget with
+                    // this file in it": the temporary copy is in the store directory, so
+                    // `total_bytes()` has counted it since it was written.
+                    let copy_len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                    let keep = [original.as_path(), tmp.as_path()];
+                    if self.total_bytes() > self.max_total_bytes {
+                        // `keep` is the attach in progress: the original is the file the
+                        // transcript names and `tmp` is the copy being paid for, so the budget is
+                        // found by dropping other sessions' oldest files — never these two.
+                        let over = self.total_bytes() - self.max_total_bytes;
+                        if let Err(e) = self.prune_keeping(over, &keep) {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(e);
+                        }
+                    }
+                    if self.total_bytes() > self.max_total_bytes {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(format!(
+                            "the attachments on disk already hold {} MB of the {} MB budget, and \
+                             the {} KB copy for this picture does not fit — the original is kept \
+                             at {}. Raise `[attachments] max_total_bytes`, or delete a session you \
+                             no longer need",
+                            self.total_bytes() / (1024 * 1024),
+                            self.max_total_bytes / (1024 * 1024),
+                            copy_len / 1024,
+                            original.display()
+                        ));
+                    }
                     if let Err(e) = std::fs::rename(&tmp, &working) {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(format!("could not install {}: {e}", working.display()));
                     }
+                    // The helper writes with the process umask, so the copy was as readable as a
+                    // file someone else made, in a `0700` directory this store also promises is
+                    // private (`#1397`).
+                    restrict(&working, 0o600);
                     // The step's edge is a limit, not a result: a 1200 px photo shrunk at the 2048
                     // step is still 1200 px. The file itself is the answer when it can be read.
                     copy_edge = edge_of_copy(&working).unwrap_or(edge);
@@ -247,6 +282,11 @@ impl Store {
                 }
             }
         } else {
+            // `#1397`: the copy is what the LRU prune sees for a re-attached picture, so it has to
+            // age with it — otherwise a session that keeps showing the same photo has its working
+            // copy pruned before its original and the next turn has nothing to send.
+            touch(&working);
+            restrict(&working, 0o600);
             copy_edge = edge_of_copy(&working).unwrap_or(MAX_EDGE);
         }
         let working_bytes = std::fs::metadata(&working)
@@ -391,10 +431,22 @@ impl Store {
     /// Least-recently-used, not per-session: the budget is about the disk, and a session nobody has
     /// opened in a month is the right thing to lose. Returns the bytes freed.
     pub fn prune(&self, need: u64) -> Result<u64, String> {
+        self.prune_keeping(need, &[])
+    }
+
+    /// [`Store::prune`] that never deletes `keep` — the files of an attach in progress (`#1397`).
+    ///
+    /// The attach in progress is the *newest* thing in the store, so age order alone protects it
+    /// until everything older is gone; `keep` is what protects it after that, because the original
+    /// is the file the transcript names and pruning it to make room for the copy is the wrong trade.
+    fn prune_keeping(&self, need: u64, keep: &[&Path]) -> Result<u64, String> {
         let mut freed = 0;
         for (path, len, _) in self.by_age() {
             if freed >= need {
                 break;
+            }
+            if keep.contains(&path.as_path()) {
+                continue;
             }
             match std::fs::remove_file(&path) {
                 Ok(()) => freed += len,
@@ -409,13 +461,22 @@ impl Store {
 
     /// Remove every picture a session kept.
     ///
-    /// Called for the CLI's `sessions delete` and, through [`forget_beside`], from the store's own
+    /// Called for the CLI's `sessions delete` and, through [`forget_in`], from the store's own
     /// `delete` — which is what the dashboard, `sessions prune` and the API pruner all go through.
     /// Before `#774` this was reached from the CLI alone, so each of those paths deleted a
     /// transcript and left up to 2 GB of pictures behind it.
     pub fn forget(&self, session: &str) -> Result<(), String> {
-        forget_dir(&self.root, session)
+        forget_in(&self.root, session)
     }
+}
+
+/// Remove a session's pictures from a store root the caller *knows*.
+///
+/// `#1396`: this is what a caller holding the configured root calls — `SessionStore::delete`,
+/// whose store carries it since that issue. [`forget_beside`] is the guess, and on a current
+/// install the guess is wrong; this one is not a guess.
+pub fn forget_in(root: &Path, session: &str) -> Result<(), String> {
+    forget_dir(root, session)
 }
 
 /// Remove a session's pictures when all the caller knows is where the sessions live.
@@ -1564,5 +1625,172 @@ mod tests {
         assert_eq!(sanitise("", "png"), "picture.png");
         assert_eq!(sanitise("../../", "png"), "picture.png");
         assert_eq!(sanitise("my shot.PNG", "png"), "my-shot.png");
+    }
+
+    /// A `magick` stand-in: copies a prepared picture to the output name, `0644` on purpose
+    /// (`#1397`). `install -m` rather than `cp` so the mode is the test's to decide and not the
+    /// umask's, and the real shrink tool's argv is `… <from> -resize WxH> -strip [quality] <to>`,
+    /// so the destination is the last argument.
+    #[cfg(unix)]
+    fn fake_magick(dir: &Path, copy: &[u8]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let source = dir.join("copy-source.png");
+        std::fs::write(&source, copy).unwrap();
+        let script = dir.join("magick");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\ninstall -m 0644 '{}' \"$last\"\n",
+                source.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// A picture a shrink will be asked for (`keep` only derives a copy above the target) and a
+    /// small stand-in for the copy it produces.
+    #[cfg(unix)]
+    fn over_the_target() -> (Vec<u8>, Vec<u8>) {
+        let big = png(1200, 1200, [200, 30, 40]);
+        assert!(
+            big.len() > COPY_TARGET_BYTES,
+            "the fixture has to be over the target: {} bytes",
+            big.len()
+        );
+        (big, png(96, 96, [7, 8, 9]))
+    }
+
+    /// `#1397`: the working copy is the second file out of the same budget, so it makes room for
+    /// itself like the original does — the oldest other file goes, and the store stays inside
+    /// `max_total_bytes` instead of going over by up to `WIRE_LIMIT_BYTES`.
+    #[cfg(unix)]
+    #[test]
+    fn the_working_copy_is_paid_for_out_of_the_budget() {
+        let (big, copy) = over_the_target();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("attachments");
+        // An older session's file, written first so it is what LRU spends, and big enough to cover
+        // what the copy puts the store over by.
+        // 64 KB: comfortably more than the half-copy the store is over by, so freeing it is
+        // enough and the assertion is about the budget rule rather than about the exact sizes.
+        let old_bytes = vec![b'x'; 64 * 1024];
+        let old = Store::new(root.clone(), u64::MAX)
+            .keep_file("old", "note.txt", "text/plain", &old_bytes)
+            .unwrap();
+        let old_len = std::fs::metadata(&old.path).unwrap().len();
+        // Room for the original and the older file, and half of the copy.
+        let budget = big.len() as u64 + old_len + copy.len() as u64 / 2;
+        let store = Store::new(root.clone(), budget)
+            .with_helper(Some(Helper::Magick(fake_magick(dir.path(), &copy))));
+        let kept = store
+            .keep("s1", "photo.png", "image/png", &big)
+            .unwrap_or_else(|why| panic!("{why}"));
+        assert!(
+            kept.resized,
+            "the copy is the second file this test is about"
+        );
+        assert!(
+            !old.path.exists(),
+            "the budget was found by pruning the oldest file"
+        );
+        assert!(
+            store.total_bytes() <= budget,
+            "the store is {} bytes against a {budget} byte budget",
+            store.total_bytes()
+        );
+        assert!(kept.original.exists() && kept.working.exists());
+    }
+
+    /// `#1397`: when the budget cannot hold the copy even after everything else is pruned, the
+    /// copy is refused and the **original** stays — it is the file the transcript names, and the
+    /// model can still be pointed at it.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_fit_leaves_the_original_alone() {
+        let (big, copy) = over_the_target();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("attachments");
+        let budget = big.len() as u64 + copy.len() as u64 / 2;
+        let store = Store::new(root.clone(), budget)
+            .with_helper(Some(Helper::Magick(fake_magick(dir.path(), &copy))));
+        let why = store
+            .keep("s1", "photo.png", "image/png", &big)
+            .expect_err("the copy cannot fit, and nothing may be pruned to force it");
+        assert!(why.contains("original is kept at"), "{why}");
+        assert!(
+            store.total_bytes() <= budget,
+            "the store is {} bytes against a {budget} byte budget",
+            store.total_bytes()
+        );
+        let kept: Vec<_> = std::fs::read_dir(root.join("s1"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(
+            kept.len(),
+            1,
+            "the original, and no half-installed copy: {kept:?}"
+        );
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), big);
+    }
+
+    /// `#1397`: the copy is `0600` like the original. The helper writes it with the process umask,
+    /// so it was world-readable in a store whose whole promise is "private".
+    #[cfg(unix)]
+    #[test]
+    fn the_working_copy_is_private_like_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let (big, copy) = over_the_target();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("attachments"), u64::MAX)
+            .with_helper(Some(Helper::Magick(fake_magick(dir.path(), &copy))));
+        let kept = store.keep("s1", "photo.png", "image/png", &big).unwrap();
+        assert!(kept.resized);
+        let mode = std::fs::metadata(&kept.working)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the copy at {}", kept.working.display());
+    }
+
+    /// `#1397`: re-attaching a picture that is already shrunk touches the copy as well as the
+    /// original, so the LRU prune cannot take the working copy out from under the session that
+    /// keeps showing it.
+    #[cfg(unix)]
+    #[test]
+    fn re_attaching_ages_the_working_copy_with_the_original() {
+        let (big, copy) = over_the_target();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("attachments"), u64::MAX)
+            .with_helper(Some(Helper::Magick(fake_magick(dir.path(), &copy))));
+        let kept = store.keep("s1", "photo.png", "image/png", &big).unwrap();
+        // The copy a week old, so a touch is visible as a difference.
+        let a_week_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&kept.working)
+            .unwrap()
+            .set_modified(a_week_ago)
+            .unwrap();
+        let aged = std::fs::metadata(&kept.working)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(aged < std::time::SystemTime::now() - std::time::Duration::from_secs(86_400));
+
+        let again = store.keep("s1", "photo.png", "image/png", &big).unwrap();
+        assert_eq!(again.working, kept.working);
+        let after = std::fs::metadata(&kept.working)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(
+            after > aged,
+            "the copy's clock moved with the re-attach: {after:?} vs {aged:?}"
+        );
     }
 }

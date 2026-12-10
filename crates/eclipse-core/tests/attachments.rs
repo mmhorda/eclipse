@@ -326,3 +326,52 @@ async fn the_store_says_where_the_originals_are() {
     assert!(fx.root.starts_with(fx.dir.path()));
     drop(fx.dir);
 }
+
+/// `#1396`: the store the agent builds knows where the pictures live, so deleting a session takes
+/// them with it.
+///
+/// This is the end of the path that was broken: `sessions prune` and the hourly API sweep both go
+/// through `SessionStore::delete`, which until this fix guessed that the store was a sibling of
+/// `<state>/sessions` — the pre-`#1349` layout, which no current install has.
+#[tokio::test]
+async fn deleting_a_session_takes_its_pictures_with_it() {
+    let fx = fixture().await;
+    let picture = png(120, 90);
+    let part = ImagePart::from_data_url(
+        "shot.png",
+        &eclipse_core::message::data_url("image/png", &picture),
+    )
+    .unwrap();
+    let opts = RunOptions {
+        images: vec![part],
+        ..Default::default()
+    };
+    fx.agent
+        .run_with(
+            Some("s1"),
+            "what is in this picture?",
+            &AllowAll,
+            &|_| {},
+            &opts,
+        )
+        .await
+        .expect("the turn runs");
+    let session_dir = fx.root.join("s1");
+    assert!(
+        session_dir.is_dir(),
+        "the picture was kept under the workspace"
+    );
+    assert!(
+        !fx.root
+            .starts_with(fx.dir.path().join("home").join(".eclipse")),
+        "the store is not the legacy sibling of the session directory"
+    );
+
+    fx.agent.store().delete("s1").expect("the delete lands");
+    assert!(
+        !session_dir.exists(),
+        "the pictures went with the session: {}",
+        session_dir.display()
+    );
+    drop(fx.dir);
+}
