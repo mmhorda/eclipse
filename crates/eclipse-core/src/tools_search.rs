@@ -480,6 +480,15 @@ fn search_content(
         if per_file {
             // Page by file, not by match: `hits.len()` has nothing to do with which file
             // page the caller is on. The match counter is for `content` mode only.
+            //
+            // `#1369`: one line per file is still a line the registry can cut in half. This branch
+            // had no budget check at all, so `files_only`/`count` with a large `limit` grew past
+            // `max_bytes` and the answer came back truncated mid-path instead of stopping here and
+            // naming the cap.
+            if out.len() >= budget {
+                capped = true;
+                break 'files;
+            }
             if files_printed >= query.offset + query.limit {
                 break 'files;
             }
@@ -688,6 +697,44 @@ mod tests {
         assert!(!narrow.contains("b.md"), "{narrow}");
         assert!(narrow.contains("a.rs:2"), "{narrow}");
         assert!(narrow.contains("c.rs:1"), "{narrow}");
+    }
+
+    /// `#1369`: `files_only` and `count` print one line per file, and that branch never looked at
+    /// the byte budget — the answer grew until the registry cut it mid-path against
+    /// `[output truncated]`. A page has to stop on a whole line and say which cap it hit.
+    #[tokio::test]
+    async fn a_files_only_page_stops_at_the_byte_cap_instead_of_being_cut() {
+        let dir = tempdir_lite::Dir::new();
+        for i in 0..40 {
+            let name = format!("needle-{i:02}-in-a-name-long-enough-to-fill-a-whole-line.rs");
+            std::fs::write(dir.path().join(name), "needle\n").unwrap();
+        }
+        let out = SearchFiles::new(dir.path().to_path_buf(), 400)
+            .call(json!({"pattern": "needle", "output_mode": "files_only", "limit": 5000}))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("output reached the 400-byte cap"),
+            "the cap is reported rather than hit behind the caller's back: {out}"
+        );
+        assert!(
+            !out.contains("output truncated"),
+            "no line is cut in half: {out}"
+        );
+        assert!(
+            out.len() <= 400,
+            "the page stays inside the budget it was given: {} bytes, {out}",
+            out.len()
+        );
+        // `count` pages by file too, and had the same hole.
+        let counted = SearchFiles::new(dir.path().to_path_buf(), 400)
+            .call(json!({"pattern": "needle", "output_mode": "count", "limit": 5000}))
+            .await
+            .unwrap();
+        assert!(
+            counted.contains("output reached the 400-byte cap"),
+            "{counted}"
+        );
     }
 
     #[tokio::test]

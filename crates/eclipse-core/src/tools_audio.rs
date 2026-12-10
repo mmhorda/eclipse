@@ -343,15 +343,7 @@ impl Tool for SpeakTool {
             "part{}",
             crate::token::random_hex(4).unwrap_or_else(|_| "0001".into())
         ));
-        tokio::fs::write(&temp, &audio_bytes)
-            .await
-            .map_err(|e| ToolError::Failed(format!("cannot write `{display_path}`: {e}")))?;
-        if let Err(e) = tokio::fs::rename(&temp, &dest).await {
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(ToolError::Failed(format!(
-                "cannot write `{display_path}`: {e}"
-            )));
-        }
+        land_bytes(&temp, &dest, &audio_bytes, &display_path).await?;
 
         let duration_label = match duration_seconds(&audio_bytes) {
             Some(secs) => format!("{secs:.1}s"),
@@ -374,6 +366,51 @@ impl Tool for SpeakTool {
             "wrote `{display_path}` ({} bytes, {duration_label}{container_note})",
             audio_bytes.len()
         ))
+    }
+}
+
+/// Write `bytes` to `dest` through `temp`, then rename it into place.
+///
+/// `#1370`: every way out of this removes `temp`, and it is a guard's job rather than an error
+/// arm's. `fs::write` creates the file *before* it can fail — a full disk leaves a truncated
+/// `.part<hex>` beside the answer — and a dropped future never reaches an error arm at all. One
+/// rule covers the write error, the rename error and a cancel, which is why the rename arm no
+/// longer has a removal of its own.
+async fn land_bytes(
+    temp: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    display: &str,
+) -> Result<(), ToolError> {
+    let mut part = PartFile {
+        path: temp,
+        armed: true,
+    };
+    tokio::fs::write(temp, bytes)
+        .await
+        .map_err(|e| ToolError::Failed(format!("cannot write `{display}`: {e}")))?;
+    if let Err(e) = tokio::fs::rename(temp, dest).await {
+        return Err(ToolError::Failed(format!("cannot write `{display}`: {e}")));
+    }
+    part.armed = false;
+    Ok(())
+}
+
+/// A `.part<hex>` sibling that is deleted when dropped, unless the bytes landed.
+///
+/// The unlink is synchronous because a `Drop` cannot await one: it is a single syscall on a file
+/// this task has just written, and the alternative — an async cleanup nobody is guaranteed to
+/// reach — is the bug it exists to fix.
+struct PartFile<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl Drop for PartFile<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.path);
+        }
     }
 }
 
@@ -725,6 +762,36 @@ mod tests {
         assert!(req_str.contains("\"model\":\"kokoro\""), "{req_str}");
         assert!(req_str.contains("\"input\":\"hello world\""), "{req_str}");
         assert!(req_str.contains("\"response_format\":\"wav\""), "{req_str}");
+    }
+
+    /// `#1370`: a write that fails leaves no `.part<hex>` sibling behind.
+    ///
+    /// `fs::write` opens the file before it can fail, so the failure path has to clean up or the
+    /// workspace keeps a truncated temp file beside an answer that was never written. `/dev/full` is
+    /// the one place a real write really does fail after the open has succeeded — `ENOSPC` on
+    /// `write`, which is what a full disk does — and a symlink at the temp path is how this test
+    /// reaches it: the name is a random `.part<hex>`, so a caller cannot pre-create the file the
+    /// tool is about to pick.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_write_leaves_no_part_file_behind() {
+        let ws = tempfile::tempdir().unwrap();
+        let temp = ws.path().join("reply.partdeadbeef");
+        let dest = ws.path().join("reply.wav");
+        std::os::unix::fs::symlink("/dev/full", &temp).unwrap();
+
+        let err = land_bytes(&temp, &dest, b"RIFF....WAVE", "reply.wav")
+            .await
+            .expect_err("a write to /dev/full does not land");
+        assert!(
+            err.to_string().contains("cannot write `reply.wav`"),
+            "the sentence names the file the caller asked for: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&temp).is_err(),
+            "the .part file is gone, not left in the workspace"
+        );
+        assert!(!dest.exists(), "and nothing was renamed into place");
     }
 
     #[tokio::test]
