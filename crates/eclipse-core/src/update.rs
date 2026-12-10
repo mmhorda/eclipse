@@ -729,7 +729,12 @@ impl Watch {
             .ok()
             .flatten();
         let cache = UpdateCache::load(&self.state.join(CACHE_FILE));
-        let behind = marker.as_ref().and_then(|m| behind(m, &cache));
+        // The same memo `read` uses: a dashboard tab polls this once a second, and a fresh
+        // `NewsMemo` per call means a `git merge-base` per call — the freeze the memo exists to
+        // prevent (#1431, #772).
+        let behind = marker
+            .as_ref()
+            .and_then(|m| behind_with(m, &cache, &self.news));
         let fresh = now_secs.saturating_sub(cache.checked_at) <= STALE_AFTER_SECS;
         Snapshot {
             installed: behind
@@ -1450,6 +1455,56 @@ mod tests {
         assert!(
             behind_with(&marker, &cache, &NewsMemo::default()).is_some(),
             "a fresh memo asks again, and without a checkout the answer is news"
+        );
+    }
+
+    /// `#1431`: the dashboard's `Snapshot` built a fresh `NewsMemo` for every call, so an open tab
+    /// paid a `git merge-base` per poll while `Watch::read` paid one — the freeze `NewsMemo` exists
+    /// to prevent (#772). Same shape as the memo test above: the checkout that produced the answer
+    /// is gone, so a second `git` run would answer "news".
+    #[test]
+    fn a_snapshot_reads_the_answer_the_watch_already_has() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let old = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+        let new = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let state = state_of(home.path());
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join(MARKER_FILE),
+            format!(
+                r#"{{"channel":"source","prefix":"/x","workspace":"{}","commit":"{new}","installed_at":"t"}}"#,
+                repo.path().display()
+            ),
+        )
+        .unwrap();
+        let now = now_secs();
+        write_cache(home.path(), &old, now);
+        let cfg = UpdateConfig {
+            check: UpdateCheck::Daily,
+            track: Track::Release,
+            remote: None,
+            releases: None,
+        };
+
+        let watch = Watch::at(state.clone(), &cfg);
+        assert!(
+            watch.read().is_none(),
+            "the checkout shows the install already contains what the answer calls latest"
+        );
+        std::fs::remove_dir_all(repo.path()).unwrap();
+
+        assert!(
+            !watch.snapshot(now).behind,
+            "a poll is the same question `read` answered, and must not ask git again"
+        );
+        assert!(
+            Watch::at(state, &cfg).snapshot(now).behind,
+            "a watch with no answer in hand does ask, and without a checkout the answer is news"
         );
     }
 

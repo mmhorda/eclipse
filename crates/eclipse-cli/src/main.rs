@@ -1023,6 +1023,22 @@ fn owes_another_go_turn(outcome: &Result<PromptOutcome>) -> bool {
     matches!(outcome, Ok(PromptOutcome::Replied { .. }))
 }
 
+/// Whether a reply is painted as markdown.
+///
+/// `[cli] markdown` can turn rendering *off*; it cannot turn a terminal on, and it cannot turn
+/// escape codes back on either. The renderer this gates emits ANSI SGR unconditionally
+/// (`markdown::render`), so what decides whether escapes are wanted is exactly what decides
+/// colour — a terminal, with `NO_COLOR` unset, or `[cli] color` saying otherwise, which is an
+/// instruction. A pipe therefore gets the raw `**` and `#` however the config speaks (#1415), and
+/// `NO_COLOR` keeps meaning no escapes, which is what the manual and `markdown`'s own module doc
+/// both promise. Unset follows colour: the older rule, unchanged.
+fn markdown_on(pref: Option<bool>, out: Style) -> bool {
+    match pref {
+        Some(on) => on && out.color,
+        None => out.color,
+    }
+}
+
 /// Cancel the current run on Ctrl-C; a second Ctrl-C exits immediately (a run whose tool
 /// ignores cancellation must never trap the terminal).
 fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
@@ -1032,9 +1048,30 @@ fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
         }
         cancel.cancel();
         if tokio::signal::ctrl_c().await.is_ok() {
-            std::process::exit(130);
+            leave_now();
         }
     })
+}
+
+/// Leave at once, with the terminal as this process found it.
+///
+/// The second Ctrl-C exists because a tool can ignore cancellation, so it must not go looking for
+/// a graceful path: `process::exit` is the point of it. What it may not skip is the terminal —
+/// `approve`'s menu holds raw mode with the cursor hidden behind a `Drop` guard
+/// (`approve::Restore`), and an exit that never unwinds leaves the shell it returns to in exactly
+/// that state (#1417). These are the two writes that guard makes, made here because no guard runs
+/// on this path.
+fn leave_now() -> ! {
+    leave_now_with(&mut std::io::stderr(), || std::process::exit(130))
+}
+
+/// `leave_now`, with the stream and the exit handed in: what a process puts back before it leaves
+/// is testable this way, and no test can survive the `process::exit` itself.
+fn leave_now_with<E: FnOnce() -> std::convert::Infallible>(err: &mut dyn Write, exit: E) -> ! {
+    let _ = ratatui::crossterm::terminal::disable_raw_mode();
+    let _ = write!(err, "{}", ratatui::crossterm::cursor::Show);
+    let _ = err.flush();
+    match exit() {}
 }
 
 fn moves_the_legacy_layout(command: &Option<Cmd>) -> bool {
@@ -1221,7 +1258,7 @@ async fn run_prompt(
     // Markdown is on by default only where colour is: in a pipe, `#` and `*` are the
     // characters the reader wants, not italics that were silently dropped.
     let printer =
-        EventPrinter::new(err_style).with_markdown(cfg.cli.markdown.unwrap_or(out_style.color));
+        EventPrinter::new(err_style).with_markdown(markdown_on(cfg.cli.markdown, out_style));
     // Usage is data for the status line, not output: collect it, print nothing here.
     let samples = std::sync::Mutex::new(Vec::new());
     let sink = |e: AgentEvent| {
@@ -5517,8 +5554,7 @@ async fn real_main() -> Result<()> {
             let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
             // Markdown is for a person reading; `eclipse approve … | …` was getting ANSI escapes on
             // stdout because this printer was built from stderr's style (#591).
-            let printer =
-                EventPrinter::new(out).with_markdown(cfg.cli.markdown.unwrap_or(out.color));
+            let printer = EventPrinter::new(out).with_markdown(markdown_on(cfg.cli.markdown, out));
             let sink = |e: AgentEvent| printer.handle(&e);
             let cancel = Cancel::new();
             let watcher = watch_for_interrupt(cancel.clone());
@@ -6904,5 +6940,69 @@ mod tests {
             Some(ReplStep::Say(_))
         ));
         assert!(session.is_none());
+    }
+
+    /// `#1415`: `[cli] markdown = true` turned the ANSI renderer on for a pipe. The renderer emits
+    /// SGR unconditionally, so the setting alone cannot decide it — what it can do is turn
+    /// rendering off. Escapes need the same conditions colour does: a terminal, and `NO_COLOR`
+    /// unset (or `[cli] color` saying otherwise). That is the rule `docs/USER.md` and
+    /// `markdown.rs`'s own module doc both state.
+    #[test]
+    fn markdown_never_escapes_a_pipe_however_the_config_speaks() {
+        let pipe = Style {
+            color: false,
+            tty: false,
+        };
+        let colour_tty = Style {
+            color: true,
+            tty: true,
+        };
+        let no_colour_tty = Style {
+            color: false,
+            tty: true,
+        };
+
+        assert!(
+            !markdown_on(Some(true), pipe),
+            "`markdown = true` into `| cat` must stay characters, not escapes"
+        );
+        assert!(
+            markdown_on(Some(true), colour_tty),
+            "an explicit on where escapes are wanted leaves rendering alone"
+        );
+        assert!(
+            !markdown_on(Some(true), no_colour_tty),
+            "`NO_COLOR` still means no escapes, which is what the manual says"
+        );
+        assert!(!markdown_on(Some(false), colour_tty));
+        assert!(
+            !markdown_on(None, no_colour_tty),
+            "unset follows colour, as it always did"
+        );
+        assert!(markdown_on(None, colour_tty));
+        assert!(!markdown_on(None, pipe));
+    }
+
+    /// `#1417`: the second Ctrl-C leaves without unwinding — that is the whole point of it — so
+    /// `approve`'s `Restore` guard never runs and a menu's raw mode and hidden cursor stayed in the
+    /// shell the process returned to. The exit is a caught panic here: what the path puts back
+    /// *before* it leaves is the thing under test, and no test survives `process::exit`.
+    #[test]
+    fn a_second_ctrl_c_hands_the_terminal_back_before_it_leaves() {
+        struct Leaving;
+        let mut shown: Vec<u8> = Vec::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            leave_now_with(&mut shown, || std::panic::panic_any(Leaving))
+        }));
+        let left = caught.expect_err("the path leaves instead of returning");
+        assert!(
+            left.downcast_ref::<Leaving>().is_some(),
+            "the leave has to reach the exit it was handed"
+        );
+        let shown = String::from_utf8_lossy(&shown);
+        assert!(
+            shown.contains("\x1b[?25h"),
+            "the cursor has to come back, or the shell it leaves cannot type: {shown:?}"
+        );
     }
 }
