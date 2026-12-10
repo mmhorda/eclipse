@@ -401,6 +401,35 @@ pub fn save(root: &Path, recipe: &Recipe) -> Result<PathBuf, VerifyError> {
     }
 }
 
+/// The bodies of the inline `<script>` elements of an HTML document, in source order.
+///
+/// A tag may carry attributes — `type="module"`, `src="app.js"` — and its body still begins after
+/// the tag's own `>`, so the arm cannot be decided by the bare prefix `<script` (`#1375`). An
+/// element with a `src` has no body, and no body is not a script to parse.
+fn inline_scripts(html: &str) -> Vec<&str> {
+    const OPEN: &str = "<script";
+    const CLOSE: &str = "</script>";
+    let mut bodies = Vec::new();
+    let mut from = 0;
+    while let Some(at) = html[from..].find(OPEN).map(|i| from + i) {
+        let Some(gt) = html[at..].find('>') else {
+            break;
+        };
+        let body = at + gt + 1;
+        // Only the closing tag ends a body; a `</script>` inside a JavaScript string is not one in
+        // HTML parsing either.
+        let Some(end) = html[body..].find(CLOSE) else {
+            break;
+        };
+        let text = &html[body..body + end];
+        if !text.trim().is_empty() {
+            bodies.push(text);
+        }
+        from = body + end + CLOSE.len();
+    }
+    bodies
+}
+
 /// Propose a recipe for a tree, or `None`.
 ///
 /// Detection is deliberately small and never writes. Each arm below is a shape that can be
@@ -457,8 +486,10 @@ pub fn detect(root: &Path) -> Option<Recipe> {
     if let Ok(html) = std::fs::read_to_string(root.join("index.html")) {
         // A page with no inline script has nothing to parse. Proposing a build that would fail on
         // `None.group()` reports "does not pass" about a perfectly good document, so this arm
-        // proposes nothing and says why.
-        if !html.contains("<script") {
+        // proposes nothing and says why. `<script src=…>` is the common case of "no body", not an
+        // edge: the arm used to decide on the bare prefix `<script`, and then propose a build whose
+        // regex only matched a literal `<script>` tag (`#1375`).
+        if inline_scripts(&html).is_empty() {
             return Some(Recipe {
                 name: "Static HTML (no inline script)".into(),
                 kind: "static-html".into(),
@@ -478,9 +509,14 @@ pub fn detect(root: &Path) -> Option<Recipe> {
             // Parse the inline script. This is the only syntax gate a single file has, and it is
             // not evidence of behaviour — which is why `test` stays empty and the report says
             // unverified until the project commits a smoke harness.
+            //
+            // The tag may carry attributes and there may be more than one script, so the extraction
+            // takes every `<script …>…</script>` body and joins them; a body-less element
+            // (`src`, or an empty tag) contributes nothing and never leaves the group empty, which
+            // is the `None.group()` crash this recipe used to hand back (`#1375`).
             build: vec!["python3 -c \"import re;h=open('index.html').read();\
-                 m=re.search(r'<script>(.*?)</script>',h,re.S);\
-                 open('/tmp/eclipse-verify-app.js','w').write(m.group(1))\" \
+                 b=[s for s in re.findall(r'<script\\b[^>]*>(.*?)</script>',h,re.S) if s.strip()];\
+                 open('/tmp/eclipse-verify-app.js','w').write('\\n'.join(b))\" \
                  && node --check /tmp/eclipse-verify-app.js"
                 .into()],
             evidence: vec![
@@ -866,6 +902,12 @@ fn serve(
     if let Some(errors) = errors {
         cmd.stderr(Stdio::from(errors));
     }
+    // `#1378`: a recipe is the project's own command, run for the project and not for Eclipse, so it
+    // gets the scrubbed child environment. Inherited, it carried whatever this process holds — a
+    // provider key, `GITHUB_TOKEN`, the lot — into a third-party build or test script that has no
+    // use for any of it. The commands still need `PATH`, which `childenv` supplies from the login
+    // floor rather than from this process (`#1109`).
+    crate::childenv::scrub(&mut cmd);
     // Its own process group, so teardown reaches the server a shell started and did not wait for.
     // Killing the shell alone leaves a listening orphan behind.
     #[cfg(unix)]
@@ -1029,8 +1071,10 @@ fn teardown(server: Server, phases: &mut [PhaseOutcome]) {
     } = server;
     // A server that died while the phases ran explains itself better than a status code does, and
     // its last line is the part a person reads.
+    let mut exit: Option<std::process::ExitStatus> = None;
     let note = match child.try_wait() {
         Ok(Some(status)) => {
+            exit = Some(status);
             let tail = tail_of(&log);
             let last = tail.lines().rev().find(|line| !line.trim().is_empty());
             format!(
@@ -1049,6 +1093,13 @@ fn teardown(server: Server, phases: &mut [PhaseOutcome]) {
         }
     };
     if let Some(row) = phases.iter_mut().rev().find(|p| p.phase == Phase::Start) {
+        // `#1379`: a note is not a verdict. The phase said `pass` when the server answered, and a
+        // server that then exited non-zero did not keep the promise that phase made — so the row
+        // fails, and `Report::conclude` cannot return `pass` over it.
+        if let Some(status) = exit.filter(|s| !s.success()) {
+            row.verdict = Verdict::Fail;
+            row.exit_code = status.code();
+        }
         let entry = row.note.get_or_insert_with(String::new);
         if !entry.is_empty() {
             entry.push_str("; ");
@@ -1098,6 +1149,10 @@ fn execute(root: &Path, phase: Phase, command: &str, timeout: Duration) -> Phase
         .current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // `#1378`: the same scrubbed baseline the `start` phase gets, for the same reason — see the
+    // comment in `serve`. A `cargo test` or an `npm run test` in somebody's recipe is not the agent
+    // and has no business reading the agent's provider keys.
+    crate::childenv::scrub(&mut cmd);
     // Its own process group, exactly as `serve` does above and for the same reason (`#1275`: the
     // comment there is the one that applies). A `cargo test`, an `npm run dev` or any `sh -c`
     // grandchild is in this group, so teardown can reach it; killing the shell alone leaves the
@@ -1949,6 +2004,173 @@ mod tests {
         assert!(
             !file.recipe.test.is_empty(),
             "the point of the example is a test command"
+        );
+    }
+
+    /// `#1378`: a recipe's command is run for the project, not for Eclipse. Inherited, the child had
+    /// everything this process holds — provider keys, `GITHUB_TOKEN` — and a third-party build or
+    /// test script has no use for any of it. `childenv` is the one list of what a child inherits.
+    #[test]
+    fn a_recipe_command_does_not_inherit_this_processs_environment() {
+        let root = scratch("childenv");
+        std::env::set_var("VERIFY_EXEC_PARENT_SECRET", "sk-not-for-the-recipe");
+        let outcome = execute(
+            &root,
+            Phase::Test,
+            "test -z \"$VERIFY_EXEC_PARENT_SECRET\"",
+            Duration::from_secs(30),
+        );
+        std::env::remove_var("VERIFY_EXEC_PARENT_SECRET");
+        assert_eq!(
+            outcome.verdict,
+            Verdict::Pass,
+            "the command was handed this process's environment: {:?} {:?}",
+            outcome.exit_code,
+            outcome.note
+        );
+    }
+
+    /// `#1378` again, on the other spawn site: a server a recipe declares is that project's own
+    /// process, so it gets the scrubbed environment too.
+    #[test]
+    fn a_started_server_does_not_inherit_this_processs_environment() {
+        let root = scratch("serve-childenv");
+        let port = free_port();
+        std::env::set_var("VERIFY_SERVE_PARENT_SECRET", "sk-not-for-the-server");
+        let recipe = Recipe {
+            name: "scrubbed".into(),
+            build: vec!["true".into()],
+            test: vec!["true".into()],
+            // `exit 9` when the variable is there: the shell is all that has to work for the phase
+            // to fail, so a red run says which way it went and not that a server was slow.
+            start: Some(format!(
+                "test -z \"$VERIFY_SERVE_PARENT_SECRET\" || exit 9; \
+                 exec python3 -m http.server {port} --bind 127.0.0.1"
+            )),
+            port: Some(port),
+            ..Recipe::default()
+        };
+        let opts = Options {
+            ready_timeout: Duration::from_secs(15),
+            ..Options::default()
+        };
+        let report = run(&root, &recipe, &opts);
+        std::env::remove_var("VERIFY_SERVE_PARENT_SECRET");
+        let start = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Start)
+            .expect("the phase is reported");
+        assert_eq!(
+            start.verdict,
+            Verdict::Pass,
+            "the server was started with this process's environment: {start:?}"
+        );
+    }
+
+    /// `#1375`: the arm was decided by the bare prefix `<script`, while its build only matched a
+    /// literal `<script>` tag — so a page whose script carried an attribute crashed the extraction
+    /// with `None.group()` and was reported as failing.
+    #[test]
+    fn a_script_tag_with_attributes_is_parsed_rather_than_crashing_the_build() {
+        let root = scratch("static-attributes");
+        std::fs::write(
+            root.join("index.html"),
+            "<!DOCTYPE html><html><body><script type=\"module\">const a = 1;</script>\
+             </body></html>",
+        )
+        .unwrap();
+        let proposed = detect(&root).expect("a single-file app is a recognised shape");
+        let report = run(&root, &proposed, &Options::default());
+        let build = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Build)
+            .expect("the parse arm proposes a build");
+        assert!(
+            !build.output_tail.contains("NoneType"),
+            "the extraction matched nothing and crashed on it: {:?}",
+            build.output_tail
+        );
+        assert_eq!(
+            build.verdict,
+            Verdict::Pass,
+            "a script with an attribute is still a script: {:?}",
+            build.output_tail
+        );
+    }
+
+    /// `#1375`: an external script has no body, so the honest answer is "there is nothing here to
+    /// parse" — not a build that fails a page which is perfectly fine.
+    #[test]
+    fn a_page_whose_only_script_is_external_has_nothing_to_parse() {
+        let root = scratch("static-external");
+        std::fs::write(
+            root.join("index.html"),
+            "<!DOCTYPE html><html><head><script src=\"app.js\"></script></head></html>",
+        )
+        .unwrap();
+        let proposed = detect(&root).expect("a single-file app is a recognised shape");
+        assert!(
+            proposed.build.is_empty(),
+            "an external script is not a body to check: {:?}",
+            proposed.build
+        );
+        assert!(
+            proposed.evidence.iter().any(|e| e.contains("no inline")),
+            "the report has to say why nothing is proposed: {:?}",
+            proposed.evidence
+        );
+    }
+
+    /// `#1379`: `teardown` noted the exit code and left the phase `pass`, so a run whose declared
+    /// server crashed mid-test still concluded `pass`. The note is not the verdict.
+    #[test]
+    fn a_server_that_exits_non_zero_during_the_phases_fails_the_run() {
+        let root = scratch("start-dies");
+        let port = free_port();
+        let recipe = Recipe {
+            name: "dies".into(),
+            build: vec!["true".into()],
+            // Answers on the port, then dies while the test phase is still running.
+            start: Some(format!(
+                "python3 -c \"import socket,time;s=socket.socket();\
+                 s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);\
+                 s.bind(('127.0.0.1',{port}));s.listen(8);time.sleep(1.5);raise SystemExit(3)\""
+            )),
+            port: Some(port),
+            test: vec!["sleep 3".into()],
+            ..Recipe::default()
+        };
+        let report = run(&root, &recipe, &Options::default());
+        let start = report
+            .phases
+            .iter()
+            .find(|p| p.phase == Phase::Start)
+            .expect("the phase is reported");
+        assert!(
+            start
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already exited (code 3)"),
+            "the note has to name what happened: {:?}",
+            start.note
+        );
+        assert_eq!(
+            start.verdict,
+            Verdict::Fail,
+            "a server that exited non-zero did not pass: {start:?}"
+        );
+        assert_eq!(
+            start.exit_code,
+            Some(3),
+            "the row carries the code that was observed"
+        );
+        assert_eq!(
+            report.verdict,
+            Verdict::Fail,
+            "the report may not conclude pass over a start that died"
         );
     }
 }
