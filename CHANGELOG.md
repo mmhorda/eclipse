@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.29.1] — 2026-12-10
+
+### Fixed
+
+- The Telegram lane's `/new` confirmation is a card in the lane's own grammar — a `🆕` header,
+  `✅ Start a new session` / `⛔ Cancel` — and the read-out that replaces it is a welcome card with
+  its type glyph, a blank line after the header and the facts under it. It ends there: the welcome
+  no longer offers a `Models` step, so approval is the whole interaction, model choice stays
+  `/model`'s job, and the picker's bare `model: … config.toml is not touched` line is out of that
+  flow (`#1476`).
+
 ## [0.29.0] — 2026-12-10
 
 The 0.28.5 audit sweep: 82 issues filed against one tree and closed in sixteen batches, one of
