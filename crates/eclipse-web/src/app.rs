@@ -7848,6 +7848,12 @@ async fn chat(
         images: pictures,
         // The queue `POST /api/runs/:id/steer` fills while this turn is streaming (`#646`).
         steer,
+        // `#1344`: the answer ends the page's turn; the memory write the run has already sent is
+        // its own. A page that closes once the answer is painted is not a person cancelling a
+        // write, and this stream is the one place where the two used to be the same signal — the
+        // body is dropped at the next keepalive, which cancelled the run two seconds before the
+        // bank finished storing what it had already received.
+        retain_in_background: true,
     };
     // `#264`: the denominator and the tripwire are facts about the run, not about a turn, so they
     // are read once, here — before the agent is moved into the task. Each `stats` event then hands

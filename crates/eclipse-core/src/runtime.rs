@@ -186,6 +186,14 @@ pub struct RunOptions {
     /// what it finds as ordinary `user` rows. Empty for every front with no keyboard, which is
     /// what `RunOptions::default()` gives: `eclipse run`, cron and the gateway never fill it.
     pub steer: crate::steer::Steer,
+    /// `#1344`: whether the settled memory write is part of the run the front waits for.
+    ///
+    /// Off by default, which is what a process that ends with its turn wants: `eclipse run` exits
+    /// as soon as the run returns, and a retain still in flight would go with it. On for a front
+    /// whose process outlives the answer: the dashboard's stream has no way to reattach, so a page
+    /// that closes while the bank is thinking must not be what cancels a write the turn already
+    /// sent — and the answer, not the bookkeeping behind it, is what that page is waiting for.
+    pub retain_in_background: bool,
 }
 
 impl RunOptions {
@@ -204,6 +212,7 @@ impl Default for RunOptions {
             title: true,
             images: Vec::new(),
             steer: crate::steer::Steer::new(),
+            retain_in_background: false,
         }
     }
 }
@@ -2488,10 +2497,16 @@ impl Agent {
         // `#499`: the picture store lives beside the session store, under the same state directory.
         // A state directory that cannot be worked out leaves it `None`, and an attach then says so
         // instead of pretending the original was kept.
-        .with_attachments(
-            cfg.attachments_dir(env)
-                .map(|dir| crate::attachments::Store::new(dir, cfg.attachments.max_total_bytes)),
-        )
+        .with_attachments(cfg.attachments_dir(env).map(|dir| {
+            let store = crate::attachments::Store::new(dir, cfg.attachments.max_total_bytes);
+            // `#1338`: the folder exists from the first run, not from the first picture big
+            // enough to need a copy beside it. Best effort — `keep` reports a root that cannot
+            // be made when there is a picture to keep, and a run with no pictures costs nothing.
+            if let Err(e) = store.ensure_root() {
+                tracing::debug!("{e}");
+            }
+            store
+        }))
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(selected.context_budget_tokens)
@@ -3232,19 +3247,19 @@ Rules, and an answer that breaks them is thrown away whole:
         Ok(Some(goal))
     }
 
-    /// `#499`: keep the originals, and swap in a copy small enough for the wire.
+    /// `#499` `#1338`: keep every picture the turn was handed, and swap in a copy small enough for
+    /// the wire.
     ///
     /// Returns the parts the request should carry, plus the sentence the user message gains — the
-    /// one that says it is looking at a copy and where the real file is. A picture already under the
-    /// wire limit is passed through untouched and uncopied: it *is* its own working copy, and the
-    /// store says so (`resized: false`).
+    /// one that says where the file is and whether the model is looking at it or at a copy.
     ///
-    /// `#499`: keep the originals, and swap in a copy small enough for the wire.
-    ///
-    /// Returns the parts the request should carry, plus the sentence the user message gains — the
-    /// one that says the model is looking at a copy and where the real file is. A picture already
-    /// under the target is passed through untouched and uncopied: it *is* its own working copy, and
-    /// the store says so (`resized: false`).
+    /// Every picture is kept, whatever its size. A picture at or under the target is its own working
+    /// copy, so keeping it costs one file and no second one (`resized: false`) — but it is kept, and
+    /// the message names its path. The smaller alternative was to skip the store for a screenshot,
+    /// and it made two promises false at once: `~/.eclipse/state/attachments` stayed empty for every
+    /// attach under 1.5 MB (so a folder a config and a document both name did not exist), and the
+    /// only copy of that picture was the base64 in the session store, which is not a file anything
+    /// can be handed.
     ///
     /// A picture that cannot be kept — no state directory, over the disk budget with nothing left to
     /// prune, no helper installed to shrink an 18 MB photo — fails the turn with the store's own
@@ -3266,12 +3281,6 @@ Rules, and an answer that breaks them is thrown away whole:
         let mut kept = Vec::with_capacity(images.len());
         let mut notes = String::new();
         for image in images {
-            // Already small: nothing to keep, nothing to say. This is the screenshot case, and it
-            // has to stay a no-op — otherwise every picture costs two copies on disk.
-            if image.payload_len() <= crate::attachments::COPY_TARGET_BYTES {
-                kept.push(image.clone());
-                continue;
-            }
             let bytes = image.bytes().ok_or_else(|| {
                 Error::Vision(format!(
                     "{}: the picture's data URL does not decode, so it cannot be kept or sent",
@@ -3803,15 +3812,37 @@ Rules, and an answer that breaks them is thrown away whole:
         // line in `problems`, and it must not turn a run that answered into one that failed.
         if self.retain == crate::config::RetainWhen::Settled {
             if let (Some(bank), Ok(run)) = (&self.bank, &result) {
-                // `#979`: the bank's timeout bounds the call; it does not make the call
-                // unreadable to Stop. Raced with the cancel token, a person who cancels after
-                // the answer has landed stops now instead of when the bank gives up — and the
-                // retain it stopped is recorded as one that did not land, because the run that
-                // answered still answered.
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => self.report_cancelled_retain(bank, &session_id),
-                    _ = self.retain_settled(bank, &session_id, prompt, &run.reply) => {}
+                let items = retain_items(&session_id, prompt, &run.reply);
+                let state_dir = self.state_dir.clone();
+                let session = session_id.clone();
+                // `Bank::clone` explicitly: `bank.clone()` on a `&Bank` would clone the reference,
+                // and the spawned task outlives this method.
+                let bank = crate::memory_bank::Bank::clone(bank);
+                if opts.retain_in_background {
+                    // `#1344`: the answer is the turn. A front whose process outlives the page
+                    // must not hold its stream open for a bank that takes 16 s to think — and must
+                    // not let the page closing cancel a write it has already sent. The dashboard's
+                    // stream is dropped at the next keepalive once a tab is gone, and that drop is
+                    // a cancel: it used to land mid-retain, abort a request the bank had already
+                    // received, and record "nothing was sent" two seconds before the write
+                    // succeeded. The write now owns what it needs and lands on its own; `problems`
+                    // reads the report whenever it arrives.
+                    tokio::spawn(async move {
+                        retain_and_record(bank, session, state_dir, items).await;
+                    });
+                } else {
+                    // `#979`: the bank's timeout bounds the call; it does not make the call
+                    // unreadable to Stop. Raced with the cancel token, a person who cancels after
+                    // the answer has landed stops now instead of when the bank gives up — and the
+                    // retain it stopped is recorded as one that may not have landed, because the
+                    // run that answered still answered.
+                    let said_bank = bank.clone();
+                    let said_session = session.clone();
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => self.report_cancelled_retain(&said_bank, &said_session),
+                        _ = retain_and_record(bank, session, state_dir, items) => {}
+                    }
                 }
             }
         }
@@ -3838,97 +3869,123 @@ Rules, and an answer that breaks them is thrown away whole:
         })
     }
 
-    /// Hand one settled run's prompt and answer to the bank, and record what came back (`#802`).
-    ///
-    /// The document id is a fingerprint of the content, so a resumed run that re-sends the same
-    /// exchange consolidates with the first instead of filing it twice — the bank's own dedup is
-    /// keyed by document, and a document id that changed on every attempt would defeat it.
-    /// Long exchanges are cut: a retain is a summary of what was decided, not a transcript dump,
-    /// and the bank's own extraction reads a document, not a log.
-    async fn retain_settled(
-        &self,
-        bank: &crate::memory_bank::Bank,
-        session: &str,
-        prompt: &str,
-        reply: &str,
-    ) {
-        const MAX_CHARS: usize = 24_000;
-        let mut content = format!(
-            "user: {}\n\nassistant: {reply}",
-            clip_chars(prompt, MAX_CHARS / 3)
-        );
-        if content.chars().count() > MAX_CHARS {
-            content = clip_chars(&content, MAX_CHARS);
-        }
-        let id = format!(
-            "eclipse:{}:{:016x}",
-            session,
-            crate::memory_bank::fingerprint(&content)
-        );
-        let items = [crate::memory_bank::RetainItem {
-            content,
-            context: Some(format!("one answered turn in Eclipse session {session}")),
-            document_id: Some(id),
-        }];
-        let at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let report = match bank.retain(&items).await {
-            Ok(count) => crate::memory_bank::RetainReport {
-                at_ms,
-                ok: true,
-                bank: bank.bank.clone(),
-                url: bank.url.clone(),
-                items: count,
-                error: None,
-            },
-            Err(error) => {
-                tracing::warn!(session = %session, "memory retain failed: {error}");
-                crate::memory_bank::RetainReport {
-                    at_ms,
-                    ok: false,
-                    bank: bank.bank.clone(),
-                    url: bank.url.clone(),
-                    items: 0,
-                    error: Some(error),
-                }
-            }
-        };
-        self.record_retain(&report);
-    }
-
     /// A retain the cancel token stopped before the bank answered (`#979`): recorded as one that
     /// did not land, which is the one place `problems` reads it. Never an error and never a wait
     /// — the run whose transcript this was had already answered.
+    ///
+    /// `#1344`: "nothing was sent" was a claim this code cannot make. The request is on the wire
+    /// before the cancel is read, and the bank may well have finished it — one live case had the
+    /// bank answer 0.4 s after this record was written and store the memory anyway. The sentence
+    /// now says what is true: the write may not have landed.
     fn report_cancelled_retain(&self, bank: &crate::memory_bank::Bank, session: &str) {
         let at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         tracing::debug!(session = %session, "memory retain cancelled with the run");
-        self.record_retain(&crate::memory_bank::RetainReport {
+        write_retain_report(
+            self.state_dir.as_deref(),
+            &crate::memory_bank::RetainReport {
+                at_ms,
+                ok: false,
+                bank: bank.bank.clone(),
+                url: bank.url.clone(),
+                items: 0,
+                error: Some(
+                    "the run was cancelled while the bank was answering; the write may not have \
+                     landed"
+                        .into(),
+                ),
+            },
+        );
+    }
+}
+
+/// The document a settled run hands the bank: one answered exchange, cut to what a bank reads.
+///
+/// The document id is a fingerprint of the content, so a resumed run that re-sends the same
+/// exchange consolidates with the first instead of filing it twice — the bank's own dedup is
+/// keyed by document, and a document id that changed on every attempt would defeat it. Long
+/// exchanges are cut: a retain is a summary of what was decided, not a transcript dump.
+///
+/// Free of the agent, like [`retain_and_record`], so a front can spawn the write (`#1344`).
+fn retain_items(session: &str, prompt: &str, reply: &str) -> Vec<crate::memory_bank::RetainItem> {
+    const MAX_CHARS: usize = 24_000;
+    let mut content = format!(
+        "user: {}\n\nassistant: {reply}",
+        clip_chars(prompt, MAX_CHARS / 3)
+    );
+    if content.chars().count() > MAX_CHARS {
+        content = clip_chars(&content, MAX_CHARS);
+    }
+    let id = format!(
+        "eclipse:{}:{:016x}",
+        session,
+        crate::memory_bank::fingerprint(&content)
+    );
+    vec![crate::memory_bank::RetainItem {
+        content,
+        context: Some(format!("one answered turn in Eclipse session {session}")),
+        document_id: Some(id),
+    }]
+}
+
+/// Hand one settled run's exchange to the bank, and record what came back (`#802`).
+///
+/// Owns everything it touches — the bank, the session's name, the state directory — so a front
+/// whose answer must not wait for the bank can spawn it (`#1344`). The bank's own timeout bounds
+/// it either way; nothing here is returned, because a memory server that is down is a row in
+/// `doctor`, not a run that failed.
+async fn retain_and_record(
+    bank: crate::memory_bank::Bank,
+    session: String,
+    state_dir: Option<std::path::PathBuf>,
+    items: Vec<crate::memory_bank::RetainItem>,
+) {
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let report = match bank.retain(&items).await {
+        Ok(count) => crate::memory_bank::RetainReport {
             at_ms,
-            ok: false,
+            ok: true,
             bank: bank.bank.clone(),
             url: bank.url.clone(),
-            items: 0,
-            error: Some("the run was cancelled before the bank answered; nothing was sent".into()),
-        });
-    }
-
-    /// Write one retain's outcome where `doctor` and `problems` read it. Nothing here fails a run:
-    /// a state directory that will not take the file is a debug line.
-    fn record_retain(&self, report: &crate::memory_bank::RetainReport) {
-        if let Some(dir) = &self.state_dir {
-            if let Err(e) = std::fs::create_dir_all(dir) {
-                tracing::debug!("could not make {}: {e}", dir.display());
-            } else if let Err(e) = report.write(dir) {
-                tracing::debug!("could not record the retain: {e}");
+            items: count,
+            error: None,
+        },
+        Err(error) => {
+            tracing::warn!(session = %session, "memory retain failed: {error}");
+            crate::memory_bank::RetainReport {
+                at_ms,
+                ok: false,
+                bank: bank.bank.clone(),
+                url: bank.url.clone(),
+                items: 0,
+                error: Some(error),
             }
         }
-    }
+    };
+    write_retain_report(state_dir.as_deref(), &report);
+}
 
+/// Write one retain's outcome where `doctor` and `problems` read it. Nothing here fails a run: a
+/// state directory that will not take the file is a debug line.
+fn write_retain_report(
+    state_dir: Option<&std::path::Path>,
+    report: &crate::memory_bank::RetainReport,
+) {
+    if let Some(dir) = state_dir {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            tracing::debug!("could not make {}: {e}", dir.display());
+        } else if let Err(e) = report.write(dir) {
+            tracing::debug!("could not record the retain: {e}");
+        }
+    }
+}
+
+impl Agent {
     /// The run proper: history, turns, tools. Split out so `run_cancellable` has one place to
     /// report the ending rather than one per `return`, and so the hooks have a single turn
     /// counter to be given.
@@ -4835,6 +4892,10 @@ mod tests {
         replies: Mutex<Vec<Message>>,
         seen: Mutex<Vec<Vec<Message>>>,
         patches: Mutex<Vec<crate::hooks::RequestPatch>>,
+        /// `#346`: a scripted double cannot read a picture unless a test says it can. `sight` asks
+        /// the provider this before a turn carrying one, and refuses rather than send bytes into a
+        /// void, so a test about pictures has to say what it is standing in for.
+        sees: bool,
     }
 
     impl Scripted {
@@ -4844,12 +4905,28 @@ mod tests {
                 replies: Mutex::new(replies),
                 patches: Mutex::default(),
                 seen: Mutex::new(Vec::new()),
+                sees: false,
+            })
+        }
+
+        /// The same script behind a provider that claims it can see, for a test that has to get a
+        /// picture past `sight` (`#346`, `#1338`).
+        fn seeing(mut replies: Vec<Message>) -> Arc<Self> {
+            replies.reverse();
+            Arc::new(Self {
+                replies: Mutex::new(replies),
+                patches: Mutex::default(),
+                seen: Mutex::new(Vec::new()),
+                sees: true,
             })
         }
     }
 
     #[async_trait]
     impl ChatProvider for Scripted {
+        fn can_see(&self) -> bool {
+            self.sees
+        }
         async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> Result<Message> {
             self.seen.lock().unwrap().push(messages.to_vec());
             self.replies
@@ -5524,6 +5601,51 @@ mod tests {
                 },
             }],
         )
+    }
+
+    /// `#1338`: a picture attached on any front is a file under the attachment store, whatever its
+    /// size — and the turn says where it is. The old pass-through for a picture already under the
+    /// wire target kept nothing, so `~/.eclipse/state/attachments` stayed empty and the only copy of
+    /// the picture was the base64 in the session store, which is not a file anything can be handed.
+    #[tokio::test]
+    async fn a_picture_under_the_wire_target_is_kept_on_disk_and_named_in_the_turn() {
+        const ONE_PIXEL_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("attachments");
+        let a = agent_with(
+            Scripted::seeing(vec![Message::assistant("seen")]),
+            dir.path(),
+            3,
+        )
+        .with_attachments(Some(crate::attachments::Store::new(root.clone(), 1 << 20)));
+        let picture = crate::message::ImagePart::from_data_url("shot.png", ONE_PIXEL_PNG).unwrap();
+        let opts = RunOptions {
+            images: vec![picture],
+            ..RunOptions::default()
+        };
+        a.run_with(Some("kept"), "what is this", &DenyAll, &|_| {}, &opts)
+            .await
+            .unwrap();
+        let files: Vec<_> = std::fs::read_dir(root.join("kept"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(
+            files.len(),
+            1,
+            "one file: the original is its own working copy"
+        );
+        let stored = SessionStore::new(dir.path().join("sessions"))
+            .load("kept")
+            .unwrap();
+        let said = stored[0].content.clone().unwrap_or_default();
+        assert!(said.contains("This is the original"), "{said}");
+        assert!(
+            said.contains(&files[0].display().to_string()),
+            "the turn names the file: {said}"
+        );
+        assert_eq!(stored[0].images.len(), 1, "the turn still carries it");
     }
 
     fn agent(provider: Arc<Scripted>, dir: &std::path::Path, max: usize) -> Agent {
@@ -7375,10 +7497,96 @@ mod tests {
             report
                 .error
                 .unwrap_or_default()
-                .contains("cancelled before the bank answered"),
+                .contains("cancelled while the bank was answering"),
             "and says why, which is what `problems` shows"
         );
         held.abort();
+    }
+
+    /// `#1344`: the page is not the write. A dashboard run hands the settled retain to the runtime
+    /// and returns its answer at once; a page that closes after reading that answer cancels the
+    /// run, and used to cancel the bank request with it — half a second before the bank finished
+    /// storing what it had already received. The run must come back before the bank answers, and
+    /// the write must land anyway, with its own report.
+    #[tokio::test]
+    async fn a_page_that_is_gone_does_not_cancel_the_memory_write() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // A bank that thinks for a second and a half, then stores what it was sent.
+        let bank = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("the retain's connection");
+            let mut buf = [0u8; 8192];
+            let _ = socket.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let body = r#"{"success":true,"items_count":1}"#;
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                         {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+
+        let mut a = agent(
+            Scripted::new(vec![Message::assistant("answered")]),
+            dir.path(),
+            3,
+        );
+        a.bank = Some(crate::memory_bank::Bank {
+            url,
+            bank: "memory-test".into(),
+            budget_tokens: 800,
+            timeout: std::time::Duration::from_secs(30),
+        });
+        a.retain = crate::config::RetainWhen::Settled;
+        a.state_dir = Some(dir.path().to_path_buf());
+
+        let cancel = crate::cancel::Cancel::new();
+        let started = std::time::Instant::now();
+        let outcome = a
+            .run_cancellable_with(
+                Some("s"),
+                "a question",
+                &DenyAll,
+                &|_| {},
+                &cancel,
+                &RunOptions {
+                    retain_in_background: true,
+                    ..RunOptions::default()
+                },
+            )
+            .await
+            .expect("the run that answered still answers");
+        assert_eq!(outcome.reply, "answered");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1200),
+            "the answer did not wait for a bank that is still thinking"
+        );
+
+        // The page closes now. This is the cancel that used to land mid-retain.
+        cancel.cancel();
+
+        // The write lands on its own, and records what it did.
+        let mut report = None;
+        for _ in 0..50 {
+            if let Some(r) = crate::memory_bank::RetainReport::read(dir.path()) {
+                report = Some(r);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let report = report.expect("the background retain recorded its outcome");
+        assert!(report.ok, "the write landed after the page was gone");
+        assert_eq!(report.items, 1, "and says what it stored");
+        assert_eq!(report.bank, "memory-test");
+        bank.abort();
     }
 
     #[tokio::test]

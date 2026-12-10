@@ -1809,6 +1809,15 @@ catalogue and `doctor` exist to catch.
 `eclipse doctor` shows one row, and the problems pane carries one line about the last retain that
 did not land. A memory server is not a dependency of a run.
 
+**The answer is not held open for the bank.** A bank takes 7–16 s to extract what a turn decided,
+and the dashboard used to keep the turn running for all of it — the reply painted, the page still
+busy. Worse, the page closing after that reply is how the stream ends, and that was cancelling the
+write with the run: the note in the problems pane said *nothing was sent* about a request the bank
+had already received and answered a moment later (`#1344`). On the dashboard and the gateway the
+write now finishes behind the answer and records its own outcome — a closed tab, a reload or a hung
+connection is not a person cancelling memory. In the terminal the run still waits for it, because
+`eclipse run` exits as soon as the run returns and a write still in flight would go with it.
+
 **What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
 blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
 `MEMORY.md`, then the skills index (see [Skills](#skills)).
@@ -2500,26 +2509,33 @@ the pane is a second place to read them, not a replacement for the terminal.
 
 ## Attaching a picture: the original stays, a copy is sent
 
-A picture you attach is kept at full size and the model is shown a smaller copy — so a photo
-straight off a camera works, and nothing about it is lost.
+A picture you attach is kept at full size — always, whatever its size — and the model is shown a
+smaller copy only when the picture needs one, so a photo straight off a camera works and nothing
+about it is lost.
 
 - **What is kept**: the file exactly as you sent it, under
-  `~/.eclipse/state/attachments/<session>/`. Nothing rewrites it, ever: a later turn can crop it at
-  full resolution, hand it to a render as a reference, or send it as a file.
+  `~/.eclipse/state/attachments/<session>/`. Every picture lands there, a 40 KB screenshot as much
+  as an 18 MB photo, and the folder is part of the layout from the first run. Nothing rewrites it,
+  ever: a later turn can crop it at full resolution, hand it to a render as a reference, or send it
+  as a file.
 - **What the model sees**: a copy at or under 1.5 MB (2048 px on the long edge, and smaller if that
   is not enough). PNG stays PNG — a screenshot re-encoded as JPEG gets ringing artefacts right
   around the text the model was asked to read — and JPEG stays JPEG. A picture already under the
-  limit is sent as it is, with no second file anywhere.
-- **What it is told**: one line in the message, naming the copy a copy and giving the original's
-  path, size and pixel dimensions, so `read_file` or a shell command can reach the real one.
+  limit is sent as it is: it is kept as one file, which is both the original and what the model is
+  sent, so there is no second copy on disk.
+- **What it is told**: one line in the message, giving the original's path, size and pixel
+  dimensions — and naming the copy a copy when there is one — so `read_file` or a shell command can
+  reach the real thing.
 - **What shrinks it**: ImageMagick, Pillow (`python3 -m pip install pillow`) or `ffmpeg` —
   whichever is installed. If none is, the original is still kept and the refusal names the three.
 - **The ceiling**: 32 MB per picture (past that the refusal stands), and 2 GiB of pictures on disk
   in total. When that fills, the oldest files go first; an attach is only refused if pruning cannot
   make room.
 - `[attachments] dir` puts them somewhere else, and `[attachments] max_total_bytes` raises or
-  lowers the disk budget. Deleting a session removes its pictures with it, whichever surface did the
-  deleting — `eclipse sessions delete <id>`, the dashboard, or a prune pass.
+  lowers the disk budget. A relative `dir` is taken under `~/.eclipse`, never under the directory
+  you happened to start Eclipse from — `dir = "attachments"` is `~/.eclipse/attachments` for the
+  dashboard and the terminal alike. Deleting a session removes its pictures with it, whichever
+  surface did the deleting — `eclipse sessions delete <id>`, the dashboard, or a prune pass.
 - A shrink is given 30 seconds. A helper that has not finished by then is killed and the attach is
   refused by name, rather than leaving the turn blocked on a process that will never return.
 

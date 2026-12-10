@@ -2682,8 +2682,14 @@ the original file — do not conflict, so both are kept.
   [`attachments::COPY_TARGET_BYTES`] (1.5 MiB, so the base64 has headroom). Shrunk to a 2048 px
   longest edge and then by quality, because resolution is what a model reads; PNG stays PNG
   (re-encoding a screenshot as JPEG rings around text, which is what the model was asked about) and
-  JPEG stays JPEG at q88. Under the target there is no second file at all: the original *is* the
-  working copy (`Stored::resized == false`), which is the screenshot case.
+  JPEG stays JPEG at q88. Under the target there is one file and no second one: the original *is*
+  the working copy (`Stored::resized == false`), which is the screenshot case.
+- **Where the folder is**: `[attachments] dir`, else `<state_dir>/attachments`. A relative `dir` is
+  taken under the Eclipse home, not the process's working directory (`#1338`) — the gateway runs
+  from `$HOME` and a shell from wherever the person stood, so `dir = "attachments"` used to be two
+  folders from one config. `config::ensure_layout` creates `<root>/state/attachments` and
+  `Store::ensure_root` creates a configured one, so the folder is there before the first picture
+  rather than appearing with it.
 - **Where the shrink comes from**: `magick`/`convert`, else `python3` with Pillow, else `ffmpeg`,
   probed once per `Store` and named in the refusal when none is installed. A missing helper never
   loses the original — the file is already on disk by the time the copy is attempted.
@@ -2692,9 +2698,9 @@ the original file — do not conflict, so both are kept.
   at request time. Every front comes through there, the dashboard included: `POST /api/chat` builds
   its pictures with `ImagePart::from_data_url` and hands them to the run as `RunOptions::images`, so
   a dashboard attach is settled by the same call as a CLI or gateway one. A picture *under* the
-  target therefore keeps no second file and stays a `data:` URL in the turn it was sent in, which is
-  why `<state_dir>/attachments` stays empty for a screenshot pasted into the composer — that is the
-  pass-through case, not a front that skipped the store. What the store never does is accept a file
+  target is settled there too (`#1338`): `keep` writes it, the turn carries the line naming its
+  path, and the base64 in the session store is a copy of a file that exists rather than the only
+  copy of a picture the transcript says is on disk. What the store never does is accept a file
   over `MAX_UPLOAD_BYTES` (32 MiB); the wire limit is applied to what is sent.
 - **The message says both facts**: one line naming the copy as a copy, the original's path, its
   size in bytes and its pixel dimensions, so `read_file` or `shell` can reach the real thing.
@@ -3328,11 +3334,19 @@ asks for it. An ambient recall would anchor a fresh topic on last week's, which 
   the program makes, and a step every caller must remember is a step one caller will forget.
   `[hooks.redact-secrets] allow` deliberately does not reach this path: an exemption is a promise
   about a file staying local, and this call is the one place that promise cannot hold.
-- **A failed retain is recorded, never returned.** `retain_settled` writes `state/memory-retain.json`
+- **A failed retain is recorded, never returned.** `retain_and_record` writes `state/memory-retain.json`
   — one attempt, overwritten, `ok` and the sentence that came back — and `problems::collect` and
   `doctor` read it. A run that answered must not fail because the memory server was down, and a
   spawn-and-forget would lose the failure entirely on a one-shot CLI, which is why the call is
-  awaited at settle with the bank's own timeout and the `retain = "settled"` opt-in.
+  awaited at settle with the bank's own timeout and the `retain = "settled"` opt-in. `#1344`: a front
+  whose process outlives the answer sets `RunOptions::retain_in_background` and the write becomes a
+  task of its own — the dashboard and the gateway do, because their stream/response is dropped the
+  moment the reader goes away, and that drop cancels the run. Awaiting it there meant a turn that
+  looked hung for the bank's 7–16 s, and a tab closed after the answer cancelled a request the bank
+  had already received: one live case finished storing 0.4 s after the record said "nothing was
+  sent". The report is written by whichever task ran the write, so the record is now true; the CLI
+  and cron keep the await, because the process ends with the turn and a detached write would die
+  with it.
 - **The document id is a fingerprint of the content** (`memory_bank::fingerprint`, FNV-1a). A resumed
   run that re-sends the same exchange names the same document, so the bank consolidates instead of
   filing it twice; an id that changed per attempt would defeat its own dedup.

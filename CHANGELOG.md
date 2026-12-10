@@ -6,6 +6,33 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.28.4] — 2026-12-10
+
+### Agent
+
+- An attached picture is kept on disk whatever its size (`#1338`). A picture already under the
+  1.5 MB wire target was passed through and never written, so `~/.eclipse/state/attachments` stayed
+  empty for every screenshot: a folder the docs name and `[attachments] max_total_bytes` prices
+  existed only once a photo big enough to need a separate copy arrived, and the only copy of that
+  screenshot was the base64 in the session store — which is not a file a tool can be handed. Every
+  attach now lands under the store, and the turn's own line names its path ("This is the original"),
+  as a photo's already did.
+- The attachments folder is part of the layout from install, and a relative `[attachments] dir` (or
+  `[sessions] dir`) is taken under `~/.eclipse` instead of under whichever directory the front was
+  started from (`#1338`). `dir = "attachments"` meant `$HOME/attachments` to the gateway and
+  `$PWD/attachments` to a shell — one config, two folders, and nothing said so.
+
+### Memory
+
+- The answer no longer waits for the bank (`#1344`). A settled retain was awaited inside the turn,
+  so the dashboard held the stream open for the bank's 7–16 s after the reply was painted — and a
+  page closed once the answer looked finished ended that stream, which cancelled the run, which
+  killed a bank request the bank had already received. One live session recorded *"nothing was
+  sent"* 0.4 s before the bank finished storing it. On the dashboard and the gateway the write is
+  now a task of its own that nothing the page does can cancel; the CLI and cron still wait, because
+  their process ends with the turn. The recorded sentence says `the write may not have landed`
+  rather than claiming nothing was sent.
+
 ## [0.28.3] — 2026-12-10
 
 ### Dashboard
