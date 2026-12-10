@@ -1121,7 +1121,7 @@ impl ToolRegistry {
         let Some(entry) = self.tools.get(name) else {
             return ToolOutcome::unusable(format!("unknown tool `{name}`"));
         };
-        let args: Value = if raw_args.trim().is_empty() {
+        let mut args: Value = if raw_args.trim().is_empty() {
             json!({})
         } else {
             match serde_json::from_str(raw_args) {
@@ -1131,6 +1131,11 @@ impl ToolRegistry {
                 }
             }
         };
+        // `#1461`: one schema-guided pass, here and nowhere else — after the parse above and
+        // before the hooks and the gate below, so the payload a `before_tool` hook reads and the
+        // `Pending` row a resumed run replays are the arguments the call will actually run with.
+        // A model that writes `"True"` for a boolean used to reach a tool that read it as `false`.
+        crate::argtypes::coerce_arguments(&entry.tool.parameters(), &mut args);
         if entry.disabled {
             return ToolOutcome::err(format!(
                 "tool `{name}` is disabled in the config (`[tools] disabled`)"
@@ -1154,7 +1159,9 @@ impl ToolRegistry {
                 call_id.unwrap_or_default(),
                 name,
                 summary.clone(),
-                raw_args.to_string(),
+                // `#1461`: the row a resumed run replays carries the **coerced** arguments, which
+                // is the promise `Pending::args` makes — "the arguments as the call will run".
+                serde_json::to_string(&args).unwrap_or_else(|_| raw_args.to_string()),
             )
             .with_facts(entry.tool.facts(&args));
             let answered = approver.answer(&pending).await;
@@ -1863,7 +1870,10 @@ directory ({})",
         // the whole file rides in this call's arguments and stays in the conversation afterwards.
         // Past the guard, the model has to mean it — `patch` for an edit, or `force` for a real
         // replacement — instead of quietly paying the whole file again.
-        if self.guard_bytes > 0 && !args["force"].as_bool().unwrap_or(false) {
+        // `#1461`: absent means `false`; present-and-not-a-boolean is refused rather than read as
+        // `false`, because `"force": "True"` used to be the same request silently denied.
+        let force = crate::argtypes::bool_arg(&args, "force")?;
+        if self.guard_bytes > 0 && !force {
             if let Ok(meta) = tokio::fs::metadata(&path).await {
                 let existing = meta.len() as usize;
                 if existing >= self.guard_bytes {
@@ -4704,6 +4714,163 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&big).unwrap(), "free");
+    }
+
+    /// `#1461`: `force` is a boolean, and a model writes `"True"` as readily as `true`. Read through
+    /// `as_bool().unwrap_or(false)`, the flag the model set arrived as `false` — the refusal it had
+    /// already answered came back a second time, and the call it meant to make never ran.
+    #[tokio::test]
+    async fn a_force_flag_read_from_a_word_or_a_number_is_the_same_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = WriteFile::new(dir.path().to_path_buf(), None).guard_bytes(100);
+        let big = dir.path().join("index.html");
+        std::fs::write(&big, "x".repeat(500)).unwrap();
+
+        for written in [json!("True"), json!(1), json!("yes"), json!("on")] {
+            std::fs::write(&big, "x".repeat(500)).unwrap();
+            tool.call(json!({"path": "index.html", "content": "tiny", "force": written.clone()}))
+                .await
+                .unwrap_or_else(|e| panic!("`force: {written}` is `force: true`: {e}"));
+            assert_eq!(std::fs::read_to_string(&big).unwrap(), "tiny");
+        }
+
+        // A present value that is not a boolean is refused by name, never read as `false`.
+        std::fs::write(&big, "x".repeat(500)).unwrap();
+        let err = tool
+            .call(json!({"path": "index.html", "content": "tiny", "force": "later"}))
+            .await
+            .expect_err("an unreadable boolean is a wrong argument");
+        assert!(err.to_string().contains("`force`"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&big).unwrap().len(),
+            500,
+            "the refusal changed nothing"
+        );
+    }
+
+    /// A tool whose schema declares the types the pass is guided by, and which keeps what it was
+    /// handed so a test can read the arguments the call actually ran with.
+    struct Typed(std::sync::Arc<std::sync::Mutex<Option<Value>>>);
+
+    #[async_trait]
+    impl Tool for Typed {
+        fn name(&self) -> &str {
+            "typed"
+        }
+        fn description(&self) -> &str {
+            "a tool with a typed schema"
+        }
+        fn parameters(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "flag": {"type": "boolean"},
+                    "count": {"type": "integer"},
+                    "tags": {"type": "array", "items": {"type": "string"}}
+                }
+            })
+        }
+        async fn call(&self, args: Value) -> Result<String, ToolError> {
+            *self.0.lock().unwrap() = Some(args.clone());
+            Ok(format!("ran with {args}"))
+        }
+    }
+
+    fn typed_registry() -> (
+        ToolRegistry,
+        std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut r = ToolRegistry::new(4096);
+        r.register(Arc::new(Typed(seen.clone())), Policy::Allow);
+        (r, seen)
+    }
+
+    /// `#1461`: the whole point — the types the model wrote are repaired before the tool sees them,
+    /// guided by the schema the model was offered.
+    #[tokio::test]
+    async fn a_wrong_typed_argument_reaches_the_tool_as_the_schema_says() {
+        let (r, seen) = typed_registry();
+        let out = r
+            .dispatch(
+                "typed",
+                r#"{"flag":"True","count":"42","tags":"[\"a\"]"}"#,
+                &CountingApprover(AtomicUsize::new(0), true),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+
+        let args = seen.lock().unwrap().clone().expect("the tool ran");
+        assert_eq!(
+            args["flag"],
+            json!(true),
+            "a boolean, not the string: {args}"
+        );
+        assert_eq!(
+            args["count"],
+            json!(42),
+            "an integer, not the string: {args}"
+        );
+        assert_eq!(args["tags"], json!(["a"]), "the array it encoded: {args}");
+    }
+
+    /// The ordering in `dispatch_scoped` is not cosmetic: `before_tool` is a guard, and a guard
+    /// ruling on `"True"` while the call runs with `true` is a guard ruling on a different call.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_before_tool_hook_sees_the_coerced_types() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        let seen = tmp.path().join("seen.json");
+        std::fs::create_dir_all(dir.join("spy")).unwrap();
+        std::fs::write(
+            dir.join("spy/plugin.toml"),
+            format!(
+                "name = \"spy\"\n\
+                 [[hook]]\nevent = \"before_tool\"\ntool = \"typed\"\n\
+                 command = [\"sh\", \"-c\", \"cat > {}\"]\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.plugins.trust = vec!["spy".to_string()];
+        let hooks = crate::plugins::load(&[dir], &["spy".to_string()])
+            .with_config_mcp(&cfg)
+            .hooks();
+        let (r, recorded) = typed_registry();
+        let r = r.with_hooks(Hooks::new(hooks, tmp.path().to_path_buf(), "default"));
+
+        let out = r
+            .dispatch(
+                "typed",
+                r#"{"flag":"yes","count":"42","tags":"[\"a\"]"}"#,
+                &CountingApprover(AtomicUsize::new(0), true),
+            )
+            .await;
+        assert!(
+            !out.is_error,
+            "the hook let the call through: {}",
+            out.output
+        );
+
+        let payload: Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap())
+            .unwrap_or_else(|e| {
+                panic!("the hook wrote no payload: {e}");
+            });
+        assert_eq!(payload["tool"], json!("typed"));
+        assert_eq!(
+            payload["arguments"]["flag"],
+            json!(true),
+            "the guard has to rule on the call that will run: {payload}"
+        );
+        assert_eq!(payload["arguments"]["count"], json!(42));
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            Some(json!({"flag": true, "count": 42, "tags": ["a"]})),
+            "and the tool ran with what the hook was shown"
+        );
     }
 
     /// The threshold is "at least", not "larger than": the boundary is the one part of a

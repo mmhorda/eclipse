@@ -325,7 +325,10 @@ with `around_message_id`."
             if query.is_empty() {
                 return Err(ToolError::Failed("query is empty".into()));
             }
-            let children = args["children"].as_bool().unwrap_or(false);
+            // `#1461`: absent means `false`, and a present value that is not a boolean is refused
+            // rather than read as `false` — `"children": "yes"` used to search one session's own
+            // children as `false`, which is a quieter wrong answer than an error.
+            let children = crate::argtypes::bool_arg(&args, "children")?;
             return self.search(query, &named, &scope.run.session, limit, children);
         }
 
@@ -446,6 +449,25 @@ mod tests {
             call_id: None,
         };
         tool.call_scoped(args, &scope).await
+    }
+
+    /// `#1461`: `children` is a boolean, and a model writes `"yes"` as readily as `true`.
+    /// `as_bool()` answered `None` for the string and the reader defaulted it to `false`, so the
+    /// search quietly covered one session where the caller asked for the whole tree — a wrong
+    /// answer that looked like a right one.
+    #[tokio::test]
+    async fn a_children_flag_that_is_not_a_boolean_is_refused_instead_of_read_as_false() {
+        let err = call(fixture(), json!({"query": "ports", "children": "maybe"}))
+            .await
+            .expect_err("an unreadable boolean is a wrong argument");
+        assert!(
+            err.to_string().contains("`children`"),
+            "the refusal names the argument: {err}"
+        );
+        // And the same flag written as a word runs, rather than being read as `false`.
+        call(fixture(), json!({"query": "ports", "children": "yes"}))
+            .await
+            .expect("`yes` is `true`");
     }
 
     /// `#498`: a search that runs inside a session writes a call row and an answer row into the
