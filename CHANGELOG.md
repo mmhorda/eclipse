@@ -20,6 +20,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   started from (`#1338`). `dir = "attachments"` meant `$HOME/attachments` to the gateway and
   `$PWD/attachments` to a shell — one config, two folders, and nothing said so.
 
+### Memory
+
+- The answer no longer waits for the bank (`#1344`). A settled retain was awaited inside the turn,
+  so the dashboard held the stream open for the bank's 7–16 s after the reply was painted — and a
+  page closed once the answer looked finished ended that stream, which cancelled the run, which
+  killed a bank request the bank had already received. One live session recorded *"nothing was
+  sent"* 0.4 s before the bank finished storing it. On the dashboard and the gateway the write is
+  now a task of its own that nothing the page does can cancel; the CLI and cron still wait, because
+  their process ends with the turn. The recorded sentence says `the write may not have landed`
+  rather than claiming nothing was sent.
+
 ## [0.28.3] — 2026-12-10
 
 ### Dashboard
