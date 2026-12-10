@@ -4096,11 +4096,11 @@ same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`,
 acted on the bot's own `bot:<name>` conversation. The line never reaches the model, so nothing
 is spent on it: `/help` lists what the lane serves, `/stop` stops the turn it was sent to stop,
 and `/new` files the conversation the Bots tab shows and opens a new one — asking first, in a card
-that names the conversation it would file and offers `✅ Start a new session` or `⛔ Cancel`.
-Answering it leaves a welcome card in place of the question — a `🆕` header, then the conversation
+that names the conversation it would file and offers `✅ Start a new session` / `⛔ Cancel` on one
+row. Answering it leaves a read-out in place of the question — a `🆕` header, then the conversation
 it filed, the provider and model, the context window, effort, approvals and the session it starts —
-and nothing else: the confirmation is the whole interaction, so no model picker opens under it
-(`/model` is how you switch when you want to). A command the lane
+and nothing else: no buttons under it, no model picker, and `/model` is how you switch when you
+want to. A command the lane
 does not have says where it lives (`/resume` needs the full-screen interface), and a word the
 table does not know answers `unknown command — /help lists what this lane serves` rather than
 becoming a question about it. On a lane with two or more bots, address a command like any other
