@@ -4095,7 +4095,9 @@ same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`,
 `/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive` — and
 acted on the bot's own `bot:<name>` conversation. The line never reaches the model, so nothing
 is spent on it: `/help` lists what the lane serves, `/stop` stops the turn it was sent to stop,
-and `/new` files the conversation the Bots tab shows and opens a new one. A command the lane
+and `/new` files the conversation the Bots tab shows and opens a new one — asking first, in a card
+that names the conversation it would file and, once answered, reads out what the new one answers
+on (provider, model, context window, effort, approvals and the session it starts). A command the lane
 does not have says where it lives (`/resume` needs the full-screen interface), and a word the
 table does not know answers `unknown command — /help lists what this lane serves` rather than
 becoming a question about it. On a lane with two or more bots, address a command like any other
@@ -4427,7 +4429,8 @@ A session a [`delegate`](#subagents-delegate) child ran in is listed too, marked
 
 Inside the interface, `/resume` lists the recent sessions with their age, size and id;
 arrow keys move, Enter opens one, Esc cancels, and `/new` starts a fresh session without
-leaving. Typing narrows the list: every printable key goes into a filter line under the title,
+leaving — after a modal that names the session it files, because there is nothing to undo the
+slip with. Typing narrows the list: every printable key goes into a filter line under the title,
 matched as a case-insensitive subsequence over the title, the preview and the id — so `mx` finds
 `max horda`, and a word from the middle of a conversation finds the session it is in. Spaces are
 separators, the title reads `3 of 12 stored` while a query is up, and Esc clears the query first

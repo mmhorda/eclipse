@@ -2514,6 +2514,13 @@ enum CardKind {
         done: Vec<String>,
         reply: Option<tokio::sync::oneshot::Sender<usize>>,
     },
+    /// `/new` asking first (`#1462`): the conversation a press would file, by id. Nothing has
+    /// happened yet when this card is on screen — the grants are still there and the row is still
+    /// open — and only the first button changes that.
+    NewSession { archive: String },
+    /// What the new conversation answers on (`#1463`). `facts` is remembered rather than looked up
+    /// again, so the card a press redraws says what the message in the chat already says.
+    Session { title: String, facts: Vec<String> },
 }
 
 static CARDS: OnceLock<Mutex<HashMap<String, PendingCard>>> = OnceLock::new();
@@ -2667,6 +2674,35 @@ fn buttons_for(options: &[String], token: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `/new`'s two answers (`#1462`): the press that files the conversation, and the one that leaves
+/// it alone. No `✖ Close`: Cancel *is* the way out, and two buttons that both did nothing would be
+/// a card with a riddle in it.
+fn confirm_keyboard(token: &str) -> serde_json::Value {
+    keyboard_rows(&[
+        vec![("Start a new session".to_string(), format!("{token}:0"))],
+        vec![("Cancel".to_string(), format!("{token}:1"))],
+    ])
+}
+
+/// The session card's keyboard (`#1463`): the way to the model picker, and the way out.
+fn session_keyboard(token: &str) -> serde_json::Value {
+    keyboard_rows(&[
+        vec![("Models".to_string(), format!("{token}:m"))],
+        vec![("✖ Close".to_string(), format!("{token}:x"))],
+    ])
+}
+
+/// A card's body: the title line, then one fact per line (`#1463`). No prose — a read-out that
+/// explains itself is a read-out nobody reads twice.
+fn card_body(title: &str, facts: &[String]) -> String {
+    let mut out = title.to_string();
+    for fact in facts {
+        out.push('\n');
+        out.push_str(fact);
+    }
+    out
+}
+
 /// The `/model` card (`#1095`).
 ///
 /// A model name is validated against the endpoint that will serve it, so where to look comes
@@ -2750,6 +2786,58 @@ async fn model_card(state: &Shared, bot_name: &str, chat: i64) -> LaneAnswer {
         Err(why) => LaneAnswer::Text(format!(
             "the endpoint on `{label}` would not list its models: {why}"
         )),
+    }
+}
+
+/// What a new conversation answers on (`#1463`): the title, then one fact per line, with the way to
+/// the model picker and the standard close under it.
+///
+/// `session` is the id in force — `None` right after `/new`, because the message after it is what
+/// starts one — and `filed` is the conversation `/new` put away, named so `/resume` can reach it.
+async fn session_card(
+    state: &Shared,
+    bot_name: &str,
+    chat: i64,
+    session: Option<&str>,
+    filed: Option<&str>,
+) -> LaneAnswer {
+    let bots = state.bots();
+    let agent = match bots.agent(bot_name) {
+        Some(Ok(agent)) => agent,
+        Some(Err(why)) => return LaneAnswer::Text(format!("bot `{bot_name}` cannot run: {why}")),
+        None => return LaneAnswer::Text(format!("bot `{bot_name}` is not declared")),
+    };
+    let Some(token) = card_token() else {
+        return LaneAnswer::Text("could not draw a card: no token".to_string());
+    };
+    // The title when the store has one; otherwise the two facts that make this card worth drawing
+    // — that it is a new conversation, and which bot is answering it.
+    let title = session
+        .and_then(|id| state.store.title(id).ok().flatten())
+        .unwrap_or_else(|| format!("new session · {bot_name}"));
+    let mut facts = eclipse_web::verb::session_facts(state, agent.as_ref(), session);
+    if let Some(id) = filed {
+        // First, because it is the one line about the conversation that just ended and nobody
+        // else in the lane can say it.
+        facts.insert(0, format!("filed: {id} — /resume reaches it"));
+    }
+    remember(
+        &token,
+        PendingCard {
+            bot: bot_name.to_string(),
+            kind: CardKind::Session {
+                title: title.clone(),
+                facts: facts.clone(),
+            },
+        },
+    );
+    LaneAnswer::Card {
+        text: card_body(&title, &facts),
+        markup: session_keyboard(&token),
+        slot: Some(CardSlot {
+            key: (bot_name.to_string(), chat.to_string()),
+            token,
+        }),
     }
 }
 
@@ -3003,6 +3091,96 @@ async fn press(
                 },
             }
         }
+        CardKind::NewSession { archive } => match picked(2) {
+            // The press *is* the confirmation (`#1462`): this is the only place the grants go and
+            // the row gets filed, which is what makes a slip recoverable.
+            Some(0) => {
+                forget_grants(&card.bot, chat);
+                if let Err(why) = state.store.set_archived(&archive, true) {
+                    let said = format!("could not start a new session: {why}");
+                    return Pressed {
+                        toast: said.clone(),
+                        redraw: Some((said, no_keyboard())),
+                    };
+                }
+                // The card that replaces the question is the read-out (`#1463`): one `✖ Close` on it
+                // deletes the last thing the answered card left on screen, so nothing is orphaned.
+                match session_card(&state, &card.bot, chat, None, Some(&archive)).await {
+                    LaneAnswer::Card { text, markup, slot } => {
+                        // The read-out carries buttons of its own, and the slot must name *its*
+                        // token or the `✖ Close` under it deletes nothing (`#1127`).
+                        if let Some(slot) = slot {
+                            retoken(&card.bot, chat, api_base, &slot.token);
+                        }
+                        Pressed {
+                            toast: "new session".to_string(),
+                            redraw: Some((text, markup)),
+                        }
+                    }
+                    LaneAnswer::Text(text) => Pressed {
+                        toast: text.clone(),
+                        redraw: Some((text, no_keyboard())),
+                    },
+                }
+            }
+            Some(1) => {
+                // Saying so is the whole of the cancel: the store row is still open and the grants
+                // are still there, because nothing in this arm touched either.
+                forget_card(&card.bot, chat, api_base);
+                Pressed {
+                    toast: "the session is untouched".to_string(),
+                    redraw: Some((
+                        format!(
+                            "the session is untouched — `{archive}` is still open, and its grants too"
+                        ),
+                        no_keyboard(),
+                    )),
+                }
+            }
+            _ => stale_press(),
+        },
+        CardKind::Session { title, facts } => {
+            if choice != "m" {
+                return stale_press();
+            }
+            // `[Models]` draws the lane's existing picker (`#1463`), under a token of its own — and
+            // the conversation's slot follows it, or `✖ Close` deletes nothing (`#1127`).
+            match model_card(&state, &card.bot, chat).await {
+                LaneAnswer::Card { text, markup, slot } => {
+                    if let Some(slot) = slot {
+                        retoken(&card.bot, chat, api_base, &slot.token);
+                    }
+                    Pressed {
+                        toast: String::new(),
+                        redraw: Some((text, markup)),
+                    }
+                }
+                // The picker could not be drawn at all: the read-out stays, with the reason as the
+                // toast. The press took the card's token, so the card is remembered again under a
+                // fresh one — a read-out that turned into a sentence with nothing to press leaves
+                // the person with no way back.
+                LaneAnswer::Text(why) => {
+                    let Some(token) = card_token() else {
+                        return stale_press();
+                    };
+                    remember(
+                        &token,
+                        PendingCard {
+                            bot: card.bot.clone(),
+                            kind: CardKind::Session {
+                                title: title.clone(),
+                                facts: facts.clone(),
+                            },
+                        },
+                    );
+                    retoken(&card.bot, chat, api_base, &token);
+                    Pressed {
+                        toast: why,
+                        redraw: Some((card_body(&title, &facts), session_keyboard(&token))),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3148,6 +3326,48 @@ async fn lane_command(
                 Err(why) => format!("could not switch: {why}"),
             };
             Some(LaneAnswer::Text(said))
+        }
+        // `#1462`: `/new` files the transcript and drops the grants given for it, and neither can be
+        // taken back — so this lane asks first, in the card the pickers already use. Only a press
+        // archives; a cancel leaves the row *and* the grants exactly as they were.
+        Parsed::Run(command, arg) if command.name == "/new" => {
+            let Some(id) = session.clone().filter(|id| !id.is_empty()) else {
+                // No conversation to file and no grant to drop: the answer is the promise it always
+                // was, and a card asking about nothing would be friction with no slip to prevent.
+                let answer =
+                    eclipse_web::verb::serve(&state, Front::Telegram, command, arg, None).await;
+                return Some(LaneAnswer::Text(answer.text));
+            };
+            let Some(token) = card_token() else {
+                return Some(LaneAnswer::Text(
+                    "could not ask before starting a new session: no token".to_string(),
+                ));
+            };
+            // The title when the conversation has one, the id otherwise: the card has to name what
+            // is about to be filed, or it is asking about nothing in particular.
+            let named = state
+                .store
+                .title(&id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| id.clone());
+            remember(
+                &token,
+                PendingCard {
+                    bot: bot_name.to_string(),
+                    kind: CardKind::NewSession { archive: id },
+                },
+            );
+            Some(LaneAnswer::Card {
+                text: format!(
+                    "Start a new session? This files **{named}** and drops the grants given for it."
+                ),
+                markup: confirm_keyboard(&token),
+                slot: Some(CardSlot {
+                    key: (bot_name.to_string(), chat.to_string()),
+                    token,
+                }),
+            })
         }
         Parsed::Run(command, arg) => {
             let answer =
@@ -5179,6 +5399,9 @@ mod tests {
     /// `#1095`: `/new` on the lane files the bot's conversation — the row `bot_session` finds —
     /// so the next message opens a new one. That is the move the Bots tab's clear makes, and the
     /// only one available to a front with no session id to drop.
+    ///
+    /// `#1462`: it asks first, so the filing happens on the press and not on the word — the row is
+    /// still the live one while the card is on screen.
     #[tokio::test]
     async fn new_on_the_lane_files_the_bot_conversation_and_opens_another() {
         let dir = tempfile::tempdir().unwrap();
@@ -5193,11 +5416,24 @@ mod tests {
         let sent = wait_for_sends(&tg, 1).await;
         adapters.shutdown();
 
-        assert!(sent[0].text.contains("a new session"), "{}", sent[0].text);
+        assert!(
+            sent[0].text.starts_with("Start a new session?"),
+            "`/new` has to ask first: {}",
+            sent[0].text
+        );
+        assert_eq!(
+            st.store.bot_session("nox").unwrap(),
+            before,
+            "the row was filed before anybody answered the card"
+        );
+
+        let start = button_in(&sent[0], 0, 0).expect("the confirm button");
+        let pressed = press(st.clone(), None, 42, &tg.base_url, &start).await;
+        assert_eq!(pressed.toast, "new session");
         let after = st.store.bot_session("nox").unwrap();
         assert_ne!(
             before, after,
-            "`/new` must file the old conversation and open another"
+            "the press must file the old conversation and open another"
         );
     }
 
@@ -7811,5 +8047,199 @@ allowed_chats = []
             seconds: None,
         });
         assert_eq!(untimed, "\u{1F399}\u{FE0F} \"yes\"");
+    }
+
+    /// `#1462`: `/new` files the conversation the person is reading and drops the grants given for
+    /// it, and neither comes back — so the lane asks first, in a card, and a cancel is a cancel.
+    ///
+    /// The bot name is unique to this test because the grant table is a process-wide static: the
+    /// confirm test below files a conversation on the same chat id.
+    #[tokio::test]
+    async fn new_asks_first_and_a_cancel_leaves_the_row_and_the_grants_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(700, "hello", None)])]).await;
+        let st = test_state_with_provider(dir.path(), "nova", &format!("{}/v1", tg.base_url));
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nova"]);
+        // The first message is what makes a conversation to file.
+        wait_for_sends(&tg, 1).await;
+        let id = st
+            .store
+            .bot_session("nova")
+            .expect("the turn started a session");
+        grant_for_chat("nova", 42, "shell");
+
+        tg.push(serde_json::json!([update_text(701, "/new", None)]));
+        let sent = wait_for_sends(&tg, 2).await;
+        adapters.shutdown();
+
+        let card = sent.last().expect("the answer to `/new`");
+        assert!(
+            card.text.starts_with("Start a new session?"),
+            "`/new` answered with a line instead of asking: {:?}",
+            card.text
+        );
+        assert!(
+            card.text.contains(&id),
+            "the card must name what it files: {:?}",
+            card.text
+        );
+        assert!(card.markup.is_some(), "two answers under it: {card:?}");
+        let cancel = button_in(card, 1, 0).expect("a cancel button");
+
+        let pressed = press(st.clone(), None, 42, &tg.base_url, &cancel).await;
+        assert_eq!(pressed.toast, "the session is untouched");
+        let said = pressed.redraw.expect("the card answers in place").0;
+        assert!(said.contains("untouched"), "{said}");
+        // Asserted on the store and the grant table, not on the sentence: the sentence is what the
+        // code chose to say, and these two are what actually happened. `bot_session` is the lookup
+        // the lane itself makes on every message, and it only ever returns a live row — so the same
+        // id back is the store saying the conversation is still the one being answered into.
+        assert_eq!(
+            st.store.bot_session("nova").expect("the store answers"),
+            id,
+            "a cancel filed the conversation"
+        );
+        assert!(
+            chat_granted("nova", 42, "shell"),
+            "a cancel dropped the grant given for the session it kept"
+        );
+        forget_grants("nova", 42);
+    }
+
+    /// `#1462` + `#1463`: the press that does confirm files the row, drops the grants, and leaves a
+    /// read-out in place of the question — one card, with the model picker and the standard close.
+    #[tokio::test]
+    async fn a_confirmed_new_files_the_row_and_draws_what_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg =
+            FakeTelegram::start(vec![serde_json::json!([update_text(710, "hello", None)])]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        wait_for_sends(&tg, 1).await;
+        let id = st
+            .store
+            .bot_session("nox")
+            .expect("the turn started a session");
+        grant_for_chat("nox", 42, "shell");
+
+        tg.push(serde_json::json!([update_text(711, "/new", None)]));
+        let sent = wait_for_sends(&tg, 2).await;
+        adapters.shutdown();
+        let card = sent.last().expect("the answer to `/new`");
+        let start = button_in(card, 0, 0).expect("the confirm button");
+
+        let pressed = press(st.clone(), None, 42, &tg.base_url, &start).await;
+        assert_eq!(pressed.toast, "new session");
+        let (text, markup) = pressed.redraw.expect("the card answers in place");
+        assert!(
+            text.contains(&format!("filed: {id}")),
+            "the confirm names what `/resume` reaches: {text}"
+        );
+        for fact in [
+            "provider: ",
+            "context: ",
+            "effort: ",
+            "approvals: ",
+            "session: (none yet)",
+        ] {
+            assert!(
+                text.contains(fact),
+                "the read-out is missing `{fact}`: {text}"
+            );
+        }
+        assert!(
+            !text.contains("context: 0"),
+            "a window the endpoint never stated is not a zero: {text}"
+        );
+
+        // The same lookup the lane makes on every message: it reads live rows only, so an id other
+        // than the filed one is the store saying the conversation is out of the way.
+        assert_ne!(
+            st.store.bot_session("nox").ok(),
+            Some(id.clone()),
+            "the confirm did not file the conversation"
+        );
+        assert!(
+            !chat_granted("nox", 42, "shell"),
+            "the grants given for a filed session outlived it"
+        );
+
+        // `[Models]` and `✖ Close`, on the rows the pickers already use.
+        let models = markup["inline_keyboard"][0][0]["callback_data"]
+            .as_str()
+            .expect("a Models button");
+        assert!(models.ends_with(":m"), "{models}");
+        let close = markup["inline_keyboard"][1][0]["callback_data"]
+            .as_str()
+            .expect("a Close button");
+        assert!(close.ends_with(":x"), "{close}");
+
+        // And the close under it deletes the message, because the slot followed the redraw.
+        let transport = Transport {
+            client: reqwest::Client::new(),
+            api_base: tg.base_url.clone(),
+            token: "111:test-secret".into(),
+            timeout: Duration::from_secs(2),
+        };
+        let closed = press(st.clone(), Some(transport), 42, &tg.base_url, close).await;
+        assert_eq!(closed.toast, "closed");
+        assert!(
+            !tg.deleted.lock().unwrap().is_empty(),
+            "the read-out stayed on screen with a dead button under it"
+        );
+    }
+
+    /// `#1463`: the approvals line is the one fact no other surface in this lane states, and it has
+    /// to say which of the two postures is in force. The bot's own agent decides it.
+    #[tokio::test]
+    async fn the_card_says_whether_the_judge_or_the_person_answers_an_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:1/v1");
+        let told = session_card(&asked, "nox", 42, None, None).await;
+        let LaneAnswer::Card { text: asking, .. } = told else {
+            panic!("no card for a declared bot");
+        };
+        assert!(
+            asking.contains("approvals: ask"),
+            "a box that asks the person says so: {asking}"
+        );
+
+        // The same bot, with the aux route deciding (`#340`).
+        let store = asked.store.clone();
+        let judging = Arc::new(
+            Agent::new(
+                Arc::new(NamedEcho {
+                    name: "nox".into(),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "you are nox".into(),
+                3,
+            )
+            .with_provider_config(eclipse_core::config::ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "small".to_string(),
+                ..Default::default()
+            })
+            .with_approval_judge(true),
+        );
+        let mut cfg = BotConfig::default();
+        cfg.adapter = Some("telegram".into());
+        cfg.token_env = Some("TG_TOKEN".into());
+        asked.register_bot("judgebot", cfg, Ok(judging));
+        let told = session_card(&asked, "judgebot", 42, None, None).await;
+        let LaneAnswer::Card { text: judged, .. } = told else {
+            panic!("no card for the judged bot");
+        };
+        assert!(
+            judged.contains("approvals: judge"),
+            "a box whose aux route decides says judge: {judged}"
+        );
+        assert!(
+            asked.store.bot_session("nox").is_ok(),
+            "the fixture left the store usable"
+        );
     }
 }

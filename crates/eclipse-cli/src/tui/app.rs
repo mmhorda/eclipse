@@ -126,6 +126,49 @@ impl Approval {
     }
 }
 
+/// `/new` asking first (`#1462`): the conversation is about to be filed and its grants dropped, and
+/// neither comes back, so the keystroke is put to the person once.
+///
+/// It carries no reply channel: nothing is waiting on it the way a tool call waits on an approval.
+/// The modal owns a decision the *interface* was about to make on its own, so answering it is a
+/// command in the end — the loop's own `/new` arm starts the session, exactly as it did before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewConfirm {
+    /// Whether the cursor is on `Start a new session` rather than on `Cancel`.
+    pub start: bool,
+    /// Set by the key that answers it, so the second `/new` — the one the answer turns into — can
+    /// tell `enter` on the first row from a person typing `/new` again. Typing it again asks again.
+    pub answered: bool,
+}
+
+impl NewConfirm {
+    pub fn new() -> Self {
+        // On Cancel: the whole point is the slip, so an accidental Enter must not file anything.
+        Self {
+            start: false,
+            answered: false,
+        }
+    }
+
+    /// The two rows, top to bottom, for drawing and for movement.
+    pub const ROWS: [bool; 2] = [true, false];
+
+    pub fn move_by(&mut self, step: isize) {
+        let n = Self::ROWS.len() as isize;
+        let at = Self::ROWS
+            .iter()
+            .position(|row| *row == self.start)
+            .unwrap_or(1) as isize;
+        self.start = Self::ROWS[(at + step).rem_euclid(n) as usize];
+    }
+}
+
+impl Default for NewConfirm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A question from the model, waiting for a person's words (`#714`).
 ///
 /// The approval's shape with the approval's answers, plus the two a question needs: a line to type
@@ -286,6 +329,9 @@ pub enum Overlay {
     Question,
     /// An approval card: answers, movement, and the grace window for keys already being typed.
     Approval,
+    /// `/new` asking whether to file the conversation (`#1462`): two answers, and Esc is the second
+    /// one.
+    NewSession,
     /// The session, model or task list.
     Picker,
     /// The `/` command menu.
@@ -302,6 +348,11 @@ impl App {
             Overlay::Question
         } else if self.approval.is_some() {
             Overlay::Approval
+        } else if self.confirm_new.is_some() {
+            // `#1462`: below the two the loop can raise under it — a run cannot start while this is
+            // up (`/new` is one keystroke, and the composer is waiting on the answer), so the only
+            // thing that can arrive over it is one of those two, and they win.
+            Overlay::NewSession
         } else if self.picker.is_some() {
             Overlay::Picker
         } else if self.menu.is_some() {
@@ -431,6 +482,10 @@ pub struct App {
     pub status: Status,
     pub activity: Activity,
     pub approval: Option<Approval>,
+    /// `#1462`: `/new` asks before it files the transcript. `Some` while the modal is up, and it
+    /// owns the keyboard the way the approval does — the two can never be up at once, because
+    /// `/new` is refused while a run is in flight and a run is what draws an approval.
+    pub confirm_new: Option<NewConfirm>,
     /// `#714`: the model's question, while one is up. It owns the keyboard the way the approval
     /// does, and only one of the two can be up at a time — the loop asks nothing else mid-turn.
     pub asking: Option<Asking>,
@@ -972,6 +1027,7 @@ impl App {
             status,
             activity: Activity::Idle,
             approval: None,
+            confirm_new: None,
             asking: None,
             running: false,
             run_started: None,

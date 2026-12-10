@@ -493,6 +493,86 @@ fn status_readout(st: &AppState, session: Option<&str>) -> String {
     out
 }
 
+/// The provider the agent's chain starts on, in the words the picker's rows use (`#1463`).
+///
+/// `providers_on` is the list `/model` draws (`#1095`), so a card and the picker cannot name the
+/// same endpoint two ways. The route in force is the chain's first hop; an agent built without a
+/// chain names no route, and then the only row there is *is* what will answer.
+pub fn provider_line(agent: &eclipse_core::runtime::Agent) -> String {
+    let providers = providers_on(agent);
+    let first = agent
+        .route_infos()
+        .into_iter()
+        .next()
+        .map(|route| route.name);
+    let row = first
+        .and_then(|name| providers.iter().find(|(id, _)| *id == name))
+        .or_else(|| providers.first());
+    match row {
+        Some((_, label)) => label.clone(),
+        None => "(no provider)".to_string(),
+    }
+}
+
+/// Who answers a tool call that asks (`#1463`): the posture in force, in one word, and the scope
+/// `/yolo` has widened it to.
+///
+/// `/status` reports the numbers a turn ran with, and this is the one fact neither it nor the model
+/// picker states — while in a chat it is the fact a person has no way to see at all. `judge` is the
+/// aux route (`#340`), which the agent itself knows; `auto` was decided by the config before the
+/// session started, and `ask` is everything else. `/yolo` is the process switch (`#285`), so it is
+/// named beside the word rather than replacing it: the config still says what the *next* process
+/// will do.
+pub fn approval_posture(st: &AppState, agent: &eclipse_core::runtime::Agent) -> String {
+    let mut out = if agent.approval_judge() {
+        "judge".to_string()
+    } else if st
+        .reload_config()
+        .map(|cfg| cfg.cli.approval == eclipse_core::config::Approval::Auto)
+        .unwrap_or(false)
+    {
+        "auto".to_string()
+    } else {
+        "ask".to_string()
+    };
+    if st.yolo.on() {
+        out.push_str(" · every tool call runs without a card (/yolo)");
+    }
+    out
+}
+
+/// The facts a new conversation answers on, one per line (`#1463`): what `/status` reports, in the
+/// order it reports it, plus the two the lane could never say — the provider, and the posture.
+///
+/// `agent` is the *bot's*, not the dashboard's: a chat answers on its own agent, and a card that
+/// described the dashboard's model would be describing a machine the person is not talking to.
+pub fn session_facts(
+    st: &AppState,
+    agent: &eclipse_core::runtime::Agent,
+    session: Option<&str>,
+) -> Vec<String> {
+    let model = agent.model().unwrap_or_else(|| "(none)".to_string());
+    let report = agent.reasoning_report();
+    vec![
+        format!("provider: {} · model: {model}", provider_line(agent)),
+        // `0` is not a window: the endpoint stated none, and printing the number would read as one.
+        format!(
+            "context: {}",
+            match agent.context_window() {
+                0 => "not stated by the endpoint".to_string(),
+                n => format!("{n} tokens"),
+            }
+        ),
+        format!("effort: {} — {}", report.label, report.sentence()),
+        format!("approvals: {}", approval_posture(st, agent)),
+        format!("max iterations: {}", agent.max_iterations()),
+        format!(
+            "session: {}",
+            session.filter(|s| !s.is_empty()).unwrap_or("(none yet)")
+        ),
+    ]
+}
+
 /// `/settings`: every key, its value and whether it is the default — the same rows
 /// `GET /api/settings` serves, in the shape `eclipse config keys` prints.
 fn settings_readout(st: &AppState) -> String {
@@ -703,6 +783,140 @@ mod tests {
             Some("second-model"),
             "{}",
             answer.text
+        );
+    }
+
+    /// `#1463`: the one fact a chat never stated is who answers a tool call. `judge` is the aux
+    /// route deciding for you, `ask` is you, and `/yolo` widens whichever is in force.
+    #[test]
+    fn the_approvals_line_names_the_judge_and_says_ask_when_nothing_decides_for_you() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let asking = agent_on("small", &store);
+        let judging = std::sync::Arc::new(
+            eclipse_core::runtime::Agent::new(
+                std::sync::Arc::new(Stub),
+                std::sync::Arc::new(eclipse_core::tools::ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_approval_judge(true),
+        );
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&asking)),
+            store.clone(),
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+
+        assert_eq!(
+            approval_posture(&st, &judging),
+            "judge",
+            "the aux route answers the ask-policy calls"
+        );
+        assert_eq!(approval_posture(&st, &asking), "ask");
+
+        // `#285` is a *process* switch: it is named beside the posture, because the config still
+        // says what the next process will do.
+        st.yolo.set(true);
+        let on = approval_posture(&st, &asking);
+        assert!(on.starts_with("ask · "), "{on}");
+        assert!(on.contains("/yolo"), "it says which switch: {on}");
+        assert_eq!(
+            approval_posture(&st, &judging).split(" · ").count(),
+            2,
+            "the judge is still named with the switch on"
+        );
+    }
+
+    /// `#1463`: `0` is not a window. The endpoint stated none, and a bare `0` under `context:`
+    /// reads as a window of nothing.
+    #[test]
+    fn a_window_the_endpoint_never_stated_is_said_in_words_and_not_as_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let agent = agent_on("small", &store);
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&agent)),
+            store.clone(),
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+
+        let silent = session_facts(&st, &agent, None);
+        let context = silent
+            .iter()
+            .find(|line| line.starts_with("context: "))
+            .expect("the card states a context window");
+        assert_eq!(context, "context: not stated by the endpoint");
+        assert!(
+            !context.contains('0'),
+            "a number here reads as a window: {context}"
+        );
+        assert!(
+            silent.iter().any(|line| line == "session: (none yet)"),
+            "`/status` says the same of an id nobody has: {silent:?}"
+        );
+
+        agent.set_advertised_window(327_680);
+        let stated = session_facts(&st, &agent, Some("s-1463"));
+        assert!(
+            stated.iter().any(|line| line == "context: 327680 tokens"),
+            "{stated:?}"
+        );
+        assert!(
+            stated.iter().any(|line| line == "session: s-1463"),
+            "{stated:?}"
+        );
+        assert!(
+            stated
+                .iter()
+                .any(|line| line.starts_with("provider: ") && line.ends_with(" · model: small")),
+            "the provider row carries the model that answers: {stated:?}"
+        );
+    }
+
+    /// `#1463`: the card's every field is `/status`'s — the two read-outs a person compares when
+    /// they ask a chat what is answering must not disagree, and a card that drifted from the
+    /// command would be the second answer.
+    #[test]
+    fn the_card_repeats_what_status_reports_and_the_picker_names_the_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let agent = agent_on("small", &store);
+        let st = AppState::new(
+            Some(std::sync::Arc::clone(&agent)),
+            store.clone(),
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+
+        let status = status_readout(&st, Some("s-1"));
+        let facts = session_facts(&st, &agent, Some("s-1"));
+        for line in &facts {
+            // `provider:` and `approvals:` are the card's own; everything else is a `/status` row.
+            if line.starts_with("provider: ") || line.starts_with("approvals: ") {
+                continue;
+            }
+            assert!(
+                status.contains(line.trim_start_matches("context: ")),
+                "`{line}` is not in what `/status` reports:\n{status}"
+            );
+        }
+        let rows = providers_on(&agent);
+        assert_eq!(
+            provider_line(&agent),
+            rows.first()
+                .map(|(_, label)| label.clone())
+                .unwrap_or_default(),
+            "the card names the route the picker draws"
         );
     }
 }

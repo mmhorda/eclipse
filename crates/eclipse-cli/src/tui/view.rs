@@ -4,7 +4,9 @@
 //! window it shows depends on how many lines the blocks wrap to — which is only known
 //! once the width is known, which is only known inside `draw`.
 
-use super::app::{self, Activity, App, Block, Menu, NoteKind, Picker, ToolState, Welcome};
+use super::app::{
+    self, Activity, App, Block, Menu, NewConfirm, NoteKind, Picker, ToolState, Welcome,
+};
 use crate::approve::Choice;
 use crate::status;
 use eclipse_core::md;
@@ -92,6 +94,10 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
         // (`act()`). Drawing a picker on top of a card that is receiving `y`/`s`/`N` hid the call
         // while the keystroke granted it.
         approval(f, area, &a.tool, &a.summary, a.choice);
+    } else if let Some(c) = &app.confirm_new {
+        // `#1462`: the same precedence the keyboard gives it, one rung below the two the loop can
+        // raise on its own.
+        new_session(f, area, c);
     } else if let Some(p) = &app.picker {
         picker(f, area, p);
     } else if let Some(m) = &app.menu {
@@ -2180,6 +2186,74 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
     );
 }
 
+/// `#1462`: `/new` asking before it files the conversation.
+///
+/// The approval panel's shape, and for the same reason: a keystroke is about to do something that
+/// cannot be taken back, so it is put to the person once, with the cursor resting on the answer
+/// that changes nothing. `esc` is that same answer.
+fn new_session(f: &mut Frame, area: Rect, card: &NewConfirm) {
+    let w = (area.width as f32 * 0.7) as u16;
+    // Two borders, header, the sentence, blank, one row per answer, blank, keys.
+    let h = 8.min(area.height);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    // One line, cut to the inner width, like the approval's summary: the frame is drawn in a
+    // region that cannot grow, and a wrapped sentence pushes the second answer off the bottom.
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "Start a new session",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("?", Style::default().fg(DIM)),
+        ]),
+        Line::from(Span::styled(
+            truncate(
+                "this files the conversation you are reading — /resume reaches it again",
+                w.saturating_sub(2) as usize,
+            ),
+            Style::default(),
+        )),
+        Line::from(""),
+    ];
+    for (start, label) in [(true, "start a new session"), (false, "cancel")] {
+        lines.push(if card.start == start {
+            Line::from(vec![
+                Span::styled("  › ", Style::default().fg(ACCENT)),
+                Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!("    {label}"),
+                Style::default().fg(DIM),
+            ))
+        });
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑↓ move · enter confirm · esc cancel",
+        Style::default().fg(FAINT),
+    )));
+    let block = Box_::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(" new session ", Style::default().fg(ACCENT)));
+    f.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .alignment(Alignment::Left),
+        rect,
+    );
+}
+
 // ---- text helpers ---------------------------------------------------------------
 
 /// Collapse whitespace so a value can sit on one line.
@@ -2478,6 +2552,52 @@ mod tests {
             .collect();
         assert_eq!(text.len(), 2, "two lines, no phantom third: {text:?}");
         assert_eq!(text[1].trim(), "two");
+    }
+
+    /// `#1462`: the modal has to *show* both answers, and the mark has to be on the one that files
+    /// nothing — a confirm nobody can see the cursor on is the slip it was added to stop.
+    #[test]
+    fn the_new_session_modal_draws_both_answers_with_the_cursor_on_cancel() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.session = Some("s1".into());
+        app.confirm_new = Some(NewConfirm::new());
+        let rows = frame_of(&app, 80, 24);
+        let screen = rows.join("\n");
+        assert!(screen.contains("new session"), "{screen}");
+        assert!(
+            screen.contains("this files"),
+            "it says what it does:\n{screen}"
+        );
+        let row = |needle: &str| {
+            rows.iter()
+                .find(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle:?} row:\n{screen}"))
+        };
+        assert!(
+            row("cancel").contains('›'),
+            "the cursor is not on cancel:\n{screen}"
+        );
+        assert!(
+            !row("start a new session").contains('›'),
+            "the cursor is on the answer that files the transcript:\n{screen}"
+        );
+
+        // Moved down, the mark follows — the same frame, the other answer.
+        app.confirm_new = Some(NewConfirm {
+            start: true,
+            answered: false,
+        });
+        let rows = frame_of(&app, 80, 24);
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains("› start a new session"),
+            "the mark did not move:\n{screen}"
+        );
     }
 
     /// `#837`: a turn that streams taller than the window used to be cropped to its last lines for
