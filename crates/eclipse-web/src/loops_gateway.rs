@@ -300,17 +300,33 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
 /// what counts towards `MAX_CONSECUTIVE_FAILURES` and ends a loop after
 /// three in a row. A loop whose session has no agent will not acquire one by being asked again every
 /// five seconds, so ending it is the truthful destination as well as the cheap one.
-async fn record_unrun(root: PathBuf, mut state: State, now: i64, why: String) {
-    state.record(now, loops::Outcome::Failed(why));
-    // The write is a file, so it goes to the blocking pool like every other record in this module.
-    let save = state.clone();
-    let done = tokio::task::spawn_blocking(move || loops::save(&root, &save)).await;
+async fn record_unrun(root: PathBuf, state: State, now: i64, why: String) {
+    // `#1390`: read the record again at the write, not at the sweep. The copy this tick was spawned
+    // with was read before the turn was set up, and a `/loop stop` typed since is the later word —
+    // recording against the stale copy wrote `Running` back over it and re-armed a loop nobody is
+    // driving any more.
+    let session = state.session.clone();
+    let done = tokio::task::spawn_blocking(move || -> eclipse_core::Result<()> {
+        let mut state = match loops::load(&root, &state.session)? {
+            Some(stored)
+                if stored.created_ms != state.created_ms || stored.status != Status::Running =>
+            {
+                return Ok(());
+            }
+            Some(stored) => stored,
+            None => state,
+        };
+        state.record(now, loops::Outcome::Failed(why));
+        // The write is a file, so it goes to the blocking pool like every other record in this
+        // module — this whole closure is that pool.
+        loops::save(&root, &state)
+    })
+    .await;
     match done {
-        Ok(Err(e)) => eprintln!("loop tick for {} could not be recorded: {e}", state.session),
-        Err(_) => eprintln!(
-            "loop tick for {} could not be recorded: the blocking pool is gone",
-            state.session
-        ),
+        Ok(Err(e)) => eprintln!("loop tick for {session} could not be recorded: {e}"),
+        Err(_) => {
+            eprintln!("loop tick for {session} could not be recorded: the blocking pool is gone")
+        }
         Ok(Ok(())) => {}
     }
 }
@@ -525,6 +541,42 @@ mod tests {
             "armed from the sweep's clock, not the turn's end: {} (started {started})",
             stored.next_due_ms
         );
+    }
+
+    /// `#1390`: `record_unrun` wrote the copy the sweep had read. A `/loop stop` typed between the
+    /// sweep and the record was rolled back to `Running` — the loop came back, and kept firing turns
+    /// nobody asked it for.
+    #[tokio::test]
+    async fn a_stop_that_lands_before_an_unrun_tick_is_not_written_back_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let st = dashboard(&root, std::time::Duration::ZERO);
+        // The agent resolves for nobody: `bot-conv-2` names a bot that is not in `[bots]`.
+        st.store.begin_bot("bot-conv-2", "ghost").unwrap();
+        let now = eclipse_core::session::now_ms() as i64;
+        let state = due("bot-conv-2", now);
+
+        // Stopped after the sweep read this copy, before the tick got to record anything.
+        let mut stopped = state.clone();
+        stopped.end(loops::Ended::Stopped);
+        loops::save(&root, &stopped).unwrap();
+
+        tick(Arc::clone(&st), root.clone(), state, now).await;
+
+        let stored = loops::load(&root, "bot-conv-2")
+            .expect("the record")
+            .expect("it is still there");
+        assert_eq!(
+            stored.status,
+            Status::Ended,
+            "the stop was written back over: {stored:?}"
+        );
+        assert_eq!(stored.ended, Some(loops::Ended::Stopped), "{stored:?}");
+        assert_eq!(
+            stored.failures, 0,
+            "a stopped loop has no tick to record: {stored:?}"
+        );
+        assert!(stored.note.is_none(), "{:?}", stored.note);
     }
 
     /// `#1072`: a goal that spent its budget on failures has to end, not sit `Active` at N/N for

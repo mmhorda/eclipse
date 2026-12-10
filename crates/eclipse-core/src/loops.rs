@@ -41,6 +41,11 @@ pub fn state_path(root: &Path, session: &str) -> Result<PathBuf> {
 /// number that looks deliberate. An unbounded loop is spelled by saying nothing.
 pub const MAX_TIMES: u32 = 100_000;
 
+/// How many words of a `/loop` line may belong to the schedule. The longest form cron takes is
+/// `weekly mon 09:00`, so three covers every one of them; a line whose first three words are not a
+/// schedule is reported as the interval it is missing.
+const MAX_SCHEDULE_WORDS: usize = 3;
+
 /// What one typed `/loop` line asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -211,7 +216,16 @@ impl State {
     /// The next moment is counted from *this* tick rather than from the one before it, so a tick
     /// that ran for two intervals does not fire twice in a row to catch up. A skipped tick is
     /// armed the same way: a busy session loses that tick and the schedule keeps its shape.
+    ///
+    /// Only a running loop has a tick to record. A `/loop pause` or `/loop stop` that landed while
+    /// the turn was in flight is the later word, and a record written from the copy that was read
+    /// before it turned a paused loop's `fired` into a growing number and an ended loop's note into
+    /// `skipped: …` (#1390). The counters, the note and the next due moment all belong to a loop
+    /// that is still going.
     pub fn record(&mut self, now_ms: i64, outcome: Outcome) {
+        if self.status != Status::Running {
+            return;
+        }
         match outcome {
             Outcome::Ran => {
                 self.fired = self.fired.saturating_add(1);
@@ -243,9 +257,8 @@ impl State {
                 self.note = Some(format!("failed ({} in a row): {why}", self.failures));
             }
         }
-        if self.status == Status::Running {
-            self.next_due_ms = self.arm(now_ms);
-        }
+        // Every path that reaches here is still running: the two `end` arms returned above.
+        self.next_due_ms = self.arm(now_ms);
     }
 
     pub fn end(&mut self, why: Ended) {
@@ -510,8 +523,36 @@ pub fn parse(arg: &str) -> Result<Request> {
         }
     }
     let mut words = text.split_whitespace().peekable();
-    let interval_word = words.next().expect("text is not empty");
-    let schedule = interval(interval_word)?;
+    // A schedule can be more than one word — `every 30m`, `daily 07:30`, `weekly mon 09:00` and
+    // `once <moment>` are all cron's grammar, which this parser says it takes — so the schedule is
+    // the shortest prefix of the line that parses as one. A single word that parses stops the scan
+    // at once, so `2m`, `90s` and `hourly` are read exactly as they were (#1389).
+    let mut taken: Vec<&str> = Vec::new();
+    let mut schedule: Option<Schedule> = None;
+    while taken.len() < MAX_SCHEDULE_WORDS {
+        let Some(word) = words.peek().copied() else {
+            break;
+        };
+        // A flag is never part of a schedule; the first word is whatever the line starts with, so a
+        // line that begins with one still reports it as the interval that was missing.
+        if word.starts_with("--") && !taken.is_empty() {
+            break;
+        }
+        words.next();
+        taken.push(word);
+        if let Ok(parsed) = interval(&taken.join(" ")) {
+            schedule = Some(parsed);
+            break;
+        }
+    }
+    let Some(schedule) = schedule else {
+        // Nothing parsed. The first word is the token that was typed as the interval, so its error
+        // is the one that names what went wrong.
+        let first = taken.first().copied().unwrap_or(text);
+        return Err(interval(first)
+            .err()
+            .unwrap_or_else(|| Error::Config(format!("{first:?} is not an interval"))));
+    };
     // Flags are pulled out from anywhere after the interval, so `--times` before the prompt and
     // `--times` after it both work. The prompt is what is left, in order.
     let mut prompt: Vec<&str> = Vec::new();
@@ -853,6 +894,58 @@ mod tests {
         assert!(interval("soon").is_err());
     }
 
+    /// `#1389`: the schedule is cron's grammar, and most of that grammar is more than one word.
+    /// Taking a single token rejected `every 30m` and `daily 07:30` — the two forms the parser's own
+    /// error sentence tells people to write — and read `every` as the interval instead.
+    #[test]
+    fn a_multi_word_schedule_is_read_and_the_prompt_starts_after_it() {
+        let Request::Start(spec) = parse("every 30m check the build").unwrap() else {
+            panic!("not a start");
+        };
+        assert_eq!(spec.schedule, Schedule::Every(1_800));
+        assert_eq!(
+            spec.prompt, "check the build",
+            "the schedule is not the prompt"
+        );
+
+        let Request::Start(spec) = parse("daily 07:30 check the build").unwrap() else {
+            panic!("not a start");
+        };
+        assert_eq!(
+            spec.schedule,
+            Schedule::Daily {
+                hour: 7,
+                minute: 30
+            }
+        );
+        assert_eq!(spec.prompt, "check the build");
+
+        // The longest form the cron grammar takes, and a one-word interval beside it: the shortest
+        // prefix that parses wins, so nothing that worked before is read differently.
+        let Request::Start(spec) = parse("weekly mon 09:00 check the build").unwrap() else {
+            panic!("not a start");
+        };
+        assert_eq!(
+            spec.schedule,
+            Schedule::Weekly {
+                weekday: 1,
+                hour: 9,
+                minute: 0
+            }
+        );
+        assert_eq!(spec.prompt, "check the build");
+        let Request::Start(spec) = parse("2m check the build").unwrap() else {
+            panic!("not a start");
+        };
+        assert_eq!(spec.schedule, Schedule::Every(120));
+        assert_eq!(spec.prompt, "check the build");
+
+        // What is not a schedule is still refused, in the parser's own words and naming the word
+        // that was typed where the interval goes.
+        let why = parse("soon check the build").unwrap_err().to_string();
+        assert!(why.contains("\"soon\" is not an interval"), "{why}");
+    }
+
     #[test]
     fn a_loop_line_carries_a_prompt_and_both_bounds() {
         let Request::Start(spec) =
@@ -1003,6 +1096,43 @@ mod tests {
         assert_eq!(state.status, Status::Running);
         assert_eq!(state.next_due_ms, 240_000);
         assert!(state.note.as_deref().unwrap().contains("the route refused"));
+    }
+
+    /// `#1390`: only a running loop has a tick to record. A `/loop stop` or `/loop pause` that landed
+    /// while the turn was in flight is the later word, and recording the tick against the copy that
+    /// was read before it grew a paused loop's count, armed an ended one, and wrote a note on a loop
+    /// nobody is driving.
+    #[test]
+    fn a_tick_that_finishes_after_a_stop_or_a_pause_is_not_recorded() {
+        let Request::Start(spec) = parse("2m go --times 5").unwrap() else {
+            panic!()
+        };
+        let mut state = State::start("s1", spec, Owner::Cli, 0);
+        state.record(120_000, Outcome::Ran);
+        assert_eq!(state.fired, 1);
+
+        let mut stopped = state.clone();
+        stopped.end(Ended::Stopped);
+        stopped.record(240_000, Outcome::Ran);
+        stopped.record(240_000, Outcome::Failed("the route refused".into()));
+        assert_eq!(stopped.fired, 1, "a stopped loop has no tick to count");
+        assert_eq!(stopped.failures, 0);
+        assert_eq!(stopped.skipped, 0);
+        assert_eq!(stopped.next_due_ms, 0, "and nothing armed it again");
+        assert_eq!(stopped.status, Status::Ended);
+        assert_eq!(stopped.ended, Some(Ended::Stopped));
+        assert!(stopped.note.is_none(), "{:?}", stopped.note);
+
+        let mut paused = state.clone();
+        paused.pause();
+        let due = paused.next_due_ms;
+        paused.record(240_000, Outcome::Ran);
+        assert_eq!(paused.fired, 1, "a paused loop keeps the count it had");
+        assert_eq!(
+            paused.next_due_ms, due,
+            "its due time is what `/loop resume` sets, not what a tick from before the pause writes"
+        );
+        assert_eq!(paused.status, Status::Paused);
     }
 
     #[test]
