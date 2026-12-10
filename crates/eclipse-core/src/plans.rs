@@ -151,6 +151,17 @@ impl Plan {
         self.items.iter().filter(|i| !i.status.is_finished())
     }
 
+    /// Whether the plan asks nothing more of anyone — every step done or cancelled, or no steps at
+    /// all.
+    ///
+    /// `#1337`: this is what a surface asks before drawing a plan, not `items.is_empty()`. A plan
+    /// whose last step is `done` still has items, so the panel above the composer kept a bare
+    /// `plan 5/5` line — a header with no rows under it — for the rest of the session's life. The
+    /// record of what was done is `/plan all` and the transcript; a read-out says what is left.
+    pub fn is_finished(&self) -> bool {
+        self.active().next().is_none()
+    }
+
     /// The one step being done, if one is marked.
     pub fn current(&self) -> Option<&Item> {
         self.items.iter().find(|i| i.status == Status::InProgress)
