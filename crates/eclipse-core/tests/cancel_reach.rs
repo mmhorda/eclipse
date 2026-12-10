@@ -9,12 +9,16 @@
 //! closed socket and keeps generating is beyond a client's reach, and the honest thing is to know
 //! which half is ours.
 
+use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::cancel::Cancel;
-use eclipse_core::config::Config;
-use eclipse_core::tools::AllowAll;
+use eclipse_core::config::{Config, ToolsConfig};
+use eclipse_core::message::{FunctionCall, Message, ToolCall};
+use eclipse_core::provider::ChatProvider;
+use eclipse_core::session::SessionStore;
+use eclipse_core::tools::{AllowAll, Approver, ToolRegistry, ToolSpec};
 use eclipse_core::Agent;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
 
@@ -140,5 +144,119 @@ async fn cancelling_a_run_hangs_up_on_the_request_it_had_in_flight() {
     assert!(
         closed.load(Ordering::SeqCst),
         "the connection to the model was left open after the cancel"
+    );
+}
+
+/// A model that writes one file and then answers, which is the shortest way to reach the verify
+/// gate: the gate only runs for a turn that ends having written into the workspace.
+struct WritesThenAnswers {
+    replies: Mutex<Vec<Message>>,
+}
+
+#[async_trait::async_trait]
+impl ChatProvider for WritesThenAnswers {
+    async fn chat(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+    ) -> eclipse_core::Result<Message> {
+        self.replies
+            .lock()
+            .unwrap()
+            .pop()
+            .ok_or_else(|| eclipse_core::Error::provider("script exhausted"))
+    }
+}
+
+/// Lets every call through except the verify gate's own card, which it answers by never answering:
+/// the shape of a person who walked away from an `ask`.
+struct WalksAwayFromTheCard {
+    reached: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl Approver for WalksAwayFromTheCard {
+    async fn decide(&self, call: &Pending) -> Decision {
+        if call.tool != "shell" {
+            return Decision::Allow;
+        }
+        self.reached.notify_one();
+        std::future::pending::<Decision>().await
+    }
+}
+
+/// `#1422`: the gate runs a shell command the model did not type, and with `tools.shell = ask` that
+/// is a card nobody may be sitting in front of. Every other long hold in the loop answers the cancel
+/// flag; this one did not, so Stop left the run parked in an approval it could not reach — and the
+/// same was true of a slow recipe. The run has to end where the person pointed.
+#[tokio::test]
+async fn cancelling_a_run_does_not_wait_out_the_verify_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join(".eclipse")).unwrap();
+    // A recipe that was *already* there: a recipe this run wrote would not be run at all, and the
+    // gate would have nothing to wait on.
+    std::fs::write(
+        ws.join(".eclipse/environment.json"),
+        r#"{"version":1,"recipe":{"name":"fixture","build":["true"],"test":["true"]}}"#,
+    )
+    .unwrap();
+    let reply = Message {
+        role: eclipse_core::message::Role::Assistant,
+        content: Some("done".into()),
+        tool_calls: vec![ToolCall {
+            id: "c1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "write_file".into(),
+                arguments: r#"{"path":"notes.md","content":"x"}"#.into(),
+            },
+        }],
+        ..Message::assistant("")
+    };
+    let agent = Agent::new(
+        Arc::new(WritesThenAnswers {
+            replies: Mutex::new(vec![Message::assistant("done"), reply]),
+        }),
+        Arc::new(ToolRegistry::from_config(
+            &ToolsConfig {
+                write_file: eclipse_core::config::Policy::Allow,
+                ..ToolsConfig::default()
+            },
+            ws.clone(),
+        )),
+        SessionStore::new(dir.path().join("sessions")),
+        "sys".into(),
+        6,
+    )
+    .with_judgement(false, std::time::Duration::from_secs(5))
+    .with_verify_gate(eclipse_core::verify_gate::Gate::Warn, ws.clone());
+
+    let cancel = Cancel::new();
+    let flag = cancel.clone();
+    let approver = WalksAwayFromTheCard {
+        reached: Arc::new(Notify::new()),
+    };
+    let reached = Arc::clone(&approver.reached);
+    let canceller = tokio::spawn(async move {
+        reached.notified().await;
+        flag.cancel();
+    });
+
+    let started = std::time::Instant::now();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        agent.run_cancellable(None, "write the notes", &approver, &|_| {}, &cancel),
+    )
+    .await
+    .expect("the run ended at the cancel, not inside the gate");
+    canceller.abort();
+    assert!(
+        matches!(ended, Err(eclipse_core::Error::Cancelled)),
+        "a cancelled run reports a failure: {ended:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the run waited out a card nobody was going to answer"
     );
 }

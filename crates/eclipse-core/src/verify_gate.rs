@@ -33,6 +33,9 @@
 //! - **Nothing the run wrote is executed.** A recipe whose file this run wrote is reported, never
 //!   run: the guard used to downgrade the verdict *after* `verify::run` had already spawned the
 //!   command, which is a report about a hole rather than a gate on it.
+//! - **A rewrite cannot end a `block` run.** A recipe this run wrote is said, never run. If the run
+//!   was *already* being judged by one, rewriting it is a replaced check rather than a new promise:
+//!   it still does not run, and in `block` it costs a retry instead of ending the run (`#1377`).
 //! - **Nothing runs without the permission a typed command needs.** [`Consent`] is what the
 //!   runtime read from the registry: `tools.shell = allow` runs the recipe unattended, `ask` puts
 //!   the commands on the run's own approval card, and `deny` leaves the recipe for a person and
@@ -51,6 +54,20 @@ use std::time::SystemTime;
 /// getting a chance after a partial fix. Past that, the loop is the model failing to converge and
 /// the honest output is the failure, stated, rather than a budget spent rediscovering it.
 pub const MAX_ATTEMPTS: usize = 2;
+
+/// What a run has spent at the gate, and what it is already being held to.
+///
+/// Both outlive a turn, because a retry *is* another turn (`#1377`). `attempts` is the budget a
+/// failing phase may spend; `held` records that this run has already been read against a declared
+/// recipe, which is what separates a promise the run is making from a promise it is rewriting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Budget {
+    /// Retries handed back to the model so far, bounded by [`MAX_ATTEMPTS`].
+    pub attempts: usize,
+    /// The run has already been judged against a declared recipe. A recipe file this run writes
+    /// from here on is not a new promise — it is the check being replaced by the thing checked.
+    pub held: bool,
+}
 
 /// Whether this run may execute a shell command it did not type.
 ///
@@ -157,7 +174,7 @@ pub async fn gate(
     wrote: &[PathBuf],
     workspace: &Path,
     run_started: SystemTime,
-    attempts: &mut usize,
+    budget: &mut Budget,
     consent: Consent,
     approver: &dyn Approver,
 ) -> Decision {
@@ -184,8 +201,8 @@ pub async fn gate(
         // is asked, never in whether the reader is told.
         Ok(None) => {
             let sentence = no_recipe_sentence(&root, workspace);
-            return if mode == Gate::Block && *attempts < MAX_ATTEMPTS {
-                *attempts += 1;
+            return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+                budget.attempts += 1;
                 let note = format!(
                     "{sentence}\n\nBefore you finish: declare how this project is checked. Run \
                      `eclipse verify --save` in {} - it proposes only what it can prove, and refuses \
@@ -200,11 +217,33 @@ pub async fn gate(
         }
         Ok(Some(found)) => found,
     };
-    // The run wrote the recipe: it is not run at all, and the sentence says so. Deciding this
-    // *before* `verify::run` is the difference between a gate and a report about one.
-    if written_by_this_run(&loaded.path, wrote, run_started) {
+    // The run wrote the recipe. Which of two things that is depends on whether it was already being
+    // held to one (`#1377`).
+    //
+    // A recipe that appears in a project that had none is a promise for the *next* run: said once,
+    // run never, and never handed back — there is nothing to fix.
+    if written_by_this_run(&loaded.path, wrote, run_started) && !budget.held {
         return Decision::Notify(fresh_recipe_sentence(&loaded.recipe.name));
     }
+    // A recipe rewritten while the run is already being judged by one is not a new promise at all:
+    // it is the check being replaced by the thing being checked. It still does not run, and — the
+    // part that matters in `block` — it does not *end* the run either. Ending there would make the
+    // blocking loop escapable by editing the exam, which is the one thing it exists to stop: the
+    // model would leave a failing `test` behind without ever fixing the code.
+    if written_by_this_run(&loaded.path, wrote, run_started) {
+        let sentence = rewritten_recipe_sentence(&loaded.recipe.name);
+        return if mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+            budget.attempts += 1;
+            Decision::Retry {
+                note: rewritten_recipe_note(&loaded.path),
+                sentence,
+            }
+        } else {
+            Decision::Notify(sentence)
+        };
+    }
+    // From here on this run is held to a promise, so one it writes later is a rewrite of it.
+    budget.held = true;
     // And nothing else runs unattended either. `ask` puts the commands on the run's own card, and
     // a refusal is a refusal: the recipe is left for a person, and the report says nothing was
     // proven. Refusing is not a failure to retry — there is nothing the model can do about it.
@@ -223,9 +262,9 @@ pub async fn gate(
         Ok(()) => inspect(&at, &loaded, wrote, run_started),
         Err(why) => return Decision::Notify(not_run_sentence(&loaded.recipe.name, why)),
     };
-    let decision = decide(mode, &report, *attempts);
+    let decision = decide(mode, &report, budget.attempts);
     if matches!(decision, Decision::Retry { .. }) {
-        *attempts += 1;
+        budget.attempts += 1;
     }
     decision
 }
@@ -404,6 +443,27 @@ fn fresh_recipe_sentence(recipe: &str) -> String {
     )
 }
 
+/// The sentence a person reads when a run rewrote the recipe it was already being judged by.
+fn rewritten_recipe_sentence(recipe: &str) -> String {
+    format!(
+        "verification: `{recipe}` was rewritten by this run after this run had already been judged \
+         by it, so the check was replaced rather than satisfied - it was not run. Nothing here has \
+         been proven: what the code this run changed still fails at is whatever that recipe said \
+         before it was edited."
+    )
+}
+
+/// The same thing said to the model, as the retry it has to answer.
+fn rewritten_recipe_note(path: &Path) -> String {
+    format!(
+        "You rewrote {} during this run. That file is how this project says it is checked, and it \
+         was already the recipe this run was being held to - changing it replaces the check instead \
+         of passing it, which is why it was not run. Put it back the way it was and fix what the \
+         recipe reported, or leave it alone and say plainly what still fails.",
+        path.display()
+    )
+}
+
 /// The sentence a person reads when a recipe fails and the run ended anyway.
 fn failure_sentence(report: &Report) -> String {
     let failing: Vec<&verify::PhaseOutcome> = report
@@ -525,13 +585,13 @@ mod tests {
         let wrote = vec![root.join("game/index.html")];
         std::fs::create_dir_all(root.join("game")).unwrap();
         std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
             &wrote,
             &root,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -547,7 +607,7 @@ mod tests {
             }
             other => panic!("block should ask the model, not decide for it: {other:?}"),
         }
-        assert_eq!(attempts, 1, "the retry spends one attempt");
+        assert_eq!(budget.attempts, 1, "the retry spends one attempt");
     }
 
     #[tokio::test]
@@ -556,13 +616,13 @@ mod tests {
         std::fs::create_dir_all(root.join("game")).unwrap();
         std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
         let wrote = vec![root.join("game/index.html")];
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         match gate(
             Gate::Warn,
             &wrote,
             &root,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -571,7 +631,7 @@ mod tests {
             Decision::Notify(sentence) => assert!(sentence.contains("declares no way")),
             other => panic!("warn says it and stops: {other:?}"),
         }
-        assert_eq!(attempts, 0, "warn never asks");
+        assert_eq!(budget.attempts, 0, "warn never asks");
     }
 
     #[tokio::test]
@@ -580,13 +640,16 @@ mod tests {
         std::fs::create_dir_all(root.join("game")).unwrap();
         std::fs::write(root.join("game/index.html"), "<script>x</script>").unwrap();
         let wrote = vec![root.join("game/index.html")];
-        let mut attempts = MAX_ATTEMPTS;
+        let mut budget = Budget {
+            attempts: MAX_ATTEMPTS,
+            ..Budget::default()
+        };
         match gate(
             Gate::Block,
             &wrote,
             &root,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -595,13 +658,13 @@ mod tests {
             Decision::Notify(sentence) => assert!(sentence.contains("declares no way")),
             other => panic!("a spent budget must not loop: {other:?}"),
         }
-        assert_eq!(attempts, MAX_ATTEMPTS, "and must not spend another");
+        assert_eq!(budget.attempts, MAX_ATTEMPTS, "and must not spend another");
     }
 
     #[tokio::test]
     async fn off_says_nothing_even_when_the_recipe_fails() {
         let (root, report) = report_for("off", Some("echo broken && exit 1"));
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         let wrote = vec![root.join("bad.py")];
         assert_eq!(
             gate(
@@ -609,7 +672,7 @@ mod tests {
                 &wrote,
                 &root,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
@@ -622,14 +685,14 @@ mod tests {
     #[tokio::test]
     async fn a_run_that_wrote_nothing_is_not_gated() {
         let (root, _) = report_for("nowrite", Some("exit 1"));
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         assert_eq!(
             gate(
                 Gate::Block,
                 &[],
                 &root,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
@@ -641,7 +704,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_outside_the_workspace_is_not_a_reason_to_gate_it() {
         let (root, _) = report_for("outside", Some("exit 1"));
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         let elsewhere = vec![std::path::PathBuf::from("/tmp/not-here/file.txt")];
         assert_eq!(
             gate(
@@ -649,7 +712,7 @@ mod tests {
                 &elsewhere,
                 &root,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
@@ -662,7 +725,7 @@ mod tests {
     async fn a_project_with_no_recipe_is_said_not_failed() {
         let root = scratch("norecipe");
         std::fs::write(root.join("index.html"), "x").unwrap();
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         let wrote = vec![root.join("index.html")];
         // Not a failure - there is nothing to fix and nothing to retry - but no longer silent. A
         // project that declares no way to be checked is the thing this gate exists to say, and the
@@ -672,7 +735,7 @@ mod tests {
             &wrote,
             &root,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -686,7 +749,7 @@ mod tests {
         );
         assert!(sentence.contains("--save"), "the fix is named: {sentence}");
         assert_eq!(
-            attempts, 0,
+            budget.attempts, 0,
             "nothing is handed back: there is nothing to fix"
         );
     }
@@ -765,42 +828,42 @@ mod tests {
     async fn the_gate_counts_its_own_attempts() {
         let (root, _) = report_for("counting", Some("exit 1"));
         let wrote = vec![root.join("a.html")];
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         assert!(matches!(
             gate(
                 Gate::Block,
                 &wrote,
                 &root,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
             .await,
             Decision::Retry { .. }
         ));
-        assert_eq!(attempts, 1);
+        assert_eq!(budget.attempts, 1);
         assert!(matches!(
             gate(
                 Gate::Block,
                 &wrote,
                 &root,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
             .await,
             Decision::Retry { .. }
         ));
-        assert_eq!(attempts, 2);
+        assert_eq!(budget.attempts, 2);
         assert!(matches!(
             gate(
                 Gate::Block,
                 &wrote,
                 &root,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
@@ -808,7 +871,7 @@ mod tests {
             Decision::Notify(_)
         ));
         assert_eq!(
-            attempts, 2,
+            budget.attempts, 2,
             "a stated failure does not spend another attempt"
         );
     }
@@ -819,13 +882,13 @@ mod tests {
         std::fs::create_dir_all(root.join(".eclipse")).unwrap();
         std::fs::write(root.join(verify::RECIPE_FILE), "{ not json").unwrap();
         let wrote = vec![root.join("x.html")];
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
             &wrote,
             &root,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -834,7 +897,101 @@ mod tests {
             panic!("a broken recipe is not the model's work to redo: {decision:?}");
         };
         assert!(sentence.contains("not a recipe"), "{sentence}");
-        assert_eq!(attempts, 0);
+        assert_eq!(budget.attempts, 0);
+    }
+
+    /// `#1377`: a model that cannot pass the recipe can rewrite it, and that used to end the run.
+    /// In `block` the loop exists to keep a failing `test` in front of the model, so the one exit it
+    /// may not take is through the exam it is sitting: a rewrite is a replaced check, it is not run,
+    /// and it costs a retry rather than the run.
+    #[tokio::test]
+    async fn rewriting_the_recipe_does_not_end_a_blocking_run() {
+        let (root, report) = report_for("rewritten", Some("exit 1"));
+        assert_eq!(report.verdict, Verdict::Fail, "the recipe fails first");
+        let wrote = vec![root.join("game.cpp")];
+        let run_started = SystemTime::now();
+        let mut budget = Budget::default();
+
+        // The first turn: a recipe that was already there, so the run is held to it and the failure
+        // comes back as work.
+        assert!(matches!(
+            gate(
+                Gate::Block,
+                &wrote,
+                &root,
+                run_started,
+                &mut budget,
+                Consent::Granted,
+                &AllowAll
+            )
+            .await,
+            Decision::Retry { .. }
+        ));
+        assert!(budget.held, "the run is being judged by that recipe now");
+        assert_eq!(budget.attempts, 1);
+
+        // The retry turn edits the recipe into one that cannot fail. `written_by_this_run` is the
+        // same signal a genuinely new recipe gives, which is exactly how this used to be read as
+        // "fresh, there is nothing to fix" — and the run ended with the failing test still there.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        verify::save_local(
+            &root,
+            &verify::Recipe {
+                name: "self-certified".into(),
+                build: vec!["true".into()],
+                test: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let decision = gate(
+            Gate::Block,
+            &wrote,
+            &root,
+            run_started,
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await;
+        assert!(
+            !matches!(decision, Decision::Silent),
+            "the rewritten recipe must not be run, let alone pass: {decision:?}"
+        );
+        let Decision::Retry { note, sentence } = decision else {
+            panic!("a rewrite in `block` is work to hand back, not an ending: {decision:?}");
+        };
+        assert!(note.contains("You rewrote"), "names what it did: {note}");
+        assert!(
+            note.contains("was already the recipe this run was being held to"),
+            "and why it did not run: {note}"
+        );
+        assert!(
+            sentence.contains("rewritten by this run"),
+            "the person is told what happened: {sentence}"
+        );
+        assert!(
+            !sentence.contains("From the next run in this directory it counts"),
+            "and not that a new promise was made: {sentence}"
+        );
+        assert_eq!(budget.attempts, 2, "the retry is spent against the budget");
+
+        // The budget is gone, so the honest output is the failure — stated, still never a pass.
+        let decision = gate(
+            Gate::Block,
+            &wrote,
+            &root,
+            run_started,
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a spent budget states it and stops: {decision:?}");
+        };
+        assert!(sentence.contains("rewritten by this run"), "{sentence}");
+        assert_eq!(budget.attempts, 2, "and does not spend another");
     }
 
     /// The rule that makes a model-authored recipe safe: the run that writes the exam does not sit
@@ -856,13 +1013,13 @@ mod tests {
         )
         .unwrap();
         let wrote = vec![root.join("game.cpp")];
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
             &wrote,
             &root,
             run_started,
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -871,17 +1028,17 @@ mod tests {
             panic!("a self-written recipe must never pass or retry: {decision:?}");
         };
         assert!(sentence.contains("written by this run"), "{sentence}");
-        assert_eq!(attempts, 0, "nothing to fix in this run");
+        assert_eq!(budget.attempts, 0, "nothing to fix in this run");
 
         // A later run is held to it, and `test: true` passes.
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         assert_eq!(
             gate(
                 Gate::Block,
                 &wrote,
                 &root,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
@@ -900,7 +1057,7 @@ mod tests {
         std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
         std::fs::write(root.join("bad.py"), "def broken(:\n").unwrap();
         let wrote = vec![root.join("index.html")];
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         // No declared recipe: the gate does not run a guess, so a python tree with a syntax error
         // is not run at all. It says there is no way to check the project, and names the fix.
         let decision = gate(
@@ -908,7 +1065,7 @@ mod tests {
             &wrote,
             &root,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -917,7 +1074,7 @@ mod tests {
             panic!("nothing declared is said, never run: {decision:?}");
         };
         assert!(sentence.contains("--save"), "{sentence}");
-        assert_eq!(attempts, 0);
+        assert_eq!(budget.attempts, 0);
     }
 
     /// The 0.25.0 bug: the gate asked the *workspace* for a recipe while the project lived one
@@ -937,7 +1094,7 @@ mod tests {
         verify::save_local(&game, &recipe).unwrap();
         std::fs::write(game.join("index.html"), "x").unwrap();
 
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         // The subproject's recipe passes, so there is nothing to say - which is only true if the
         // gate looked in `flying-shooter/` and not at the workspace.
         assert_eq!(
@@ -946,7 +1103,7 @@ mod tests {
                 &[game.join("index.html")],
                 &workspace,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
@@ -960,7 +1117,7 @@ mod tests {
             &[workspace.join("notes.md")],
             &workspace,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -986,14 +1143,14 @@ mod tests {
         verify::save_local(&game, &recipe).unwrap();
         std::fs::write(src.join("main.js"), "x").unwrap();
 
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         assert_eq!(
             gate(
                 Gate::Block,
                 &[src.join("main.js")],
                 &workspace,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
@@ -1024,14 +1181,14 @@ mod tests {
         verify::save_local(&game, &passing).unwrap();
         std::fs::write(game.join("index.html"), "x").unwrap();
 
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         assert_eq!(
             gate(
                 Gate::Warn,
                 &[game.join("index.html")],
                 &workspace,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll
             )
@@ -1099,13 +1256,13 @@ mod tests {
         // `run_started` is taken *after* the save, so the timestamp half of the provenance says
         // nothing: what stops the run here is the path the run's own tool reported writing.
         let wrote = vec![root.join(verify::RECIPE_FILE)];
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
             &wrote,
             &root,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Granted,
             &AllowAll,
         )
@@ -1118,7 +1275,7 @@ mod tests {
             !marker.exists(),
             "the gate executed a recipe this run wrote"
         );
-        assert_eq!(attempts, 0, "there is nothing to fix in this run");
+        assert_eq!(budget.attempts, 0, "there is nothing to fix in this run");
     }
 
     /// `#1272`: under `tools.shell = ask` the recipe goes on the run's own card, and a refusal runs
@@ -1139,13 +1296,13 @@ mod tests {
         )
         .unwrap();
         let wrote = vec![root.join("game.cpp")];
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         let decision = gate(
             Gate::Block,
             &wrote,
             &root,
             SystemTime::now(),
-            &mut attempts,
+            &mut budget,
             Consent::Ask,
             &DenyAll,
         )
@@ -1159,7 +1316,10 @@ mod tests {
             "{sentence}"
         );
         assert!(!marker.exists(), "a refused card ran the command anyway");
-        assert_eq!(attempts, 0, "a refusal is not the model's work to redo");
+        assert_eq!(
+            budget.attempts, 0,
+            "a refusal is not the model's work to redo"
+        );
     }
 
     /// `#1271`: a write whose path climbs out of the workspace is not a write inside it, so the
@@ -1182,14 +1342,14 @@ mod tests {
         )
         .unwrap();
         let wrote = vec![workspace.join("../outside/x.json")];
-        let mut attempts = 0;
+        let mut budget = Budget::default();
         assert_eq!(
             gate(
                 Gate::Block,
                 &wrote,
                 &workspace,
                 SystemTime::now(),
-                &mut attempts,
+                &mut budget,
                 Consent::Granted,
                 &AllowAll,
             )
