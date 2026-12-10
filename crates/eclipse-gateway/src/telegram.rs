@@ -88,9 +88,19 @@ pub struct LaneSpec {
     /// reaches the lane: the token is a secret but the bot's `@name` is not, so without a list any
     /// account that found it spent the owner's budget and ran the bot's allow-policy tools.
     pub allowed: std::collections::BTreeMap<String, Vec<i64>>,
+    /// Whether each bot marks the message it answers (`#1487`), by bot name. Keyed like `allowed`
+    /// because that is where the same consent already lives — and because two bots can share one
+    /// token under the single-lead rule, where a lane-wide switch could not tell them apart. A name
+    /// missing here reacts: the config default is on.
+    pub reactions: std::collections::BTreeMap<String, bool>,
 }
 
 impl LaneSpec {
+    /// Whether this bot puts a reaction on the message it answers (`#1487`).
+    fn reacts(&self, bot: &str) -> bool {
+        self.reactions.get(bot).copied().unwrap_or(true)
+    }
+
     fn label(&self) -> String {
         self.bots.join(",")
     }
@@ -200,14 +210,18 @@ pub fn build_lanes(cfg: &Config, env: EnvFn<'_>, api_base: &str) -> Vec<LaneSpec
         if let Some(existing) = lanes.iter_mut().find(|lane| lane.token == token) {
             existing.bots.push(name.clone());
             existing.allowed.insert(name.clone(), allowed);
+            existing.reactions.insert(name.clone(), bot.reactions);
         } else {
             let mut map = std::collections::BTreeMap::new();
             map.insert(name.clone(), allowed);
+            let mut reactions = std::collections::BTreeMap::new();
+            reactions.insert(name.clone(), bot.reactions);
             lanes.push(LaneSpec {
                 api_base: base.clone(),
                 token,
                 bots: vec![name.clone()],
                 allowed: map,
+                reactions,
             });
         }
     }
@@ -699,7 +713,26 @@ fn run_lane_thread(
                 let chat_id = message.chat.id;
                 let reply_to = message.message_id;
                 let thread = message.message_thread_id;
+                // `#1487`: whether *this* bot marks the message, decided here because the lane spec
+                // is what knows — two bots can share the token, and the switch is per bot.
+                let turn_reacts = lane.reacts(&bot_name);
                 main_handle.spawn(async move {
+                    let turn_lane = Lane {
+                        client: turn_client.clone(),
+                        api_base: turn_base.clone(),
+                        token: turn_token.clone(),
+                        bot: turn_bot.clone(),
+                        chat_id,
+                        thread,
+                        timeout: send_timeout,
+                        gate: Duration::from_secs(GATE_SECS),
+                    };
+                    // `#1487`: ⚡ before anything else, and before `ingest` in particular — a
+                    // 300 s download is exactly the wait this answers. A reaction costs no
+                    // message, no notification and no scroll, so it says *it landed* without
+                    // spending the chat's attention.
+                    let reactor = Reactor::new(turn_lane.clone(), reply_to, turn_reacts);
+                    reactor.set(Stage::Accepted).await;
                     // `#1138`: the bytes are fetched inside the turn, so the lane has already
                     // asked Telegram for the next update while this one is still downloading.
                     let got = ingest(
@@ -740,25 +773,22 @@ fn run_lane_thread(
                     // task and before the agent can see it. `/help` used to be a prompt — the
                     // model answered what it thought the word meant — and `/stop` could not stop
                     // the turn it was sent to stop.
-                    let turn_lane = Lane {
-                        client: turn_client.clone(),
-                        api_base: turn_base.clone(),
-                        token: turn_token.clone(),
-                        bot: turn_bot.clone(),
-                        chat_id,
-                        thread,
-                        timeout: send_timeout,
-                        gate: Duration::from_secs(GATE_SECS),
-                    };
                     let outcome =
                         match lane_command(turn_state.clone(), &turn_bot, chat_id, &line).await {
-                            Some(answer) => Ok(answer),
+                            // `#1487`: a command the table answered is a finished turn too.
+                            Some(answer) => {
+                                reactor.set(Stage::Done).await;
+                                Ok(answer)
+                            }
+                            // The turn paints its own outcome: it is the only frame that knows a
+                            // `/stop` from a failure, and 💀 on a stopped turn would be a lie.
                             None => run_bot_turn(
                                 turn_state,
                                 turn_bot.clone(),
                                 prompt,
                                 got.images,
                                 turn_lane,
+                                reactor,
                                 turn_rx,
                             )
                             .await
@@ -2259,6 +2289,158 @@ async fn delete_message(
         .map(|_| ())
 }
 
+/// The vocabulary a turn wears on the message it came from (`#1487`). One table: a lane that wants
+/// different words changes them here.
+///
+/// Telegram allows a bot **one reaction per message** ("as non-premium users, bots can set up to
+/// one reaction per message"), so this is a stage machine over a single slot — every stage replaces
+/// the last. Any standard emoji is allowed in a private chat (`available_reactions` is omitted
+/// there, which the API defines as "all emoji reactions are allowed"), which is why the words are
+/// this program's own rather than another agent's 👀/👍/👎.
+const REACT_ACCEPTED: &str = "⚡";
+const REACT_MEMORY: &str = "🧠";
+const REACT_DONE: &str = "🔥";
+const REACT_FAILED: &str = "💀";
+
+/// Where one turn has got to, as the chat sees it (`#1487`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    /// The lane has the message and the model is about to draw. Says *it landed* independently of
+    /// how long the run takes — which is the whole question a chat with a 5–28 s retain in it
+    /// raises.
+    Accepted,
+    /// The bank is being consulted or written. A turn that never touches it skips this rather than
+    /// lying about it.
+    Memory,
+    /// The turn answered.
+    Done,
+    /// The turn died.
+    Failed,
+}
+
+impl Stage {
+    fn glyph(self) -> &'static str {
+        match self {
+            Stage::Accepted => REACT_ACCEPTED,
+            Stage::Memory => REACT_MEMORY,
+            Stage::Done => REACT_DONE,
+            Stage::Failed => REACT_FAILED,
+        }
+    }
+
+    /// `is_big` on the one glyph that deserves the animation: a finished turn is the only moment
+    /// the big one is honest.
+    fn big(self) -> bool {
+        self == Stage::Done
+    }
+
+    /// An outcome is the last word. `#1485` hands the memory write to the background, so its
+    /// `AgentEvent::Retain` can land *after* the run returned — without this, a slow bank would
+    /// paint 🧠 over 🔥 and the chat would read a finished turn as still thinking.
+    fn terminal(self) -> bool {
+        matches!(self, Stage::Done | Stage::Failed)
+    }
+}
+
+/// Whether this event means the bank was touched (`#1487`): a memory write starting or settling
+/// (`#1485`'s event), or the model reaching for the `memory` tool, which is `recall` and `reflect`.
+///
+/// Deliberately not "any tool that mentions memory": the point of 🧠 is that a person can see the
+/// bank being used, and an event that does not use it must not claim it did.
+fn touches_memory(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::Retain { .. } => true,
+        AgentEvent::ToolCall { name, .. } => name == "memory",
+        _ => false,
+    }
+}
+
+/// The single-slot stage machine behind one message's reaction (`#1487`).
+///
+/// Cheap to clone: the run's progress task and the turn's own task both drive it, and they are not
+/// the same task. Everything is a no-op when the bot's `reactions` is off, so a lane that does not
+/// want marks pays one branch per stage.
+#[derive(Clone)]
+struct Reactor {
+    lane: Lane,
+    message_id: i64,
+    enabled: bool,
+    shown: std::sync::Arc<tokio::sync::Mutex<Shown>>,
+}
+
+/// What the chat is currently showing, and whether this lane may still ask.
+#[derive(Default)]
+struct Shown {
+    stage: Option<Stage>,
+    /// A refused reaction is logged once and never retried for the rest of the turn — the rule the
+    /// progress block already follows for a muted edit. A deleted message or a missing right must
+    /// not cost a Bot API call per stage.
+    muted: bool,
+}
+
+impl Reactor {
+    fn new(lane: Lane, message_id: i64, enabled: bool) -> Self {
+        Self {
+            lane,
+            message_id,
+            enabled,
+            shown: std::sync::Arc::new(tokio::sync::Mutex::new(Shown::default())),
+        }
+    }
+
+    /// Move the turn to `stage`, if the chat is allowed to see it.
+    async fn set(&self, stage: Stage) {
+        if !self.enabled {
+            return;
+        }
+        // Held across the await so two stages cannot race for the one slot: the progress task's 🧠
+        // and the turn task's 🔥 arrive from different tasks, and "one live reaction" is a fact
+        // about the order these land in.
+        let mut shown = self.shown.lock().await;
+        if shown.muted || shown.stage == Some(stage) {
+            return;
+        }
+        if shown.stage.is_some_and(Stage::terminal) {
+            return;
+        }
+        match set_message_reaction(&self.lane, self.message_id, stage).await {
+            Ok(()) => shown.stage = Some(stage),
+            Err(why) => {
+                shown.muted = true;
+                eprintln!(
+                    "[telegram] lane ({}): no more reactions this turn: {why}",
+                    self.lane.bot
+                );
+            }
+        }
+    }
+}
+
+/// Put one glyph on a message (`#1487`; Bot API 7.0+).
+///
+/// One call, never remove-then-add: Telegram keeps at most one reaction *per bot per message*, so
+/// a second one replaces the first. (Another agent does remove-then-add because it also speaks
+/// platforms that stack a sender's reactions; this lane speaks Telegram and nothing else.)
+async fn set_message_reaction(lane: &Lane, message_id: i64, stage: Stage) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "chat_id": lane.chat_id,
+        "message_id": message_id,
+        "reaction": [{ "type": "emoji", "emoji": stage.glyph() }],
+        "is_big": stage.big(),
+    });
+    let url = format!("{}/bot{}/setMessageReaction", lane.api_base, lane.token);
+    call_with_retry(
+        &lane.client,
+        &lane.token,
+        &url,
+        &payload,
+        lane.timeout,
+        "setMessageReaction",
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Acknowledge a button press (`#1095`).
 ///
 /// Telegram keeps the client's spinner up until this answers, so every press gets one —
@@ -3403,21 +3585,59 @@ async fn run_bot_turn(
     prompt: String,
     images: Vec<eclipse_core::message::ImagePart>,
     lane: Lane,
-    mut shutdown_rx: watch::Receiver<bool>,
+    reactor: Reactor,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<String, String> {
+    let (outcome, stopped) = bot_turn(
+        state,
+        bot_name,
+        prompt,
+        images,
+        lane,
+        reactor.clone(),
+        shutdown_rx,
+    )
+    .await;
+    // `#1487`: the last stage, painted by the frame that knows how the turn really ended. A
+    // stopped run keeps the stage it had: 💀 would blame the model for somebody's `/stop`.
+    if !stopped {
+        let stage = if outcome.is_ok() {
+            Stage::Done
+        } else {
+            Stage::Failed
+        };
+        reactor.set(stage).await;
+    }
+    outcome
+}
+
+/// One turn, and whether it was stopped rather than finished (`#1487`) — the caller paints the
+/// outcome, and the two endings are not the same glyph.
+async fn bot_turn(
+    state: Shared,
+    bot_name: String,
+    prompt: String,
+    images: Vec<eclipse_core::message::ImagePart>,
+    lane: Lane,
+    reactor: Reactor,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> (Result<String, String>, bool) {
     let bots = state.bots();
     let agent = match bots.agent(&bot_name) {
         Some(Ok(agent)) => Arc::clone(agent),
-        Some(Err(why)) => return Err(format!("bot `{bot_name}` cannot run: {why}")),
-        None => return Err(format!("bot `{bot_name}` is not declared")),
+        Some(Err(why)) => return (Err(format!("bot `{bot_name}` cannot run: {why}")), false),
+        None => return (Err(format!("bot `{bot_name}` is not declared")), false),
     };
     let Some(_slot) = state.try_chat_slot() else {
-        return Err("all chat slots are busy; try again shortly".to_string());
+        return (
+            Err("all chat slots are busy; try again shortly".to_string()),
+            false,
+        );
     };
-    let session_id = state
-        .store
-        .bot_session(&bot_name)
-        .map_err(|e| format!("could not open bot session: {e}"))?;
+    let session_id = match state.store.bot_session(&bot_name) {
+        Ok(id) => id,
+        Err(e) => return (Err(format!("could not open bot session: {e}")), false),
+    };
     // `#868`: a Telegram turn used to allocate a private `Cancel` watched only by the lane's
     // shutdown, so `/stop` in a dashboard showing that bot's session answered "nothing is running"
     // while the turn kept spending. It is registered where every other run is.
@@ -3460,6 +3680,7 @@ async fn run_bot_turn(
     let progress = tokio::spawn(progress_block(
         lane.clone(),
         Some(Arc::clone(agent.tools())),
+        reactor.clone(),
         progress_rx,
     ));
     // `#1485`: the sender is cloned rather than moved, because the memory write reports through this
@@ -3521,7 +3742,12 @@ async fn run_bot_turn(
             _ = tokio::time::sleep(PROGRESS_SETTLE) => progress.abort(),
         }
     }
-    result.map(|run| run.reply).map_err(|e| format!("{e:#}"))
+    (
+        result.map(|run| run.reply).map_err(|e| format!("{e:#}")),
+        // `#1487`: `/stop`, Ctrl-C or a shutdown drops the run — that is not a failure, and the
+        // message keeps whatever stage it had.
+        cancel.is_cancelled(),
+    )
 }
 
 /// How often the progress block may be rewritten while a turn runs (`#1170`).
@@ -4052,6 +4278,7 @@ fn clip_units(text: &str, max: usize) -> String {
 async fn progress_block(
     lane: Lane,
     registry: Option<Arc<eclipse_core::tools::ToolRegistry>>,
+    reactor: Reactor,
     mut events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
 ) -> Option<i64> {
     let mut state = match registry {
@@ -4076,6 +4303,12 @@ async fn progress_block(
                 // The run is over. Anything still pending is the answer, which the caller sends.
                 None => over = true,
                 Some(event) => {
+                    // `#1487`: 🧠 is the one stage the block owns, because it is the one that
+                    // watches the events a bank shows up in. It replaces ⚡ rather than sitting
+                    // beside it — the Bot API gives a bot one reaction per message.
+                    if touches_memory(&event) {
+                        reactor.set(Stage::Memory).await;
+                    }
                     if state.apply(event) && !muted && message_id.is_none() {
                         let drawn = draw_progress(&lane, None, &state, flavour).await;
                         // A send with no id is a shape this lane has never seen: the words are out,
@@ -4748,6 +4981,13 @@ mod tests {
         edited: Arc<Mutex<Vec<(i64, String)>>>,
         /// The command names the lane published with `setMyCommands`.
         published: Arc<Mutex<Vec<String>>>,
+        /// Every `setMessageReaction` the lane **asked for**, as `(message_id, emoji, is_big)` in
+        /// order (`#1487`). Asked for, not accepted: a refused one is recorded too, because "how
+        /// many calls did this cost" is the question the muting rule answers.
+        reactions: Arc<Mutex<Vec<(i64, String, bool)>>>,
+        /// Methods a test has asked to refuse with a 400 — a message deleted under the turn, or a
+        /// bot without the right. Unlike `throttle` this is not retried by the lane.
+        refuse: Arc<Mutex<Vec<String>>>,
         /// How many replies have gone out, as a value a test can *await* (`#1176`): the count is
         /// what those tests assert, but polling a number inside a window is what made them fail on
         /// a loaded runner with nothing wrong in the lane.
@@ -4786,6 +5026,8 @@ mod tests {
             let reject_markdown = Arc::new(AtomicBool::new(false));
             let edited = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
             let published = Arc::new(Mutex::new(Vec::<String>::new()));
+            let reactions = Arc::new(Mutex::new(Vec::<(i64, String, bool)>::new()));
+            let refuse = Arc::new(Mutex::new(Vec::<String>::new()));
             let uploaded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
             let deleted = Arc::new(Mutex::new(Vec::<i64>::new()));
             let served = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -4804,6 +5046,8 @@ mod tests {
             let rej = Arc::clone(&reject_markdown);
             let e = Arc::clone(&edited);
             let pubd = Arc::clone(&published);
+            let reacted = Arc::clone(&reactions);
+            let refuse_list = Arc::clone(&refuse);
             let upd = Arc::clone(&uploaded);
             let del = Arc::clone(&deleted);
             let srv = Arc::clone(&served);
@@ -4838,6 +5082,8 @@ mod tests {
                     let rej = Arc::clone(&rej);
                     let e = Arc::clone(&e);
                     let pubd = Arc::clone(&pubd);
+                    let reacted = Arc::clone(&reacted);
+                    let refused = Arc::clone(&refuse_list);
                     let upd = Arc::clone(&upd);
                     let del = Arc::clone(&del);
                     let srv = Arc::clone(&srv);
@@ -5020,6 +5266,36 @@ mod tests {
                                 pubd.lock().unwrap().extend(names);
                             }
                             ("200 OK", r#"{"ok":true,"result":true}"#.to_string())
+                        } else if path.contains("/setMessageReaction") {
+                            // `#1487`: one glyph per call, recorded in order — a test reads the
+                            // whole stage history and the one-slot rule from the same list.
+                            let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
+                                let emoji = v["reaction"]
+                                    .as_array()
+                                    .and_then(|rows| rows.first())
+                                    .and_then(|row| row["emoji"].as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                reacted.lock().unwrap().push((
+                                    v["message_id"].as_i64().unwrap_or(0),
+                                    emoji,
+                                    v["is_big"].as_bool().unwrap_or(false),
+                                ));
+                            }
+                            let turned_down = refused
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|m| m == "setMessageReaction");
+                            if turned_down {
+                                (
+                                    "400 Bad Request",
+                                    r#"{"ok":false,"description":"Bad Request: message to react not found"}"#.to_string(),
+                                )
+                            } else {
+                                ("200 OK", r#"{"ok":true,"result":true}"#.to_string())
+                            }
                         } else if path.contains("/editMessageText") {
                             let raw_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_body) {
@@ -5084,6 +5360,8 @@ mod tests {
                 reject_markdown,
                 edited,
                 published,
+                reactions,
+                refuse,
                 uploaded,
                 deleted,
                 served,
@@ -5108,6 +5386,15 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(method.to_string(), times);
+        }
+
+        /// Refuse every `setMessageReaction` with a 400, the way Telegram refuses a message that
+        /// is no longer there (`#1487`). Not retried by the lane, unlike `throttle_next`.
+        fn refuse_reactions(&self) {
+            self.refuse
+                .lock()
+                .unwrap()
+                .push("setMessageReaction".to_string());
         }
 
         /// How many downloads the lane asked for (`#1139`).
@@ -5251,6 +5538,7 @@ mod tests {
                     .iter()
                     .map(|b| (b.to_string(), vec![42, -1001]))
                     .collect(),
+                reactions: Default::default(),
             }],
             fast_timings(),
         )
@@ -5281,6 +5569,205 @@ mod tests {
         // The settle every caller already relied on: a stray reply would arrive in this window.
         tokio::time::sleep(Duration::from_millis(80)).await;
         tg.sent.lock().unwrap().clone()
+    }
+
+    /// A lane for driving one `Reactor` directly (`#1487`): the stage machine is not a lane, but it
+    /// speaks to the same stub.
+    fn reaction_lane(tg: &FakeTelegram, chat: i64) -> Lane {
+        Lane {
+            client: reqwest::Client::new(),
+            api_base: tg.base_url.clone(),
+            token: "111:test-secret".into(),
+            bot: "nox".into(),
+            chat_id: chat,
+            thread: None,
+            timeout: Duration::from_secs(2),
+            gate: Duration::from_secs(1),
+        }
+    }
+
+    /// `#1487`: the lane marks the message it was given — ⚡ the moment it accepts it, 🔥 when the
+    /// turn is done — and never more than one mark at a time.
+    ///
+    /// The Bot API gives a bot one reaction per message, so the vocabulary is a stage machine over
+    /// a single slot: the stub records every call, and the sequence *is* the proof that a second
+    /// stage replaces the first rather than stacking on it.
+    #[tokio::test]
+    async fn a_lane_marks_the_message_it_answers_and_ends_on_the_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 300,
+            "message": {
+                "message_id": 11,
+                "chat": { "id": 42, "type": "private" },
+                "from": { "id": 7, "is_bot": false },
+                "text": "is anyone there?"
+            }
+        }])])
+        .await;
+        let adapters = spawn_lanes(
+            st.clone(),
+            vec![LaneSpec {
+                api_base: tg.base_url.clone(),
+                token: "111:nox-secret".into(),
+                bots: vec!["nox".into()],
+                allowed: [("nox".to_string(), vec![42])].into_iter().collect(),
+                // The config default: a bot that says nothing about reactions reacts.
+                reactions: Default::default(),
+            }],
+            fast_timings(),
+        );
+        wait_for_sends(&tg, 1).await;
+        adapters.shutdown();
+
+        let marks = tg.reactions.lock().unwrap().clone();
+        let glyphs: Vec<&str> = marks.iter().map(|(_, glyph, _)| glyph.as_str()).collect();
+        assert_eq!(
+            glyphs,
+            vec![REACT_ACCEPTED, REACT_DONE],
+            "the lane should mark acceptance and then the outcome: {marks:?}"
+        );
+        assert!(
+            marks.iter().all(|(id, _, _)| *id == 11),
+            "a mark landed on a message that is not the one that asked: {marks:?}"
+        );
+        assert!(
+            !marks[0].2 && marks[1].2,
+            "only a finished turn is worth the big animation: {marks:?}"
+        );
+    }
+
+    /// `#1487`: `reactions = false` is a chat that wants answers and no marks — the reply still
+    /// arrives, and not one Bot API call goes out to write on somebody's message.
+    #[tokio::test]
+    async fn a_bot_with_reactions_off_marks_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([{
+            "update_id": 310,
+            "message": {
+                "message_id": 12,
+                "chat": { "id": 42, "type": "private" },
+                "from": { "id": 7, "is_bot": false },
+                "text": "answer me, do not mark me"
+            }
+        }])])
+        .await;
+        let adapters = spawn_lanes(
+            st.clone(),
+            vec![LaneSpec {
+                api_base: tg.base_url.clone(),
+                token: "111:nox-secret".into(),
+                bots: vec!["nox".into()],
+                allowed: [("nox".to_string(), vec![42])].into_iter().collect(),
+                reactions: [("nox".to_string(), false)].into_iter().collect(),
+            }],
+            fast_timings(),
+        );
+        let sent = wait_for_sends(&tg, 1).await;
+        adapters.shutdown();
+
+        assert!(!sent.is_empty(), "the switch off must not cost the answer");
+        assert!(
+            tg.reactions.lock().unwrap().is_empty(),
+            "a bot with reactions off marked a message: {:?}",
+            tg.reactions.lock().unwrap()
+        );
+    }
+
+    /// `#1487`: the stage machine itself — one slot, an outcome is the last word, and repeating a
+    /// stage costs no call.
+    #[tokio::test]
+    async fn an_outcome_is_the_last_word_and_a_repeated_stage_costs_nothing() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let reactor = Reactor::new(reaction_lane(&tg, 42), 5, true);
+        reactor.set(Stage::Accepted).await;
+        reactor.set(Stage::Accepted).await;
+        reactor.set(Stage::Memory).await;
+        reactor.set(Stage::Memory).await;
+        reactor.set(Stage::Done).await;
+        // `#1485` hands the memory write to the background, so its 🧠 can land after the run
+        // returned. A finished turn must not go back to looking busy.
+        reactor.set(Stage::Memory).await;
+
+        let marks = tg.reactions.lock().unwrap().clone();
+        assert_eq!(
+            marks,
+            vec![
+                (5, REACT_ACCEPTED.to_string(), false),
+                (5, REACT_MEMORY.to_string(), false),
+                (5, REACT_DONE.to_string(), true),
+            ],
+            "three stages, three calls, and nothing after the outcome"
+        );
+    }
+
+    /// `#1487`: a mark Telegram refused is asked for once. A deleted message or a missing right is
+    /// not worth a Bot API call per stage for the rest of the turn.
+    #[tokio::test]
+    async fn a_refused_mark_is_asked_for_once_and_never_again() {
+        let tg = FakeTelegram::start(vec![]).await;
+        tg.refuse_reactions();
+        let reactor = Reactor::new(reaction_lane(&tg, 42), 6, true);
+        reactor.set(Stage::Accepted).await;
+        reactor.set(Stage::Memory).await;
+        reactor.set(Stage::Done).await;
+
+        let marks = tg.reactions.lock().unwrap().clone();
+        assert_eq!(marks.len(), 1, "a refused reaction was retried: {marks:?}");
+        assert_eq!(marks[0].1, REACT_ACCEPTED);
+    }
+
+    /// `#1487`: the block is what watches the run's events, so it is what turns ⚡ into 🧠 — a
+    /// memory write (`#1485`'s event) or the model reaching for the `memory` tool. Everything else
+    /// leaves the mark alone.
+    #[tokio::test]
+    async fn the_block_turns_the_mark_brain_when_the_run_touches_the_bank() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let lane = reaction_lane(&tg, 42);
+        let reactor = Reactor::new(lane.clone(), 9, true);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let block = tokio::spawn(progress_block(lane, None, reactor, rx));
+        tx.send(AgentEvent::Delta("let me look that up".into()))
+            .unwrap();
+        tx.send(AgentEvent::ToolCall {
+            call_id: "c1".into(),
+            name: "memory".into(),
+            arguments: "{\"action\":\"recall\",\"query\":\"deploys\"}".into(),
+        })
+        .unwrap();
+        drop(tx);
+        let _ = block.await;
+
+        let marks = tg.reactions.lock().unwrap().clone();
+        let glyphs: Vec<&str> = marks.iter().map(|(_, glyph, _)| glyph.as_str()).collect();
+        assert_eq!(
+            glyphs,
+            vec![REACT_MEMORY],
+            "the bank was touched once, so the mark moves once: {marks:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_bank_event_counts_as_the_memory_stage() {
+        assert!(touches_memory(&AgentEvent::Retain { report: None }));
+        assert!(touches_memory(&AgentEvent::ToolCall {
+            call_id: "c1".into(),
+            name: "memory".into(),
+            arguments: "{}".into(),
+        }));
+        assert!(!touches_memory(&AgentEvent::ToolCall {
+            call_id: "c2".into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+        }));
+        // A reply that merely mentions memory is not the bank being used.
+        assert!(!touches_memory(&AgentEvent::Delta(
+            "I will check memory later".into()
+        )));
     }
 
     /// `#1095`: a slash line is a command, not a prompt. `/help` used to reach the model, which
@@ -7128,6 +7615,7 @@ allowed_chats = []
                 token: "111:nox-secret".into(),
                 bots: vec!["nox".into()],
                 allowed: [("nox".to_string(), vec![42])].into_iter().collect(),
+                reactions: Default::default(),
             }],
             fast_timings(),
         );
@@ -7194,6 +7682,7 @@ allowed_chats = []
                 token: "111:nox-secret".into(),
                 bots: vec!["nox".into()],
                 allowed: [("nox".to_string(), vec![42, -1001])].into_iter().collect(),
+                reactions: Default::default(),
             }],
             fast_timings(),
         );
@@ -7294,6 +7783,7 @@ allowed_chats = []
                 token: "111:nox-secret".into(),
                 bots: vec!["nox".into()],
                 allowed: [("nox".to_string(), vec![42])].into_iter().collect(),
+                reactions: Default::default(),
             }],
             fast_timings(),
         );
@@ -7450,6 +7940,7 @@ allowed_chats = []
                 ]
                 .into_iter()
                 .collect(),
+                reactions: Default::default(),
             }],
             fast_timings(),
         );
@@ -7525,6 +8016,7 @@ allowed_chats = []
                 token: secret.into(),
                 bots: vec!["nox".into()],
                 allowed: [("nox".to_string(), vec![42, -1001])].into_iter().collect(),
+                reactions: Default::default(),
             }],
             timings,
         );
@@ -7678,6 +8170,7 @@ allowed_chats = []
                 token: secret.into(),
                 bots: vec!["nox".into()],
                 allowed: [("nox".to_string(), vec![42, -1001])].into_iter().collect(),
+                reactions: Default::default(),
             }],
             fast_timings(),
         );
