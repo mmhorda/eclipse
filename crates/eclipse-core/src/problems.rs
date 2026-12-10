@@ -100,13 +100,17 @@ impl Report {
                 self.checked.len()
             )
         } else {
+            // `#1407`: the total counts a failed retain (`Kind::Memory`), so the breakdown has to
+            // as well — otherwise one memory problem reads "1 problem(s): 0, 0, 0, 0".
+            let memory = self.count(Kind::Memory);
             format!(
-                "{} problem(s): {} plugin, {} skill, {} context, {} config",
+                "{} problem(s): {} plugin, {} skill, {} context, {} config, {} memory",
                 self.problems.len(),
                 self.count(Kind::Plugin),
                 self.count(Kind::Skill),
                 self.count(Kind::Context),
-                self.count(Kind::Config)
+                self.count(Kind::Config),
+                memory
             )
         }
     }
@@ -414,6 +418,25 @@ mod tests {
         assert_eq!(Kind::Skill.as_str(), "skill");
         assert_eq!(Kind::Context.as_str(), "context");
         assert_eq!(Kind::Config.as_str(), "config");
+    }
+
+    /// `#1407`: a failed retain is a problem the total counts, and a breakdown that leaves it out
+    /// prints "1 problem(s): 0 plugin, 0 skill, 0 context, 0 config" — the one thing that is wrong
+    /// nowhere on the line. `[memory] backend = "hindsight"` with `bank_retain = "settled"` is
+    /// exactly the state that produces it.
+    #[test]
+    fn the_summary_names_the_memory_problem_it_counted() {
+        let report = Report {
+            problems: vec![Problem::new(
+                Kind::Memory,
+                "the last retain did not land: 500 from the bank",
+            )],
+            checked: vec!["plugin:seeing".to_string()],
+        };
+        assert_eq!(
+            report.summary(),
+            "1 problem(s): 0 plugin, 0 skill, 0 context, 0 config, 1 memory"
+        );
     }
 
     #[test]

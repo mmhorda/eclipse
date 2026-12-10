@@ -450,7 +450,17 @@ fn search_verdict(output: &str) -> String {
                 .filter(|line| !line.is_empty() && !is_notice(line))
                 .count();
             match (prose.starts_with("no "), counted) {
-                (true, _) | (false, 0) => clip(flatten(first_non_empty(output)), 140),
+                // `#1391`: a search that answered nothing at all — no prose, no notice, no line —
+                // rendered as the empty string, which is a blank slot in the transcript. The other
+                // half of this arm is the pagination notice with nothing in front of it, and that
+                // one is worth reading, so only an empty head becomes a verdict of its own.
+                (true, _) | (false, 0) => {
+                    let head = flatten(first_non_empty(output));
+                    match head.as_str() {
+                        "" => "no matches".to_string(),
+                        head => clip(head, 140),
+                    }
+                }
                 (false, 1) => "1 file".to_string(),
                 (false, n) => format!("{n} files"),
             }
@@ -479,21 +489,39 @@ fn is_notice(line: &str) -> bool {
     inner.contains(" of ") || inner.starts_with("search stopped")
 }
 
+/// The `(…)` the tool writes its numbers in: `124000 bytes, image/png, 1920x1080, 121 KiB`.
+///
+/// `#1392`: the group cannot be found by the first `(` in the line, because the head is a path and
+/// a path may hold one — `screenshot (1).png (124000 bytes, …)`. So the group is found from the
+/// inside: the byte count the tool always writes locates it, and the `(` that opens it is the
+/// nearest one whose `)` closes *after* that count. A bracket that closes before it is part of the
+/// path, not a group.
+fn number_group(output: &str) -> Option<&str> {
+    let mut from = output.find(" bytes")?;
+    while let Some(at) = output[..from].rfind('(') {
+        let after = &output[at + 1..];
+        let close = after.find(')')?;
+        if at + 1 + close > from {
+            return Some(&output[at + 1..at + 1 + close]);
+        }
+        from = at;
+    }
+    None
+}
+
 /// `1920x1080 · 121 KiB`, from `shot.png (124000 bytes, image/png, 1920x1080, 121 KiB) - the
 /// picture is attached to this result.`
 fn view_image_verdict(output: &str) -> String {
     // The path is the head of the line and the interesting numbers are inside the parentheses:
     // bytes, type, pixel size, weight. The size is what a person reads a screenshot for.
-    let Some((_, rest)) = output.split_once('(') else {
+    //
+    // `#1392`: the group is found by the byte count the tool writes, not by the first `(` in the
+    // line — a screenshot called `shot (1).png` put a bracket in the head and stopped the split
+    // before the numbers.
+    let Some(inner) = number_group(output) else {
         return clip(flatten(first_non_empty(output)), 140);
     };
-    let parts: Vec<&str> = rest
-        .split(')')
-        .next()
-        .unwrap_or(rest)
-        .split(',')
-        .map(str::trim)
-        .collect();
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     match (parts.get(2), parts.get(3)) {
         (Some(shape), Some(weight)) if !shape.is_empty() && !weight.is_empty() => {
             format!("{shape} · {weight}")
@@ -504,10 +532,10 @@ fn view_image_verdict(output: &str) -> String {
 
 /// `12.4 kB · 0:06`, from `wrote \`out.mp3\` (12402 bytes, 6.1s, WAV)`.
 fn speak_verdict(output: &str) -> String {
-    let Some((_, rest)) = output.split_once('(') else {
+    let Some(inner) = number_group(output) else {
         return clip(flatten(first_non_empty(output)), 140);
     };
-    let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     let bytes = parts
         .first()
         .and_then(|p| p.trim_end_matches(" bytes").trim().parse::<usize>().ok());
@@ -772,6 +800,46 @@ mod tests {
         assert_eq!(
             call("view_image", r#"{"path":"shot.png"}"#, None).words,
             "Looking at shot.png"
+        );
+    }
+
+    /// `#1391`: a search that answered nothing at all is not a blank verdict — the empty string
+    /// rendered as no text beside the tool's mark. The notice half of that arm is still worth
+    /// reading, so only an empty line becomes a verdict of its own.
+    #[test]
+    fn a_search_that_says_nothing_at_all_says_it_matched_nothing() {
+        assert_eq!(verdict("search_files", "", false), "no matches");
+        assert_eq!(verdict("search_files", "  \n\n", false), "no matches");
+        assert_eq!(
+            verdict(
+                "search_files",
+                "[50 of 300 files — raise `limit` to see more]",
+                false
+            ),
+            "[50 of 300 files — raise `limit` to see more]"
+        );
+    }
+
+    /// `#1392`: the head of the line is a path, and a path can hold a `(` — `screenshot (1).png`.
+    /// Splitting on the first bracket stopped inside the name and the numbers were never read.
+    #[test]
+    fn a_picture_whose_path_holds_a_bracket_still_says_its_shape_and_weight() {
+        assert_eq!(
+            verdict(
+                "view_image",
+                "screenshot (1).png (124000 bytes, image/png, 1920×1080, 121 KiB) — the picture is \
+                 attached to this result.",
+                false
+            ),
+            "1920×1080 · 121 KiB"
+        );
+        assert_eq!(
+            verdict(
+                "speak",
+                "wrote `out (1).mp3` (12402 bytes, 6.1s, WAV)",
+                false
+            ),
+            "12.1 kB · 0:06"
         );
     }
 
