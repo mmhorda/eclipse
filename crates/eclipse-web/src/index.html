@@ -36,6 +36,14 @@
   #filesbtn:hover, #filesbtn:focus-visible,
   #termbtn:hover, #termbtn:focus-visible { color:var(--fg); }
   #filesbtn svg, #termbtn svg { display:block; }
+  /* `#1350`: one close control, everywhere. It used to be two — a faint glyph on the gateway card
+     and a browser-default box on the workspace pane, because that button had no rule at all — and
+     the second is what a reader takes as "this surface was not finished". A 24 px hit box around a
+     13 px glyph: clickable, and not a target anybody hits by accident. */
+  .x { background:transparent; border:0; color:var(--faint); cursor:pointer; padding:0;
+    width:24px; height:24px; flex:none; display:inline-flex; align-items:center;
+    justify-content:center; border-radius:6px; font:13px/1 ui-monospace, monospace; }
+  .x:hover, .x:focus-visible { color:var(--fg); background:var(--hover); }
   /* Below the breakpoint a column that pushes the transcript is unusable whatever its width
      (390 px of phone, 260 px of rail), so the rail floats over the page instead and closes on
      `Escape`, a tap outside it, or its own button. */
@@ -182,8 +190,7 @@
   #setchanged { accent-color:var(--accent); cursor:pointer; }
   #setappliesbar { padding:6px 18px; border-bottom:1px solid var(--line); color:var(--dim);
     font-size:11.5px; flex:0 0 auto; }
-  #setclose { background:transparent; border:1px solid var(--line); color:var(--dim); border-radius:6px;
-    width:28px; height:28px; cursor:pointer; font-size:14px; line-height:1; }
+  /* The settings panel's close is `.x` too (`#1350`); it had a 28 px bordered box of its own. */
   #setbody { display:flex; gap:0; flex:1; min-height:0; }
   #setsections { width:200px; flex:0 0 auto; border-right:1px solid var(--line); overflow-y:auto;
     padding:12px 8px; }
@@ -447,27 +454,57 @@
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
-  /* `#811`: the workspace pane. A right-hand column, collapsed by default, toggled from the stats
-     row. Fixed width like the left aside — the transcript keeps its gutter rather than reflowing —
-     and the open state is remembered per browser. Read-only: the tree comes from /api/fs/list. */
-  aside.files { width:300px; background:var(--panel); border-left:1px solid var(--line);
+  /* `#811`, `#1350`: the workspace pane. A right-hand column, collapsed by default, toggled from the
+     stats row. Its width is a suggestion a person can overrule: it opens at `clamp(320px, 26vw,
+     480px)`, drags from its inner edge to half the window, and the width is remembered per browser
+     beside the open state — the pane used to be 300 px for ever, which is a listing you scroll
+     rather than read. Below 1000 px a column that squeezes the transcript is unusable whatever its
+     width, so it floats over the page instead. Read-only: the tree comes from /api/fs/list. */
+  aside.files { width:clamp(320px, 26vw, 480px); min-width:240px; max-width:50vw; position:relative;
+    background:var(--panel); border-left:1px solid var(--line);
     display:flex; flex-direction:column; min-height:0; }
   aside.files[hidden] { display:none; }
-  aside.files header { display:flex; align-items:center; gap:8px; padding:12px 14px;
+  /* The drag handle is the pane's own inner edge. A separator, not a button: a width a person set
+     with the pointer has to be a width a person can set with the arrow keys. */
+  #filesgrip { position:absolute; left:-1px; top:0; bottom:0; width:7px; cursor:col-resize;
+    background:transparent; z-index:1; }
+  #filesgrip:hover, #filesgrip:focus-visible { background:var(--accent); opacity:.45; outline:none; }
+  @media (max-width: 999px) {
+    aside.files { position:fixed; top:0; right:0; bottom:0; z-index:40; width:min(420px, 86vw);
+      max-width:none; box-shadow:0 0 24px rgb(0 0 0 / .45); }
+    #filesgrip { display:none; }
+  }
+  aside.files header { display:flex; align-items:flex-start; gap:8px; padding:11px 12px 10px 14px;
     border-bottom:1px solid var(--line); }
   aside.files header h2 { font-size:13px; margin:0; letter-spacing:.04em; text-transform:uppercase;
     color:var(--dim); }
   aside.files header .grow { flex:1; }
+  /* What the pane is looking at, and how much of it: the header used to be the word "workspace" and
+     nothing else, so a person could not tell one root from another or how much was there. */
+  #filesmeta { color:var(--faint); font:11px/1.45 ui-monospace, monospace; margin-top:2px;
+    overflow-wrap:anywhere; }
   #filestree { flex:1; overflow:auto; padding:6px 6px 12px; font:13px/1.5 ui-monospace, monospace; }
   #filestree ul { list-style:none; margin:0; padding-left:14px; }
   #filestree ul.root { padding-left:0; }
-  #filestree button.entry { display:block; width:100%; text-align:left; background:transparent;
-    border:0; color:var(--fg); font:inherit; padding:2px 6px; border-radius:4px; cursor:pointer;
-    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* `#1350`: a row is a table line, not a sentence. The mark says what kind of thing a row is before
+     the name is read, and the size and the date sit in columns of their own so the eye can run down
+     either one. Everything but the name stays `--faint`: colour belongs to the name. */
+  #filestree button.entry { display:grid; grid-template-columns:14px minmax(0,1fr) auto auto;
+    align-items:baseline; gap:0 8px; width:100%; text-align:left; background:transparent;
+    border:0; color:var(--fg); font:inherit; padding:2px 6px; border-radius:4px; cursor:pointer; }
   #filestree button.entry:hover { background:var(--rule); }
-  #filestree button.entry.dir::before { content:'\25B8 '; color:var(--dim); }
-  #filestree button.entry.dir.open::before { content:'\25BE '; }
-  #filestree .size { color:var(--faint); margin-left:6px; }
+  #filestree .mark { color:var(--faint); text-align:center; white-space:nowrap; }
+  #filestree .name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #filestree .size, #filestree .when { color:var(--faint); text-align:right; white-space:nowrap; }
+  /* Five kinds, five colours; a sixth kind does not exist — everything nobody classifies keeps the
+     body colour, because a colour that means nothing is worse than no colour. The values come from
+     `eclipse_core::palette` as `--kind-*`, never from here: a literal in this sheet is a second
+     definition of the brand, which is what `the_page_cannot_spell_a_colour_of_its_own` refuses. */
+  #filestree .k-dir .name { color:var(--kind-dir); }
+  #filestree .k-image .name { color:var(--kind-image); }
+  #filestree .k-audio .name { color:var(--kind-audio); }
+  #filestree .k-video .name { color:var(--kind-video); }
+  #filestree .k-code .name { color:var(--kind-code); }
   #filestree .err { color:var(--bad); padding:2px 6px; }
   #filesbtn[aria-expanded="true"], #termbtn[aria-expanded="true"] { color:var(--accent); }
   /* The update badge: a standing line at the top of the transcript column, opposite the header's
@@ -758,9 +795,8 @@
   #gwpanel[hidden] { display:none; }
   #gwpanel h2 { margin:0 0 10px; font:600 13px/1.4 system-ui, sans-serif; color:var(--fg);
     display:flex; align-items:center; justify-content:space-between; gap:12px; }
-  #gwclose { background:transparent; border:0; color:var(--faint); cursor:pointer; padding:0 2px;
-    font:13px/1 ui-monospace, monospace; }
-  #gwclose:hover { color:var(--fg); }
+  /* The card's close control is `.x`, shared with the workspace pane and the settings panel
+     (`#1350`) — three surfaces, one rule, so a fifth popover cannot invent a fourth box. */
   #gwrows { display:grid; grid-template-columns:auto minmax(0, 1fr); gap:6px 16px; margin:0;
     font:12px/1.5 ui-monospace, monospace; }
   #gwrows dt { color:var(--dim); }
@@ -1053,7 +1089,7 @@
       <label id="setchangedwrap" title="show only keys whose value differs from the default">
         <input id="setchanged" type="checkbox"> changed only
       </label>
-      <button type="button" id="setclose" aria-label="close settings">&times;</button>
+      <button type="button" id="setclose" class="x" aria-label="close settings">&#10005;</button>
     </header>
     <div id="setappliesbar">a write applies to the next message; the marked keys need the process restarted</div>
     <div id="setbody">
@@ -1216,7 +1252,7 @@
     <!-- `#1332`: the card the dot opens. Built client-side from `GET /api/status`, which is the
          same answer the old line read; this is a presentation change and adds no endpoint. -->
     <section id="gwpanel" hidden role="dialog" aria-label="this gateway">
-      <h2>This gateway<button id="gwclose" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
+      <h2>This gateway<button id="gwclose" class="x" type="button" title="close (Escape)" aria-label="close">&#10005;</button></h2>
       <dl id="gwrows"></dl>
       <p id="gwerr"></p>
       <p id="gwfoot"></p>
@@ -1316,10 +1352,15 @@
   <section id="terminal" hidden aria-label="your shell"></section>
 </main>
 <aside id="files" class="files" hidden aria-label="workspace files">
+  <div id="filesgrip" role="separator" aria-orientation="vertical" tabindex="0"
+       aria-label="resize the workspace pane (arrow keys)"></div>
   <header>
-    <h2>workspace</h2>
+    <div>
+      <h2>workspace</h2>
+      <div id="filesmeta"></div>
+    </div>
     <span class="grow"></span>
-    <button id="filesclose" type="button" aria-label="close the workspace pane">&times;</button>
+    <button id="filesclose" class="x" type="button" aria-label="close the workspace pane">&#10005;</button>
   </header>
   <div id="filestree" role="tree" aria-label="the workspace the agent writes into"></div>
 </aside>
@@ -1934,6 +1975,10 @@
     }
     return 'file';
   }
+  // `#1350`: the workspace pane lives in the page's second script block and cannot see this closure,
+  // so the classifier is published rather than copied. One table, two scripts — a copied extension
+  // list is exactly how a name becomes an audio file in the tree and a plain one in a call card.
+  window.eclipseMediaKind = mediaKind;
 
   function fileBox(file) {
     if (!file) return document.createElement('div');
@@ -7760,6 +7805,55 @@
   if (!pane || !btn || !tree) return;
   const KEY = 'eclipse.workspace.open';
   const join = (dir, name) => (dir === '.' || dir === '' ? name : dir.replace(/\/$/, '') + '/' + name);
+  const meta = document.getElementById('filesmeta');
+  // `#1350`: what kind of thing a row is. The three media kinds come from the same map the call
+  // cards classify with — `window.eclipseMediaKind`, published by the page's first script block,
+  // because this pane is the second one and cannot see that closure. A build that served only one
+  // of the two treats every file as unclassified rather than colouring blind.
+  const mediaKind = typeof window.eclipseMediaKind === 'function'
+    ? window.eclipseMediaKind
+    : () => 'file';
+  const CODE_EXTS = ['rs', 'py', 'js', 'mjs', 'cjs', 'ts', 'jsx', 'tsx', 'go', 'c', 'h', 'cc', 'cpp',
+    'hpp', 'java', 'sh', 'bash', 'zsh', 'fish', 'css', 'html', 'htm', 'toml', 'yaml', 'yml', 'json',
+    'jsonc', 'sql', 'lua', 'rb', 'php', 'swift', 'kt', 'zig', 'ex', 'exs', 'nix', 'dockerfile', 'mk',
+    'tf', 'ini', 'conf'];
+  // A mark is the cue that survives colour: a greyscale screenshot, a colour-blind reader and a
+  // terminal-style pipe all get the kind of a row from this character, not from its hue.
+  const MARK = { dir: '\u25B8', image: '\u25A6', audio: '\u266A', video: '\u25B6', code: '<>' };
+  const kindOf = (path, kind) => {
+    if (kind === 'dir') return 'dir';
+    const media = mediaKind(path);
+    if (media === 'audio' || media === 'video' || media === 'image') return media;
+    const base = String(path || '').split(/[\\/]/).pop().toLowerCase();
+    const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1) : base;
+    return CODE_EXTS.includes(ext) ? 'code' : 'other';
+  };
+  // `743948 B` is a number the reader has to divide. Nothing here rounds a size up into a lie: the
+  // exact byte count stays in the row's tooltip.
+  const bytes = (n) => {
+    if (n == null) return '';
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let v = n / 1024, i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+    return (v >= 10 ? Math.round(v) : v.toFixed(1)) + ' ' + units[i];
+  };
+  // A date is read at a glance or not at all: today is a time, yesterday is a word, the rest of the
+  // year is a date, and anything older carries its year. The absolute time is the tooltip.
+  const when = (secs) => {
+    if (!secs) return '';
+    const d = new Date(secs * 1000), now = new Date();
+    if (d.toDateString() === now.toDateString()) {
+      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    }
+    const y = new Date(now);
+    y.setDate(now.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return 'yesterday';
+    const sameYear = d.getFullYear() === now.getFullYear();
+    return d.toLocaleDateString(undefined, sameYear
+      ? { month: 'short', day: 'numeric' }
+      : { year: 'numeric', month: 'short', day: 'numeric' });
+  };
   // One line for what went wrong, replaced rather than stacked: a refusal is a sentence, never a
   // saved file (`#944`).
   const say = (text) => {
@@ -7828,6 +7922,54 @@
     }
   });
   try { if (localStorage.getItem(KEY) === '1') setOpen(true); } catch (e) {}
+
+  // `#1350`: the width a person drags is a width they keep. Clamped to the same range the stylesheet
+  // opens at — a remembered 900 px from a wide window must not make the transcript unusable on a
+  // narrow one — and the handle is a separator so the arrow keys work where the pointer does not
+  // exist. The pane's right edge is the window's, so its width is what is left of it.
+  const grip = document.getElementById('filesgrip');
+  const WKEY = 'eclipse.workspace.width';
+  const MIN_W = 240;
+  const maxW = () => Math.round(window.innerWidth / 2);
+  const clampW = (w) => Math.max(MIN_W, Math.min(maxW(), Math.round(w)));
+  const setWidth = (w, remember) => {
+    const width = clampW(w);
+    pane.style.width = width + 'px';
+    if (remember) { try { localStorage.setItem(WKEY, String(width)); } catch (e) {} }
+  };
+  try {
+    const saved = parseInt(localStorage.getItem(WKEY) || '', 10);
+    if (saved) setWidth(saved, false);
+  } catch (e) {}
+  if (grip) {
+    let dragging = false;
+    grip.addEventListener('pointerdown', (e) => {
+      // Under the breakpoint the pane is an overlay at a fixed width; there is nothing to drag.
+      if (window.innerWidth <= 999) return;
+      dragging = true;
+      try { grip.setPointerCapture(e.pointerId); } catch (err) {}
+      e.preventDefault();
+    });
+    grip.addEventListener('pointermove', (e) => {
+      if (dragging) setWidth(window.innerWidth - e.clientX, false);
+    });
+    const stopDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      try { localStorage.setItem(WKEY, String(parseInt(pane.style.width, 10) || 0)); } catch (err) {}
+      try { if (grip.hasPointerCapture(e.pointerId)) grip.releasePointerCapture(e.pointerId); } catch (err) {}
+    };
+    grip.addEventListener('pointerup', stopDrag);
+    grip.addEventListener('pointercancel', stopDrag);
+    grip.addEventListener('keydown', (e) => {
+      const step = e.shiftKey ? 40 : 12;
+      const now = pane.getBoundingClientRect().width;
+      // The pane hangs off the right edge, so moving its inner edge left makes it wider.
+      if (e.key === 'ArrowLeft') { e.preventDefault(); setWidth(now + step, true); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); setWidth(now - step, true); }
+      else if (e.key === 'Home') { e.preventDefault(); setWidth(MIN_W, true); }
+    });
+  }
 
   // `#813`: the terminal — the chat column's last child, opened from the header and nowhere else.
   // Created on first open and thrown away on close, because closing also kills the shell: a
@@ -7996,15 +8138,41 @@
       const ad = a.kind === 'dir' ? 0 : 1, bd = b.kind === 'dir' ? 0 : 1;
       return ad !== bd ? ad - bd : a.name.localeCompare(b.name);
     });
-    for (const entry of entries) {
+    // `#1350`: the header says what the pane is looking at and how much of it, from the root listing
+    // only — a count of everything under a subdirectory is a second walk nobody asked for.
+    if (isRoot && meta) {
+      const dirs = entries.filter(e => e.kind === 'dir').length;
+      const files = entries.length - dirs;
+      const total = entries.reduce((sum, e) => sum + (e.kind === 'dir' ? 0 : (e.size || 0)), 0);
+      const count = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+      meta.textContent = [listed.root || '', count(files, 'file', 'files'), count(dirs, 'dir', 'dirs'),
+        bytes(total)].filter(Boolean).join(' \u00b7 ');
+    }
+    // A row is built once, here, so the mark, the name, the size and the date are one shape whatever
+    // the kind — and the class the stylesheet colours by is the same word the mark is drawn from.
+    const build = (entry) => {
       const li = document.createElement('li');
       const row = document.createElement('button');
       row.type = 'button';
-      row.className = 'entry ' + (entry.kind === 'dir' ? 'dir' : 'file');
-      row.textContent = entry.name;
+      const kind = kindOf(join(path, entry.name), entry.kind);
+      row.className = 'entry ' + (entry.kind === 'dir' ? 'dir' : 'file') + ' k-' + kind;
+      const mark = document.createElement('span');
+      mark.className = 'mark';
+      // The mark repeats what the colour says, so the colour is never the only cue.
+      mark.setAttribute('aria-hidden', 'true');
+      mark.textContent = MARK[kind] || '';
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = entry.name;
+      row.append(mark, name);
+      return { li, row, mark, kind };
+    };
+    for (const entry of entries) {
+      const { li, row, mark } = build(entry);
       if (entry.kind === 'dir') {
         row.addEventListener('click', () => {
           const open = row.classList.toggle('open');
+          mark.textContent = open ? '\u25BE' : '\u25B8';
           let child = li.querySelector('ul');
           if (!child) {
             child = document.createElement('ul');
@@ -8024,16 +8192,24 @@
         // A link is its own kind. Drawn as a file it offered a download whose path the reader
         // refuses, so the click saved an error body (`#944`).
         row.className = 'entry link';
-        row.textContent = entry.name;
         row.title = entry.name + ' is a symlink; the page does not follow it';
         row.setAttribute('aria-disabled', 'true');
+        mark.textContent = '\u2192';
       } else {
         const size = document.createElement('span');
         size.className = 'size';
-        size.textContent = entry.size != null ? entry.size + ' B' : '';
-        row.appendChild(size);
-        row.title = 'download ' + join(path, entry.name);
-        row.addEventListener('click', () => download(join(path, entry.name), entry.name));
+        size.textContent = bytes(entry.size);
+        const stamp = document.createElement('span');
+        stamp.className = 'when';
+        stamp.textContent = when(entry.mtime);
+        row.append(size, stamp);
+        const path_ = join(path, entry.name);
+        // The exact bytes and the absolute time are one hover away: a humanised figure is a summary,
+        // and a summary that cannot be opened is a number a person has to trust.
+        row.title = [path_, entry.size != null ? entry.size + ' B' : '',
+          entry.mtime ? new Date(entry.mtime * 1000).toLocaleString() : '']
+          .filter(Boolean).join(' \u00b7 ');
+        row.addEventListener('click', () => download(path_, entry.name));
       }
       li.appendChild(row);
       ul.appendChild(li);
