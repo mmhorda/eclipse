@@ -660,10 +660,10 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     };
     let preset = presets[pi];
     // A preset is a decision; Enter is not. The default is derived from `tools.shell` alone, so
-    // the other three policies in `Preset::policies` are guessed from one value — writing them all
+    // the other seven policies in `Preset::policies` are guessed from one value — writing them all
     // flattened a hand-set `deny` back to `ask` on a second run (#586). Accepting the offered
     // preset leaves every policy as the file has it; choosing a different one still writes all
-    // four, because that is what choosing a preset means.
+    // eight, because that is what choosing a preset means.
     let rewrite_policies = pi != preset_default;
 
     // 6. Search: a SearXNG the person already runs (`#644`). Offered, never assumed. The probe is
