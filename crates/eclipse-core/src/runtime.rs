@@ -731,9 +731,13 @@ fn base_registry(
 ) -> ToolRegistry {
     let workspace = parts.workspace;
     let roots = crate::skills::roots_for(cfg, env, loaded, workspace);
-    let mut registry = ToolRegistry::from_config_full(
+    // `#1348`: one value carries both halves — the workspace first, then the store a turn was handed
+    // files from. Readers are built over the whole list; `from_config_roots` hands the writers
+    // `write_root()`, so a tool cannot be told about one directory and act on another.
+    let read_roots = crate::tools::ReadRoots::new(workspace, cfg.read_roots(env));
+    let mut registry = ToolRegistry::from_config_roots(
         &cfg.tools,
-        workspace.to_path_buf(),
+        read_roots.clone(),
         roots.clone(),
         cfg.scripts_dir(env),
     );
@@ -754,10 +758,10 @@ fn base_registry(
     crate::tools_web_search::register(&mut registry, cfg, problems);
     // `#1190`: a picture the run produced or fetched is something the agent can look at. It reads
     // a file, confined like `read_file`, and asks wherever reading asks.
-    crate::tools_image::register(&mut registry, workspace, cfg.tools.read_file);
+    crate::tools_image::register(&mut registry, read_roots.clone(), cfg.tools.read_file);
     // `transcribe` and `speak` exist only where `[audio] transcribe` / `[audio] speak` name a
     // route (`#648`).
-    crate::tools_audio::register(&mut registry, cfg, workspace, problems);
+    crate::tools_audio::register(&mut registry, cfg, read_roots, problems);
     // Before the plugin tools are matched against the built-in names, so a plugin that
     // claims `delegate` is refused like one that claims `shell`.
     if let Some(delegate) = parts.delegate.clone() {

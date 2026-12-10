@@ -3323,6 +3323,27 @@ impl Config {
         self.state_dir(env).ok().map(|d| d.join("attachments"))
     }
 
+    /// Every directory a *reader* may open (`#1348`), workspace first.
+    ///
+    /// The workspace the tools write into, then the two places a turn is handed files it did not
+    /// write: the attachments store, whose paths the turn's own text spells out, and the Telegram
+    /// lane's inbox, where a document's path is the only handle a bot-chat turn has. Readers used to
+    /// refuse both as "outside the workspace" — including the picture whose path the message had
+    /// just given the model.
+    ///
+    /// The write root is [`Self::workspace_root`] alone: the first entry of this list is what
+    /// `write_file`, `patch` and `speak` are built over, so a photo somebody attached is not the
+    /// agent's to replace. That is the other half of the reason the store lives outside the
+    /// workspace in the first place.
+    pub fn read_roots(&self, env: EnvFn) -> Vec<PathBuf> {
+        let mut roots = vec![self.workspace_root(env)];
+        if let Some(dir) = self.attachments_dir(env) {
+            roots.push(dir);
+        }
+        roots.push(crate::attachments::lane_inbox_root());
+        roots
+    }
+
     /// The four answers a person needs when a profile surprises them: which profile, from which
     /// file, under which home, writing sessions where.
     ///
@@ -7786,6 +7807,35 @@ output_schema = \"schemas/plan.json\"
         let dir = Config::default().scripts_dir(&env).unwrap();
         assert!(dir.is_absolute(), "{}", dir.display());
         assert!(dir.ends_with("rel/scripts"), "{}", dir.display());
+    }
+
+    /// `#1348`: the roots a reader is handed are the workspace, the store, and the lane's inbox —
+    /// and the workspace is first, because the first one is what every writer is built over.
+    ///
+    /// A picture's original lives in the store and a Telegram document lives in the inbox; both are
+    /// named in a turn's own text, and both were refused by every reader before this list existed.
+    #[test]
+    fn the_read_roots_name_the_store_and_the_lane_inbox() {
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/m".to_string()),
+            _ => None,
+        };
+        let cfg = Config::default();
+        let roots = cfg.read_roots(&env);
+        assert_eq!(
+            roots.first(),
+            Some(&cfg.workspace_root(&env)),
+            "the write root is the first read root: {roots:?}"
+        );
+        assert!(
+            roots.iter().any(|r| r.ends_with("attachments")),
+            "the store is readable: {roots:?}"
+        );
+        assert_eq!(
+            roots.last(),
+            Some(&crate::attachments::lane_inbox_root()),
+            "the lane's inbox is readable: {roots:?}"
+        );
     }
 
     /// `#1338`: a directory in the config file is the agent's own tree, never the process's working

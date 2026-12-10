@@ -2524,8 +2524,10 @@ about it is lost.
   limit is sent as it is: it is kept as one file, which is both the original and what the model is
   sent, so there is no second copy on disk.
 - **What it is told**: one line in the message, giving the original's path, size and pixel
-  dimensions — and naming the copy a copy when there is one — so `read_file` or a shell command can
-  reach the real thing.
+  dimensions — and naming the copy a copy when there is one — so `read_file`, `view_image`,
+  `transcribe` or a shell command can reach the real thing. The store is outside the workspace, and
+  those readers are handed it as a **read root**: a path a turn was given is one the agent may open,
+  while `write_file` and `patch` still stop at the workspace and cannot replace it.
 - **What shrinks it**: ImageMagick, Pillow (`python3 -m pip install pillow`) or `ffmpeg` —
   whichever is installed. If none is, the original is still kept and the refusal names the three.
 - **The ceiling**: 32 MB per picture (past that the refusal stands), and 2 GiB of pictures on disk
@@ -3596,7 +3598,7 @@ max_seconds = 600          # duration ceiling on one file, checked before upload
   (`model`, `input`, `voice`, `response_format`) to `<route>/audio/speech` and writes a playable
   audio file inside the workspace, reporting bytes and duration. Any `path` outside the workspace
   (including symlinks pointing outside) is refused before any network request, naming both the
-  requested path and the workspace root.
+  requested path and the workspace root: `speak` writes, so it is confined to the one write root.
 - **Its own route, not `[provider] aux`.** A transcription endpoint is not a chat endpoint:
   `[provider] aux` stays the summariser/compaction lane, and `[audio] transcribe` names a route
   whose `base_url` serves `/audio/transcriptions`. `eclipse config check` and `eclipse doctor` warn
@@ -5944,8 +5946,11 @@ the top of this file).
   outside the root, and a symlink that leaves it are refused. `.env` (and `.env.*`, `.envrc`)
   is never listed or read, and neither is anything under `[tools] shell_isolate_hide`
   (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A preview is capped at 256 KiB
-  and a download at 64 MiB; a binary file says so rather than showing you mojibake. The
-  attachments you sent are not reachable this way: they live outside the workspace.
+  and a download at 64 MiB; a binary file says so rather than showing you mojibake. A request may
+  also name a file under the attachments store or a lane's inbox, by its absolute path — the same
+  list of read roots the file tools use, so the picture a turn was handed can be previewed and
+  downloaded here rather than being a path nothing could open. Those roots are read-only: nothing on
+  this page writes, and `.env` inside a store is still a secret.
 - The page lists your sessions, lets you open one, and starts new chats. An answer is drawn
   as markdown, by the same parse the terminal uses: headings, bullets, quotes, bold and
   italic, links, and fenced code blocks with the language in a header row, a **copy** button,

@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Agent
+
+- A file a turn was handed is one the agent can open (`#1348`). A picture's original is kept in the
+  attachments store and the turn's message prints its absolute path, and every reader refused it —
+  `read_file`, `view_image`, `transcribe` and the dashboard's file routes — with "outside the
+  workspace"; on a real turn `view_image` was called on exactly that path and answered with that
+  sentence. Readers now take a list of roots, the workspace first and then the store and a lane's
+  inbox, and `write_file`, `patch` and `speak` keep the single write root, so an attach's original is
+  readable and not replaceable. One rule, `tools::confine`, resolves each root; a refusal names every
+  directory it searched and the root it left.
+
 ### Dashboard
 
 - The workspace pane draws a close control like every other card's, opens at a width the person can

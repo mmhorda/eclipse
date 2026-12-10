@@ -4,8 +4,9 @@
 //! - `[audio] transcribe` -> registers `transcribe {path, language?}`
 //! - `[audio] speak` -> registers `speak {text, path?, voice?, format?}`
 //!
-//! Both confine file paths strictly inside the workspace (refusing escapes while naming both the
-//! requested path and the workspace root). `transcribe` checks byte and duration caps before
+//! `transcribe` reads through the run's read roots (`#1348`) — the workspace, and the store an
+//! audio attachment landed in — while `speak` writes inside the workspace alone, through the one
+//! `tools::confine` every writer uses. There is no second copy of the rule here. `transcribe` checks byte and duration caps before
 //! upload and returns a labelled block (`transcript of <file>, written by <model>`) so the turn
 //! model and persisted session never pretend the model listened directly.
 
@@ -13,83 +14,16 @@ use crate::audio::{
     duration_seconds, speak_bytes, transcribe_bytes, transcript_block, AudioRoute, MAX_AUDIO_BYTES,
 };
 use crate::config::Config;
-use crate::tools::{Tool, ToolError, ToolRegistry};
+use crate::tools::{ReadRoots, Tool, ToolError, ToolRegistry};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-/// Normalize a path lexically without hitting the filesystem (matches `tools::normalize`).
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Resolve `requested` inside `root` (which must be canonical), refusing any escape (including
-/// symlinks pointing outside `root`) with a sentence naming **both** paths (`#648`).
-pub fn confine_workspace(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
-    let trimmed = requested.trim();
-    if trimmed.is_empty() {
-        return Err(ToolError::InvalidArgs("`path` cannot be empty".into()));
-    }
-    let req_path = Path::new(trimmed);
-    let candidate = if req_path.is_absolute() {
-        normalize_lexical(req_path)
-    } else {
-        normalize_lexical(&root.join(req_path))
-    };
-
-    let mut existing = candidate.as_path();
-    while std::fs::symlink_metadata(existing).is_err() {
-        existing = existing.parent().ok_or_else(|| {
-            ToolError::Failed(format!(
-                "path `{trimmed}` has no existing ancestor inside workspace `{}`",
-                root.display()
-            ))
-        })?;
-    }
-    let canon = std::fs::canonicalize(existing).map_err(|e| {
-        ToolError::Failed(format!(
-            "cannot resolve path `{trimmed}` inside workspace `{}`: {e}",
-            root.display()
-        ))
-    })?;
-    if !canon.starts_with(root) {
-        return Err(ToolError::Failed(format!(
-            "path `{trimmed}` is outside workspace `{}`",
-            root.display()
-        )));
-    }
-    // Re-attach the non-existent tail onto the canonical ancestor so symlinks inside the
-    // workspace resolve cleanly to the real path inside `root`.
-    let tail = candidate.strip_prefix(existing).unwrap_or(Path::new(""));
-    let final_path = if tail.as_os_str().is_empty() {
-        canon
-    } else {
-        canon.join(tail)
-    };
-    if !final_path.starts_with(root) {
-        return Err(ToolError::Failed(format!(
-            "path `{trimmed}` is outside workspace `{}`",
-            root.display()
-        )));
-    }
-    Ok(final_path)
-}
 
 /// The `transcribe` tool: upload a workspace audio file to `<route>/audio/transcriptions`.
 pub struct TranscribeTool {
     route: AudioRoute,
-    root: PathBuf,
+    roots: ReadRoots,
     max_bytes: usize,
     max_seconds: u64,
     max_output_bytes: usize,
@@ -99,20 +33,19 @@ pub struct TranscribeTool {
 impl TranscribeTool {
     pub fn new(
         route: AudioRoute,
-        workspace: PathBuf,
+        roots: ReadRoots,
         max_seconds: u64,
         max_output_bytes: usize,
     ) -> Self {
-        let root = std::fs::canonicalize(&workspace).unwrap_or(workspace);
         let description = format!(
-            "Transcribe an audio file inside the workspace using route `{}` (model `{}`). \
-             Checks size (<= {} bytes) and duration (<= {max_seconds}s) before uploading and \
-             returns a labelled transcript block.",
+            "Transcribe an audio file this run may read — in the workspace, or an attachment whose \
+             path the turn names — using route `{}` (model `{}`). Checks size (<= {} bytes) and \
+             duration (<= {max_seconds}s) before uploading and returns a labelled transcript block.",
             route.route_name, route.model, MAX_AUDIO_BYTES
         );
         Self {
             route,
-            root,
+            roots,
             max_bytes: MAX_AUDIO_BYTES,
             max_seconds,
             max_output_bytes,
@@ -175,7 +108,7 @@ impl Tool for TranscribeTool {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let resolved = confine_workspace(&self.root, requested)?;
+        let resolved = crate::tools::confine_read(self.roots.as_slice(), requested)?;
         let meta = tokio::fs::metadata(&resolved)
             .await
             .map_err(|e| ToolError::Failed(format!("cannot read `{requested}`: {e}")))?;
@@ -364,7 +297,7 @@ impl Tool for SpeakTool {
         // fail immediately without sending text over the network.
         let (dest, display_path) = match requested_path {
             Some(p) => {
-                let confined = confine_workspace(&self.root, p)?;
+                let confined = crate::tools::confine(&self.root, p)?;
                 if confined.is_dir() {
                     return Err(ToolError::Failed(format!(
                         "`{p}` is a directory inside workspace `{}`; pass a file path",
@@ -449,7 +382,7 @@ impl Tool for SpeakTool {
 pub fn register(
     registry: &mut ToolRegistry,
     cfg: &Config,
-    workspace: &Path,
+    roots: ReadRoots,
     problems: &mut Vec<String>,
 ) {
     if !cfg.audio.transcribe.trim().is_empty() {
@@ -457,7 +390,7 @@ pub fn register(
             Some(route) => registry.register(
                 Arc::new(TranscribeTool::new(
                     route,
-                    workspace.to_path_buf(),
+                    roots.clone(),
                     cfg.audio.max_seconds,
                     cfg.tools.max_output_bytes,
                 )),
@@ -475,7 +408,7 @@ pub fn register(
     if !cfg.audio.speak.trim().is_empty() {
         match AudioRoute::speak_from(cfg) {
             Some(route) => registry.register(
-                Arc::new(SpeakTool::new(route, workspace.to_path_buf())),
+                Arc::new(SpeakTool::new(route, roots.write_root().to_path_buf())),
                 // `speak` writes a file, so it sits under the write policy — the same one that
                 // guards `write_file` and `patch` (#780).
                 cfg.tools.write_file,
@@ -578,7 +511,7 @@ mod tests {
         };
         let tool = Arc::new(TranscribeTool::new(
             route,
-            ws.path().to_path_buf(),
+            ReadRoots::new(ws.path(), []),
             600,
             32 * 1024,
         ));
@@ -616,7 +549,7 @@ mod tests {
         };
         let tool = Arc::new(TranscribeTool::new(
             route,
-            ws.path().to_path_buf(),
+            ReadRoots::new(ws.path(), []),
             600,
             32 * 1024,
         ));
@@ -665,7 +598,7 @@ mod tests {
         // Duration over max_seconds refused before upload.
         let tool = Arc::new(TranscribeTool::new(
             route.clone(),
-            ws.path().to_path_buf(),
+            ReadRoots::new(ws.path(), []),
             600,
             32 * 1024,
         ));
@@ -680,7 +613,7 @@ mod tests {
 
         // Size over byte cap refused before upload.
         let small_cap = Arc::new(
-            TranscribeTool::new(route, ws.path().to_path_buf(), 600, 32 * 1024)
+            TranscribeTool::new(route, ReadRoots::new(ws.path(), []), 600, 32 * 1024)
                 .with_max_bytes(1024),
         );
         let out = dispatch(small_cap, "transcribe", json!({"path": "heavy.wav"})).await;
@@ -721,7 +654,7 @@ mod tests {
         };
         let tool = Arc::new(TranscribeTool::new(
             route,
-            ws.path().to_path_buf(),
+            ReadRoots::new(ws.path(), []),
             600,
             32 * 1024,
         ));
@@ -934,7 +867,12 @@ mod tests {
         let mut registry = ToolRegistry::from_config(&cfg.tools, ws.path().to_path_buf());
         let mut problems = Vec::new();
 
-        register(&mut registry, &cfg, ws.path(), &mut problems);
+        register(
+            &mut registry,
+            &cfg,
+            ReadRoots::new(ws.path(), []),
+            &mut problems,
+        );
         assert!(!registry.names().iter().any(|n| n == "transcribe"));
         assert!(!registry.names().iter().any(|n| n == "speak"));
         assert!(problems.is_empty());
@@ -962,7 +900,12 @@ mod tests {
         cfg.audio.transcribe = "aux-audio".into();
         cfg.audio.speak = "tts".into();
 
-        register(&mut registry, &cfg, ws.path(), &mut problems);
+        register(
+            &mut registry,
+            &cfg,
+            ReadRoots::new(ws.path(), []),
+            &mut problems,
+        );
         assert!(registry.names().iter().any(|n| n == "transcribe"));
         assert!(registry.names().iter().any(|n| n == "speak"));
         assert!(problems.is_empty());

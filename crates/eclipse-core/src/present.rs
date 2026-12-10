@@ -678,7 +678,11 @@ mod tests {
             crate::tools::ToolRegistry::from_config(&cfg, std::path::PathBuf::from("."));
         // `#1300`: the runtime registers `view_image` beside `read_file`, not `from_config`, so a
         // guard that read this registry alone never saw the tool the audit found uncovered.
-        crate::tools_image::register(&mut registry, std::path::Path::new("."), cfg.read_file);
+        crate::tools_image::register(
+            &mut registry,
+            crate::tools::ReadRoots::new(std::path::Path::new("."), []),
+            cfg.read_file,
+        );
         let known: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
         for name in registry.names() {
             assert!(

@@ -1526,9 +1526,7 @@ fn safe_name(name: &str, fallback: &str) -> String {
 /// Ephemeral on purpose. What the transcript keeps is the path, and a re-run of an old turn
 /// that needs the file again is a turn whose answer said so.
 fn inbox(chat: i64) -> std::path::PathBuf {
-    std::env::temp_dir()
-        .join("eclipse-telegram")
-        .join(chat.to_string())
+    eclipse_core::attachments::lane_inbox_root().join(chat.to_string())
 }
 
 #[derive(Deserialize)]

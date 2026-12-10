@@ -18,8 +18,10 @@
 //! default. A page that could list what the sandbox binds `/dev/null` over would be a wider door to
 //! the same directory.
 //!
-//! Nothing here reads the attachments store: pictures the reader sent live under
-//! `<sessions>/<session>/…`, deliberately outside the workspace, and this route cannot reach them.
+//! The attachments store and the Telegram lane's inbox are reachable, but only by a request that
+//! names them: the listing starts at the workspace, and `#1348` added them to the same read roots
+//! the file tools use, so a file the turn handed the model can be previewed and downloaded here
+//! instead of being a path nothing could open.
 
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -46,7 +48,12 @@ pub struct Ask {
 
 /// Where the routes may look, and what they may not.
 struct Scope {
+    /// The workspace: the listing's base, and the one root a write would use.
     root: PathBuf,
+    /// Every directory a read may name — the workspace, the attachments store, the lane inbox
+    /// (`#1348`). The pane could not open a file the person had attached; the path the turn gave
+    /// the model and the path the page could serve were two different answers.
+    roots: Vec<PathBuf>,
     hidden: Vec<PathBuf>,
 }
 
@@ -57,15 +64,22 @@ struct Scope {
 /// dashboard for it to stop reading the old one.
 fn scope(st: &Shared) -> Result<Scope, String> {
     let cfg = st.reload_config()?;
-    let root = cfg.workspace_root(&eclipse_core::config::process_env);
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let roots = eclipse_core::tools::ReadRoots::new(
+        &cfg.workspace_root(&eclipse_core::config::process_env),
+        cfg.read_roots(&eclipse_core::config::process_env),
+    );
+    let root = roots.write_root().to_path_buf();
     let mut hidden = eclipse_core::config::default_hidden_paths();
     for path in &cfg.tools.shell_isolate_hide {
         if !hidden.contains(path) {
             hidden.push(path.clone());
         }
     }
-    Ok(Scope { root, hidden })
+    Ok(Scope {
+        root,
+        roots: roots.as_slice().to_vec(),
+        hidden,
+    })
 }
 
 /// The file or directory a request names, or the sentence that refuses it.
@@ -75,7 +89,7 @@ fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
     // The tools' own rule: a path resolves against the root, and the nearest existing ancestor must
     // stay inside it — which is what refuses `../`, an absolute path outside, and a symlink that
     // points out of the tree.
-    let path = eclipse_core::tools::confine(&scope.root, asked).map_err(|e| e.to_string())?;
+    let path = eclipse_core::tools::confine_read(&scope.roots, asked).map_err(|e| e.to_string())?;
     if is_secret_file(&path) {
         return Err(format!(
             "`{asked}` is a secret file (`.env` and its variants); the page does not read it"
@@ -691,6 +705,7 @@ mod tests {
     fn scope_for(dir: &Path) -> Scope {
         Scope {
             root: dir.to_path_buf(),
+            roots: vec![dir.to_path_buf()],
             hidden: Vec::new(),
         }
     }
@@ -726,6 +741,35 @@ mod tests {
             listing["root"].as_str(),
             Some(dir.path().display().to_string().as_str()),
             "the header can name the directory it is reading"
+        );
+    }
+
+    /// `#1348`: a request may name a file under the attachments store — the pane could not open the
+    /// picture whose path the turn had just handed the model — and a `.env` living there is still a
+    /// secret. The store is a read root, not a second workspace.
+    #[test]
+    fn a_request_may_name_a_file_under_the_attachments_store() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let kept = store.path().join("37ce0a3b-image.png");
+        std::fs::write(&kept, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(store.path().join(".env"), "TOKEN=secret\n").unwrap();
+        let scope = Scope {
+            root: ws.path().to_path_buf(),
+            roots: vec![ws.path().to_path_buf(), store.path().to_path_buf()],
+            hidden: Vec::new(),
+        };
+
+        assert!(
+            resolve(&scope, &kept.display().to_string()).is_ok(),
+            "the original is readable through the same rule the file tools use"
+        );
+        let why = resolve(&scope, &store.path().join(".env").display().to_string())
+            .expect_err("a secret in the store is still a secret");
+        assert!(why.contains("secret file"), "{why}");
+        assert!(
+            resolve(&scope, "/etc/passwd").is_err(),
+            "a third root is still not a root"
         );
     }
 
@@ -775,6 +819,7 @@ mod tests {
         std::os::unix::fs::symlink("dots/ssh", dir.path().join(".ssh")).unwrap();
         let scope = Scope {
             root: dir.path().to_path_buf(),
+            roots: vec![dir.path().to_path_buf()],
             hidden: vec![dir.path().join(".ssh")],
         };
 

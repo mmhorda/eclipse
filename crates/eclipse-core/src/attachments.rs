@@ -29,6 +29,20 @@ use std::process::Stdio;
 /// The wire limit a picture has to fit: what rides in the request body and in the history.
 pub const WIRE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Where the Telegram lane lands a file somebody sent it (`#1348`): one directory per chat under the
+/// platform's temp root, ephemeral on purpose — what the transcript keeps is the path.
+///
+/// It is named here, in the module that already owns "where a file lands", because two crates need
+/// the same word: the lane writes it and the run's read roots hand it to the file tools. A document
+/// arrives with no bytes in the message, so its path is the only handle the agent gets; while
+/// `read_file` refused everything outside the workspace, that handle pointed nowhere.
+pub const LANE_INBOX: &str = "eclipse-telegram";
+
+/// The root of every chat's inbox.
+pub fn lane_inbox_root() -> PathBuf {
+    std::env::temp_dir().join(LANE_INBOX)
+}
+
 /// What a working copy aims for, so it has headroom under [`WIRE_LIMIT_BYTES`] rather than exactly
 /// touching it — base64 padding and a header's own overhead are not worth a refusal.
 pub const COPY_TARGET_BYTES: usize = 3 * 1024 * 1024 / 2;
