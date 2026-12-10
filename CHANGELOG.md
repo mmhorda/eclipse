@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Docs
+
+- `docs/TODO.md` is the live plan again, and the record moved to `docs/HISTORY.md`. The file had been
+  patched at the head (0.28.0, sizes, test count) while its middle stayed at the 0.13.4 cut: `Now`
+  announced a release fifteen versions old, *The audit backlog* listed 12 majors as open that are
+  all closed (the tree has no open issue at all), and `Later` still called audio "nothing" after the
+  `[audio]` lanes shipped. 2 472 of its 2 888 lines were the M1–M27 milestone record and the audit
+  sweep — a finished history sitting in front of the queue, which is why the queue stopped being
+  read. The milestone record, its `state` sections and the audit sweep now live in
+  `docs/HISTORY.md`, moved verbatim, and `TODO.md` is ~260 lines: where the tree is, what exists, the
+  five most recent releases, the later list, the loop, the release recipe, and the decisions.
+
 ### Agent
 
 - A file a turn was handed is one the agent can open (`#1348`). A picture's original is kept in the
