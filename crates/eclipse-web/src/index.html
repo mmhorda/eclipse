@@ -1510,6 +1510,10 @@
     stop.hidden = !on;
   }
   let busy = false;
+  // `#1485`: whether the status line was last written by the memory write rather than by the run.
+  // The write can land after the run's own `done` — a retain is handed to its own task — so the end
+  // of the stream must not clear a line that is newer than the run.
+  let retainLine = false;
   // `#646`: bubbles drawn for text that has not been read by the run yet, oldest first. The server
   // confirms each read with its own `steered` event, and the text is the key: the message the model
   // read is the message that was echoed.
@@ -5656,6 +5660,27 @@
         steerQueue = [];
         break;
       case 'error': endBlocks(); add('error', data.message); break;
+      // `#1485`: the run is over when the server says so, not when this response closes. A retain
+      // handed to its own task keeps the stream open for as long as the bank takes, and the
+      // composer must not wait for a bank. Idempotent with the reset at the end of the stream.
+      case 'done':
+        if (busy) { busy = false; setGo('idle'); runId = null; paintStop(false); }
+        break;
+      // `#1485`: the settled memory write. `thinking…` becomes `retaining…` while the bank has the
+      // turn, and N facts — or the refusal — when it answers. This arrives after the answer, so it
+      // is the last thing the status line says about a turn.
+      case 'retain':
+        if (data.started) {
+          status.textContent = 'retaining…';
+          retainLine = true;
+        } else if (data.ok) {
+          status.textContent = '🧠 ' + data.items + (data.items === 1 ? ' fact' : ' facts');
+          retainLine = true;
+        } else {
+          status.textContent = '🧠 bank unreachable';
+          retainLine = true;
+        }
+        break;
     }
   }
 
@@ -6210,6 +6235,7 @@
     // disowned rather than left to paint a stored transcript over this turn.
     disownRead();
     busy = true;
+    retainLine = false;
     runStopped = false;
     endBlocks();
     clearStats();
@@ -6295,7 +6321,8 @@
         held = null;
         status.textContent = 'the run never started — your message is back in the composer';
       }
-      status.textContent = ''; input.focus();
+      if (!retainLine) status.textContent = '';
+      input.focus();
       // `#723`: the run recorded its children as they finished, so the delegates section has rows
       // now that it did not have when the turn started.
       loadPanel(sessionId, true);

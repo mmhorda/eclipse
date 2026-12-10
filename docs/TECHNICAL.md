@@ -3376,6 +3376,28 @@ asks for it. An ambient recall would anchor a fresh topic on last week's, which 
   run that re-sends the same exchange names the same document, so the bank consolidates instead of
   filing it twice; an id that changed per attempt would defeat its own dedup.
 
+**The write reports, and a task that outlives the run is why there are two sinks** (`#1485`). Every
+front that draws a turn got a second half of the settle: `AgentEvent::Retain` carries `None` when the
+bank is handed its copy and `Some(RetainReport)` when it answers, with the same `items` and `ok` the
+state file keeps. The start is emitted through the run's own `on_event`, which is a borrowed
+`&dyn Fn`; the finish *cannot* be, because with `retain_in_background` the write is a `tokio::spawn`
+that outlives the run, and a borrow cannot go with it. So `RunOptions::retain_events` is a
+`RetainSink` — the same closure, owned in an `Arc` — and only the fronts that background the write
+set it: the dashboard (feeding its SSE channel), the Telegram lane (feeding the progress block), and
+nobody else, because `eclipse run` waits for its retain and the OpenAI route has no surface to draw
+on. `Debug` is written by hand for `RetainSink` since a closure is not printable and `RunOptions`
+prints itself.
+
+**A front that answers first must not be held by the block either** (`#1485`). Telegram's progress
+message was settled before the answer went out (`#1170`), which is right for a turn with nothing
+behind it and wrong for one with a write: the block's last line is the write's, and the write takes
+tens of seconds. So the lane waits only when no write started — it watches the sink for a `Retain`
+event — and otherwise hands the block to its own task, bounded by `PROGRESS_RETAIN_TAIL`, which edits
+the message where it sits when the bank answers. An edit does not notify, so the line costs no second
+ping. On the page the same fact moves two other things: `done` frees the composer rather than the
+response closing (the write can keep the stream open), and the end of the stream no longer clears a
+status line the write wrote after the run.
+
 **One verb writes, and the call line says which.** `present::call`'s `memory` arm gives each of the
 four verbs its own phrase — `Recalling facts`, with the query appended and trimmed exactly as the
 `question` arm does it; `Reflecting over memory`; `Noting it down`; `Listing what the bank holds` —

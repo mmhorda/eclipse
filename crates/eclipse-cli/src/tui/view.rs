@@ -1846,12 +1846,14 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
         Activity::Requesting => SPINNER[(app.ticks % 10) as usize].to_string(),
         Activity::Streaming => SPINNER[(app.ticks % 10) as usize].to_string(),
         Activity::Tool(_) => "⚙".to_string(),
+        Activity::Retaining => "🧠".to_string(),
     };
     let state = match &app.activity {
         Activity::Idle => String::new(),
         Activity::Requesting => " thinking".to_string(),
         Activity::Streaming => " streaming".to_string(),
         Activity::Tool(t) => format!(" {t}"),
+        Activity::Retaining => " retaining".to_string(),
     };
 
     let mut left = vec![

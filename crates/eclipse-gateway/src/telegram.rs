@@ -3356,6 +3356,41 @@ fn without_target(prompt: &str) -> Cow<'_, str> {
     }
 }
 
+/// The options a Telegram turn runs under, apart from what the message itself decides.
+///
+/// `#1485`: the retain flag is set here rather than at the call site, because a flag that is only
+/// ever set where nobody can read it is a flag no test can hold. The owned sink rides along for the
+/// same reason: the block draws the write's line, and the write outlives the run that started it.
+fn lane_options(
+    images: Vec<eclipse_core::message::ImagePart>,
+    progress_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    retain_started: &Arc<AtomicBool>,
+) -> RunOptions {
+    RunOptions {
+        resume: false,
+        title: false,
+        // `#346` already carries pictures on a run; the lane simply never had any to give it.
+        images,
+        // `#1485`: the answer is the turn. This was the one front that waited for the bank — 5–28 s
+        // on this box — and only then called `sendMessage`, so a finished turn left the chat empty.
+        // The dashboard (`#1344`) and the gateway's OpenAI route already answered first; the
+        // asymmetry was the bug.
+        retain_in_background: true,
+        // And the write still reports, through a sink it can hold after the run has returned.
+        retain_events: Some(eclipse_core::runtime::RetainSink::new({
+            let tx = progress_tx.clone();
+            let started = Arc::clone(retain_started);
+            move |event: AgentEvent| {
+                if matches!(event, AgentEvent::Retain { .. }) {
+                    started.store(true, Ordering::Relaxed);
+                }
+                let _ = tx.send(event);
+            }
+        })),
+        ..RunOptions::default()
+    }
+}
+
 /// Run one Telegram message on the addressed bot's agent, reusing its `origin = "bot:<name>"`
 /// session and sharing the gateway's chat concurrency semaphore.
 ///
@@ -3427,10 +3462,16 @@ async fn run_bot_turn(
         Some(Arc::clone(agent.tools())),
         progress_rx,
     ));
-    let on_event = move |event: AgentEvent| {
-        // A closed receiver means the block is gone; losing an event then is the state this lane
-        // was in before `#1170`, never an error.
-        let _ = progress_tx.send(event);
+    // `#1485`: the sender is cloned rather than moved, because the memory write reports through this
+    // same channel from a task that outlives the run — and the block is what draws its line.
+    let retain_started = Arc::new(AtomicBool::new(false));
+    let on_event = {
+        let tx = progress_tx.clone();
+        move |event: AgentEvent| {
+            // A closed receiver means the block is gone; losing an event then is the state this lane
+            // was in before `#1170`, never an error.
+            let _ = tx.send(event);
+        }
     };
     // `#1095`: the gate is a card in this chat, so the run gets the lane it came from.
     let approver = TelegramApprover {
@@ -3438,13 +3479,7 @@ async fn run_bot_turn(
         session: session_id.clone(),
         last: std::sync::Mutex::new(None),
     };
-    let opts = RunOptions {
-        resume: false,
-        title: false,
-        // `#346` already carries pictures on a run; the lane simply never had any to give it.
-        images,
-        ..RunOptions::default()
-    };
+    let opts = lane_options(images, &progress_tx, &retain_started);
     let result = agent
         .run_cancellable_with(
             Some(&session_id),
@@ -3463,10 +3498,28 @@ async fn run_bot_turn(
     // what ends the task's loop; the wait is bounded because a Telegram that stopped answering
     // must not hold the answer a person is waiting for.
     drop(on_event);
+    // The write's sender goes last, because it is what lets the block draw the last line: `opts`
+    // holds one clone and this scope holds another, and both are dropped before the block is left
+    // to finish.
+    drop(opts);
+    drop(progress_tx);
     let mut progress = progress;
-    tokio::select! {
-        _ = &mut progress => {}
-        _ = tokio::time::sleep(PROGRESS_SETTLE) => progress.abort(),
+    if retain_started.load(Ordering::Relaxed) {
+        // `#1485`: the block's last line is the write's, and the write can take half a minute — the
+        // answer is ready now and must not wait for a bank. An edit does not notify, so the block
+        // gains its line where it sits, above the answer, and costs no second ping.
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = &mut progress => {}
+                _ = tokio::time::sleep(PROGRESS_RETAIN_TAIL) => progress.abort(),
+            }
+        });
+    } else {
+        // Unchanged: a turn with no write to report settles its block, then the answer goes out.
+        tokio::select! {
+            _ = &mut progress => {}
+            _ = tokio::time::sleep(PROGRESS_SETTLE) => progress.abort(),
+        }
     }
     result.map(|run| run.reply).map_err(|e| format!("{e:#}"))
 }
@@ -3485,6 +3538,14 @@ const PROGRESS_EDIT_EVERY: Duration = Duration::from_millis(2_000);
 /// answer does or the chat reads the turn backwards. Bounded, because a Telegram that stopped
 /// answering must not hold the answer.
 const PROGRESS_SETTLE: Duration = Duration::from_secs(10);
+
+/// How long the block may stay alive after the answer, waiting for the memory write's line
+/// (`#1485`).
+///
+/// Not `PROGRESS_SETTLE`: the write is measured in tens of seconds on a local bank, and the answer
+/// has already been sent by then, so this bounds a task rather than a person. Long enough for a
+/// retain that is slow, short enough that a block cannot outlive the conversation it describes.
+const PROGRESS_RETAIN_TAIL: Duration = Duration::from_secs(60);
 
 /// What the block may occupy inside the Bot API's 4096 **UTF-16 code units** (`#1142`).
 ///
@@ -3513,6 +3574,9 @@ enum Piece {
     },
     /// What a call produced, under it.
     Verdict { ok: bool, text: String },
+    /// `#1485`: the settled memory write, as its own last line — the only line in the block that is
+    /// about the turn rather than about what the model did with it.
+    Retain(String),
 }
 
 /// Which rendering of the block is being drawn (`#1174`).
@@ -3649,6 +3713,17 @@ impl Progress {
                 }
                 true
             }
+            // `#1485`: the memory write. The start appends its line at the bottom of the block and
+            // the finish replaces that line, so the block says what the bank is doing for as long
+            // as it is doing it and ends with what it kept — one line, never two.
+            AgentEvent::Retain { report } => {
+                let words = retain_words(report.as_ref());
+                match self.pieces.last_mut() {
+                    Some(Piece::Retain(last)) => *last = words,
+                    _ => self.pieces.push(Piece::Retain(words)),
+                }
+                true
+            }
             // Reasoning is the model's own thinking and a call typing its arguments is not a
             // fact yet; everything else (`TurnStats`, `ContextTrimmed`, `Steered`,
             // `SchemaRejected`) is bookkeeping that belongs in the dashboard, not a phone.
@@ -3736,6 +3811,8 @@ impl Progress {
         match (piece, flavour) {
             (Piece::Said(text), Flavour::Html) => out.push_str(&escape(text)),
             (Piece::Said(text), Flavour::Plain) => out.push_str(text),
+            (Piece::Retain(text), Flavour::Html) => out.push_str(&escape(text)),
+            (Piece::Retain(text), Flavour::Plain) => out.push_str(text),
             (
                 Piece::Call {
                     icon,
@@ -4035,6 +4112,19 @@ async fn progress_block(
         }
     }
     message_id
+}
+
+/// `#1485`: the memory write as one line — what the bank is doing, and what it kept.
+///
+/// A failed write says so instead of saying nothing: a bank that is down and a retain that stored
+/// zero facts look identical from a chat otherwise, and only one of them is a fault.
+fn retain_words(report: Option<&eclipse_core::memory_bank::RetainReport>) -> String {
+    match report {
+        None => "🧠 retaining…".to_string(),
+        Some(report) if !report.ok => "🧠 bank unreachable".to_string(),
+        Some(report) if report.items == 1 => "🧠 1 fact".to_string(),
+        Some(report) => format!("🧠 {} facts", report.items),
+    }
 }
 
 /// What one drawing of the block came to.
@@ -7667,6 +7757,80 @@ allowed_chats = []
         assert!(html.contains("&lt;&amp;&gt;"), "{html}");
         // The only `</b>` left is the one the block wrote itself.
         assert_eq!(html.matches("</b>").count(), 1, "{html}");
+    }
+
+    /// A retain report, as the block sees one.
+    fn retain_report(ok: bool, items: usize) -> eclipse_core::memory_bank::RetainReport {
+        eclipse_core::memory_bank::RetainReport {
+            at_ms: 1_765_000_000_000,
+            ok,
+            bank: "eclipse".into(),
+            url: "http://127.0.0.1:9177".into(),
+            items,
+            error: (!ok).then(|| "the bank did not answer".to_string()),
+        }
+    }
+
+    /// `#1485`: the memory write is one line at the bottom of the block, replaced in place when the
+    /// bank answers — never two lines, and never silence when it failed.
+    #[test]
+    fn the_memory_write_is_the_blocks_last_line_and_says_how_it_went() {
+        let mut block = Progress::default();
+        block.apply(call_event("c1", "read_file", r#"{"path":"plan.md"}"#));
+        assert!(block.apply(AgentEvent::Retain { report: None }));
+        let html = block.render(Flavour::Html);
+        assert!(html.trim_end().ends_with("🧠 retaining…"), "{html}");
+
+        assert!(block.apply(AgentEvent::Retain {
+            report: Some(retain_report(true, 3)),
+        }));
+        let html = block.render(Flavour::Html);
+        assert!(html.trim_end().ends_with("🧠 3 facts"), "{html}");
+        assert_eq!(
+            html.matches('🧠').count(),
+            1,
+            "the finish replaces the line instead of adding a second: {html}"
+        );
+
+        // One fact is one fact, and a write that did not land says so — a bank that stored nothing
+        // and a bank that was down are not the same answer.
+        block.apply(AgentEvent::Retain {
+            report: Some(retain_report(true, 1)),
+        });
+        assert!(block
+            .render(Flavour::Html)
+            .trim_end()
+            .ends_with("🧠 1 fact"));
+        block.apply(AgentEvent::Retain {
+            report: Some(retain_report(false, 0)),
+        });
+        let html = block.render(Flavour::Html);
+        assert!(html.trim_end().ends_with("🧠 bank unreachable"), "{html}");
+    }
+
+    /// `#1485`: the lane hands its retain to the background and keeps a sink that outlives the run —
+    /// asserted on the options, not on the flag's default, because the default is the bug.
+    #[test]
+    fn the_lanes_run_options_hand_the_retain_to_the_background() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = Arc::new(AtomicBool::new(false));
+        let opts = lane_options(Vec::new(), &tx, &started);
+        assert!(
+            opts.retain_in_background,
+            "the answer is the turn, and the bank does not hold it"
+        );
+        let sink = opts
+            .retain_events
+            .expect("the write has nowhere to report after the run returns");
+        sink.send(AgentEvent::Retain { report: None });
+        assert!(
+            started.load(Ordering::Relaxed),
+            "the block is told a line is coming"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AgentEvent::Retain { report: None })
+        ));
     }
 
     /// A loop that asks for the same file forty times is one row with a count, not forty rows.

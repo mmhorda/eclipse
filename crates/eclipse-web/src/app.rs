@@ -7958,6 +7958,15 @@ async fn chat(
         // body is dropped at the next keepalive, which cancelled the run two seconds before the
         // bank finished storing what it had already received.
         retain_in_background: true,
+        // `#1485`: the write reports through the page's own channel. The run returns before the bank
+        // answers, so this sink — owned, not borrowed — is the only way `#status` can say
+        // `retaining…` and then `🧠 N facts`.
+        retain_events: Some(eclipse_core::runtime::RetainSink::new({
+            let events = tx.clone();
+            move |event: AgentEvent| {
+                let _ = events.send(Out::Event(event));
+            }
+        })),
     };
     // `#264`: the denominator and the tripwire are facts about the run, not about a turn, so they
     // are read once, here — before the agent is moved into the task. Each `stats` event then hands
@@ -8188,6 +8197,17 @@ async fn chat(
                 // `#646`: the run read the words at its iteration boundary. The bubble the page
                 // already drew is marked read here rather than drawn again — the message is one row,
                 // and a second one would make the transcript disagree with the store.
+                // `#1485`: the settled memory write, as a status and then a line. It can arrive
+                // after the run has returned, which is why it is its own event and not a field on
+                // `done` — the page has already painted the answer by the time the bank answers.
+                Out::Event(AgentEvent::Retain { report }) => sse(
+                    "retain",
+                    json!({
+                        "started": report.is_none(),
+                        "items": report.as_ref().map(|r| r.items),
+                        "ok": report.as_ref().map(|r| r.ok),
+                    }),
+                ),
                 Out::Event(AgentEvent::Steered { text, pending }) => {
                     sse("steered", json!({ "text": text, "pending": pending }))
                 }
@@ -11281,6 +11301,36 @@ mod tests {
             "a row says when it last moved, which is what the page sections by"
         );
         assert!(!html.contains("{{"));
+    }
+
+    /// `#1485`: the page draws the settled memory write on the status line, and it is the last word
+    /// a turn leaves there — a run's `done` now frees the composer without clearing a line the bank
+    /// wrote after it.
+    #[test]
+    fn the_page_says_what_the_memory_write_did() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("case 'retain':"),
+            "the status line has no case for the write"
+        );
+        assert!(page.contains("'retaining…'"), "no start word");
+        assert!(
+            page.contains("'🧠 ' + data.items") && page.contains("' facts'"),
+            "the count is the bank's, and it is spelled"
+        );
+        assert!(
+            page.contains("'🧠 bank unreachable'"),
+            "a write that did not land says so rather than nothing"
+        );
+        assert!(
+            page.contains("if (!retainLine) status.textContent = '';"),
+            "the end of the stream must not wipe a line that is newer than the run"
+        );
+        assert!(
+            page.contains("case 'done':"),
+            "the composer is freed by `done`, not by the response closing — the write can keep it \
+             open for half a minute"
+        );
     }
 
     /// `#1332`: the gateway's health is a dot beside the rail toggle and a card behind it, not a
