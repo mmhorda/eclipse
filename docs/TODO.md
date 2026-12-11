@@ -17,7 +17,7 @@ here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs`
 `grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
 `grep -c '^## ' CHANGELOG.md` answer in a second.
 
-- **0.31.5**, dated **2026-12-11** — **beta**; tagged on `main`, with the crates published from the
+- **0.32.0**, dated **2026-12-11** — **beta**; tagged on `main`, with the crates published from the
   tag (crates.io is the record of what is published).
 - **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
   both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
