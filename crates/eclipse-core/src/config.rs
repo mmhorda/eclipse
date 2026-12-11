@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 24;
+pub const CONFIG_VERSION: u32 = 25;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1066,6 +1066,17 @@ pub struct ToolsConfig {
     /// tools. `ask` by default: it is arbitrary code, and a bridge makes it more useful, not
     /// more trustworthy.
     pub execute_code: Policy,
+    /// `#1639`: the tools a script may call from inside **one** `execute_code` execution, under
+    /// the single approval that started it. The card names this list; a nested call that is not
+    /// here is refused and the script carries on, and one that is here runs without a second
+    /// card. `[]` grants nothing, so the execution can compute but not compose.
+    ///
+    /// Durable-state tools (`skill_manage`, `cronjob_manage`, `question`, `speak`, `transcribe`,
+    /// `delegate`) are dropped from this list with a sentence even when a config names one, and
+    /// `memory` is granted for its read actions only: the persistence boundary sits below this
+    /// key. See [`crate::tools_compose`].
+    #[serde(default = "default_compose")]
+    pub compose: Vec<String>,
     /// The `delegate` tool, which hands a job to a child agent. `ask` by default: a child
     /// spends tokens, possibly on a bigger model than the one you are talking to, and may run
     /// tools of its own.
@@ -1167,6 +1178,11 @@ fn default_rewrite_guard() -> usize {
     32 * 1024
 }
 
+/// `#1639`: the safe set a script may call, for a config that does not say.
+fn default_compose() -> Vec<String> {
+    crate::tools_compose::default_compose()
+}
+
 pub const DEFAULT_SHELL_MEMORY_MAX_MB: u64 = 4096;
 pub const SHELL_MEMORY_MIN_MB: u64 = 16;
 pub const SHELL_MEMORY_MAX_MB: u64 = 1024 * 1024;
@@ -1224,6 +1240,9 @@ impl Default for ToolsConfig {
             search: Policy::Ask,
             script: Policy::Ask,
             execute_code: Policy::Ask,
+            // `#1639`: config-declared, because widening it is a config edit rather than a
+            // release. A durable-state name in this list is dropped and reported, not honoured.
+            compose: default_compose(),
             delegate: Policy::Ask,
             shell_ask: ShellAsk::Dangerous,
             shell_timeout_secs: 30,
@@ -5770,6 +5789,47 @@ fn writing_the_empty_value_proves_itself_by_reading_back_as_unset() {
 
 #[cfg(test)]
 mod tests {
+    /// `#1639` decision 2: a durable-state name in `[tools] compose` is **dropped and reported**,
+    /// never honoured and never fatal. The file loads, the rest of the list stands, and the
+    /// sentence says why the name was ignored — the tree must not brick a config over one line.
+    #[test]
+    fn a_durable_name_in_compose_loads_and_grants_nothing() {
+        let cfg = parse_text(
+            "config_version = 25\n\
+             [tools]\n\
+             compose = [\"read_file\", \"skill_manage\", \"patch\", \"red_file\"]\n",
+        )
+        .expect("a bad compose line must not fail the file");
+        let (granted, dropped) = crate::tools_compose::Compose::resolve(&cfg.tools.compose);
+        assert_eq!(
+            granted.names(),
+            ["read_file".to_string(), "patch".to_string()],
+            "the rest of the list stands"
+        );
+        assert_eq!(dropped.len(), 2);
+        assert!(dropped
+            .iter()
+            .any(|d| d.name == "skill_manage" && d.why.contains("durable state")));
+        assert!(dropped
+            .iter()
+            .any(|d| d.name == "red_file" && d.why.contains("nothing in this build")));
+    }
+
+    /// The default is the safe set, and `compose = []` means "this script may compute, not
+    /// compose" — an explicit off, not "revert to the default".
+    #[test]
+    fn an_empty_compose_grants_nothing_and_an_absent_one_grants_the_safe_set() {
+        assert_eq!(
+            Config::default().tools.compose,
+            crate::tools_compose::default_compose()
+        );
+        let cfg = parse_text("config_version = 25\n[tools]\ncompose = []\n").unwrap();
+        assert!(cfg.tools.compose.is_empty());
+        let (granted, dropped) = crate::tools_compose::Compose::resolve(&cfg.tools.compose);
+        assert!(granted.names().is_empty());
+        assert!(dropped.is_empty());
+    }
+
     /// An audio lane is a route like `aux` is, but a picker row is an offer to pin a *turn*
     /// there, and a transcribe or speak endpoint cannot answer one. It leaves the picker; a route
     /// that chats as well as transcribes stays, because that is a chat route with a second job.

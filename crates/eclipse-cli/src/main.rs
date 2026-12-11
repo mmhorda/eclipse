@@ -3711,6 +3711,11 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
     // and nothing said so. The same finding reaches the text output and `--json`, and nothing here
     // edits the chain: appending a hop is a decision about money and about where text may go.
     let unreachable = cfg.routes_outside_chain();
+    // `#1639`: names `[tools] compose` asked for and did not get. Not a fatal finding — the rest of
+    // the list stands and the file is never bricked over one line — but a person who wrote
+    // `skill_manage` there believes a script may call it, so the sentence says why it may not.
+    let compose_dropped = eclipse_core::tools_compose::Compose::resolve(&cfg.tools.compose).1;
+    let nothing_to_report = found.is_empty() && compose_dropped.is_empty();
     if json {
         let mut rows: Vec<serde_json::Value> = found
             .iter()
@@ -3733,6 +3738,15 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
                 "reaches": format!("--route {name}"),
             }));
         }
+        for dropped in &compose_dropped {
+            rows.push(serde_json::json!({
+                "kind": "compose-not-granted",
+                "table": "tools",
+                "key": "compose",
+                "name": dropped.name,
+                "why": dropped.why,
+            }));
+        }
         if let Some(aux) = cfg.aux_is_shadowed() {
             rows.push(serde_json::json!({
                 "kind": "unread-key",
@@ -3743,14 +3757,14 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
             }));
         }
         println!("{}", serde_json::Value::Array(rows));
-    } else if found.is_empty() {
+    } else if nothing_to_report {
         let what = match files.len() {
             0 => "no config file to check".to_string(),
             1 => format!("checked {}", files[0].display()),
             n => format!("checked {n} files"),
         };
         println!("{} every key is read ({what})", style.green("ok:"));
-    } else {
+    } else if !found.is_empty() {
         let mut last: Option<&Path> = None;
         for (path, key) in &found {
             if last != Some(path.as_path()) {
@@ -3778,6 +3792,19 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
         );
     }
     if !json {
+        // `#1639`: a `[tools] compose` name that was not granted. The file is not broken and the
+        // rest of the list stands, so this is a note, not a failure — but it is the one place the
+        // sentence explaining why lives, and the tool that runs the next script is the one that
+        // would have been granted.
+        for dropped in &compose_dropped {
+            println!(
+                "{} `tools.compose` names `{}`, which this build does not grant: {} — the name is \
+                 ignored and the rest of the list stands",
+                style.yellow("note:"),
+                dropped.name,
+                dropped.why
+            );
+        }
         for name in &unreachable {
             println!(
                 "{} route `{name}` is declared but `[provider] fallback` does not name it — it is \

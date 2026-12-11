@@ -3487,6 +3487,7 @@ sys.exit(3)
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         let out = tool
             .call_output(json!({}), &scope)
@@ -4355,6 +4356,7 @@ sys.exit(3)
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         let started = std::time::Instant::now();
         // The fake hangs the call for 30 s. Once the run is cancelled the answer has nowhere to

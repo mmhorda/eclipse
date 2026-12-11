@@ -731,6 +731,7 @@ pub fn about(path: &str) -> &'static str {
         ("flares.total_tokens", "Optional spend cap for the whole run, in tokens; unset = the budgets are the ceiling"),
         ("flares.routes", "Ordered routes a flare fan-out may use; unset = every declared route; empty, duplicate or unknown name refused at load"),
         // [tools]
+        ("tools.compose", "Tools one `execute_code` execution may call under its single approval card (`[]` = none); durable-state names are dropped with a sentence"),
         ("tools.concurrency", "Max tool calls from one turn run concurrently (0 is read as 1; 1 = serial)"),
         ("tools.deferred", "Name/source globs (`*`, `plugin:mcp:*`) hidden from schemas until found via `tool_search`; `[]` = none"),
         ("tools.delegate", "Policy (`allow`/`ask`/`deny`) to spawn a child agent; `ask` prompts in CLI/web and refuses unattended"),

@@ -6,6 +6,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### One card per script execution, naming what it may call (`#1639`)
+
+A call from inside `execute_code` has nowhere to pause, so an `ask` tool met there was not asked
+about fifty times — it was **refused the first time**, and a composition that needed `shell` or
+`patch` could not be written at all. The fix is a bounded licence granted up front rather than a
+quieter gate: the execution asks **once**, and the card names the tools it may call, from
+`[tools] compose` (default: `read_file`, `search_files`, `shell`, `write_file`, `patch`, nested
+`execute_code`, `skill_view`, memory recall). Inside that grant a gated tool runs without asking
+again; outside it the call is refused, the script carries on, and the answer names the tool, the
+grant and the reason — and says a retry cannot change it. Two limits sit below the key: durable
+state (`skill_manage`, `cronjob_manage`, `question`, `speak`, `transcribe`, `delegate`, and
+`memory`'s write actions) is never granted and is dropped from the list with a sentence from
+`config check` rather than failing the file; and a licence only exists if a **person** answered the
+card, so `execute_code = "allow"` and `/yolo` hand a script nothing. `shell` gets its own line on
+the card. The bridge also bounds one execution at 1000 calls, because
+`max_identical_tool_calls` never sees a script. The config shape goes to **25**.
+
 ### A repeated call is stopped before it can spend the run (`#1632`)
 
 The malformed-call guard only ever saw calls that could not be used at all, so a model that kept

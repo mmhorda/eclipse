@@ -4074,12 +4074,43 @@ done
 ```
 
 That is the difference between a script and a shell command: the loop lives where a loop belongs,
-and the model sees one tool result instead of twenty. The call is dispatched through exactly the
-same path as one the model made — the same policy, the same `[tools] disabled` list, the same
-hooks, the same approval prompt, the same output cap — so a script is a *transport*, not a
-privilege. A tool that would ask still asks, and the prompt appears mid-script.
+and the model sees one tool result instead of twenty. A call from inside a script goes through the
+same funnel as one the model made — the same `[tools] disabled` list, the same hooks, the same
+output cap, the same sandbox — so a script is a *transport*, not a privilege.
 
-`eclipse tool` exits 0 when the tool ran, 1 when it refused or failed, and 2 when there is no
+**One approval per execution, and the card names what it covers (`#1639`).** A call from inside a
+script has nowhere to pause: the turn is inside the `execute_code` call, so an approval prompt
+appearing half way through has nobody to answer it. Rather than asking fifty times, the execution
+asks **once**, and the card lists the tools the script may call — `[tools] compose`:
+
+```toml
+[tools]
+compose = ["read_file", "search_files", "shell", "write_file", "patch", "execute_code",
+           "skill_view", "memory"]
+```
+
+That is the default and it is the safe set. `shell` gets its own line on the card, because one card
+that green-lights a program is the largest thing this hands over. Inside the grant a gated tool
+runs without asking again; **outside** it the call is refused — the answer names the tool, the
+grant and the reason, the script carries on with its next line, and a retry cannot change it,
+because the grant was fixed before the script started. Widen the grant with a config edit, never
+with a release.
+
+Two limits sit *below* the key, so a config line cannot lift them:
+
+- **Durable state is never granted.** `skill_manage`, `cronjob_manage`, `question`, `speak`,
+  `transcribe` and `delegate` are dropped from `compose` with a sentence from `config check`, and
+  the file still loads — the rest of the list stands. `memory` is the partial case: a script may
+  `recall` and `list`, never `add`, `patch`, `remove` or `reflect`. A card at the execution cannot
+  stand for a write that outlives it.
+- **No card, no licence.** The grant is spent by the approval a *person* gave. With
+  `execute_code = "allow"` or `/yolo`, nobody was asked, so the script gets no licence at all and
+  its nested calls fall back to their own policies — so a gated one is still refused. Otherwise
+  "one approval per execution" would quietly become "one approval for everything it can reach".
+
+An execution is also bounded at 1000 bridge calls, so a script that retries a refused call stops:
+the model's repeated-call guard (`[agent] max_identical_tool_calls`) counts *model* calls and never
+sees a script. `eclipse tool` exits 0 when the tool ran, 1 when it refused or failed, and 2 when there is no
 bridge (you ran it outside a run) — so `&&` chains behave.
 
 `execute_code` is the same machinery without a file that keeps its name: the model writes code for

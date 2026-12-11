@@ -47,6 +47,17 @@ const MAX_LINE_BYTES: u64 = 1024 * 1024;
 /// a refusal the child cannot do anything about.
 const MAX_IN_FLIGHT: usize = 8;
 
+/// How many tool calls one execution may make through the bridge, in total (`#1639`).
+///
+/// The in-flight cap above bounds concurrency, not volume: a script that loops over a refused call
+/// — or over one that keeps failing — used to be bounded only by its own timeout, because the
+/// model's repeated-call guard (`[agent] max_identical_tool_calls`, `#1632`) lives in the model's
+/// loop and never sees a script. This is the bound that does apply, and its refusal names itself so
+/// nobody reads a wall of identical errors as an ordinary tool failure. A thousand is far past any
+/// honest batch (the issue's own example is fifty) and small enough that a retry loop stops in
+/// seconds rather than burning the execution's whole timeout.
+pub const MAX_CALLS_PER_EXECUTION: usize = 1000;
+
 /// One request, as the child sends it.
 #[derive(serde::Deserialize)]
 struct Request {
@@ -65,6 +76,18 @@ struct Response<'a> {
     error: Option<&'a str>,
 }
 
+impl Response<'_> {
+    /// A refusal, as the child reads it: the one shape a script can branch on.
+    fn line(error: &str) -> String {
+        serde_json::to_string(&Response {
+            ok: false,
+            output: None,
+            error: Some(error),
+        })
+        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"unserialisable\"}".into())
+    }
+}
+
 /// A listening socket for the length of one run, removed when it goes out of scope.
 pub struct Bridge {
     path: PathBuf,
@@ -72,6 +95,10 @@ pub struct Bridge {
     /// The directory the socket lives in, removed with it. Kept separate from `path` so a failed
     /// unlink cannot leave the directory behind as well.
     dir: PathBuf,
+    /// How many requests this bridge has answered (`#1639`). Bounded by
+    /// [`MAX_CALLS_PER_EXECUTION`], because a retry loop inside a script is invisible to the model's
+    /// own repeated-call guard.
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Bridge {
@@ -135,6 +162,7 @@ impl Bridge {
             path,
             listener,
             dir,
+            calls: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -166,61 +194,97 @@ impl Bridge {
             _ => return,
         };
         let reply = match serde_json::from_str::<Request>(&body) {
-            Err(e) => serde_json::to_string(&Response {
-                ok: false,
-                output: None,
-                error: Some(&format!("request is not JSON: {e}")),
-            })
-            .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"unserialisable\"}".into()),
-            Ok(req) => {
-                // The same funnel as a call the model made. `call_id: None` because the ids
-                // belong to model-issued calls and a hook correlating them must not match a
-                // script's call to a model's.
-                let raw = req.arguments.to_string();
-                let outcome = scope
-                    .registry
-                    .dispatch_scoped(&req.name, &raw, scope.approver, None, scope.run)
-                    .await;
-                // `#453`: a scripted call has nowhere to pause — the parent turn is inside the
-                // `script` call, so there is no boundary to stop at and no later process that can
-                // resume the child. Answering "waiting for an answer" would be a lie the child can
-                // never resolve, so this says what happened: the call was refused, and the route
-                // that can wait is the model's own turn.
-                let refused = outcome.deferred.then(|| {
-                    format!(
-                        "`{}` needs your approval, and a call from inside a script cannot wait for \
-                         one: it was refused. Make the call from the model's turn, where it can \
-                         pause, or run it yourself once you have decided.",
-                        req.name
-                    )
-                });
-                let response = if let Some(reason) = refused.as_deref() {
-                    Response {
-                        ok: false,
-                        output: None,
-                        error: Some(reason),
-                    }
-                } else if outcome.is_error {
-                    Response {
-                        ok: false,
-                        output: None,
-                        error: Some(outcome.output.as_str()),
-                    }
-                } else {
-                    Response {
-                        ok: true,
-                        output: Some(outcome.output.as_str()),
-                        error: None,
-                    }
-                };
-                serde_json::to_string(&response)
-                    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"unserialisable\"}".into())
-            }
+            Err(e) => Response::line(&format!("request is not JSON: {e}")),
+            Ok(req) => self.answer(&req, scope).await,
         };
         let mut reply = reply;
         reply.push('\n');
         let _ = write.write_all(reply.as_bytes()).await;
         let _ = write.flush().await;
+    }
+
+    /// One request, answered: the JSON line to send back, without its newline.
+    ///
+    /// Split from [`Self::serve`] so the whole decision — the execution's volume cap, the
+    /// execution's grant, then the tool's own policy — is one readable function instead of three
+    /// early returns around a write.
+    async fn answer(&self, req: &Request, scope: &CallScope<'_>) -> String {
+        // `#1639`: the two refusals that belong to the execution rather than to the tool.
+        //
+        // The volume cap first: a script retrying one call is invisible to the model's
+        // repeated-call guard, so this is what stops the storm, and the answer names the cap and
+        // says a retry cannot help.
+        let counted = self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if counted >= MAX_CALLS_PER_EXECUTION {
+            return Response::line(&format!(
+                "`{}`: this execution has made {MAX_CALLS_PER_EXECUTION} bridge calls, which is the \
+                 cap (`tools_bridge::MAX_CALLS_PER_EXECUTION`). Further calls are refused for as \
+                 long as this execution runs — a retry cannot change this, and an unchanged retry \
+                 is not caught by the model's own repeated-call guard because that guard never sees \
+                 a script. Split the work across executions.",
+                req.name
+            ));
+        }
+        // Then the grant: a licensed execution was asked about a named list of tools, so a call
+        // outside it is refused here rather than left to the tool's own policy. The answer names
+        // the tool and the reason, so a script can tell "out of grant" from "the tool errored" and
+        // does not retry pointlessly.
+        if let Some(refusal) = scope
+            .authority
+            .licence
+            .and_then(|licence| licence.refusal(&req.name, &req.arguments))
+        {
+            return Response::line(&refusal);
+        }
+        // The same funnel as a call the model made. `call_id: None` because the ids belong to
+        // model-issued calls and a hook correlating them must not match a script's call to a
+        // model's.
+        let raw = req.arguments.to_string();
+        let outcome = scope
+            .registry
+            .dispatch_authorised(
+                &req.name,
+                &raw,
+                scope.approver,
+                None,
+                scope.run,
+                crate::tools::Authority {
+                    // The licence covers the execution, not each call: `person` is about a card
+                    // answered *for this call*, and a script's call has none.
+                    person: false,
+                    licence: scope.authority.licence,
+                },
+            )
+            .await;
+        // `#453`: a scripted call has nowhere to pause — the parent turn is inside the `script`
+        // call, so there is no boundary to stop at and no later process that can resume the child.
+        // Answering "waiting for an answer" would be a lie the child can never resolve, so this
+        // says what happened: the call was refused, and the route that can wait is the model's own
+        // turn.
+        //
+        // `#1639`: and a retry cannot change it. The grant is fixed before the script runs, so the
+        // sentence has to say so — otherwise the natural reaction to a refusal is to try again,
+        // which the model's repeated-call guard would never catch here.
+        if outcome.deferred {
+            return Response::line(&format!(
+                "`{}` needs your approval, and a call from inside a script cannot wait for one: it \
+                 was refused. A retry cannot change this: the grant is fixed before the script \
+                 runs. Make the call from the model's turn, where it can pause, or run it yourself \
+                 once you have decided.",
+                req.name
+            ));
+        }
+        if outcome.is_error {
+            return Response::line(&outcome.output);
+        }
+        serde_json::to_string(&Response {
+            ok: true,
+            output: Some(outcome.output.as_str()),
+            error: None,
+        })
+        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"unserialisable\"}".into())
     }
 
     /// Wait for the child, answering tool calls while it runs.
@@ -471,14 +535,33 @@ mod tests {
         approver: &dyn crate::tools::Approver,
         body: &'static str,
     ) -> String {
+        with_child_granted(
+            std::sync::Arc::new(Echo),
+            policy,
+            approver,
+            body,
+            crate::tools::Authority::default(),
+        )
+        .await
+    }
+
+    /// As [`with_child`], with the tool and the licence the caller chooses (`#1639`).
+    async fn with_child_granted(
+        tool: std::sync::Arc<dyn Tool>,
+        policy: Policy,
+        approver: &dyn crate::tools::Approver,
+        body: &'static str,
+        authority: crate::tools::Authority<'_>,
+    ) -> String {
         let mut registry = ToolRegistry::new(4096);
-        registry.register(std::sync::Arc::new(Echo), policy);
+        registry.register(tool, policy);
         let run = RunScope::default();
         let scope = CallScope {
             approver,
             run: &run,
             registry: &registry,
             call_id: None,
+            authority,
         };
         let bridge = Bridge::bind().unwrap();
         let mut cmd = tokio::process::Command::new("sh");
@@ -490,6 +573,25 @@ mod tests {
         let _ = bridge.wait_serving(&mut running, &scope).await.unwrap();
         // The child has exited; the client finished first because it was one round trip.
         client.await.unwrap()
+    }
+
+    /// An echo under the name a grant uses, for the tests that turn on the name.
+    struct NamedEcho(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for NamedEcho {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "Say back what it was given."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object"})
+        }
+        async fn call(&self, _args: serde_json::Value) -> Result<String, ToolError> {
+            Ok("ran".to_string())
+        }
     }
 
     #[tokio::test]
@@ -572,6 +674,139 @@ mod tests {
         assert!(answer.contains("not JSON"), "{answer}");
     }
 
+    /// `#1639` decision 3: a call outside the execution's grant is refused **and names the tool and
+    /// the reason**, so a script can tell "out of grant" from "the tool errored". The tool here is
+    /// `Policy::Allow`, which proves the refusal came from the grant and not from the gate.
+    #[tokio::test]
+    async fn an_out_of_grant_call_is_refused_and_names_the_tool() {
+        let compose = crate::tools_compose::Compose::default_safe();
+        let licence = crate::tools_compose::Licence { compose: &compose };
+        let answer = with_child_granted(
+            std::sync::Arc::new(NamedEcho("web_search")),
+            Policy::Allow,
+            &AllowAll,
+            r#"{"name":"web_search","arguments":{}}"#,
+            crate::tools::Authority {
+                person: false,
+                licence: Some(licence),
+            },
+        )
+        .await;
+        assert!(answer.contains("\"ok\":false"), "{answer}");
+        assert!(
+            answer.contains("`web_search`"),
+            "the tool is named: {answer}"
+        );
+        assert!(
+            answer.contains("not in this execution's compose grant"),
+            "the reason is named: {answer}"
+        );
+        assert!(
+            answer.contains("A retry cannot change this"),
+            "and retrying is answered: {answer}"
+        );
+        assert!(
+            !answer.contains("\"ok\":true"),
+            "the tool did not run: {answer}"
+        );
+    }
+
+    /// The licence's whole point: a gated tool inside the grant runs, and nobody is asked again.
+    #[tokio::test]
+    async fn a_licensed_call_runs_a_gated_tool_without_asking_again() {
+        struct NeverAsked;
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for NeverAsked {
+            async fn decide(
+                &self,
+                _call: &crate::approvals::Pending,
+            ) -> crate::approvals::Decision {
+                panic!("a licensed call must not reach the gate");
+            }
+        }
+        let compose = crate::tools_compose::Compose::default_safe();
+        let licence = crate::tools_compose::Licence { compose: &compose };
+        let answer = with_child_granted(
+            std::sync::Arc::new(NamedEcho("read_file")),
+            Policy::Ask,
+            &NeverAsked,
+            r#"{"name":"read_file","arguments":{}}"#,
+            crate::tools::Authority {
+                person: false,
+                licence: Some(licence),
+            },
+        )
+        .await;
+        assert!(answer.contains("\"ok\":true"), "{answer}");
+        assert!(answer.contains("ran"), "{answer}");
+    }
+
+    /// A durable-state tool is refused inside a grant even when a config named it, and the refusal
+    /// gives the persistence reason rather than telling the author to add a config line.
+    #[tokio::test]
+    async fn a_durable_tool_is_refused_inside_a_licence() {
+        let compose = crate::tools_compose::Compose::default_safe();
+        let licence = crate::tools_compose::Licence { compose: &compose };
+        let answer = with_child_granted(
+            std::sync::Arc::new(NamedEcho("skill_manage")),
+            Policy::Allow,
+            &AllowAll,
+            r#"{"name":"skill_manage","arguments":{}}"#,
+            crate::tools::Authority {
+                person: false,
+                licence: Some(licence),
+            },
+        )
+        .await;
+        assert!(answer.contains("\"ok\":false"), "{answer}");
+        assert!(answer.contains("durable state"), "{answer}");
+        assert!(answer.contains("model's own turn"), "{answer}");
+    }
+
+    /// `#1639`: the volume cap is the bound on a retry loop, and its refusal names the cap — the
+    /// model's repeated-call guard never sees a script.
+    #[tokio::test]
+    async fn the_volume_cap_refuses_and_names_itself() {
+        let bridge = Bridge::bind().unwrap();
+        bridge
+            .calls
+            .store(MAX_CALLS_PER_EXECUTION, std::sync::atomic::Ordering::SeqCst);
+        let mut registry = ToolRegistry::new(4096);
+        registry.register(std::sync::Arc::new(Echo), Policy::Allow);
+        let run = RunScope::default();
+        let scope = CallScope {
+            approver: &AllowAll,
+            run: &run,
+            registry: &registry,
+            call_id: None,
+            authority: crate::tools::Authority::default(),
+        };
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("sleep 0.6");
+        cmd.env(ENV_TOOL_SOCKET, bridge.path());
+        let mut running = spawn(cmd, 4096, None).unwrap();
+        let path = bridge.path().to_path_buf();
+        let client =
+            tokio::spawn(
+                async move { ask(&path, r#"{"name":"echo","arguments":{"msg":"hi"}}"#).await },
+            );
+        let _ = bridge.wait_serving(&mut running, &scope).await.unwrap();
+        let answer = client.await.unwrap();
+        assert!(answer.contains("\"ok\":false"), "{answer}");
+        assert!(
+            answer.contains(&MAX_CALLS_PER_EXECUTION.to_string()),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("MAX_CALLS_PER_EXECUTION"),
+            "the cap is named: {answer}"
+        );
+        assert!(
+            !answer.contains("echo: hi"),
+            "the tool did not run: {answer}"
+        );
+    }
+
     #[tokio::test]
     async fn a_socket_directory_is_private_to_the_user() {
         let bridge = Bridge::bind().unwrap();
@@ -646,6 +881,7 @@ mod tests {
             run: &run,
             registry: &registry,
             call_id: None,
+            authority: Default::default(),
         };
         let bridge = Bridge::bind().unwrap();
         // The child lives long enough for every client to be served.
