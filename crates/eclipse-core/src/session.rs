@@ -2291,6 +2291,22 @@ impl SessionStore {
     /// naming the session and the record, because silently dropping a message would make
     /// the transcript lie.
     pub fn load_records(&self, id: &str) -> Result<Vec<Record>> {
+        self.records(id, None)
+    }
+
+    /// The records from row `from` on — what [`load_records`](Self::load_records) answers with, minus
+    /// the rows a reader already has (`#1595`).
+    ///
+    /// The bound is the store's own row number, and it is taken from SQL rather than by loading the
+    /// transcript and slicing it: a pane that redraws a session somebody else is running wants the
+    /// two rows a tick added, not the megabytes a long session already has. `from` is included, so
+    /// the first row a session ever had — row zero — can be asked for like any other, and a reader
+    /// that has drawn row N asks next for `N + 1`.
+    pub fn load_records_since(&self, id: &str, from: u64) -> Result<Vec<Record>> {
+        self.records(id, Some(from))
+    }
+
+    fn records(&self, id: &str, from: Option<u64>) -> Result<Vec<Record>> {
         validate_id(id)?;
         // An unknown id is an error rather than an empty transcript: "there is nothing
         // here" and "this session does not exist" are different answers, and the second
@@ -2298,11 +2314,13 @@ impl SessionStore {
         if !self.exists(id) {
             return Err(Error::Session(format!("no such session {id:?}")));
         }
+        let from = from.map(|n| i64::try_from(n).unwrap_or(i64::MAX));
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT seq, at_ms, body FROM messages WHERE session_id = ?1 ORDER BY seq",
+                "SELECT seq, at_ms, body FROM messages \
+                 WHERE session_id = ?1 AND (?2 IS NULL OR seq >= ?2) ORDER BY seq",
             )?;
-            let rows = stmt.query_map(params![id], |r| {
+            let rows = stmt.query_map(params![id, from], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
