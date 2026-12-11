@@ -6500,9 +6500,15 @@ add form ready and its preset picker focused). Everything in the view is backed 
   limiting.
 - **No TLS.** The dashboard is plain HTTP on loopback only. Do not expose it through a
   proxy, tunnel or port-forward.
-- **Not a sandbox.** An approved `shell` command runs as you with your environment
-  (the child inherits the process environment, which can include your API key
-  variable). Approval is the real safety control; read each prompt. `-y` removes it.
+- **Containment, not a security boundary.** An approved `shell` command runs as you, but its
+  environment is the scrubbed one — `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `TMPDIR`,
+  `TMP`, `LANG`, `LC_ALL`, `LC_CTYPE` and `TZ` — so your provider key is not in it.
+  `[tools] shell_isolate` (`process` by default) adds a private PID namespace and a per-call
+  cgroup with memory and pid ceilings; `fs` adds a read-only root, the hidden-path list and an
+  optional network switch. That is not a security boundary: there is no seccomp filter and no
+  CPU quota, and on a host without a writable cgroup v2 hierarchy the ceilings are not
+  enforced. Approval is the real control; read each prompt. `-y` removes it. See
+  [What a shell command may reach](#what-a-shell-command-may-reach).
 - **SSRF protection is DNS/IP classification, nothing more.** `fetch` refuses IP
   literals and `localhost` names, resolves the host itself, refuses the request if
   *any* resolved address is private/loopback/link-local/etc., and pins the connection to
@@ -6516,7 +6522,13 @@ add form ready and its preset picker focused). Everything in the view is backed 
   `fetch` are deliberately simple.
 - **Token counts are estimates** (chars ÷ 4). A tight `context_budget_tokens` may
   still overflow the provider's real limit, or trim more than necessary.
-- **Memory is per session and model-written.** No long-term, cross-session memory.
+- **Memory needs a query.** `MEMORY.md` is durable and rides in every prompt, but the archive
+  behind it is reached only when the agent looks: recall across sessions is
+  `[hooks.recall-sessions]`, and a bank needs `[memory] backend = "hindsight"`. Both are off until
+  you ask, so a fresh session starts with nothing from the last one, and nothing is remembered
+  unless the model writes it down. With a bank, `bank_recall = true` is the one setting that opens
+  every turn with what it ranked — for the *previous* message. See
+  [An external memory bank](#an-external-memory-bank).
 - **One request that is not yours.** The update notice (see
   [Upgrading](#the-update-notice)) asks GitHub for the latest commit once a day unless
   `[update] check = "off"`. Nothing else is sent that is not a model call or a request you made.
@@ -6529,11 +6541,14 @@ add form ready and its preset picker focused). Everything in the view is backed 
 
 ## Honest state of the project
 
-eclipse is **alpha**: the core loop, the CLI, the dashboard, skills, MCP, subagents, durable
-approvals, structured output and compaction all work end to end and are covered by the tests
-described in [TECHNICAL.md](TECHNICAL.md#test-coverage-map). What is deliberately not there:
-multi-channel gateways, non-OpenAI provider protocols, any plugin runtime other than "run a
-command" (MCP over stdio is the one protocol it speaks), a real sandbox for `shell`, TLS and
-multi-user auth, and published crates. Release binaries do exist (through `v0.9.0`). The authoritative list
-is the [TODO section of the README](../README.md#todo); this guide describes the code as it is and
-should be updated together with it.
+eclipse is **beta**: the core loop, the CLI, the TUI, the dashboard, the gateway, skills, plugins,
+MCP over stdio and Streamable HTTP, subagents, flares, cron, durable approvals, structured output,
+compaction and the `verify` gate all work end to end and are covered by the tests described in
+[TECHNICAL.md](TECHNICAL.md#test-coverage-map). What is deliberately not there: chat gateways
+beyond Telegram, non-OpenAI provider protocols, any plugin runtime other than "run a command" (no
+WASM, no in-process scripting), a security boundary around `shell` (`shell_isolate` bounds what a
+call can touch; it is namespaces and cgroups, not seccomp), TLS and multi-user auth on the
+dashboard, and a browser. All four crates are on crates.io, and release binaries exist for every
+tag through `v0.30.0`. The authoritative list is [what it does not
+do](../README.md#what-it-does-not-do); this guide describes the code as it is and should be
+updated together with it.
