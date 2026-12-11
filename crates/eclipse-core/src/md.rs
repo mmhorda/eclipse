@@ -321,14 +321,29 @@ fn allowed_target(url: &str) -> bool {
     let Some((scheme, _)) = url.split_once(':') else {
         return true;
     };
-    if scheme.is_empty() || scheme.contains('/') {
-        // Not a scheme: a relative target, an anchor, or `//host/path`.
+    // `#1549`: a scheme is `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` (RFC 3986 §3.1), and
+    // nothing else. Everything before the first `:` used to be taken as one, so `#section:1` and
+    // `?q=a:b` — a same-document anchor and a query, both with a colon in them — were read as
+    // schemes and refused, which turns the whole link into literal text. `#` and `?` cannot begin a
+    // scheme; a target that does not begin with one is relative, and relative is allowed.
+    if !is_scheme(scheme) {
         return true;
     }
     matches!(
         scheme.to_ascii_lowercase().as_str(),
         "http" | "https" | "mailto"
     )
+}
+
+/// Is `candidate` the shape of a URI scheme (`#1549`)? An empty one is not, and neither is anything
+/// carrying a `/` — `//host/path` is a network-path reference, not a scheme.
+fn is_scheme(candidate: &str) -> bool {
+    let mut chars = candidate.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// `[text](url)` starting at `chars[i] == '['`: returns (text, url, index after `)`).
@@ -1024,6 +1039,32 @@ mod tests {
                 "{line} lost its link"
             );
         }
+    }
+
+    /// `#1549`: a colon inside a relative target is not a scheme. Everything before the first `:`
+    /// was taken as one, so a same-document anchor carrying a colon (`#section:1`) and a query
+    /// (`?q=a:b`) were read as schemes, refused, and the whole link went out as literal text. A
+    /// scheme is `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )` (RFC 3986 §3.1), and `#` and `?`
+    /// cannot begin one.
+    #[test]
+    fn a_colon_inside_a_relative_target_is_not_a_scheme() {
+        for line in [
+            "[one](#section:1)",
+            "[two](?q=a:b)",
+            "[three](./notes?a=1:2#x)",
+        ] {
+            let parsed = Parser::default().line(line);
+            assert!(
+                parsed.spans.iter().any(|s| s.kind == Kind::Link),
+                "{line} lost its link to a colon that is not a scheme"
+            );
+        }
+        // A real scheme is still a scheme, so the allow-list did not widen into "anything".
+        let parsed = Parser::default().line("[x](javascript:alert(1))");
+        assert!(
+            !parsed.spans.iter().any(|s| s.kind == Kind::Link),
+            "a refused scheme became a link"
+        );
     }
 
     #[test]
