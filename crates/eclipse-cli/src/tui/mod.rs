@@ -1254,6 +1254,18 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     Ok(report.trim_end().to_string())
                                 });
                             }
+                            // `#1613`: the answer comes back as a note, and the queue is inside
+                            // the report rather than on the loop thread — the unit is queued after
+                            // the line that says so exists.
+                            Command::Maintenance(_) => {
+                                spawn_report(&l, app.place.clone(), move |place| {
+                                    queued_or_refused(crate::maintenance_answer(
+                                        place.as_ref(),
+                                        eclipse_core::commands::Front::Tui,
+                                        eclipse_core::maintenance::Verb::Restart,
+                                    ))
+                                });
+                            }
                             Command::Cron(arg) => {
                                 spawn_report(&l, app.place.clone(), move |place| {
                                     let root = place
@@ -1360,6 +1372,16 @@ where
     l.handle.spawn_blocking(move || {
         let _ = tx.send(UiEvent::Report(work(place)));
     });
+}
+
+/// The pair `maintenance_answer` returns, in the shape the report channel speaks: a unit that was
+/// not queued is a refusal, and the reason is in the same text as the cost line.
+fn queued_or_refused((said, queued): (String, bool)) -> Result<String, String> {
+    if queued {
+        Ok(said)
+    } else {
+        Err(said)
+    }
 }
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.
@@ -2653,6 +2675,9 @@ enum Command {
     /// `/gateway` or `/platforms` (`#761`): the probe shells out and resolves addresses, so the
     /// loop spawns it blocking-side and paints the answer when it lands.
     Gateway(String),
+    /// `/restart` and `/upgrade` (`#1612`, `#1613`): both fork — `systemd-run` to queue the unit, or
+    /// `upgrade --check` over the network — so they answer the same way, off the loop thread.
+    Maintenance(String),
     /// `/cron …` (`#761`): the composer can spend minutes inside `cron run`, which is a whole agent
     /// run, so it goes off the loop thread too.
     Cron(String),
@@ -2810,6 +2835,9 @@ fn command(app: &mut App, cmd: &str) -> Command {
                     .to_string(),
             )
         }
+        // `#1613`: the verb forks a `systemd-run` and then waits on nothing, so it is the loop's to
+        // run rather than the pane's — see `Command::Maintenance`.
+        "/restart" => return Command::Maintenance("/restart".to_string()),
         // `#230`: the same table, the same two read verbs. `app.place.home` is the cron root — the
         // one directory both surfaces read.
         "/cron" => return Command::Cron(arg.trim().to_string()),
@@ -4844,6 +4872,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/restart",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -4971,10 +5000,11 @@ mod tests {
             ["/resume", "/stop", "/settings", "/set", "/status"]
         );
         act(&mut a, key(KeyCode::Backspace));
-        // 27 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
-        // `/model` (`#718`) and `/cancel` after `/activity` (`#1166`), and this asserts the menu
-        // shows every command the interface has rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 27, "back to the bare slash");
+        // 28 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
+        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart` beside
+        // `/gateway` (`#1613`), and this asserts the menu shows every command the interface has
+        // rather than a number that happens to be right.
+        assert_eq!(menu_names(&a).len(), 28, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -5001,7 +5031,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            27,
+            28,
             "and all the way back to everything"
         );
 
@@ -5017,9 +5047,10 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        // 27: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
-        // `/model` (`#718`) and `/cancel` after `/activity` (`#1166`).
-        assert_eq!(menu_names(&a).len(), 27);
+        // 28: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
+        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart` beside
+        // `/gateway` (`#1613`).
+        assert_eq!(menu_names(&a).len(), 28);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

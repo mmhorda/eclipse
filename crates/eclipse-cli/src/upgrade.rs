@@ -195,23 +195,9 @@ fn run_with_timeout(c: &mut Command, timeout: std::time::Duration) -> std::io::R
 /// every other one. The test made the old shape by hand, so it passed while the real one was
 /// uncovered.
 pub fn session_dirs(root: &Path, configured: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = configured.into_iter().collect();
-    dirs.push(root.join("state").join("sessions"));
-    if let Ok(profiles) = std::fs::read_dir(root.join("profiles")) {
-        let mut found: Vec<PathBuf> = profiles
-            .flatten()
-            .map(|p| p.path().join("state").join("sessions"))
-            .collect();
-        found.sort();
-        dirs.extend(found);
-    }
-    let mut seen = Vec::new();
-    dirs.retain(|d| {
-        let new = !seen.contains(d);
-        seen.push(d.clone());
-        new
-    });
-    dirs
+    // One implementation, in core: `/restart` counts the turns it is about to drop with the same
+    // walk, and a count that disagrees with this guard is worse than no count (`#1613`).
+    eclipse_core::maintenance::session_dirs(root, configured)
 }
 
 pub struct Term<'a> {

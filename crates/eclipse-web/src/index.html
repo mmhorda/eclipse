@@ -1547,6 +1547,9 @@
   // pane only while it still owns it — the same ownership rule `loadSession` uses for a stored
   // transcript (`#1156`).
   let streaming = null;
+  // `#1613`: a restart was queued and this page is waiting for the gateway to answer again. The
+  // status line belongs to that wait, so the end of the interrupted stream must not wipe it.
+  let gatewayRestarting = false;
   // `#1485`: whether the status line was last written by the memory write rather than by the run.
   // The write can land after the run's own `done` — a retain is handed to its own task — so the end
   // of the stream must not clear a line that is newer than the run.
@@ -5637,6 +5640,107 @@
     return () => clearInterval(timer);
   }
 
+  // `#1612`, `#1613`: the confirm card under `/restart` and `/upgrade`.
+  //
+  // The card *is* the consent. The line that was typed draws it and does nothing at all; only the
+  // press reaches `/api/maintenance/<token>`, so a stray paste cannot restart a box. The server's
+  // words arrive as two lines — what it costs, then what it means on this surface — and the card
+  // stops being a button the moment it is pressed.
+  function maintenanceCard(text, confirm) {
+    const el = document.createElement('div');
+    el.className = 'msg approval maintenance';
+    const said = document.createElement('div');
+    text.split('\n').forEach((line, i) => {
+      const row = document.createElement('div');
+      if (i > 0) { row.className = 'meta'; }
+      row.textContent = line;
+      said.appendChild(row);
+    });
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const press = async (yes) => {
+      for (const b of actions.children) b.disabled = true;
+      try {
+        const r = await post('/api/maintenance/' + encodeURIComponent(confirm.token),
+                             { answer: yes ? 'yes' : 'no' });
+        if (r.status === 401) { location.reload(); return; }
+        const body = await r.json().catch(() => ({}));
+        actions.remove();
+        const line = document.createElement('div');
+        line.className = 'meta';
+        line.textContent = body.text || ('the answer could not be delivered (HTTP ' + r.status + ')');
+        el.appendChild(line);
+        // A queued unit means the process serving this page is about to go: wait for it here
+        // rather than letting the next fetch look like a dead server.
+        if (yes && body.text && body.text.indexOf('queued') === 0) waitForGateway(confirm.verb, false);
+      } catch (e) {
+        const line = document.createElement('div');
+        line.className = 'meta';
+        line.textContent = String(e);
+        el.appendChild(line);
+      }
+    };
+    for (const [label, cls, yes] of [
+      [confirm.verb === 'upgrade' ? 'Upgrade now' : 'Restart the gateway', 'yes', true],
+      ['Cancel', 'no', false],
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = cls; b.textContent = label;
+      b.addEventListener('click', () => press(yes));
+      actions.appendChild(b);
+    }
+    el.append(said, actions);
+    log.appendChild(el);
+    follow();
+  }
+
+  // `#1612`, `#1613`: after a restart was queued, wait for the gateway instead of looking dead.
+  //
+  // `/healthz` answers without a session, so the poll works from the moment the process is up — and
+  // the version in it is what makes "back" a fact rather than a guess. Nothing here reloads the
+  // page: a reload would lose the transcript the person was reading.
+  async function waitForGateway(verb, interrupted) {
+    gatewayRestarting = true;
+    status.textContent = 'the gateway is restarting — waiting for it to come back';
+    paintStop(false);
+    // Every card on screen belonged to a run in the process that is going away: after this the
+    // answer has nothing to reach. Taking the buttons off now is the difference between a card that
+    // explains itself and one that invites a press nobody can honour (`#1613`).
+    staleCards('the ' + verb + ' went ahead — this card can no longer be answered');
+    if (interrupted) add('notice', 'the run in flight was interrupted by the ' + verb + ', not lost');
+    const deadline = Date.now() + 120000;
+    let back = null;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 800));
+      try {
+        const r = await fetch('/healthz', { cache: 'no-store' });
+        if (r.ok) { back = await r.json().catch(() => ({})); break; }
+      } catch (e) { /* still down; keep waiting */ }
+    }
+    gatewayRestarting = false;
+    if (!back) {
+      status.textContent = 'the gateway has not come back yet — reload the page when it has';
+      return;
+    }
+    status.textContent = '';
+    add('notice', 'the gateway is back' + (back.version ? ' on ' + back.version : '') +
+                  ' — this page reconnected by itself');
+    refreshSessions();
+    // `#1611` is a different path: a run that died with the process has no frames to reattach to,
+    // so the pane goes back to idle rather than offering a Stop that would cancel nothing.
+    busy = false; setGo('idle'); runId = null;
+    document.dispatchEvent(new CustomEvent('eclipse:run-end'));
+  }
+
+  // Is the gateway gone? One question, asked once — a stream that ends without `done` is either a
+  // restart (someone asked for it, here or in another tab) or a real interruption.
+  async function gatewayGone() {
+    try {
+      const r = await fetch('/healthz', { cache: 'no-store' });
+      return !r.ok;
+    } catch (e) { return true; }
+  }
+
   function showApproval(d) {
     // Built before it is appended so the card lands in one mutation and counts as one event. A card
     // that stole the scroll would be this same bug with a better excuse: it marks the button
@@ -5679,6 +5783,30 @@
     log.appendChild(el);
     status.textContent = 'waiting for your approval…';
     follow();
+  }
+
+  // A card is a question asked by a run, and a run dies with the gateway. When the stream drops
+  // because the process is being replaced, the cards it left have no answer left to give — so they
+  // stop looking answerable, and say why, rather than sitting there as a button that returns
+  // `no longer live` (`#1613`). Both maps, because a question is a card too.
+  function staleCards(why) {
+    for (const [id, p] of pendingApprovals) {
+      pendingApprovals.delete(id);
+      p.stop();
+      p.actions.remove();
+      p.note.textContent = why;
+    }
+    for (const [id, p] of pendingQuestions) {
+      pendingQuestions.delete(id);
+      p.stop();
+      // The same close `resolveQuestion` does (`#1301`): buttons and the typed-answer field both
+      // stop taking input, because a card whose run is gone can only 404.
+      const card = p.note.parentElement;
+      for (const el of card ? card.querySelectorAll('button, input') : []) el.disabled = true;
+      p.note.textContent = why;
+      if (p.clock) p.clock.textContent = '';
+    }
+    paintJump();
   }
 
   function resolveApproval(d) {
@@ -5977,8 +6105,14 @@
         endBlocks();
         if (deferredLine) { add('command', deferredLine); deferredLine = null; }
         {
-          const row = add('notice', data.text);
-          if (data.kind === 'refusal') row.classList.add('refusal');
+          if (data.confirm) {
+            // `#1612`, `#1613`: an answer that asks before it acts. No plain row: the card carries
+            // the same words and the press the server waits for.
+            maintenanceCard(data.text, data.confirm);
+          } else {
+            const row = add('notice', data.text);
+            if (data.kind === 'refusal') row.classList.add('refusal');
+          }
         }
         // `/new` is a promise, not a switch: the page stops holding a session and the next
         // message opens one. The URL goes with it, so a reload lands on the same blank pane.
@@ -6667,7 +6801,16 @@
         return;
       }
       const finished = await readFrames(resp, mine);
-      if (!finished && streaming === mine) add('error', 'Connection closed before the reply finished');
+      if (!finished && streaming === mine) {
+        // `#1613`: a stream that stops without `done` looks identical whether someone asked for a
+        // restart or the run really was cut off. Ask the gateway — if it is gone, say what is
+        // happening and wait; the run went with the process, which is what the card promised.
+        if (await gatewayGone()) {
+          waitForGateway('restart', true);
+        } else {
+          add('error', 'Connection closed before the reply finished');
+        }
+      }
     } catch (e) {
       if (streaming === mine) add('error', String(e));
     } finally {
@@ -6695,7 +6838,8 @@
         held = null;
         status.textContent = 'the run never started — your message is back in the composer';
       }
-      if (!retainLine) status.textContent = '';
+      // `#1613`: a page watching for a restart owns the status line until the gateway answers.
+      if (!retainLine && !gatewayRestarting) status.textContent = '';
       input.focus();
       // `#723`: the run recorded its children as they finished, so the delegates section has rows
       // now that it did not have when the turn started.

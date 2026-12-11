@@ -246,6 +246,14 @@ pub fn restart(style: &Style) -> Result<()> {
     // `systemctl restart` on a stopped unit starts it. That is not what "restart" means when
     // someone stopped the gateway on purpose, so the verb says which of the two it did.
     let was_active = is_active();
+    // `#1613`: a `/restart` asked from a chat gets one line back when the gateway is up, and this
+    // is where it is left — before the restart, because the process that comes up reads it on its
+    // way in. A person typing this by hand leaves no verb in the environment and gets nothing.
+    let _ = eclipse_core::maintenance::note_before_restart(
+        &eclipse_core::config::process_env,
+        env!("CARGO_PKG_VERSION"),
+        eclipse_core::maintenance::now(),
+    );
     let took_it = std::process::Command::new("systemctl")
         .args(["--user", "restart", SERVICE_NAME])
         .status()
