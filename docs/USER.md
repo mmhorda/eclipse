@@ -4065,19 +4065,25 @@ an `origin` string, a URL and a prompt, so it cannot carry a `:` or a space. Dec
 **bots** button to the sidebar, beside `scheduled jobs` and `mcp servers`; a config with no `[bots]`
 section renders no button and no pane, so nothing changes for someone who has none.
 
-**Opening one** reuses its conversation: `POST /api/bots/<name>/open` creates the session on first
-use and returns the same id on every later open, which the dashboard loads as an ordinary
-transcript. The session's `origin` is `bot:<name>`, and that string — not a field in the send
-request — is what makes the turn run on that bot's agent, with its instructions, its memory and its
-skills. Talking to a bot in the dashboard and talking to it through an adapter are therefore the
-same run.
+**Reading one** reuses its conversation: `POST /api/bots/<name>/open` returns the id of the
+conversation the bot is on, and the dashboard loads it as an ordinary transcript. It does **not**
+create one (`#1494`) — a bot that has not spoken yet answers "no conversation yet", because the row
+would be empty and nobody would ever talk in it. A conversation starts on the bot's own lane, at its
+first message there.
+
+Whichever front you read it in, **the front answers**: the dashboard's turn in that transcript runs
+on the dashboard's agent with the dashboard's instructions, memory and skills, and the row's
+`origin = "bot:<name>"` says only who wrote it. The bot answers its own turns on its lane. Talking to
+a bot in the dashboard and talking to it through an adapter are therefore *not* the same run — that
+is `#1494`'s deliberate reversal of `#509`, and it is why `open` is labelled `read`.
 
 **What is shared and what is not.** The bot's conversation is a session row like any other, so
-`eclipse sessions show <id>` reads it and a resume works. What it is *not* is one of yours:
-`sessions list`, `sessions list --archived` and `sessions search` answer with the human's
-conversations only, and the `session_search` tool leaves bot rows out unless the call passes
-`bots = true`. Archiving is per conversation; **clear** files a bot's conversation away and starts a
-fresh one, and the bot keeps its identity — its memory file and instructions are untouched.
+`eclipse sessions list` shows it badged `[bot · <name>]`, `eclipse sessions show <id>` reads it and
+`/resume` reaches it. The model's own `session_search` still leaves bot rows out unless the call
+passes `bots = true`, because a bot's transcripts are not a place a person answers a search from.
+Archiving is per conversation; **clear** files a bot's conversation away — it no longer opens the next
+one itself, so its next message in the lane starts a fresh one — and the bot keeps its identity: its
+memory file and instructions are untouched.
 
 **Memory.** A bot writes to its own `MEMORY.md`, never to the human's, and reads its own file at
 startup the way the human's is read. A file that does not exist yet is an empty memory, not an

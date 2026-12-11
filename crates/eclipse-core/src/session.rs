@@ -2067,6 +2067,30 @@ impl SessionStore {
         self.begin_row(id, &format!("{BOT_ORIGIN}{name}"))
     }
 
+    /// The conversation this bot has right now, if it has one — `bot_session` without the create.
+    ///
+    /// `#1494`: the dashboard used to *open* a bot by minting its conversation, and the tab left an
+    /// empty row behind on every click. Since the front decides who answers, a conversation minted
+    /// in the dashboard is one nobody talks in: it starts on the bot's own lane, at its first
+    /// message. So the read is a read.
+    pub fn bot_conversation(&self, name: &str) -> Result<Option<String>> {
+        let origin = format!("{BOT_ORIGIN}{name}");
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id FROM sessions WHERE origin = ?1 AND archived = 0
+                  ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![origin])?;
+            match rows.next()? {
+                Some(row) => {
+                    let id: String = row.get(0)?;
+                    Ok(Some(id))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
     /// The bot's live conversation, creating one when it has none (`#509`).
     ///
     /// One conversation is what "an identity" means: the Bots tab's open button and every later
@@ -2966,10 +2990,11 @@ impl SessionStore {
 
     /// One query, one `WHERE`, so the two listings cannot disagree about ordering.
     ///
-    /// `include_bots = false` is the human's list (`#509`): a bot's conversation is a session, but
-    /// it is not one a person wrote, and a bot answering on a lane would otherwise push every
-    /// conversation of theirs down the sidebar. The Bots tab is where it shows, through
-    /// [`list_bots`](Self::list_bots), and the search that can reach it says so.
+    /// `include_bots = false` is what the callers that only want a person's own conversations ask
+    /// for — `--continue`, the Bots tab's grouping, the tool-facing search. The lists a person
+    /// reads (`sessions list`, the `/resume` picker, the sidebar) pass `true` since `#1494` and draw
+    /// `origin` as a badge instead of hiding the row: a bot's conversation is a session, and one a
+    /// person had on their phone is one they should be able to find on the box that ran it.
     fn list_rows(&self, include_archived: bool, include_bots: bool) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
             // `rowid DESC` is the tiebreak, not `id DESC`: two rows written in the same

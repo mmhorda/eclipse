@@ -2680,10 +2680,14 @@ async fn list_bots(State(st): State<Shared>) -> Response {
     Json(rows).into_response()
 }
 
-/// `POST /api/bots/<name>/open` — the bot's conversation, created on the first open (`#509`).
+/// `POST /api/bots/<name>/open` — **the conversation this bot already has, never a new one**
+/// (`#1494`).
 ///
-/// The id returned is the session the page then loads and sends into; the send path needs no
-/// second field, because the row's own `origin` is what makes the turn run on that bot's agent.
+/// Before the front decided who answers, this minted the bot's conversation and the page sent into
+/// it, so the turn was the bot's. The dashboard answers what it opens now: a conversation minted
+/// here would be an empty row nobody ever talks in — and the tab had been leaving one behind on
+/// every click. So this reads, answers `null` when the bot has no conversation yet, and the page
+/// says where one comes from.
 async fn open_bot(State(st): State<Shared>, Path(name): Path<String>) -> Response {
     let bots = st.bots();
     if !bots.declares(&name) {
@@ -2703,11 +2707,19 @@ async fn open_bot(State(st): State<Shared>, Path(name): Path<String>) -> Respons
     drop(bots);
     let store = st.store.clone();
     let wanted = name.clone();
-    let opened = blocking(move || store.bot_session(&wanted)).await;
-    match opened {
-        Some(Ok(session_id)) => {
+    let found = blocking(move || store.bot_conversation(&wanted)).await;
+    match found {
+        Some(Ok(Some(session_id))) => {
             Json(json!({ "name": name, "session_id": session_id })).into_response()
         }
+        Some(Ok(None)) => Json(json!({
+            "name": name,
+            "session_id": null,
+            "why": format!(
+                "`{name}` has no conversation yet — it starts one on its first message in the lane"
+            ),
+        }))
+        .into_response(),
         Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         None => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2742,12 +2754,22 @@ async fn rename_bot(
     let wanted = name.clone();
     let named = title.clone();
     let renamed = blocking(move || {
-        let id = store.bot_session(&wanted)?;
-        store.set_title(&id, &named, eclipse_core::session::TitleSource::User)
+        // `#1494`: no conversation, no title. Minting one here would be an empty row nobody talks
+        // in — the same lie the open button told.
+        let Some(id) = store.bot_conversation(&wanted)? else {
+            return Ok(None);
+        };
+        store.set_title(&id, &named, eclipse_core::session::TitleSource::User)?;
+        Ok::<_, eclipse_core::Error>(Some(id))
     })
     .await;
     match renamed {
-        Some(Ok(_)) => Json(json!({ "name": name, "title": title })).into_response(),
+        Some(Ok(Some(_))) => Json(json!({ "name": name, "title": title })).into_response(),
+        Some(Ok(None)) => error(
+            StatusCode::CONFLICT,
+            format!("`{name}` has no conversation to name yet"),
+        )
+        .into_response(),
         Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         None => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2757,11 +2779,16 @@ async fn rename_bot(
     }
 }
 
-/// `POST /api/bots/<name>/clear` — file the bot's conversation away and open a fresh one.
+/// `POST /api/bots/<name>/clear` — file the bot's conversation away and leave the lane to start the
+/// next one.
 ///
 /// Archived rather than deleted, the same rule a session's own archive follows (`#240`): the
 /// transcript stays in the archive and in a search that asks for bots, and the tab's count still
 /// says how many conversations there have been. The bot keeps its identity — only the words go.
+///
+/// `#1494`: it no longer opens the fresh conversation itself. A row with no messages is not a
+/// conversation, it is an empty line in the tab, and the bot would have started one at its next
+/// message anyway.
 async fn clear_bot(State(st): State<Shared>, Path(name): Path<String>) -> Response {
     if !st.bots().declares(&name) {
         return error(
@@ -2778,15 +2805,11 @@ async fn clear_bot(State(st): State<Shared>, Path(name): Path<String>) -> Respon
             store.set_archived(&id, true)?;
             filed += 1;
         }
-        let fresh = store.bot_session(&wanted)?;
-        Ok::<_, eclipse_core::Error>((filed, fresh))
+        Ok::<_, eclipse_core::Error>(filed)
     })
     .await;
     match cleared {
-        Some(Ok((filed, session_id))) => {
-            Json(json!({ "name": name, "archived": filed, "session_id": session_id }))
-                .into_response()
-        }
+        Some(Ok(filed)) => Json(json!({ "name": name, "archived": filed })).into_response(),
         Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         None => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -19449,15 +19472,39 @@ adapter = "telegram"
             )
             .await
         };
-        let first = open(app.clone()).await;
-        let second = open(app.clone()).await;
-        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
-        let second: serde_json::Value = serde_json::from_str(&second).unwrap();
-        let id = first["session_id"].as_str().unwrap().to_string();
-        assert_eq!(
-            second["session_id"], first["session_id"],
-            "opening a bot twice made two conversations"
+        // `#1494`: opening reads a conversation; it does not mint one. A bot that has never spoken
+        // says so, because a row made here would be an empty line nobody ever talks in — the
+        // dashboard answers what it opens, and the bot answers on its lane.
+        let first: serde_json::Value = serde_json::from_str(&open(app.clone()).await).unwrap();
+        assert!(
+            first["session_id"].is_null(),
+            "opening a silent bot handed out a conversation: {first}"
         );
+        assert!(
+            first["why"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("first message"),
+            "the refusal does not say where a conversation comes from: {first}"
+        );
+        assert!(
+            st.store.bot_conversation("nox").unwrap().is_none(),
+            "opening the tab minted an empty conversation"
+        );
+
+        // Then the bot speaks on its lane: one row, and the tab reads that one — twice, the same one.
+        let id = st.store.bot_session("nox").unwrap();
+        st.store
+            .append(&id, &Message::user("from the lane"))
+            .unwrap();
+        for _ in 0..2 {
+            let shown: serde_json::Value = serde_json::from_str(&open(app.clone()).await).unwrap();
+            assert_eq!(
+                shown["session_id"].as_str(),
+                Some(id.as_str()),
+                "the tab did not read the conversation the lane is on: {shown}"
+            );
+        }
         assert_eq!(
             st.store.origin(&id).unwrap().as_deref(),
             Some("bot:nox"),
@@ -19498,25 +19545,11 @@ adapter = "telegram"
     async fn a_lane_row_in_the_dashboard_runs_on_the_dashboards_agent() {
         let dir = tempfile::tempdir().unwrap();
         let (st, _) = bot_state(dir.path());
-        let app = router(st.clone());
-        let opened = body_text(
-            app.oneshot(
-                HttpRequest::post("/api/bots/nox/open")
-                    .header("host", "127.0.0.1:8787")
-                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
-                    .header(CSRF_HEADER, TEST_CSRF)
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-        )
-        .await;
-        let id = serde_json::from_str::<serde_json::Value>(&opened).unwrap()["session_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        // The conversation the lane is on (`#1494`: the dashboard reads it, it no longer mints one).
+        let id = st.store.bot_session("nox").unwrap();
+        st.store
+            .append(&id, &Message::user("from the lane"))
+            .unwrap();
 
         let bots = st.bots();
         let bot = bots.agent("nox").unwrap().as_ref().unwrap();
@@ -19583,25 +19616,43 @@ adapter = "telegram"
                 .unwrap();
             (r.status(), body_text(r).await)
         };
-        let (_, body) = open(app.clone(), "/api/bots/nox/open").await;
-        let first: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let first = first["session_id"].as_str().unwrap().to_string();
+        // The conversation exists because the lane wrote it (`#1494`: the dashboard reads, it does
+        // not mint).
+        let first = st.store.bot_session("nox").unwrap();
+        st.store
+            .append(&first, &Message::user("from the lane"))
+            .unwrap();
 
         let (status, body) = open(app.clone(), "/api/bots/nox/clear").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let cleared: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(cleared["archived"], 1);
-        let fresh = cleared["session_id"].as_str().unwrap();
-        assert_ne!(
-            fresh, first,
-            "a cleared bot kept the conversation it was told to file away"
+        assert!(
+            cleared["session_id"].is_null(),
+            "clearing opened the next conversation itself: {body}"
+        );
+        // Nothing is left to read until the bot speaks again, which is the point: an empty row in
+        // the tab is not a conversation.
+        assert!(
+            st.store.bot_conversation("nox").unwrap().is_none(),
+            "a fresh empty conversation was left behind"
+        );
+        let again: serde_json::Value =
+            serde_json::from_str(&open(app.clone(), "/api/bots/nox/open").await.1).unwrap();
+        assert!(
+            again["session_id"].is_null(),
+            "the cleared bot handed out a conversation: {again}"
         );
 
         // Filed away, not deleted: the old row is still there and says it is archived.
         assert!(st.store.exists(&first), "clearing deleted the transcript");
         let bots = st.store.list_bots().unwrap();
-        assert_eq!(bots[0].sessions, 2, "both conversations are counted");
-        assert_eq!(bots[0].last_session, fresh);
+        assert_eq!(bots[0].sessions, 1, "the archived conversation is counted");
+        assert!(bots[0].archived, "and the tab can still say it happened");
+        assert_eq!(
+            bots[0].messages, 1,
+            "the archived words are still counted: {bots:?}"
+        );
     }
 
     #[tokio::test]

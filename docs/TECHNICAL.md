@@ -4674,10 +4674,22 @@ DM and every group the same bot answers are separate conversations. `SessionStor
 answers it: the pointer when it names a row that is there and not archived, otherwise
 `bot_session(<name>)`, which is what every message got before this existed — so an empty pointer is
 today's behaviour and nothing changes for someone who never resumes anything. It is written by
-`/resume` in the lane (`resume_in_lane`): no screen, so no picker — `1..N` of `SessionStore::list`
-with age, size, label and id, and `<n|id>` to point this chat there. Resuming a filed row un-files
+`/resume` in the lane (`resume_in_lane`): no screen, so no picker — `1..N` of
+`SessionStore::list_all` with the empty rows dropped (`#1494`: the same list a person reads
+everywhere, and a row with no messages is not a conversation yet — the lane's own row exists from
+its first command and would otherwise push every real conversation down a number), with age, size,
+label and id, and `<n|id>` to point this chat there. Resuming a filed row un-files
 it, because `filed: <id> — /resume reaches it` is a sentence the lane already writes and a
 conversation nobody can see is not reached.
+
+**The dashboard's bots pane reads conversations; it does not mint them (`#1494`).**
+`POST /api/bots/<name>/open` answers `SessionStore::bot_conversation` — the same `SELECT` as
+`bot_session` without the `INSERT` — and `{"session_id": null, "why": …}` when the bot has not spoken
+yet, which the pane's `read` button prints. `clear` archives what exists and leaves the next row to
+the lane's first message, and `rename` answers 409 rather than naming a conversation that does not
+exist. Before the front decided who answers, opening a bot had to create its conversation for the
+click to mean "talk to it"; now the dashboard answers whatever it opens, so a row created here is an
+empty line nobody ever talks in — the tab used to leave one behind on every open and every clear.
 
 **`/new` files only what the lane owns (`#1494`).** `SessionStore::owns_bot_row` is the test:
 `origin = bot:<this bot>`. Pointed at a person's `native` row, `/new` drops the pointer and archives
