@@ -3010,6 +3010,8 @@ you> ...
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
+| `/restart` | restart the gateway: the one serving the chat or the page you are typing in, or the separate service a terminal session talks to. It says what that drops, then does it |
+| `/upgrade` | move the install to the newest build (`/upgrade check` asks whether there is one; the apply half waits for the turns in flight, up to five minutes) |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
 | `/plan` | the steps of the job in hand: what is left, in order, and which one is being done. `/plan --all` includes the finished steps |
@@ -3174,6 +3176,58 @@ gateway: up
 - **Read-only.** Starting, stopping and restarting stay `eclipse gateway start|stop|restart`: done
   from inside a session they would take the store the turn is writing to out from under it. Nothing
   here writes a file, and the session store is never opened to count anything.
+
+## Restarting and upgrading from where you are: `/restart` and `/upgrade`
+
+`eclipse gateway restart` and `eclipse upgrade` both live on a shell, and the moment you want one of
+them is usually the moment you do not have one: you are in a chat, or on the dashboard, and the
+gateway is the thing that would have answered the shell. `/restart` and `/upgrade` are those two
+commands, from any of the four interfaces — and both of them are about the awkward part, which is
+that the process doing the work is the process about to be replaced.
+
+**The answer comes first.** `/restart` replies, the turn ends, and only then does a detached unit
+(`systemd-run --user --unit=eclipse-restart-<short> --collect`) restart the gateway. Queue it any
+earlier and the restart kills the message explaining it, and you are left with silence and no way to
+tell success from a crash. The same for `/upgrade`, which hands its own `eclipse upgrade` — with a
+wait for the turns in flight — to a unit of the same shape.
+
+**It says what it costs, and asks.** From Telegram and the dashboard both verbs draw a card first,
+because a message is one slip away from restarting a production gateway; the card counts the turns
+that are live and says what will happen to them. A restart drops them. An upgrade does not: it waits
+for them to end, up to five minutes, and gives up with a sentence rather than hanging. In a terminal
+the line you typed is the consent, and the answer says the thing only a terminal needs to hear:
+
+```console
+you> /restart
+restarting the gateway — no turn is live, so nothing is dropped
+queued as eclipse-restart-67c1a2f0; this session is its own process and did not restart
+```
+
+```console
+you> /upgrade
+upgrading — 1 turn is live; the binary moves when it ends (waiting up to 5 min)
+queued as eclipse-upgrade-67c1a2f9; this interface keeps the old binary until it is restarted; the
+gateway comes back on the new one
+```
+
+**The chat hears that it is back.** Whichever binary restarts the gateway leaves a marker
+(`<state>/maintenance.last`) just before it does; the gateway that comes up spends it once and posts
+one line to the front that asked — `back on 0.31.5 — upgraded in 38 s`. A marker from another build,
+or older than ten minutes, says nothing at all, because a "back on 0.31.5" an hour late from a
+gateway running something else is worse than silence. The dashboard does not need the line: the page
+notices the stream stop, paints `the gateway is restarting`, polls `/healthz` until it answers and
+reconnects by itself, saying which version it came back on. A run that was in flight is drawn as
+interrupted, never as lost.
+
+**`/upgrade check` is the read half and takes no card.** It asks `eclipse upgrade --check`, which
+deliberately does not take the session lock, so it answers even in the middle of a turn. Reading is
+always allowed; changing is consent-gated.
+
+What neither verb does: no config reload, no session clearing (`/new` is that), no machine restart,
+and no `systemctl` composed by hand from three places — one path, through the binary. On a box with no
+systemd user manager, or no `systemd-run`, nothing is queued and the answer says exactly that,
+instead of promising a line that could never come. A `--system` unit would need root and is a
+decision for the machine's owner, not something a slash command takes on itself.
 
 ## The scheduled jobs: `/cron`
 
@@ -3622,6 +3676,30 @@ arrives, and opening it shows the same rows, tinted, with no `+`/`-` to scan for
 The count is the change itself — added lines and removed lines — not the size of the replacement,
 so ten lines rewritten as ten different lines reads `+10 −10` rather than `· 120 B`. A result that
 is not an edit is still one clipped line in the REPL and one collapsed `<pre>` on the page.
+
+A `write_file` is an edit too, and it now draws like one. The file the model wrote comes from the
+call's own arguments — no result string carries it — and what was *there before* comes from the
+checkpoint store, which snapshots every mutating call before the dispatcher runs it. A new file is a
+row of additions, and an empty store is the proof rather than a shrug: the snapshot stages the whole
+project, so a project it has nothing for is one where this file was not there. An overwrite is a
+real diff, its removed lines in red, against the copy the store kept. When the store is off, or the
+path is one it deliberately ignores, the row shows the file as it now stands with a sentence saying
+that is what it is: a rewrite drawn as "all green" would be a lie, and a count nobody computed is
+worse than no count. `execute_code` carries the same preview, because `Running Python code, 24 lines`
+and never a line of it was the same blind spot.
+
+The newest such row is open on arrival, and the one before it folds back to its caret — a turn with
+fifteen writes is a transcript, not a wall — and every fold in the transcript (a call, a block of
+reasoning) carries a `▸`/`▾` so it is visible that it opens at all. While the call is still being
+written the row is a clock: `→ working out a tool call… 13.2k chars · 58s`, counting what has
+arrived without showing a byte of it. If the turn ends before that call is dispatched — a cancel, an
+error, a provider that streams arguments and then answers in prose — the clock goes with it instead
+of standing there looking like a wedged agent.
+
+Telegram gets the one line it can use and nothing else: `working out a tool call… 4.1k chars · 18s`
+while the arguments stream, replaced in place by `📝 Writing index.html` when the call lands, with
+the byte count under it as before. The file itself never reaches the chat — a phone is not where
+anyone reads 421 lines, and the preview field is one no text-only lane reads.
 
 ### Finding things
 
@@ -5642,6 +5720,8 @@ different thing from being offered a list.
 | `/id` | show the current session id |
 | `/profile` | which profile, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: state, age, port and whether it answers, job count and the newest run |
+| `/restart` | restart the gateway — the one serving the dashboard or the chat, or the separate service this session talks to. It says what that drops, then does it |
+| `/upgrade` | move the install to the newest build (`/upgrade check` asks whether there is one; the apply half waits for the turns in flight) |
 | `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/goal` | what this session is working towards (`/goal <text> [--gate <cmd>] [--budget N]` sets one; `/goal`, `pause`, `resume`, `clear`) |
 | `/plan` | the steps of the job in hand, in full: what is left, in order, and which one is being done (`/plan --all` includes the finished steps). The panel above the prompt carries the same list, three steps deep |

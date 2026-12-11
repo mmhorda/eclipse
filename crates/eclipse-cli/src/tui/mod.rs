@@ -502,6 +502,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // what the bar says while the session is running.
     app.yolo = yolo.clone();
     let agent = Arc::new(agent);
+    // `#1611`: the store this session's writes snapshot into, taken from the registry the run
+    // dispatches through — so a `write_file` row can draw the file it replaced, and not a guess.
+    app.set_checkpoints(agent.tools().checkpoints().cloned());
     // One set for the whole interface session: "allow shell for this session" has to answer
     // the next `shell` without a modal, including the one in the next turn.
     let l = Loop {
@@ -924,13 +927,17 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     }
                     Action::Resume(id) => {
                         let agent = Arc::clone(&l.agent);
+                        // `#1611`: the store is what lets a resumed transcript draw a write's
+                        // diff, exactly as the live run did — a reload is not a second product.
+                        let checkpoints = agent.tools().checkpoints().cloned();
                         let tx = l.tx.clone();
                         l.handle.spawn(async move {
                             let loaded = agent
                                 .store()
                                 .load_records(&id)
                                 .map(|records| {
-                                    let (blocks, interrupted) = app::blocks_from(&records);
+                                    let (blocks, interrupted) =
+                                        app::blocks_from(&records, checkpoints.as_deref());
                                     (id, blocks, interrupted)
                                 })
                                 .map_err(|e| format!("{e:#}"));
@@ -1247,6 +1254,33 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     Ok(report.trim_end().to_string())
                                 });
                             }
+                            Command::Maintenance(word) => {
+                                spawn_report(&l, app.place.clone(), move |place| {
+                                    use eclipse_core::maintenance::Verb;
+                                    let arg = word
+                                        .strip_prefix("/upgrade")
+                                        .map(str::trim)
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    if word.starts_with("/restart") {
+                                        return queued_or_refused(crate::maintenance_answer(
+                                            place.as_ref(),
+                                            eclipse_core::commands::Front::Tui,
+                                            Verb::Restart,
+                                        ));
+                                    }
+                                    match arg.as_str() {
+                                        "check" => crate::maintenance_check()
+                                            .map_err(|why| format!("{why:#}")),
+                                        "" => queued_or_refused(crate::maintenance_answer(
+                                            place.as_ref(),
+                                            eclipse_core::commands::Front::Tui,
+                                            Verb::Upgrade,
+                                        )),
+                                        _ => Err("/upgrade takes `check`, or nothing".to_string()),
+                                    }
+                                });
+                            }
                             Command::Cron(arg) => {
                                 spawn_report(&l, app.place.clone(), move |place| {
                                     let root = place
@@ -1353,6 +1387,16 @@ where
     l.handle.spawn_blocking(move || {
         let _ = tx.send(UiEvent::Report(work(place)));
     });
+}
+
+/// The pair `maintenance_answer` returns, in the shape the report channel speaks: a unit that was
+/// not queued is a refusal, and the reason is in the same text as the cost line.
+fn queued_or_refused((said, queued): (String, bool)) -> Result<String, String> {
+    if queued {
+        Ok(said)
+    } else {
+        Err(said)
+    }
 }
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.
@@ -2646,6 +2690,9 @@ enum Command {
     /// `/gateway` or `/platforms` (`#761`): the probe shells out and resolves addresses, so the
     /// loop spawns it blocking-side and paints the answer when it lands.
     Gateway(String),
+    /// `/restart` and `/upgrade` (`#1612`, `#1613`): both fork — `systemd-run` to queue the unit, or
+    /// `upgrade --check` over the network — so they answer the same way, off the loop thread.
+    Maintenance(String),
     /// `/cron …` (`#761`): the composer can spend minutes inside `cron run`, which is a whole agent
     /// run, so it goes off the loop thread too.
     Cron(String),
@@ -2802,6 +2849,13 @@ fn command(app: &mut App, cmd: &str) -> Command {
                     .unwrap_or("/gateway")
                     .to_string(),
             )
+        }
+        // `#1613`/`#1612`: both maintenance verbs fork, so they are the loop's to run — see
+        // `Command::Maintenance`. The word is kept whole because `/upgrade check` is a different
+        // question from `/upgrade`, and it is the read half that never needs a card.
+        "/restart" => return Command::Maintenance("/restart".to_string()),
+        "/upgrade" => {
+            return Command::Maintenance(format!("/upgrade {}", arg.trim()).trim_end().to_string())
         }
         // `#230`: the same table, the same two read verbs. `app.place.home` is the cron root — the
         // one directory both surfaces read.
@@ -4837,6 +4891,8 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/restart",
+                "/upgrade",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -4964,10 +5020,11 @@ mod tests {
             ["/resume", "/stop", "/settings", "/set", "/status"]
         );
         act(&mut a, key(KeyCode::Backspace));
-        // 27 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
-        // `/model` (`#718`) and `/cancel` after `/activity` (`#1166`), and this asserts the menu
-        // shows every command the interface has rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 27, "back to the bare slash");
+        // 29 now: `/stop` joined the table (`#645`), `/plan` after it (`#657`), `/route` beside
+        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart` and `/upgrade`
+        // beside `/gateway` (`#1612`, `#1613`), and this asserts the menu shows every command the
+        // interface has rather than a number that happens to be right.
+        assert_eq!(menu_names(&a).len(), 29, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -4994,7 +5051,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            27,
+            29,
             "and all the way back to everything"
         );
 
@@ -5010,9 +5067,10 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        // 27: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
-        // `/model` (`#718`) and `/cancel` after `/activity` (`#1166`).
-        assert_eq!(menu_names(&a).len(), 27);
+        // 29: `/stop` is in the table now (`#645`), `/plan` with it (`#657`), `/route` beside
+        // `/model` (`#718`), `/cancel` after `/activity` (`#1166`), and `/restart`/`/upgrade`
+        // beside `/gateway` (`#1612`, `#1613`).
+        assert_eq!(menu_names(&a).len(), 29);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

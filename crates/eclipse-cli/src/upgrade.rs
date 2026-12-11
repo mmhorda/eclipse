@@ -33,6 +33,11 @@ pub struct Opts {
     /// Leave the gateway process alone. It holds the old build in memory, so without this the
     /// upgrade ends with one command that the person did not have to remember to run.
     pub no_restart: bool,
+    /// Wait this many seconds for live runs to end before anything moves, instead of refusing on
+    /// the first lock it finds (`#1612`). Only `/upgrade` sets it: the command runs inside the
+    /// gateway's own detached unit, where the turns it is waiting for belong to other people and
+    /// nothing is asking a person to try again later.
+    pub wait_for_idle: u64,
 }
 
 /// Where the facts live, resolved by the caller so tests can point them anywhere.
@@ -195,23 +200,9 @@ fn run_with_timeout(c: &mut Command, timeout: std::time::Duration) -> std::io::R
 /// every other one. The test made the old shape by hand, so it passed while the real one was
 /// uncovered.
 pub fn session_dirs(root: &Path, configured: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = configured.into_iter().collect();
-    dirs.push(root.join("state").join("sessions"));
-    if let Ok(profiles) = std::fs::read_dir(root.join("profiles")) {
-        let mut found: Vec<PathBuf> = profiles
-            .flatten()
-            .map(|p| p.path().join("state").join("sessions"))
-            .collect();
-        found.sort();
-        dirs.extend(found);
-    }
-    let mut seen = Vec::new();
-    dirs.retain(|d| {
-        let new = !seen.contains(d);
-        seen.push(d.clone());
-        new
-    });
-    dirs
+    // One implementation, in core: `/restart` counts the turns it is about to drop with the same
+    // walk, and a count that disagrees with this guard is worse than no count (`#1613`).
+    eclipse_core::maintenance::session_dirs(root, configured)
 }
 
 pub struct Term<'a> {
@@ -336,6 +327,65 @@ pub(crate) fn no_run_in_progress(setup: &Setup) -> Result<()> {
     Ok(())
 }
 
+/// The same guard, waiting instead of refusing (`#1612`).
+///
+/// `/upgrade` runs inside the gateway's detached unit, so a refusal there reaches nobody: the chat
+/// was told an upgrade is happening and then nothing would. So the queued unit waits for the turns
+/// that are in flight to end — theirs, not its own, since the turn that asked has already ended —
+/// and gives up after `secs` with a sentence, because a wait with no end is a hang with a nicer
+/// name.
+///
+/// It never overrides a lock: that lock is what keeps a session from being written by two
+/// processes, and "the person asked for an upgrade" is not a reason to risk it.
+fn wait_for_idle(setup: &Setup, secs: u64, term: &mut Term) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut announced = 0usize;
+    loop {
+        let runs: Vec<HeldLock> = setup
+            .session_dirs
+            .iter()
+            .flat_map(|d| held_locks(d))
+            .collect();
+        if runs.is_empty() {
+            if announced > 0 {
+                writeln!(
+                    term.out,
+                    "{} the runs in flight have ended; carrying on",
+                    term.style.green("clear:")
+                )?;
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let first = &runs[0];
+            bail!(
+                "gave up after {secs}s waiting for the runs in flight to end (session {} is held \
+                 by {}). The binary was not replaced and the gateway is unchanged; the next \
+                 `/upgrade` tries again, or stop the run first",
+                first.id,
+                first.holder
+            );
+        }
+        // Said once per count, not on every pass: a line a second is noise in a journal.
+        if announced != runs.len() {
+            announced = runs.len();
+            writeln!(
+                term.out,
+                "waiting for {} run{} to end before replacing the binary (up to {secs}s){}",
+                runs.len(),
+                if runs.len() == 1 { "" } else { "s" },
+                term.style
+                    .dim(&format!(": session {} is held", first_of(&runs)))
+            )?;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+fn first_of(runs: &[HeldLock]) -> &str {
+    runs.first().map(|h| h.id.as_str()).unwrap_or("?")
+}
+
 /// The branch an upgrade follows, and the refusal when the checkout is not on it.
 ///
 /// The ref comes from `[update] track`, never from `@{u}`: a checkout parked on a feature branch
@@ -448,7 +498,12 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     }
 
     if !opts.check {
-        no_run_in_progress(setup)?;
+        // `#1612`: the queued unit waits for the runs in flight; a person at a prompt is told to
+        // try again later, because they can do something about it.
+        match opts.wait_for_idle {
+            0 => no_run_in_progress(setup)?,
+            secs => wait_for_idle(setup, secs, term)?,
+        }
     }
 
     let branch = followed_branch(&repo, &workspace, setup.update.track)?;
@@ -776,6 +831,36 @@ pub(crate) fn systemctl(args: &[&str]) -> Cmd {
     }
 }
 
+/// The version the install record now names — the build that is about to serve.
+///
+/// Read from `install.json`, which the upgrade has just rewritten (both channels write it before
+/// anything restarts), rather than by running the new binary: an extra spawn here would be a second
+/// process in the middle of a swap, and the record is the same fact.
+///
+/// Best effort. The marker's version is only used to refuse announcing a build the gateway is not
+/// running, and an empty one falls back to the marker's age — a worse question, never a wrong
+/// answer.
+fn installed_version() -> String {
+    eclipse_core::update::InstallMarker::path(&eclipse_core::config::process_env)
+        .and_then(|path| {
+            eclipse_core::update::InstallMarker::load(&path)
+                .ok()
+                .flatten()
+        })
+        .and_then(|marker| marker.version)
+        .unwrap_or_default()
+}
+
+/// Leave the marker a gateway reads on its way up (`#1612`, `#1613`) — written only when a detached
+/// unit asked for this, so a hand-typed `eclipse upgrade` says nothing to a chat nobody asked from.
+fn note_maintenance() {
+    let _ = eclipse_core::maintenance::note_before_restart(
+        &eclipse_core::config::process_env,
+        &installed_version(),
+        eclipse_core::maintenance::now(),
+    );
+}
+
 /// What an upgrade owes the machine once the binaries are in place: the gateway process holds the
 /// old build in memory, and nothing else is going to replace it.
 pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Opts) -> Result<()> {
@@ -795,6 +880,10 @@ pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Op
         )?;
         return Ok(());
     }
+    // `#1612`: the line the chat that asked gets is written *before* the restart — the gateway
+    // reads it on its way up, so a marker written afterwards would describe a restart that had
+    // already happened, and would sit there until some other restart picked it up.
+    note_maintenance();
     let active = runner.run(&systemctl(&["is-active", crate::gateway_cli::SERVICE_NAME]))?;
     if !(active.success && crate::gateway_cli::is_active_text(&active.stdout)) {
         writeln!(
@@ -1160,11 +1249,13 @@ mod tests {
         check: false,
         dry_run: false,
         no_restart: false,
+        wait_for_idle: 0,
     };
     const CHECK: Opts = Opts {
         check: true,
         dry_run: false,
         no_restart: false,
+        wait_for_idle: 0,
     };
 
     fn refusal(r: Result<Verdict>) -> String {
@@ -1353,6 +1444,7 @@ mod tests {
             check: false,
             dry_run: true,
             no_restart: false,
+            wait_for_idle: 0,
         };
         let (verdict, out, _) = f.go(opts, &run);
         assert_eq!(verdict.unwrap(), Verdict::Planned);

@@ -1101,16 +1101,19 @@ mod tests {
         check: false,
         dry_run: false,
         no_restart: false,
+        wait_for_idle: 0,
     };
     const CHECK: Opts = Opts {
         check: true,
         dry_run: false,
         no_restart: false,
+        wait_for_idle: 0,
     };
     const PLAN: Opts = Opts {
         check: false,
         dry_run: true,
         no_restart: false,
+        wait_for_idle: 0,
     };
 
     fn refusal(r: Result<Verdict>) -> String {

@@ -30,7 +30,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Production Telegram Bot API root. Tests pass a loopback `http://127.0.0.1:<port>` base URL.
@@ -396,6 +396,67 @@ pub fn spawn_lanes(state: Shared, lanes: Vec<LaneSpec>, timings: PollTimings) ->
         #[cfg(test)]
         statuses,
     }
+}
+
+/// The one line a restart or an upgrade owes the chat that asked (`#1612`, `#1613`).
+///
+/// The binary wrote `<state>/maintenance.last` *before* it restarted the gateway; this function
+/// spends it on the way up — once, for the front that asked, and only while it is still current
+/// ([`eclipse_core::maintenance::take_marker`] compares the version and the age, so a file left by
+/// another build or another hour says nothing). Anything else would be a "back on 0.31.5" from a
+/// gateway that is running something else.
+///
+/// A failure to send is a journal line, never a reason not to serve: the dashboard and the API are
+/// what this process is for.
+pub fn announce_maintenance(cfg: &Config, state_dir: &std::path::Path) {
+    use eclipse_core::maintenance;
+    let version = env!("CARGO_PKG_VERSION");
+    // Called unconditionally: the marker is cleared here even when there is nothing to say, so it
+    // cannot fire again on the next start.
+    let Some(marker) = maintenance::take_marker(state_dir, version, maintenance::now()) else {
+        return;
+    };
+    if marker.front != "telegram" {
+        return;
+    }
+    let (Some(bot), Some(chat)) = (marker.bot.clone(), marker.chat.clone()) else {
+        return;
+    };
+    let Ok(chat_id) = chat.parse::<i64>() else {
+        return;
+    };
+    let lanes = build_lanes(cfg, &eclipse_core::config::process_env, DEFAULT_API_BASE);
+    let Some(lane) = lanes
+        .into_iter()
+        .find(|lane| lane.bots.iter().any(|name| name == &bot))
+    else {
+        eprintln!(
+            "[telegram] maintenance: no lane carries bot `{bot}`, so the \"back\" line was not sent"
+        );
+        return;
+    };
+    let took = maintenance::now().saturating_sub(marker.at);
+    let verb = match marker.verb.as_str() {
+        "upgrade" => "upgraded",
+        _ => "restarted",
+    };
+    let text = format!("back on {version} — {verb} in {took} s");
+    tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        if let Err(e) = send_message(
+            &client,
+            &lane.api_base,
+            &lane.token,
+            chat_id,
+            Reply::answer(&text, None, None),
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            let clean = sanitize(&e, &lane.token);
+            eprintln!("[telegram] maintenance: could not send the \"back\" line: {clean}");
+        }
+    });
 }
 
 /// Convenience entry point used by `eclipse-gateway`'s `main`.
@@ -2749,6 +2810,9 @@ enum CardKind {
     /// happened yet when this card is on screen — the grants are still there and the row is still
     /// open — and only the first button changes that.
     NewSession { archive: String },
+    /// `/restart` and `/upgrade` (`#1612`, `#1613`): the press is the consent, and the verb is what
+    /// the queued unit will run. Nothing has been queued when this card is on screen.
+    Maintenance { verb: String },
 }
 
 static CARDS: OnceLock<Mutex<HashMap<String, PendingCard>>> = OnceLock::new();
@@ -2917,6 +2981,93 @@ fn confirm_keyboard(token: &str) -> serde_json::Value {
     ]])
 }
 
+/// `/restart` and `/upgrade`'s card (`#1612`, `#1613`): what it costs, what it means here, and two
+/// buttons.
+///
+/// Nothing is queued while this is on screen. A message is one slip away from restarting a
+/// production gateway, so the press is the consent — and the button's word says the verb rather
+/// than "yes", because a yes to what?
+fn maintenance_card(
+    state: &Shared,
+    bot: &str,
+    chat: i64,
+    verb: eclipse_core::maintenance::Verb,
+) -> LaneAnswer {
+    maintenance_card_if(
+        state,
+        bot,
+        chat,
+        verb,
+        eclipse_core::maintenance::can_queue(),
+    )
+}
+
+/// The card, given the answer to "can this box queue a unit at all".
+///
+/// The probe is a parameter because it is the one fact this function cannot establish for itself,
+/// and because a test that had to have a systemd user manager to draw a card would be a test that
+/// skips on CI. The lane asks the real box; the tests ask with a hand-written answer.
+fn maintenance_card_if(
+    state: &Shared,
+    bot: &str,
+    chat: i64,
+    verb: eclipse_core::maintenance::Verb,
+    queueable: std::result::Result<(), String>,
+) -> LaneAnswer {
+    use eclipse_core::maintenance;
+    // A box that cannot queue says so *here*, rather than promising a "back" line that would never
+    // come (`#1613`: a queued thing that never runs must not look queued).
+    if let Err(why) = queueable {
+        return LaneAnswer::Text(why);
+    }
+    let runs = eclipse_core::session::held_locks(state.store.dir());
+    let cost = maintenance::cost(verb, &runs);
+    let Some(token) = card_token() else {
+        return LaneAnswer::Text(
+            "could not ask before doing it: this process has no token to offer".to_string(),
+        );
+    };
+    remember(
+        &token,
+        PendingCard {
+            bot: bot.to_string(),
+            kind: CardKind::Maintenance {
+                verb: verb.word().to_string(),
+            },
+        },
+    );
+    let title = match verb {
+        maintenance::Verb::Restart => "🔄 Restart the gateway?",
+        maintenance::Verb::Upgrade => "⬆️ Upgrade this install?",
+    };
+    LaneAnswer::Card {
+        text: card_body(
+            title,
+            &[
+                cost,
+                maintenance::meaning(Front::Telegram, verb).to_string(),
+            ],
+        ),
+        markup: maintenance_keyboard(&token, verb),
+        slot: Some(CardSlot {
+            key: (bot.to_string(), chat.to_string()),
+            token,
+        }),
+    }
+}
+
+/// Two answers, side by side, and the first one names the verb.
+fn maintenance_keyboard(token: &str, verb: eclipse_core::maintenance::Verb) -> serde_json::Value {
+    let yes = match verb {
+        eclipse_core::maintenance::Verb::Restart => "✅ Restart the gateway".to_string(),
+        eclipse_core::maintenance::Verb::Upgrade => "✅ Upgrade now".to_string(),
+    };
+    keyboard_rows(&[vec![
+        (yes, format!("{token}:0")),
+        ("⛔ Cancel".to_string(), format!("{token}:1")),
+    ]])
+}
+
 /// A card's body: the header line, a blank line, then one fact per line (`#1463`, `#1476`). No
 /// prose — a read-out that explains itself is a read-out nobody reads twice — and the blank line is
 /// what makes the glyph'd header read as the card's own line rather than the first fact.
@@ -3067,12 +3218,21 @@ struct Transport {
 struct Pressed {
     toast: String,
     redraw: Option<(String, serde_json::Value)>,
+    /// Work that must happen only once the answer has been delivered (`#1612`, `#1613`): a restart
+    /// queued *before* the redraw is a restart that can kill the process before the chat hears
+    /// why, which is the whole defect these verbs exist to fix.
+    after: Option<After>,
 }
+
+/// The work a press owes after its answer, as a future so it can await a blocking spawn.
+type After =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
 
 fn stale_press() -> Pressed {
     Pressed {
         toast: "⌛ this card is no longer live — /model draws a fresh one".to_string(),
         redraw: None,
+        after: None,
     }
 }
 
@@ -3082,6 +3242,7 @@ fn closed_press() -> Pressed {
     Pressed {
         toast: "closed".to_string(),
         redraw: None,
+        after: None,
     }
 }
 
@@ -3132,6 +3293,79 @@ fn settled(
     Pressed {
         toast,
         redraw: Some((text, no_keyboard())),
+        after: None,
+    }
+}
+
+/// A press on a maintenance card (`#1612`, `#1613`).
+///
+/// The press is the consent, and the answer is delivered **before** anything is queued: the unit
+/// replaces the process that would send it, so a queue inside this function is a queue that can
+/// lose its own answer. That is what `Pressed::after` exists for.
+async fn press_maintenance(
+    bot: String,
+    chat: i64,
+    api_base: &str,
+    token: String,
+    choice: &str,
+    verb: &str,
+) -> Pressed {
+    use eclipse_core::maintenance;
+    let Some(verb) = maintenance::Verb::from_word(verb) else {
+        return stale_press();
+    };
+    if choice == "1" {
+        return settled(
+            &bot,
+            chat,
+            api_base,
+            &token,
+            "cancelled".to_string(),
+            "cancelled — nothing was queued, and the gateway is unchanged".to_string(),
+        );
+    }
+    if choice != "0" {
+        return stale_press();
+    }
+    let headline = match verb {
+        maintenance::Verb::Restart => "restarting the gateway serving this chat",
+        maintenance::Verb::Upgrade => "upgrading now",
+    };
+    let said = format!(
+        "{headline}\n{}",
+        maintenance::meaning(Front::Telegram, verb)
+    );
+    let after_bot = bot.clone();
+    let after_verb = verb;
+    let after: After = Box::new(move || {
+        Box::pin(async move {
+            let queued = tokio::task::spawn_blocking(move || {
+                let Some(dir) = eclipse_core::config::state_dir(&eclipse_core::config::process_env)
+                else {
+                    return Err("this box has no state directory".to_string());
+                };
+                let bin = eclipse_core::maintenance::binary(&eclipse_core::config::process_env);
+                let who =
+                    maintenance::Who::in_chat(Front::Telegram, after_bot.clone(), chat.to_string());
+                eclipse_core::maintenance::queue(&dir, &bin, after_verb, &who)
+                    .map_err(|e| format!("{e}"))
+            })
+            .await;
+            if let Ok(Err(why)) = queued {
+                // Nothing was queued, so nothing will restart and no "back" line is owed: the
+                // chat's next message answers normally. The card is already redrawn, so a second
+                // edit would be a correction nobody reads — the journal is where this goes.
+                eprintln!(
+                    "[telegram] maintenance: the {} was not queued: {why}",
+                    after_verb.word()
+                );
+            }
+        })
+    });
+    Pressed {
+        toast: "queued".to_string(),
+        redraw: Some((said, no_keyboard())),
+        after: Some(after),
     }
 }
 
@@ -3161,6 +3395,19 @@ async fn press(
             _ => stale_press(),
         };
     };
+    // `#1612`, `#1613`: a maintenance card needs no model — a gateway whose provider is unreachable
+    // still has to be restartable — so it is answered before the agent is looked for.
+    if let CardKind::Maintenance { ref verb } = card.kind {
+        return press_maintenance(
+            card.bot.clone(),
+            chat,
+            api_base,
+            token.to_string(),
+            choice,
+            verb,
+        )
+        .await;
+    }
     let bots = state.bots();
     let agent = match bots.agent(&card.bot) {
         Some(Ok(agent)) => agent,
@@ -3205,6 +3452,7 @@ async fn press(
                     return Pressed {
                         toast: said.clone(),
                         redraw: Some((said, no_keyboard())),
+                        after: None,
                     };
                 }
             }
@@ -3216,6 +3464,9 @@ async fn press(
         (i < len).then_some(i)
     };
     match card.kind {
+        // Answered above, before the agent was looked for: a maintenance card needs no model. The
+        // arm exists so a new variant cannot be added without deciding what a press does.
+        CardKind::Maintenance { .. } => stale_press(),
         CardKind::Gate { done, reply } => {
             let Some(i) = picked(done.len()) else {
                 return stale_press();
@@ -3229,6 +3480,7 @@ async fn press(
             Pressed {
                 toast: String::new(),
                 redraw: Some((done[i].clone(), no_keyboard())),
+                after: None,
             }
         }
         CardKind::Routes { rows } => {
@@ -3272,6 +3524,7 @@ async fn press(
                     Pressed {
                         toast: String::new(),
                         redraw: Some((format!("route: `{route}`\npick the model:"), markup)),
+                        after: None,
                     }
                 }
                 Err(why) => settled(
@@ -3311,6 +3564,7 @@ async fn press(
                 return Pressed {
                     toast: String::new(),
                     redraw: Some((text, markup)),
+                    after: None,
                 };
             }
             let Some(i) = picked(options.len()) else {
@@ -3324,10 +3578,12 @@ async fn press(
                 Ok(said) => Pressed {
                     toast: "model switched".to_string(),
                     redraw: Some((said, no_keyboard())),
+                    after: None,
                 },
                 Err(why) => Pressed {
                     toast: why.clone(),
                     redraw: Some((format!("could not switch: {why}"), no_keyboard())),
+                    after: None,
                 },
             }
         }
@@ -3380,6 +3636,7 @@ async fn press(
                 Pressed {
                     toast,
                     redraw: Some((text, no_keyboard())),
+                    after: None,
                 }
             }
             Some(1) => {
@@ -3395,6 +3652,7 @@ async fn press(
                         ),
                         no_keyboard(),
                     )),
+                    after: None,
                 }
             }
             _ => stale_press(),
@@ -3491,6 +3749,11 @@ async fn serve_press(
             let clean = sanitize(&err, &token);
             eprintln!("[telegram] lane ({label}): editMessageText failed: {clean}");
         }
+    }
+    // `#1612`, `#1613`: and only now, with the answer on screen, the work that replaces this
+    // process. A queue before the edit is a queue that can kill the message explaining it.
+    if let Some(after) = pressed.after {
+        after().await;
     }
     // A press with nothing to redraw has already said its sentence: the answer above carried it
     // (`#1205`), and a second one would be refused and dropped.
@@ -3638,6 +3901,35 @@ async fn lane_command(
         }
         Parsed::Run(command, arg) if command.name == "/resume" => {
             Some(resume_in_lane(&state, bot_name, chat, arg).await)
+        }
+        // `#1612`: `check` is a read — no card, and `--check` deliberately does not take the lock,
+        // so a chat can ask mid-run. It is answered off the worker: `upgrade --check` fetches.
+        Parsed::Run(command, arg) if command.name == "/upgrade" && arg.trim() == "check" => {
+            let bin = eclipse_core::maintenance::binary(&eclipse_core::config::process_env);
+            let said = tokio::task::spawn_blocking(move || eclipse_core::maintenance::check(&bin))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_else(|| {
+                    "could not ask whether there is a newer build: `upgrade --check` did not \
+                     answer"
+                        .to_string()
+                });
+            Some(LaneAnswer::Text(said))
+        }
+        Parsed::Run(command, arg) if command.name == "/upgrade" && !arg.trim().is_empty() => Some(
+            LaneAnswer::Text("/upgrade takes `check`, or nothing".to_string()),
+        ),
+        // `#1613`, `#1612`: both verbs replace the process serving this chat, and a message is one
+        // slip away from restarting a production gateway — so the lane asks first, in the same card
+        // the pickers use, and states what it will drop.
+        Parsed::Run(command, _) if command.name == "/restart" || command.name == "/upgrade" => {
+            let verb = if command.name == "/restart" {
+                eclipse_core::maintenance::Verb::Restart
+            } else {
+                eclipse_core::maintenance::Verb::Upgrade
+            };
+            Some(maintenance_card(&state, bot_name, chat, verb))
         }
         Parsed::Run(command, arg) => {
             let answer = eclipse_web::verb::serve(
@@ -4168,6 +4460,16 @@ enum Piece {
     /// because it belongs at the *top*: it is the first thing the turn did, and a block that read
     /// the recall last would say the archive was consulted after the answer.
     Recall(String),
+    /// `#1611`: a call being written — the arguments are still arriving and there is no tool name
+    /// yet. One line, in the *call's* slot: the `ToolCall` that follows replaces it, so a call is
+    /// never two lines. The payload itself never reaches a phone (`#166`); the count and the clock
+    /// are what is left to say, and neither of them is a byte of it.
+    Composing {
+        /// Characters of arguments received so far.
+        chars: usize,
+        /// When the first fragment arrived, so the line can say how long this has taken.
+        since: Instant,
+    },
 }
 
 /// Which rendering of the block is being drawn (`#1174`).
@@ -4236,6 +4538,13 @@ impl Progress {
                 name,
                 arguments,
             } => {
+                // `#1611`: the clock line is the call's own slot, so the call takes its place
+                // rather than being pushed under it. Popping (rather than editing in place) also
+                // leaves the repeat check below looking at the *previous* call, which is where a
+                // second identical `📄 Reading` has to land.
+                if matches!(self.pieces.last(), Some(Piece::Composing { .. })) {
+                    self.pieces.pop();
+                }
                 let said = std::mem::take(&mut self.pending);
                 let said = said.trim();
                 if !said.is_empty() {
@@ -4336,9 +4645,25 @@ impl Progress {
                 }
                 true
             }
-            // Reasoning is the model's own thinking and a call typing its arguments is not a
-            // fact yet; everything else (`TurnStats`, `ContextTrimmed`, `Steered`,
-            // `SchemaRejected`) is bookkeeping that belongs in the dashboard, not a phone.
+            // `#1611`: the arguments are arriving and the call does not exist yet, so the block
+            // says that — and only that. One line in the call's own slot, counting characters and
+            // seconds: the payload stays off the phone (`#166`), and `tool_call_delta` carries no
+            // tool name, so the line cannot name one. `PROGRESS_BUDGET_UNITS` is untouched because
+            // this line is replaced by the call, never added beside it.
+            AgentEvent::ToolCallDelta { json, .. } => {
+                let arrived = json.chars().count();
+                match self.pieces.last_mut() {
+                    Some(Piece::Composing { chars, .. }) => *chars += arrived,
+                    _ => self.pieces.push(Piece::Composing {
+                        chars: arrived,
+                        since: Instant::now(),
+                    }),
+                }
+                true
+            }
+            // Reasoning is the model's own thinking; everything else (`TurnStats`, `ContextTrimmed`,
+            // `Steered`, `SchemaRejected`) is bookkeeping that belongs in the dashboard, not a
+            // phone.
             _ => false,
         }
     }
@@ -4493,6 +4818,16 @@ impl Progress {
             (Piece::Verdict { ok, text }, Flavour::Plain) => {
                 out.push_str(&format!("   {} {text}", mark(*ok)));
             }
+            // `#1611`: drawn the way a call is drawn — a bold header through `present::line`, whose
+            // empty face leaves no dangling space (`#1124`) — and never a `<pre>`: there is no
+            // tool to ask for a face, and no code belongs on a phone.
+            (Piece::Composing { chars, since }, Flavour::Html) => {
+                let head = eclipse_core::present::line("", &composing_words(*chars, *since));
+                out.push_str(&format!("<b>{}</b>", escape(&head)));
+            }
+            (Piece::Composing { chars, since }, Flavour::Plain) => {
+                out.push_str(&composing_words(*chars, *since));
+            }
         }
         out
     }
@@ -4566,6 +4901,15 @@ impl Progress {
                 let inner = Self::clip_units(&escape(text), room.saturating_sub(27));
                 format!("<blockquote>{} {inner}</blockquote>", mark(*ok))
             }
+            // `#1611`: the clock line is short enough never to reach here, but a `<b>` cut in half
+            // is a `400`, so the words inside it are what gets clipped if it ever does.
+            (Piece::Composing { chars, since }, Flavour::Html) => {
+                let head = composing_words(*chars, *since);
+                format!(
+                    "<b>{}</b>",
+                    Self::clip_units(&escape(&head), room.saturating_sub(7))
+                )
+            }
             _ => Self::clip_units(&self.piece_text(piece, flavour), room),
         }
     }
@@ -4597,6 +4941,29 @@ fn mark(ok: bool) -> &'static str {
     } else {
         "✖"
     }
+}
+
+/// `#1611`: what a phone is told while a call is being written — the words, a count and a clock,
+/// and never a fragment of the arguments (`#166`).
+///
+/// `present::line("")` puts the same words on every surface's shelf; an unknown tool's face is
+/// already empty, so there is no dangling space to trim (`#1124`). There is no face here at all: a
+/// face comes from the icon table, and during composition there is no tool to ask.
+fn composing_words(chars: usize, since: Instant) -> String {
+    format!(
+        "working out a tool call… {} chars · {}s",
+        count_chars(chars),
+        since.elapsed().as_secs()
+    )
+}
+
+/// `4.1k`, not `4128`: past the first decimal the digits are noise on a line the block rewrites
+/// every two seconds.
+fn count_chars(chars: usize) -> String {
+    if chars < 1000 {
+        return chars.to_string();
+    }
+    format!("{:.1}k", chars as f64 / 1000.0)
 }
 
 /// The three characters Telegram's HTML mode reads as markup (`#1174`).
@@ -9296,6 +9663,13 @@ allowed_chats = []
         }
     }
 
+    fn delta_event(index: u64, json: &str) -> AgentEvent {
+        AgentEvent::ToolCallDelta {
+            index,
+            json: json.into(),
+        }
+    }
+
     fn result_event(call_id: &str, name: &str, output: &str, is_error: bool) -> AgentEvent {
         AgentEvent::ToolResult {
             call_id: call_id.into(),
@@ -9303,6 +9677,109 @@ allowed_chats = []
             output: output.into(),
             is_error,
         }
+    }
+
+    /// `#1611`: a call being written is visible on the phone — one line, in the call's own slot.
+    ///
+    /// The block used to go silent for the whole argument stream and then jump from nothing to
+    /// `✦ Writing index.html`, which is the one surface that is already live saying nothing about
+    /// the only thing happening. The line counts characters and seconds, and it is *replaced* by
+    /// the call rather than stacked under it: one call is one line.
+    #[test]
+    fn a_call_being_written_holds_the_phones_own_line() {
+        let mut block = Progress::default();
+        assert!(block.apply(delta_event(0, "{\"path\":\"index")));
+        assert!(block.apply(delta_event(0, ".html\",\"content\":\"<h1>")));
+
+        let html = block.render(Flavour::Html);
+        assert!(
+            html.contains("<b>working out a tool call… 36 chars · 0s</b>"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("<pre>"),
+            "the arguments are not a block, and nothing on a phone is code: {html}"
+        );
+        assert!(
+            !html.contains("index.html") && !html.contains("content"),
+            "not one fragment of the payload: {html}"
+        );
+        // The plain flavour is the same words with no wrapper, exactly as a call's is.
+        assert_eq!(
+            block.render(Flavour::Plain),
+            "working out a tool call… 36 chars · 0s"
+        );
+
+        // The call lands: the same slot, the clock gone, the verdict still under it.
+        assert!(block.apply(call_event(
+            "c1",
+            "write_file",
+            r#"{"path":"index.html","content":"<h1>x</h1>"}"#
+        )));
+        assert!(block.apply(result_event(
+            "c1",
+            "write_file",
+            "wrote 13 bytes to index.html",
+            false
+        )));
+        let html = block.render(Flavour::Html);
+        assert!(
+            !html.contains("working out a tool call"),
+            "the clock was replaced, not left above the call: {html}"
+        );
+        assert_eq!(
+            html.matches("Writing index.html").count(),
+            1,
+            "one call, one line: {html}"
+        );
+        let lines = html.lines().count();
+        assert_eq!(
+            lines, 2,
+            "the call and its verdict, and nothing else: {html}"
+        );
+    }
+
+    /// `#1611`: the preview stays off the phone, by test and not by intention.
+    ///
+    /// `Call.block` is drawn by every lane — it means "the command that ran" and Telegram wraps it
+    /// in `<pre>`. The write's own content travels in a separate field that this lane never reads,
+    /// so a rendered `write_file` block carries no code at all. Anyone who "helpfully" connects the
+    /// two later fails here.
+    #[test]
+    fn a_rendered_write_carries_no_pre_and_no_code() {
+        let mut content = String::new();
+        for n in 1..=40 {
+            content.push_str(&format!("line {n}<br>\\n"));
+        }
+        let arguments = serde_json::json!({ "path": "index.html", "content": content }).to_string();
+        let mut block = Progress::default();
+        block.apply(call_event("c1", "write_file", &arguments));
+        block.apply(result_event(
+            "c1",
+            "write_file",
+            "wrote 37408 bytes to index.html",
+            false,
+        ));
+        for flavour in [Flavour::Html, Flavour::Plain] {
+            let text = block.render(flavour);
+            assert!(
+                !text.contains("<pre>"),
+                "the file never becomes a code block: {text}"
+            );
+            assert!(
+                !text.contains("line 1") && !text.contains("br"),
+                "not one line of it reaches the chat: {text}"
+            );
+            assert!(
+                text.contains("Writing index.html"),
+                "the sentence and the count are what a phone gets: {text}"
+            );
+        }
+        // And the field the page draws is filled, so this is a lane choosing not to read it rather
+        // than a core that never filled it.
+        let drawn = eclipse_core::present::call("write_file", &arguments, None);
+        assert!(drawn.preview.is_some(), "core does carry the file");
+        assert_eq!(drawn.block, None, "and it is not the command block");
     }
 
     /// The rule the block is written to: a call is a phrase, never its arguments as JSON.
@@ -10016,5 +10493,173 @@ allowed_chats = []
             asked.store.bot_session("nox").is_ok(),
             "the fixture left the store usable"
         );
+    }
+
+    /// The token on a card's first button: `"<token>:<choice>"` is the payload Telegram carries, and
+    /// a test needs the token more often than the label.
+    fn token_on(markup: &serde_json::Value) -> String {
+        markup["inline_keyboard"][0][0]["callback_data"]
+            .as_str()
+            .expect("a button with a payload")
+            .split_once(':')
+            .expect("`<token>:<choice>`")
+            .0
+            .to_string()
+    }
+
+    /// `#1613`: `/restart` in a chat is a card, and drawing it does nothing at all. The card states
+    /// what the restart drops and what this front gets back, and its first button names the verb —
+    /// a "yes" under no question is a footgun.
+    #[tokio::test]
+    async fn restart_in_a_chat_is_a_card_that_queues_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let answer = maintenance_card_if(
+            &st,
+            "nox",
+            42,
+            eclipse_core::maintenance::Verb::Restart,
+            Ok(()),
+        );
+        let LaneAnswer::Card { text, markup, slot } = answer else {
+            panic!("a card, because the press is the consent");
+        };
+        assert!(text.contains("Restart the gateway?"), "{text}");
+        assert!(
+            text.contains("no turn is live"),
+            "it states the cost: {text}"
+        );
+        assert!(
+            text.contains("back in a few seconds"),
+            "it says what this chat gets back: {text}"
+        );
+        assert!(
+            text.contains("this chat gets one line when it is"),
+            "{text}"
+        );
+        let yes = markup["inline_keyboard"][0][0]["text"].as_str().unwrap();
+        assert!(yes.contains("Restart the gateway"), "{yes}");
+        let cancel = markup["inline_keyboard"][0][1]["text"].as_str().unwrap();
+        assert!(cancel.contains("Cancel"), "{cancel}");
+        // Nothing has been queued: no marker, no pending unit, and the card is the only thing that
+        // exists yet.
+        assert!(slot.is_some(), "the card owns the conversation's slot");
+    }
+
+    /// `#1613`: a box that cannot queue says so instead of drawing a button that would promise a
+    /// line nobody could send. This is the case the design refuses to paper over with a fallback.
+    #[tokio::test]
+    async fn a_box_that_cannot_queue_answers_in_words_instead_of_a_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let answer = maintenance_card_if(
+            &st,
+            "nox",
+            42,
+            eclipse_core::maintenance::Verb::Upgrade,
+            Err("`systemd-run` is not on PATH here — nothing was queued".to_string()),
+        );
+        let LaneAnswer::Text(said) = answer else {
+            panic!("no card on a box that cannot keep the promise");
+        };
+        assert!(said.contains("nothing was queued"), "{said}");
+    }
+
+    /// `#1613`: the press is where the work is deferred. The answer is produced first, and the queue
+    /// is a closure the caller runs *after* it — which is the whole reason `Pressed` grew an
+    /// `after`: a queue inside the press can kill the process before the chat hears why.
+    #[tokio::test]
+    async fn the_press_answers_first_and_defers_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let answer = maintenance_card_if(
+            &st,
+            "nox",
+            42,
+            eclipse_core::maintenance::Verb::Restart,
+            Ok(()),
+        );
+        let LaneAnswer::Card { markup, .. } = answer else {
+            panic!("a card");
+        };
+        let token = token_on(&markup);
+        let pressed = press(
+            st.clone(),
+            None,
+            42,
+            "http://127.0.0.1:9",
+            &format!("{token}:0"),
+        )
+        .await;
+        let (text, markup) = pressed.redraw.expect("the answer");
+        assert!(
+            text.contains("restarting the gateway serving this chat"),
+            "{text}"
+        );
+        assert!(text.contains("back in a few seconds"), "{text}");
+        assert_eq!(
+            markup["inline_keyboard"],
+            serde_json::json!([]),
+            "the buttons are gone"
+        );
+        assert!(
+            pressed.after.is_some(),
+            "the queue must wait for the answer — that is the ordering the whole verb turns on"
+        );
+        // The queue is a closure that has not run: no unit exists, and `maintenance.last` is not
+        // written anywhere by this press alone.
+        assert!(
+            eclipse_core::config::state_dir(&eclipse_core::config::process_env)
+                .map(|d| eclipse_core::maintenance::read_marker(&d).is_none())
+                .unwrap_or(true),
+            "pressing a card wrote a marker before doing anything"
+        );
+    }
+
+    /// `#1613`: a cancel is an answer, and it does no work at all — no queue, no redraw of buttons
+    /// left behind.
+    #[tokio::test]
+    async fn cancelling_the_card_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let answer = maintenance_card_if(
+            &st,
+            "nox",
+            42,
+            eclipse_core::maintenance::Verb::Upgrade,
+            Ok(()),
+        );
+        let LaneAnswer::Card { markup, .. } = answer else {
+            panic!("a card");
+        };
+        let token = token_on(&markup);
+        let pressed = press(
+            st.clone(),
+            None,
+            42,
+            "http://127.0.0.1:9",
+            &format!("{token}:1"),
+        )
+        .await;
+        let (text, _) = pressed.redraw.expect("the answer");
+        assert!(text.contains("cancelled"), "{text}");
+        assert!(text.contains("gateway is unchanged"), "{text}");
+        assert!(pressed.after.is_none(), "a cancel owes no work");
+    }
+
+    /// `#1612`: `check` takes no card — it is a read, and the lane answers it as words. The apply
+    /// half is the one that asks, in the card above.
+    #[tokio::test]
+    async fn upgrade_check_is_answered_in_words_without_a_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        // A path that is not `check` is refused by name rather than guessed at.
+        let answer = lane_command(st.clone(), "nox", 42, "/upgrade now")
+            .await
+            .expect("a command");
+        let LaneAnswer::Text(said) = answer else {
+            panic!("a refusal, not a card");
+        };
+        assert!(said.contains("takes `check`"), "{said}");
     }
 }

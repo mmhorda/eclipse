@@ -85,6 +85,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `tools_audio` | `#648`: `transcribe {path, language?}` and `speak {text, path?, voice?, format?}` tools, registered conditionally when `[audio] transcribe` / `[audio] speak` name routes. `transcribe` reads through `tools::confine_read` over the run's read roots; `speak` writes through `tools::confine` against the one write root. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
+| `maintenance` | `/restart` and `/upgrade` (`#1612`, `#1613`): the marker a restart leaves for the gateway that comes up (`take_marker` — once, and only while it is current), the cost line a confirmation carries, the `systemd-run --user` argv both verbs are detached with, and `queue`, which refuses on a box with no user manager rather than falling back to a `--system` unit. See *The two verbs that replace their own process*. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
 | `problems` | `#505`: one `Report` of everything the loaders complained about — plugin manifests, broken skills, the context notes a request is built from — each with a kind and the file it names. A re-read, not a cache: `collect` runs the same `plugins::load` / `skills::discover` / `context_files::for_config` a run does, so a fixed file disappears from the next answer. Read by `GET /api/problems` and the dashboard's problems pane. See *The loaders' report*. |
 | `attachments` | `#499`: files on disk — the original at full size under `<workspace>/attachments/<session>/<sha256[:16]>-<name>.<ext>` (`#1349`) and a working copy at or under 1.5 MiB for the wire, the header-only size reader for PNG/JPEG/WebP/GIF, the ImageMagick/Pillow/ffmpeg probe and its three command lines, the least-recently-used byte budget, and `keep_file` for the kinds with no picture in them. See *A picture keeps both its facts*. |
@@ -97,7 +98,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
 | `auth` | The dashboard's human door: `Stored` (a `pbkdf2-sha256$<iterations>$<salt>$<digest>` hash that carries its own parameters), `hash_password` / `verify_password`, `Credentials::{Password, Token}` with `resolve` / `check` / `mode`, and `write_env_vars` (in-place edit of `.env`, `0600`). `ring::pbkdf2` at 600,000 rounds, `getrandom` salt, hex-encoded. See *The dashboard's sign-in*. |
 | `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`, `Stopped`) and `Result` alias (`thiserror`), plus the provider failure taxonomy: `ProviderFailure`, its `kind()` / `is_retryable()` / `status()` / `body()` / `request_id()` and `HttpFailure` with the body, request id, `Retry-After` and a hint worth acting on. |
-| `diff` | `#656`: one parse of a unified diff into rows (`parse`), the pair of counts (`change`), the words a row carries (`label`, `+A −B`), the rows a tool result should be drawn as (`of_tool`), and a surface-sized `preview`. Three renderers consume it and none re-reads the text: the TUI's tool block, the REPL's stderr printer, and the dashboard's `calls::change`. |
+| `diff` | `#656`: one parse of a unified diff into rows (`parse`), the pair of counts (`change`), the words a row carries (`label`, `+A −B`), the rows a tool result should be drawn as (`of_tool`), the rows a `write_file` should be drawn as from its own arguments and the checkpoint store's copy of what it replaced (`of_write`, `#1611`), and a surface-sized `preview`. Four renderers consume it and none re-reads the text: the TUI's tool block, the REPL's stderr printer, the dashboard's `calls::change`, and the page's own `applyChange`. |
 | `md` | The parse of an assistant reply (`#901`): one `Line` per source line, each a `LineKind` (`body`, `heading`, `fence`, `code`, `fence_end`) and a list of spans (`plain`, `strong`, `em`, `code`, `link`, `image`, `bullet`, `bar`, and the token kinds `keyword`, `str`, `comment`, `number`, `func`, `type`). Line-oriented because a reply streams: `parse_range` slices a character range but always parses from the top, so a chunk that begins inside a fence is still code. Token colour comes from a small table per language, never a grammar, and an unknown language is one colour. The page paints the completed lines and, since `#1020`, draws the fragment after the last newline as an unparsed tail, so the paint rate follows the token rate rather than the line rate. |
 
 **A wrapper owes `ask` too** (`#962`). The loop hands the tool a chain — `SerialApprover` around
@@ -2919,6 +2920,53 @@ forgetting the arm fails the first test.
 two are a separate change. `matching`, `complete` and `help` filter by front, so each interface
 lists, offers and completes only what it has.
 
+### The two verbs that replace their own process
+
+`/restart` and `/upgrade` (`#1612`, `#1613`) are the only commands whose work kills the process that
+would answer them, and that fact decides their whole shape. Four pieces, each with one owner:
+
+- **`eclipse_core::maintenance`** holds the shared part: `Verb`, the cost line, `session_dirs` /
+  `live_runs` (the `#376` walk, moved here so `/restart`'s count and `eclipse upgrade`'s guard cannot
+  disagree), the unit name and argv, the marker, and `queue`. One entry point, called by all four
+  fronts.
+- **The marker, `<state>/maintenance.last`**, is written by whichever binary is *about to restart the
+  gateway* — `gateway_cli::restart` and `upgrade::after_the_binaries`, both through
+  `note_before_restart`, which reads the verb, front, chat and bot from the environment the unit
+  carries (`ECLIPSE_MAINTENANCE_*`). The unit runs an existing command (`eclipse gateway restart`,
+  `eclipse upgrade --wait-for-idle 300`), so no new flag is needed for the common case, and a person
+  typing the same command leaves no verb in the environment and gets no message in a chat.
+  `take_marker` is the reader: it always removes the file, and returns `Some` only while the version
+  matches the running build and the age is inside `MAX_AGE_SECS` (600). A marker from another build
+  is what would announce a version this gateway is not running.
+- **The detach**: `systemd-run --user --unit=eclipse-<verb>-<short> --collect -- <bin> …`. `setsid`
+  and `nohup` do not escape a cgroup kill, and the gateway is a user unit, so a child of it dies
+  with the unit it is supposed to replace. There is no fallback: a box with no `systemd-run` or no
+  user manager gets a sentence, because a `--system` unit needs root and is the owner's decision.
+  `queue` writes `maintenance.pending` before the spawn and removes it if the spawn fails, so a
+  request that never became a unit does not look queued; `queued_already` refuses a second request
+  while that unit is `active`/`activating` (one unit, one version).
+- **The ordering**, which is the feature. Nothing queues while a person is being asked:
+  - *Dashboard*: `verb::serve` mints a token and returns it in the `notice` frame
+    (`{"confirm": {"token", "verb"}}`). Only `POST /api/maintenance/:token` queues, and it spends the
+    token first, so the request that asks can never act and a card cannot be pressed twice.
+  - *Telegram*: the card is `CardKind::Maintenance`, the press is the consent, and the queue rides
+    `Pressed::after` — a future `serve_press` awaits *after* `editMessageText`, never before it.
+  - *Terminals*: the typed line is the consent and the process doing the asking is not the one being
+    replaced, so the answer cannot be lost; the TUI hands both verbs to `spawn_report` (a
+    `systemd-run` fork, or `upgrade --check` over the network) rather than blocking the loop.
+
+`eclipse upgrade` gained one flag for this: `--wait-for-idle <secs>`. The ordinary guard
+(`no_run_in_progress`) refuses on the first live lock, which is right for a person at a prompt and
+wrong inside a detached unit where the refusal reaches nobody. The detached upgrade waits instead —
+bounded, and it never overrides a lock: the lock is what keeps a session from being written by two
+processes.
+
+The "back" line is `eclipse_gateway::telegram::announce_maintenance`, called once on startup: it
+spends the marker, and only a marker whose front is `telegram` (with a bot and chat) produces a
+message. The dashboard needs no line — the page notices the dropped stream, paints
+`the gateway is restarting`, polls `/healthz` and reconnects itself, which is also why the page keeps
+`gatewayRestarting` so the end of the dead stream does not wipe the line that explains the wait.
+
 **The dashboard parses the same lines (`#254`).** `chat()` runs `parse(&message, Front::Web)` before
 the agent sees anything, and `eclipse-web/src/verb.rs` answers what the table serves. Three
 outcomes, each of them the table's own:
@@ -3663,6 +3711,26 @@ cannot be mistaken for one another. The ledger write and the ref update both hap
 exclusion changes, and a stale index stages nothing while reporting success — the failure mode that
 looks like "the net is on and there is nothing to catch". `read-tree <tip>` into a fresh index also
 makes the no-change comparison honest.
+
+**Reading one file back — and the bug that lived in it (`#1611`).** `Checkpoints::diff` answers
+"what does this snapshot say about this path", for the checkpoints verbs and now for the surfaces.
+Because the store deliberately keeps no index, `git diff <commit>` against an empty one reports
+*every file the commit holds* as deleted; the first rewrite drawn in a chat would have been the whole
+file in red, with the new copy as a second hunk. It `read-tree`s into a throwaway index first now —
+the same trick a snapshot uses, for the same reason. `before_write` is the narrow question built on
+it, asked *before* a write runs: `Absent` when the newest snapshot does not hold the path, `Diff`
+with the store's own unified diff when it does, `Unknown` when there is no snapshot to ask (a first
+turn, a disabled store, a path outside the project). Those three are not interchangeable — "nothing
+was there" and "something was there" are different rows, and only the store can tell them apart.
+
+**An empty store is an answer (`#1611`).** `take` stages the *whole project*, so a store with no
+snapshot in it staged nothing when this call's own capture ran — and a file the store would have
+staged, that is not there now, was not there then. Reading that as `Absent` is what lets the first
+write in a fresh project draw `+394 −0` instead of a sentence; the reading it cannot make is a path
+`excluded` skips (a `*.so`, a `.env`), which stays `Unknown` because such a file could have been
+there all along. The test that pinned the old reading asserted the bug for a day: a suite can agree
+with the code and both be wrong, which is why the surfaced behaviour is photographed from a real
+run rather than inferred from green.
 
 **The exclusion that is easy to miss.** The store lives under `state/`, which is inside
 `~/.eclipse` — so a workspace that is the home directory itself would stage the previous snapshot's
@@ -5472,9 +5540,27 @@ the dashboard used to print in full are folds now, and neither touches what is s
   is `×N` on one row, and the count is decided in `repeated_calls` before the row is printed —
   collapsing only while the leader is still on screen (`i >= app.printed`), because a terminal
   cannot rewrite a row it has already printed and skipping the second copy there would drop a call
-  nobody would see.
+  nobody would see. `#1611`: when the call draws no rows — it is still running, or the store could
+  not say what it replaced — `phrase.preview` is drawn in its place as a dim `│`-gutter run, so the
+  terminal shows the file while the write is happening and the diff once it has happened; `App`
+  takes the store with `set_checkpoints` (and `blocks_from` takes it too, so a resume draws the rows
+  the live run did).
 - `tool_call_delta` no longer streams argument bytes into a bubble: the row says it is working a
-  call out and is then replaced by the real one.
+  call out and is then replaced by the real one. `#1611` finished that sentence: the row counts what
+  has arrived (`→ working out a tool call… 13.2k chars · 58s`) instead of saying nothing for the
+  length of a large argument stream, and the placeholder has a teardown (`dropComposing`) that its
+  four block boundaries call. Before it, the pointer was nulled and the node left standing, so a
+  turn that streamed arguments and then answered in prose — a cancel, a provider that gives up on the
+  call, `ThinksAloud` in the test module — left `working out a tool call…` on screen forever as if
+  the agent had wedged.
+- **A write's file is its own field, not the command block (`#1611`).** `present::call` answers
+  `block` for "the one argument worth a block" — a command, which Telegram and the terminal draw in a
+  `<pre>` — and a write has no such thing to say: its content is the file, not a command line. So it
+  travels in `Call::preview`, `PREVIEW_LINES` of it with a `… N more lines` tail, and each surface
+  decides: the page and the terminal draw it, Telegram does not read the field at all (a phone is not
+  where 421 lines get read) and its `write_file` line stays one sentence with a byte count. Keeping
+  them one field would have made "show the file" and "show the command" the same decision on three
+  surfaces with different answers.
 - **A written file is a card (`#812`).** `calls::deliverable(name, arguments)` is the one rule
   that decides what a call row may hand over: `write_file` and `patch` answer the `path` they
   wrote, and `read_file`, `shell` and `script` answer nothing — reading a file is not producing

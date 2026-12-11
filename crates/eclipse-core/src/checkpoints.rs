@@ -202,6 +202,23 @@ pub struct Restored {
     pub unknown_provenance: bool,
 }
 
+/// What a checkpoint store held for a path before a call wrote it (`#1611`).
+///
+/// A surface may say "all added" only when it can see that there was nothing. This is that
+/// question answered once, here, rather than guessed at by three renderers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Before {
+    /// No copy, and no way to tell whether one existed: the store is off, this project has never
+    /// been snapshotted, or git refused. Nothing may be claimed — a rewrite drawn as all
+    /// additions is the lie this type exists to prevent.
+    Unknown,
+    /// The newest pre-write snapshot has no entry for the path: the call created the file.
+    Absent,
+    /// The store's own unified diff between its copy and the file as it is now. Empty when the
+    /// call wrote exactly what was already there.
+    Diff(String),
+}
+
 /// A shadow-git store of working directories, and the ledger of what the agent wrote into them.
 ///
 /// Cheap to clone behind an `Arc` and shared by every tool in one registry, so the dedup set and
@@ -675,16 +692,28 @@ impl Checkpoints {
     }
 
     /// The unified diff between a snapshot and the working tree.
+    ///
+    /// The diff is computed through a throwaway index seeded from the snapshot, which is not an
+    /// optimisation but a correctness fix (`#1611`): the store keeps no index of its own — every
+    /// snapshot was staged into a temporary one (`take`) — and `git diff <commit>` reads the work
+    /// tree *through* an index. With none, git finds nothing tracked on the work-tree side and
+    /// reports every file the snapshot holds as **deleted**, which is the shape a `write_file`
+    /// preview would then draw: a rewrite of a whole file, in red, on every surface.
     pub fn diff(&self, workdir: &Path, rev: &str, file: Option<&str>) -> Result<String, String> {
         let dir = fs::canonicalize(workdir).map_err(|e| e.to_string())?;
         let commit = self.resolve(&dir, rev)?;
         let store = self.store();
+        let indexes = self.base.join("indexes");
+        fs::create_dir_all(&indexes).map_err(|e| e.to_string())?;
+        let index = unique_temp(&indexes, &format!("{}-diff", project_hash(&dir)));
+        let _guard = TempPath(index.clone());
+        git_ok(&store, &dir, Some(&index), &["read-tree", commit.as_str()])?;
         let mut args = vec!["--no-pager", "diff", commit.as_str()];
         if let Some(file) = file {
             args.push("--");
             args.push(file);
         }
-        let out = git(&store, &dir, None, &args).map_err(|e| e.to_string())?;
+        let out = git(&store, &dir, Some(&index), &args).map_err(|e| e.to_string())?;
         // A non-zero exit is git failing to compute the diff (a missing object, a bad path), not
         // "nothing changed": the empty stdout must not become the answer (#934).
         if !out.status.success() {
@@ -699,6 +728,89 @@ impl Checkpoints {
             });
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// What this store held for `file` before the call that is writing it now (`#1611`).
+    ///
+    /// This is the question a surface has to answer before it may draw a write as a diff. A new
+    /// file really is all additions — but a *rewrite* shown as all additions is a lie, and the
+    /// difference between the two is a fact only the store can settle:
+    ///
+    /// * [`Before::Absent`] — no snapshot of this project holds the path, so there was no file to
+    ///   lose. A caller may draw the content as additions.
+    /// * [`Before::Diff`] — the snapshot holds a copy, and this is the store's own unified diff
+    ///   between that copy and the file as it is on disk now. Parse it; never count it by hand.
+    /// * [`Before::Unknown`] — the store is off, the path is one it deliberately ignores, or git
+    ///   refused. Nothing may be claimed about what was there.
+    ///
+    /// An empty store is an answer, not a shrug (`#1611`): `take` stages the *whole project*, so a
+    /// store with no snapshot in it staged nothing — and a file the store would have staged, that
+    /// is not there now, was not there then. Reading that as `Absent` is what lets a first write in
+    /// a fresh project draw its additions instead of falling back to a sentence; the reading it
+    /// cannot make is a path `excluded` skips, which stays `Unknown` rather than becoming a free
+    /// all-green.
+    ///
+    /// Dedup is per turn (`first_this_round`), which is why the newest snapshot is used whatever
+    /// wrote it (a `shell` call earlier in the turn snapshots the same directory) and why a second
+    /// write to one file in a turn diffs against the copy taken before the *first*: that is the
+    /// truth of the store, and a caller says so rather than dressing it up.
+    pub fn before_write(&self, file: &Path) -> Before {
+        // The path as the tool resolved it: a relative argument is against the workspace, exactly
+        // as `before_call` resolves it for the snapshot this is reading back.
+        let absolute = if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            self.workspace.join(file)
+        };
+        let absolute = fs::canonicalize(&absolute).unwrap_or(absolute);
+        let Some(dir) = workdir_for(&absolute) else {
+            return Before::Unknown;
+        };
+        // The path as the store knows it: relative to the project root, which is what `git diff`
+        // and `git ls-tree` take beside `--work-tree`.
+        let Ok(rel) = absolute.strip_prefix(&dir) else {
+            return Before::Unknown;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let Some(entry) = self.list(&dir).into_iter().next() else {
+            let ignored = rel.split('/').any(excluded);
+            return if self.enabled && !ignored {
+                Before::Absent
+            } else {
+                Before::Unknown
+            };
+        };
+        match self.copied(&dir, &entry.hash, &rel) {
+            // Nothing of this path in the snapshot: the write created it.
+            Ok(false) => Before::Absent,
+            Ok(true) => match self.diff(&dir, &entry.hash, Some(&rel)) {
+                Ok(text) if !text.trim().is_empty() => Before::Diff(text),
+                // The copy is there and the tree matches it: the write changed nothing. An empty
+                // diff is the honest answer, and the caller draws no rows for it.
+                Ok(_) => Before::Diff(String::new()),
+                Err(_) => Before::Unknown,
+            },
+            Err(_) => Before::Unknown,
+        }
+    }
+
+    /// Whether a snapshot holds `rel`: `ls-tree` prints the entry when it does.
+    ///
+    /// A non-zero exit is git failing, not a missing path — `cat-file -e` cannot tell those apart,
+    /// and reading a broken store as "the file was new" is exactly the false all-green this
+    /// distinction exists to prevent.
+    fn copied(&self, dir: &Path, commit: &str, rel: &str) -> Result<bool, String> {
+        let out = git(
+            &self.store(),
+            dir,
+            None,
+            &["ls-tree", "-z", commit, "--", rel],
+        )
+        .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(!out.stdout.is_empty())
     }
 
     // ------------------------------------------------------------------
@@ -2177,6 +2289,135 @@ mod tests {
 
         cp.restore(&work.0, "1", None, false).expect("restore");
         assert_eq!(fs::read_to_string(&file).unwrap(), "keep = 1\n");
+    }
+
+    /// `#1611`: the rows a `write_file` draws. A file that did not exist is a file of additions —
+    /// and the store is what says it did not exist, not the renderer's optimism.
+    #[test]
+    fn a_file_the_snapshot_never_held_is_all_additions() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("before-new");
+        // A snapshot of the project that has no `b.txt` in it: the write creates the file.
+        fs::write(work.0.join("a.txt"), "x\n").unwrap();
+        assert!(cp.capture_file(&work.0.join("a.txt"), "before write_file"));
+
+        let file = work.0.join("b.txt");
+        fs::write(&file, "one\ntwo\n").unwrap();
+        let before = cp.before_write(&file);
+        assert_eq!(before, Before::Absent, "{before:?}");
+
+        let rows = crate::diff::of_write(
+            r#"{"path":"b.txt","content":"one\ntwo\n"}"#,
+            &Before::Absent,
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.kind == crate::diff::Kind::Add));
+        assert_eq!(rows[0].new, Some(1));
+        assert_eq!(rows[1].text, "two");
+        assert_eq!(crate::diff::label(&rows), "+2 \u{2212}0");
+    }
+
+    /// The half that matters: an overwrite is a *diff*. The before-copy is in the store, the diff
+    /// is the store's own, and the removals survive all the way to the row a surface draws. A
+    /// rewrite drawn as "all added" is the lie this issue is about.
+    #[test]
+    fn a_rewrite_is_a_diff_with_its_removals() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("before-rewrite");
+        let file = work.0.join("index.html");
+        fs::write(&file, "<h1>old</h1>\n<p>gone</p>\n").unwrap();
+        assert!(cp.capture_file(&file, "before write_file"));
+        fs::write(&file, "<h1>new</h1>\n<p>kept</p>\n").unwrap();
+
+        let before = cp.before_write(&file);
+        let Before::Diff(ref text) = before else {
+            panic!("the store held a copy: {before:?}");
+        };
+        assert!(text.contains("-<h1>old</h1>"), "{text}");
+
+        let rows = crate::diff::of_write(
+            r#"{"path":"index.html","content":"<h1>new</h1>\n<p>kept</p>\n"}"#,
+            &before,
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.kind == crate::diff::Kind::Remove && row.text == "<h1>old</h1>"),
+            "the line the write destroyed is in the drawing: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.kind == crate::diff::Kind::Add && row.text == "<h1>new</h1>"),
+            "the line the write created is in the drawing: {rows:?}"
+        );
+        let (added, removed) = crate::diff::change(&rows);
+        assert!(added > 0 && removed > 0, "{added} added, {removed} removed");
+    }
+
+    /// `#1611`: an empty store is an answer, not a shrug.
+    ///
+    /// `take` stages the whole project, so a store with no snapshot in it staged nothing when this
+    /// call's own capture ran — and a file the store would have staged, that is not there now, was
+    /// not there then. The write created the file, and its rows are additions.
+    ///
+    /// This test asserted the *opposite* until a real run happened: the first live `write_file` in
+    /// a fresh workspace drew no diff and a sentence about "what it replaced", with a green suite,
+    /// because the suite was checking the behaviour I had written rather than the one the issue
+    /// asks for. The assertion was the bug.
+    #[test]
+    fn a_first_write_in_a_fresh_project_is_all_additions() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("before-fresh");
+        let file = work.0.join("index.html");
+        fs::write(&file, "<h1>hi</h1>\n").unwrap();
+
+        let before = cp.before_write(&file);
+        assert_eq!(before, Before::Absent, "{before:?}");
+
+        let rows = crate::diff::of_write(
+            r#"{"path":"index.html","content":"<h1>hi</h1>\n"}"#,
+            &before,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, crate::diff::Kind::Add);
+        assert_eq!(crate::diff::label(&rows), "+1 \u{2212}0");
+    }
+
+    /// The reading the empty store cannot make: a path the store deliberately ignores could have
+    /// been there all along, so nothing is claimed about it.
+    #[test]
+    fn a_path_the_store_ignores_stays_unknown() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("before-ignored");
+        let file = work.0.join("lib.so");
+        fs::write(&file, "binary").unwrap();
+        assert_eq!(cp.before_write(&file), Before::Unknown);
+    }
+
+    /// A store that is switched off knows nothing, and says so rather than answering with the
+    /// empty store's "nothing was there".
+    #[test]
+    fn a_store_that_is_off_claims_nothing() {
+        let work = Temp::new("before-off");
+        let cfg = CheckpointsConfig {
+            enabled: false,
+            max_snapshots: 20,
+            max_total_size_mb: 0,
+            max_file_size_mb: 10,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        let cp = Checkpoints::new(&cfg, work.0.join(".store"), work.0.clone());
+        let file = work.0.join("d.txt");
+        fs::write(&file, "hello\n").unwrap();
+        assert_eq!(cp.before_write(&file), Before::Unknown);
     }
 
     /// One snapshot per directory per model round: five edits in one reply are one checkpoint,

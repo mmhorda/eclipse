@@ -13,6 +13,7 @@
 
 use crate::app::{apply_model, apply_reasoning_on, apply_setting, AppState, Stopped};
 use eclipse_core::commands::{self, Command, Front};
+use eclipse_core::maintenance;
 
 /// What a served command answers with: the row, whether it is a refusal, and whether the page
 /// should forget the session it is holding (only `/new` does).
@@ -24,6 +25,22 @@ pub struct Answer {
     /// `Some` when the answer changed `/yolo`, so the page can paint the state the server is in
     /// rather than remembering what was typed (#285). `None` is "nothing to say about it".
     pub yolo: Option<bool>,
+    /// `Some` when the verb changes the machine and must be confirmed first (`#1612`, `#1613`):
+    /// the page draws a card, and the press — not the line that was typed — is what queues it.
+    pub confirm: Option<Confirm>,
+}
+
+/// A confirm card's authorisation (`#1612`, `#1613`).
+///
+/// The token is minted here and spent by `POST /api/maintenance/<token>`, so the request that asks
+/// does nothing, and the request that acts is the one the person pressed. Sixteen bytes, like the
+/// Telegram lane's press tokens: the token is the only thing between a stranger with the dashboard
+/// open and a button that restarts a production gateway.
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    pub token: String,
+    /// `restart` or `upgrade` — what the press does, for the page's row.
+    pub verb: String,
 }
 
 impl Answer {
@@ -33,6 +50,7 @@ impl Answer {
             refused: false,
             clear_session: false,
             yolo: None,
+            confirm: None,
         }
     }
 
@@ -42,6 +60,22 @@ impl Answer {
             refused: true,
             clear_session: false,
             yolo: None,
+            confirm: None,
+        }
+    }
+
+    /// An answer that asks before it acts: the words are the answer, and the card under them is the
+    /// question.
+    fn asking(text: impl Into<String>, token: String, verb: &str) -> Self {
+        Self {
+            text: text.into(),
+            refused: false,
+            clear_session: false,
+            yolo: None,
+            confirm: Some(Confirm {
+                token,
+                verb: verb.to_string(),
+            }),
         }
     }
 }
@@ -186,6 +220,7 @@ pub async fn serve(
             refused: false,
             clear_session: true,
             yolo: None,
+            confirm: None,
         },
         "/id" => Answer::said(match session.filter(|s| !s.is_empty()) {
             Some(id) => id.to_string(),
@@ -209,6 +244,24 @@ pub async fn serve(
                 Err((_, why)) => Answer::refused(why),
             },
         },
+        // `#1613`: the gateway serving this page. The answer *is* the card — the cost, then what it
+        // means here — and nothing is queued by the request that asks: the press is what acts, so
+        // the turn that typed the word has already ended by the time the unit starts.
+        "/restart" => maintenance_card(st, Front::Web, maintenance::Verb::Restart),
+        // `#1612`: the read half takes no card and no lock (`--check` deliberately does not take
+        // one), so asking mid-turn is not a conflict. The apply half asks the same question the
+        // restart does, with the difference this surface has to say out loud.
+        "/upgrade" if arg.trim() == "check" => {
+            let bin = maintenance::binary(&eclipse_core::config::process_env);
+            match maintenance::check(&bin) {
+                Ok(said) => Answer::said(said),
+                Err(why) => Answer::refused(format!("{why:#}")),
+            }
+        }
+        "/upgrade" if arg.trim().is_empty() => {
+            maintenance_card(st, Front::Web, maintenance::Verb::Upgrade)
+        }
+        "/upgrade" => Answer::refused("/upgrade takes `check`, or nothing".to_string()),
         // `#172`: a goal is a row the runtime judges at the end of every turn, so the gateway can
         // carry it with the tab closed — the sweeper starts the next turn when the row says
         // another one is owed.
@@ -406,6 +459,27 @@ pub async fn serve(
             front.place()
         )),
     }
+}
+
+/// The confirm card for a maintenance verb (`#1612`, `#1613`): what it costs, what it means on this
+/// front, and a token the page turns into a button.
+///
+/// The cost is the dashboard's own live runs — the store this process serves. Counting every
+/// profile's would name turns this gateway is not about to drop, which is a worse number than a
+/// smaller true one.
+fn maintenance_card(st: &AppState, front: Front, verb: eclipse_core::maintenance::Verb) -> Answer {
+    let runs = eclipse_core::session::held_locks(st.store.dir());
+    let cost = maintenance::cost(verb, &runs);
+    let Some(token) = st.ask_maintenance(verb.word()) else {
+        return Answer::refused(format!(
+            "{cost}\nno token could be minted, so nothing was asked and nothing was queued"
+        ));
+    };
+    Answer::asking(
+        format!("{cost}\n{}", maintenance::meaning(front, verb)),
+        token,
+        verb.word(),
+    )
 }
 
 /// `/set <key> <value>`: the key, then everything after it. Split at the first space, not the last,
@@ -968,6 +1042,86 @@ mod tests {
             2,
             "the judge is still named with the switch on"
         );
+    }
+
+    /// `#1613`: `/restart` on the dashboard is a card, and the line that draws it does nothing —
+    /// no unit is queued by the request, and only the token the card carries can queue one. That is
+    /// what "answer first, act second" means where the browser drives: the turn that typed the word
+    /// has ended before anything can move.
+    #[tokio::test]
+    async fn a_restart_from_the_page_is_a_card_and_the_token_is_the_door() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let st = AppState::new(
+            None,
+            store,
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+        let restart = eclipse_core::commands::lookup("/restart").expect("the table has it");
+        let answer = serve(&st, Front::Web, restart, "", None, None).await;
+        assert!(!answer.refused, "{}", answer.text);
+        let confirm = answer.confirm.expect("a card, not a silent restart");
+        assert_eq!(confirm.verb, "restart");
+        assert!(
+            answer.text.contains("restarting the gateway"),
+            "{}",
+            answer.text
+        );
+        assert!(
+            answer.text.contains("no turn is live"),
+            "it states the cost: {}",
+            answer.text
+        );
+        assert!(
+            answer.text.contains("this page reconnects by itself"),
+            "it says what this front means: {}",
+            answer.text
+        );
+        assert_eq!(
+            confirm.token.len(),
+            32,
+            "sixteen bytes, like the lane's press tokens"
+        );
+        // Spent once. A card answerable twice is a card that can restart twice.
+        assert!(st.take_maintenance(&confirm.token).is_some());
+        assert!(st.take_maintenance(&confirm.token).is_none());
+    }
+
+    /// `#1612`: the apply half asks, and says the one thing this surface owes — the page keeps the
+    /// build it was served with until it is reloaded.
+    #[tokio::test]
+    async fn an_upgrade_from_the_page_asks_and_names_what_this_front_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = eclipse_core::session::SessionStore::new(dir.path().join("sessions"));
+        let st = AppState::new(
+            None,
+            store,
+            "small".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        );
+        let upgrade = eclipse_core::commands::lookup("/upgrade").expect("the table has it");
+        let answer = serve(&st, Front::Web, upgrade, "", None, None).await;
+        let confirm = answer.confirm.expect("the apply half asks");
+        assert_eq!(confirm.verb, "upgrade");
+        assert!(
+            answer.text.contains("this page keeps the old build"),
+            "{}",
+            answer.text
+        );
+        assert!(
+            !answer.text.contains("dropped"),
+            "an upgrade waits, it does not drop: {}",
+            answer.text
+        );
+        // A word that is not `check` is refused, and refused by name.
+        let refused = serve(&st, Front::Web, upgrade, "now please", None, None).await;
+        assert!(refused.refused);
+        assert!(refused.confirm.is_none(), "a refusal draws no button");
     }
 
     /// `#1463`: `0` is not a window. The endpoint stated none, and a bare `0` under `context:`

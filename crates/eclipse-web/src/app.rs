@@ -270,6 +270,33 @@ struct WaitingQuestion {
     reply: oneshot::Sender<eclipse_core::question::Answer>,
 }
 
+/// `#1612`, `#1613`: mint and spend the token behind a maintenance confirm card.
+///
+/// A token is minted when the verb is typed and spent by the press, never by the typed line — which
+/// is what makes "answer first, act second" a structural fact on this front rather than a habit:
+/// `verb::serve` has no way to queue anything, and the only caller that can is the route below.
+impl AppState {
+    /// Mint a card's token, or `None` when the source of randomness fails — in which case no card is
+    /// drawn at all, because a button nobody can authorise is worse than a refusal.
+    pub(crate) fn ask_maintenance(&self, verb: &str) -> Option<String> {
+        let token = eclipse_core::token::random_hex(16).ok()?;
+        self.maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), verb.to_string());
+        Some(token)
+    }
+
+    /// Spend it. `None` for a token that was never minted, already spent, or minted by a process
+    /// that has since restarted — the page says the card is no longer live, and nothing is done.
+    pub(crate) fn take_maintenance(&self, token: &str) -> Option<String> {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(token)
+    }
+}
+
 /// Questions waiting for an answer (`#714`).
 ///
 /// The same bookkeeping as [`Approvals`], and for the same reason: one entry per open card, removed
@@ -818,6 +845,10 @@ pub struct AppState {
     approvals: Approvals,
     /// `#714`: the questions a run is stopped on.
     questions: Questions,
+    /// `#1612`, `#1613`: the confirm cards `/restart` and `/upgrade` draw, by token. Same
+    /// bookkeeping as [`Questions`] — one entry per card, spent by the press and by nothing else —
+    /// and a map of its own because the value is a verb, not a bool or a label.
+    maintenance: Mutex<HashMap<String, String>>,
     /// Running chats by run id, so `POST /api/runs/:id/cancel` (or a closed browser
     /// connection) can stop one. Removed when the run ends. Each entry carries the session it is
     /// running for, because `/stop` is typed into a transcript and names no run id (`#645`).
@@ -901,6 +932,11 @@ pub struct AppState {
     /// `#1324`: the lanes this process started, each recording its own health where it runs. Empty
     /// on a dashboard with no adapter, which the page draws as "no lanes" rather than as silence.
     pub lanes: Arc<crate::status::Lanes>,
+    /// `#1611`: the checkpoint store the run's own snapshots land in, so a `write_file` row can be
+    /// drawn as the diff it really was. `None` when the config has the net off, in which case a
+    /// write draws its preview and claims no diff — the store is the only thing that can say
+    /// whether a file existed before the call.
+    pub checkpoints: Option<Arc<eclipse_core::checkpoints::Checkpoints>>,
 }
 
 impl AppState {
@@ -915,6 +951,11 @@ impl AppState {
         // `#825`: read before the agent moves into the struct, so the card's ceiling is the one the
         // process runs on rather than a constant the dashboard keeps for itself.
         let approval_timeout = agent.as_ref().and_then(|a| a.approval_timeout());
+        // `#1611`: the same store the run's own snapshots are written into. Read off the agent's
+        // registry so the two cannot be different stores, and `None` when the net is off.
+        let checkpoints = agent
+            .as_ref()
+            .and_then(|agent| agent.tools().checkpoints().cloned());
         let runtime = RwLock::new(Runtime {
             agent: agent.clone(),
             bots: Arc::new(crate::bots::Bots::empty()),
@@ -928,6 +969,7 @@ impl AppState {
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
             approvals: Approvals::default(),
             questions: Questions::default(),
+            maintenance: Mutex::default(),
             cancels: Mutex::default(),
             hubs: Mutex::default(),
             // The dashboard decides its policy per call through `WebApprover`, so it starts at
@@ -958,6 +1000,7 @@ impl AppState {
             // reports uptime and nothing else — which is true of a test.
             life: Arc::new(crate::status::Life::now()),
             lanes: Arc::new(crate::status::Lanes::default()),
+            checkpoints,
         }
     }
 
@@ -1307,6 +1350,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/reasoning", get(read_reasoning).post(choose_reasoning))
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
+        // `#1612`, `#1613`: the press under a `/restart` or `/upgrade` card. The token is the
+        // consent — the line that was typed minted it and could not spend it.
+        .route("/api/maintenance/:token", post(decide_maintenance))
         .route("/api/questions/:id", post(answer_question))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/steer", post(steer_run))
@@ -4265,6 +4311,9 @@ async fn get_session(
                                 "phrase": phrase.words,
                                 // The one argument worth its own block (a command), whole.
                                 "block": phrase.block,
+                                // `#1611`: the file a write is writing, or the code a program is
+                                // running, clipped — a screen draws it, a text lane does not.
+                                "preview": phrase.preview,
                                 "state": state.as_str(),
                                 // `#1155`: the placeholder is drawn on no surface — the page reads
                                 // `""` as "no face", which is the terminal's choice too.
@@ -4286,7 +4335,12 @@ async fn get_session(
                                             calls::Outcome::Failed | calls::Outcome::Refused
                                         ),
                                     ));
-                                if let Some(change) = calls::change(&c.function.name, text) {
+                                if let Some(change) = calls::change(
+                                    &c.function.name,
+                                    &c.function.arguments,
+                                    text,
+                                    st.checkpoints.as_deref(),
+                                ) {
                                     row["change"] = serde_json::to_value(change)
                                         .unwrap_or(serde_json::Value::Null);
                                 }
@@ -7945,11 +7999,79 @@ fn notice_stream(answer: Answer) -> EventStream {
                 // `#285`: the page paints the switch from the server's state, never from what was
                 // typed — a tab that echoed the word it sent would show "on" after a refusal.
                 "yolo": answer.yolo,
+                // `#1612`, `#1613`: the press that authorises it. The page draws the card; this
+                // frame is the only way it learns the token, and the answer above is the only
+                // thing that happens until the person presses.
+                "confirm": answer.confirm.map(|c| json!({
+                    "token": c.token,
+                    "verb": c.verb,
+                })),
             }),
         )),
         Ok(sse("done", json!({}))),
     ];
     Sse::new(stream::iter(events).boxed())
+}
+
+/// What a maintenance card POSTs back (`#1612`, `#1613`): `{"answer": "yes"}` or `{"answer": "no"}`.
+#[derive(Debug, serde::Deserialize)]
+struct MaintenanceAnswer {
+    answer: String,
+}
+
+/// `POST /api/maintenance/:token` — the press (`#1612`, `#1613`).
+///
+/// The token is spent here and nowhere else, which is what makes the card the consent rather than
+/// the line that was typed: `/restart` cannot queue anything, and this route cannot be reached
+/// without a token that a card minted. A "no" spends it too — a card answerable twice is a card
+/// that can restart twice.
+///
+/// The unit is queued on the blocking pool because `systemd-run` is a fork, and the answer is the
+/// line the page shows in place of the card.
+async fn decide_maintenance(
+    State(st): State<Shared>,
+    Path(token): Path<String>,
+    Json(req): Json<MaintenanceAnswer>,
+) -> Response {
+    use eclipse_core::maintenance;
+    let Some(word) = st.take_maintenance(&token) else {
+        return error(
+            StatusCode::GONE,
+            "this card is no longer live — the gateway may have restarted since; ask again",
+        )
+        .into_response();
+    };
+    if req.answer != "yes" {
+        return Json(json!({
+            "text": "cancelled — nothing was queued, and the gateway is unchanged",
+        }))
+        .into_response();
+    }
+    let Some(verb) = maintenance::Verb::from_word(&word) else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("unknown maintenance verb `{word}`"),
+        )
+        .into_response();
+    };
+    let Some(state) = eclipse_core::config::state_dir(&eclipse_core::config::process_env) else {
+        return Json(json!({
+            "text": "this box has no state directory, so there is nowhere to leave the answer",
+        }))
+        .into_response();
+    };
+    let bin = maintenance::binary(&eclipse_core::config::process_env);
+    let who = maintenance::Who::new(eclipse_core::commands::Front::Web);
+    let queued = blocking(move || maintenance::queue(&state, &bin, verb, &who)).await;
+    let text = match queued {
+        Some(Ok(unit)) => format!(
+            "queued as {unit} — {}",
+            maintenance::meaning(eclipse_core::commands::Front::Web, verb)
+        ),
+        Some(Err(why)) => format!("{why}"),
+        None => "the queueing task did not answer; nothing may have been queued".to_string(),
+    };
+    Json(json!({ "text": text })).into_response()
 }
 
 /// Streams agent progress as server-sent events: `session`, then `md` (the assistant's text
@@ -8215,6 +8337,8 @@ async fn chat(
     let mut ctx = RenderCtx {
         turn: MdTurn::default(),
         files: HashMap::new(),
+        writes: HashMap::new(),
+        checkpoints: st.checkpoints.clone(),
         rail: agent.context_reading(None),
         report: agent.reasoning_report(),
         plan_store: st.store.clone(),
@@ -8283,6 +8407,13 @@ struct RenderCtx {
     /// `#812`: the file each call produced, by call id. The result event carries no arguments, so
     /// the path is remembered when the call arrives and answered with when the result does.
     files: HashMap<String, String>,
+    /// `#1611`: the arguments of each `write_file` that has not reported yet, by call id. Same
+    /// reason as `files`: the result event is the path and the byte count, and the file itself is
+    /// only in the call.
+    writes: HashMap<String, String>,
+    /// `#1611`: the store that can say what a written path held before the call. `None` on a
+    /// dashboard whose config has the net off — then a write draws its preview and no diff.
+    checkpoints: Option<Arc<eclipse_core::checkpoints::Checkpoints>>,
     rail: Reading,
     report: eclipse_core::reasoning::InForce,
     plan_store: eclipse_core::session::SessionStore,
@@ -8294,6 +8425,8 @@ impl RenderCtx {
         let Self {
             turn,
             files,
+            writes,
+            checkpoints,
             rail,
             report,
             plan_store,
@@ -8315,6 +8448,12 @@ impl RenderCtx {
                 if let Some(path) = calls::deliverable(&name, &arguments) {
                     files.insert(call_id.clone(), path);
                 }
+                // `#1611`: the arguments are remembered for a `write_file`, because its result
+                // carries the path and the byte count but not the file itself — and the diff a row
+                // draws is computed from what the model wrote.
+                if name == "write_file" {
+                    writes.insert(call_id.clone(), arguments.clone());
+                }
                 Frame::new(
                     "tool_call",
                     json!({
@@ -8323,6 +8462,7 @@ impl RenderCtx {
                         "arguments": arguments,
                         "phrase": phrase.words,
                         "block": phrase.block,
+                        "preview": phrase.preview,
                         "icon": phrase.icon,
                     }),
                 )
@@ -8358,8 +8498,15 @@ impl RenderCtx {
                     // under the call, so the two surfaces cannot describe one result twice.
                     "verdict": eclipse_core::present::verdict(&name, &output, is_error),
                     // `#656`: the parse, so the live row and the reloaded row draw the same
-                    // rows. `null` for a result that is not an edit.
-                    "change": calls::change(&name, &output),
+                    // rows. `null` for a result that is not an edit. `#1611`: a write's rows come
+                    // from its arguments and the store's before-copy, which is why the arguments
+                    // were remembered when the call arrived.
+                    "change": calls::change(
+                        &name,
+                        writes.get(&call_id).map(String::as_str).unwrap_or_default(),
+                        &output,
+                        checkpoints.as_deref(),
+                    ),
                     // `#812`: the file this call produced, when it produced one and the call
                     // worked. A failed write offers nothing: "here is your file" over a
                     // refusal is a lie told with confidence.
@@ -8939,6 +9086,73 @@ mod tests {
             )
             .with_config_path(config, None),
         )
+    }
+
+    /// `#1613`: a card's token is the only door. A press that names none that is live does nothing
+    /// at all and says so — this is what a page that reloaded, or a gateway that restarted between
+    /// the card and the press, actually sees.
+    #[tokio::test]
+    async fn a_maintenance_press_without_a_live_token_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), false);
+        let gone = decide_maintenance(
+            State(st.clone()),
+            Path("0123456789abcdef".to_string()),
+            Json(MaintenanceAnswer {
+                answer: "yes".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(gone.status(), StatusCode::GONE);
+        let said = body_text(gone).await;
+        assert!(said.contains("no longer live"), "{said}");
+    }
+
+    /// `#1613`: a cancel spends the token and queues nothing — the answer says so in the same words
+    /// the card promised, and the card cannot be pressed a second time.
+    #[tokio::test]
+    async fn cancelling_a_maintenance_card_queues_nothing_and_spends_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), false);
+        let token = st.ask_maintenance("restart").expect("a token");
+        let answered = decide_maintenance(
+            State(st.clone()),
+            Path(token.clone()),
+            Json(MaintenanceAnswer {
+                answer: "no".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        let body = body_text(answered).await;
+        assert!(body.contains("cancelled"), "{body}");
+        assert!(body.contains("gateway is unchanged"), "{body}");
+        assert!(
+            st.take_maintenance(&token).is_none(),
+            "a cancel is an answer, and an answer spends the card"
+        );
+    }
+
+    /// `#1612`, `#1613`: the page half of the contract, asserted on the shipped file the way the
+    /// other page tests are. Three pieces: the card exists, an SSE drop paints `restarting` instead
+    /// of a dead tab, and the page comes back by itself — polling `/healthz` rather than reloading,
+    /// because a reload would lose the transcript.
+    #[test]
+    fn the_page_draws_the_card_and_waits_out_a_restart() {
+        assert!(INDEX_HTML.contains("function maintenanceCard(text, confirm)"));
+        assert!(INDEX_HTML.contains("post('/api/maintenance/' + encodeURIComponent(confirm.token)"));
+        assert!(INDEX_HTML.contains("the gateway is restarting — waiting for it to come back"));
+        assert!(INDEX_HTML.contains("fetch('/healthz', { cache: 'no-store' })"));
+        assert!(INDEX_HTML.contains("this page reconnected by itself"));
+        // An interrupted run is named as interrupted, never as lost and never left answering.
+        assert!(INDEX_HTML.contains("interrupted by the ' + verb"));
+        // And the cards the dead process left stop looking answerable, both kinds: a button that
+        // can only return `no longer live` is the defect, not the refusal it eventually sends.
+        assert!(INDEX_HTML.contains("function staleCards(why)"));
+        assert!(INDEX_HTML.contains("staleCards('the ' + verb + ' went ahead"));
+        assert!(INDEX_HTML.contains("for (const [id, p] of pendingQuestions)"));
+        // And the end of the dead stream must not wipe the line that explains the wait.
+        assert!(INDEX_HTML.contains("!retainLine && !gatewayRestarting"));
     }
 
     /// The response body as text: the refusals are read by a person, so what they say is tested.
@@ -10443,11 +10657,11 @@ mod tests {
         // remove, which are the only writes the file pane has and are behind their own key.
         assert_eq!(
             page.matches("await post(").count(),
-            20,
+            21,
             "model, reasoning, settings, context, approval, chat, cancel, steer, logout, the \
              session writes, the bot writes, the flare cancel, the question answer, the task \
-             kill, the panel row's stop, the three route writes (add, edit, test), and the pane's \
-             upload and remove"
+             kill, the panel row's stop, the three route writes (add, edit, test), the pane's \
+             upload and remove, and the one write that acts on a confirmation (`#1612`, `#1613`)"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         // The pane is its own script block, so it carries its own copy of the helper — and the same
@@ -11694,8 +11908,9 @@ mod tests {
             "a write that did not land says so rather than nothing"
         );
         assert!(
-            page.contains("if (!retainLine) status.textContent = '';"),
-            "the end of the stream must not wipe a line that is newer than the run"
+            page.contains("if (!retainLine && !gatewayRestarting) status.textContent = '';"),
+            "the end of the stream must not wipe a line that is newer than the run — and when the \
+             gateway died mid-run that line is the one explaining the wait (`#1613`)"
         );
         assert!(
             page.contains("case 'done':"),
@@ -13328,8 +13543,9 @@ mod tests {
         );
         assert_eq!(
             INDEX_HTML.matches("p.stop();").count(),
-            2,
-            "a resolved card stops its clock"
+            4,
+            "every way out of a card stops its clock: resolved, resolved, and both kinds when the \
+             gateway that asked is being replaced (`#1613`)"
         );
     }
 
@@ -14509,6 +14725,91 @@ mod tests {
         assert!(
             INDEX_HTML.contains("m.reasoning_content"),
             "a reloaded session shows the reasoning it stored"
+        );
+    }
+
+    /// `#1611`: a fold announces itself, and only the newest previewable row is open.
+    ///
+    /// A `<details>` whose marker this page hides for typography is a row nobody knows they can
+    /// open — and the page's only other hint was a long user turn's `click to read`, which a
+    /// 421-line file never had. Both kinds of fold carry the panel's own caret, and a fold that is
+    /// repainted (the thinking header, on every fragment) keeps it.
+    #[test]
+    fn the_page_marks_its_folds_and_opens_only_the_newest() {
+        for needle in [
+            "function caretSpan",
+            "function syncCaret",
+            "caret.textContent = el.open ? '▾' : '▸'",
+            "line.append(caretSpan(), mark, face, phrase, verdict, count)",
+            "summary.append(caretSpan(), head)",
+            "el.addEventListener('toggle', () => syncCaret(el))",
+            "function openNewest",
+            "openNewest(el);",
+            "const DIFF_ROWS = 24;",
+            "more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines'",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page draws {needle}");
+        }
+        assert!(
+            !INDEX_HTML.contains("body.parentElement.querySelector('summary').textContent"),
+            "the thinking header is repainted without erasing its caret"
+        );
+    }
+
+    /// `#1611`: the placeholder is a clock, and it can die.
+    ///
+    /// The clock is a character count and elapsed time — never the arguments (`#166` removed the
+    /// JSON for a reason, and a count is not a reversal of it). The teardown is the half that was
+    /// missing entirely: nulling the pointer left the node standing, so a turn that streamed
+    /// arguments and then ended without dispatching that call left `→ working out a tool call…` on
+    /// screen forever. That is exactly the `ThinksAloud` shape above.
+    #[test]
+    fn the_composing_placeholder_counts_and_is_torn_down() {
+        for needle in [
+            "function composingText",
+            "chars · ' + seconds + 's'",
+            "composingChars += (data.json || '').length;",
+            "function dropComposing",
+            "composing.remove();",
+            // The write's own content is its own field, never the command block.
+            "if (c.preview) el.append(previewBox(c.preview, null));",
+            "function notePreview",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page has {needle}");
+        }
+        assert!(
+            !INDEX_HTML.contains("composing.textContent += data.json"),
+            "the arguments stay off the screen"
+        );
+        assert!(
+            !INDEX_HTML.contains("thinking = null; composing = null;"),
+            "a pointer nulled without removing its node is the placeholder that never dies"
+        );
+        let calls = INDEX_HTML.matches("dropComposing();").count();
+        assert!(
+            calls >= 4,
+            "every block boundary drops it — endBlocks, delta, md, message: {calls}"
+        );
+    }
+
+    /// `#1611`: the row does not draw the same content twice.
+    ///
+    /// A `write_file`'s `arguments` *are* the file, so once the preview is under the row the raw
+    /// JSON is that content again — escaped, and one 10 kB line that made the row it belonged to
+    /// unreadable. The fold body is kept for every call that has no preview (`shell`'s flags are
+    /// how a failed call is understood), which is the `if (!c.preview)` this pins.
+    #[test]
+    fn a_row_with_a_preview_does_not_also_draw_the_raw_arguments() {
+        assert!(
+            INDEX_HTML.contains(
+                "if (!c.preview) {\n      const body = document.createElement('pre');\n      body.className = 'args';"
+            ),
+            "the raw arguments are drawn only for a call with no preview"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("body.className = 'args';").count(),
+            1,
+            "one place appends the fold body"
         );
     }
 

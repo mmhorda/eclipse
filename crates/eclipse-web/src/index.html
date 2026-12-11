@@ -714,6 +714,13 @@
   details.msg > summary { cursor:pointer; padding:6px 12px; list-style:none; }
   details.msg > summary::-webkit-details-marker { display:none; }
   details.msg > summary::marker { content:''; }
+  /* `#1611`: a fold has to say it can open. The marker is hidden above for the transcript's own
+     typography, and the only other hint on the page was a long user turn's `· 2907 chars — click
+     to read`; a 421-line file said nothing at all. `▸` closed, `▾` open — the same glyph the
+     panel's own sections use (`.phead .mark::before`). */
+  details.msg > summary .caret { flex:none; color:var(--faint); margin-right:1px; }
+  details.msg > summary:hover .caret { color:var(--dim); }
+  details.msg > summary .head { white-space:nowrap; }
   details.msg > summary:hover { color:var(--fg); }
   details.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; }
   details.reasoning > summary { font-style:normal; }
@@ -766,6 +773,10 @@
   details.tool .diff .ctx { color:var(--dim); }
   details.tool .diff .sep { color:var(--faint); }
   details.tool .change { color:var(--dim); }
+  /* `#1611`: a row's diff is capped, and the cap is a count rather than a silent cut — the same
+     bargain the terminal's `… N more` row strikes. */
+  details.tool .diff .more { margin-top:2px; padding:4px 8px 6px; border-top:1px solid var(--line);
+    color:var(--faint); }
   #thinkbar { padding:8px 20px 0; }
   #thinkbar[hidden] { display:none; }
   #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
@@ -1536,6 +1547,9 @@
   // pane only while it still owns it — the same ownership rule `loadSession` uses for a stored
   // transcript (`#1156`).
   let streaming = null;
+  // `#1613`: a restart was queued and this page is waiting for the gateway to answer again. The
+  // status line belongs to that wait, so the end of the interrupted stream must not wipe it.
+  let gatewayRestarting = false;
   // `#1485`: whether the status line was last written by the memory write rather than by the run.
   // The write can land after the run's own `done` — a retain is handed to its own task — so the end
   // of the stream must not clear a line that is newer than the run.
@@ -1554,6 +1568,11 @@
   let deferredLine = null; // a `/` line whose echo waits for the server's answer (#254)
   let thinking = null; // reasoning block currently being filled by `reasoning` events
   let composing = null; // tool block whose arguments are still arriving
+  // `#1611`: what has arrived of those arguments, and since when. The payload itself is never
+  // drawn (`#166`), but how much of it there is and how long it has been coming is the only honest
+  // thing a placeholder can say before the call has a name.
+  let composingChars = 0;
+  let composingSince = 0;
   // `#1020`: what has arrived of the reply being streamed, and the span showing the line that
   // has not closed yet. `mdSoFar` is the whole segment (the fence count needs it); `mdFences`
   // is how many ``` markers are in it, recomputed on the deltas that carry one.
@@ -1565,11 +1584,40 @@
   // finished reasoning block never collects the reply that follows it.
   function endBlocks() {
     thinking = null;
-    composing = null;
+    dropComposing();
     live = null;
     // `#1020`: a block that ends takes its unfinished line with it, so a tool-call turn cannot
     // leave a fragment of prose standing above the call.
     mdTailReset();
+  }
+
+  // `#1611`: the placeholder has to be able to die, and it takes its node with it.
+  //
+  // `endBlocks` and the three text cases used to null the pointer and leave the node on screen, so
+  // a turn that started arguments and then ended without that call ever being dispatched — a
+  // cancel, an `error`, a truncated stream, or a provider that streams arguments and then a plain
+  // reply — left `→ working out a tool call…` standing there forever, looking exactly like a
+  // wedged agent. `replaceWith` on the following `tool_call` was the only thing that ever cleared
+  // it, and a turn with no such call has none.
+  function dropComposing() {
+    if (composing) {
+      composing.remove();
+      composing = null;
+    }
+  }
+
+  // `#1611`: what the placeholder says while a call is being written. A count of characters and a
+  // clock, not the arguments: `#166` removed the wall of JSON for a reason, and neither of these
+  // is a byte of it.
+  function composingText() {
+    const seconds = Math.max(0, Math.round((Date.now() - composingSince) / 1000));
+    return '→ working out a tool call… ' + humanChars(composingChars) + ' chars · ' + seconds + 's';
+  }
+
+  // `13.2k`, not `13208`: past the first decimal the digits are noise in a line that changes
+  // several times a second.
+  function humanChars(n) {
+    return n < 1000 ? String(n) : (n / 1000).toFixed(1) + 'k';
   }
 
   // Who owns the scroll (#339). The pane followed the run unconditionally — nine call sites each
@@ -1764,6 +1812,12 @@
   function clearLog() {
     stopMedia(log);
     log.textContent = '';
+    // `#1611`: the pointers name nodes that no longer exist. A `composing` left over from a run
+    // this pane stopped watching would be `replaceWith`'d by the next `tool_call` — on a detached
+    // node, so the new call would never appear.
+    composing = null;
+    live = null;
+    thinking = null;
     noteThinking();
     // An empty pane is one the reader is at the bottom of, whatever they were reading before.
     pinned = true;
@@ -1772,11 +1826,44 @@
   }
 
   function thinkingHeader(body) {
+    const el = body.parentElement;
     const text = body.textContent;
     const n = text ? text.split('\n').length : 0;
-    body.parentElement.querySelector('summary').textContent =
-      '💭 Thinking · ' + n + (n === 1 ? ' line' : ' lines');
+    // `#1611`: the summary is a caret and a head, so a repaint of the count must not take the
+    // caret with it — `textContent` on the summary itself did exactly that.
+    const head = el && el.querySelector('summary .head');
+    if (head) head.textContent = '💭 Thinking · ' + n + (n === 1 ? ' line' : ' lines');
+    if (el) syncCaret(el);
   }
+
+  // `#1611`: the mark that says a row folds, and which way it is. A `<details>` with its marker
+  // hidden is a row nobody knows they can open.
+  function caretSpan() {
+    const caret = document.createElement('span');
+    caret.className = 'caret';
+    caret.textContent = '▸';
+    return caret;
+  }
+
+  function syncCaret(el) {
+    const caret = el && el.querySelector('summary .caret');
+    if (caret) caret.textContent = el.open ? '▾' : '▸';
+  }
+
+  // One row open at a time (`#1611`). A turn with fifteen writes must not be a wall, and the call
+  // being waited on must not need a click: the newest previewable row opens, and every older one
+  // folds back to its caret line, one click away. On a reload the same rule runs from the top, so
+  // the last call in the session is the one left open.
+  function openNewest(el) {
+    for (const other of log.querySelectorAll('details.tool[open]')) {
+      if (other !== el) other.open = false;
+      syncCaret(other);
+    }
+    el.open = true;
+    syncCaret(el);
+  }
+
+  const DIFF_ROWS = 24;
 
   function addThinking(text) {
     // `hidden` draws no block at all: nothing to fold, nothing to expand. The thinking itself is
@@ -1786,10 +1873,14 @@
     el.className = 'msg reasoning';
     if (displayMode === 'full') el.open = true;
     const summary = document.createElement('summary');
+    const head = document.createElement('span');
+    head.className = 'head';
+    summary.append(caretSpan(), head);
     const body = document.createElement('div');
     body.className = 'think';
     body.textContent = text || '';
     el.append(summary, body);
+    el.addEventListener('toggle', () => syncCaret(el));
     log.appendChild(el);
     thinkingHeader(body);
     noteThinking();
@@ -1834,8 +1925,12 @@
     if (c.verdict) verdict.textContent = c.verdict;
     const count = document.createElement('span');
     count.className = 'count';
-    line.append(mark, face, phrase, verdict, count);
+    line.append(caretSpan(), mark, face, phrase, verdict, count);
     el.append(line);
+    // `#1611`: a call that says a row opens. Every call and every reasoning block is a fold — the
+    // marker is hidden by this page's own typography — so the caret is the only thing on the row
+    // that says so, and it is kept in step with the state by one listener.
+    el.addEventListener('toggle', () => syncCaret(el));
     // The command goes in its own block, whole: the first line of a shell call is rarely the whole
     // of it, and a block may wrap but must not lie about what ran.
     if (c.block) {
@@ -1844,12 +1939,20 @@
       block.textContent = c.block;
       el.append(block);
     }
-    // The arguments stay one click away: they are the page of JSON nobody asked for, kept because a
-    // call that failed is usually understood by reading them.
-    const body = document.createElement('pre');
-    body.className = 'args';
-    body.textContent = c.args || '';
-    el.append(body);
+    // `#1611`: the file a write is writing, or the code a program is running — clipped in core, and
+    // in its own field. Not `block`: a command is drawn by every lane, Telegram included, and
+    // twelve lines of somebody's HTML in a chat is the one thing this is not for.
+    if (c.preview) el.append(previewBox(c.preview, null));
+    // The arguments stay one click away — except when the row already draws them. A write's
+    // arguments *are* the file, so with a preview above it the raw JSON is the same content a
+    // second time: escaped, unreadable, and one 10 kB line that dwarfed the row it belonged to
+    // (`#1611`). Every other call keeps it, because a failed `shell` is understood by its flags.
+    if (!c.preview) {
+      const body = document.createElement('pre');
+      body.className = 'args';
+      body.textContent = c.args || '';
+      el.append(body);
+    }
     callState(el, c.state || 'running');
     // `#1179`: the same call made again with the same arguments while the first is still running is
     // one card with `×2`, as the lane draws it (`#1174`). Only while it is *running*: two finished
@@ -1869,8 +1972,43 @@
       return prev;
     }
     log.appendChild(el);
+    // `#1611`: the newest previewable call is the one being waited on, so it opens itself and the
+    // one before it goes back to its caret line.
+    if (c.preview) openNewest(el);
     follow();
     return el;
+  }
+
+  // `#1611`: the content a call carries — a written file, a program — drawn on a screen with room.
+  // `note` is the sentence that keeps a preview from reading as a diff: it is drawn when the store
+  // could not say what the file held before the call, and there is therefore no diff to draw.
+  function previewBox(text, note) {
+    const box = document.createElement('div');
+    box.className = 'preview';
+    if (note) {
+      const head = document.createElement('div');
+      head.className = 'note';
+      head.textContent = note;
+      box.appendChild(head);
+    }
+    const pre = document.createElement('pre');
+    pre.textContent = text;
+    box.appendChild(pre);
+    return box;
+  }
+
+  // `#1611`: the sentence that keeps a preview from passing as a diff. It is drawn when the write
+  // ended and no rows arrived — the checkpoint store is off, or the path is one it deliberately
+  // ignores — so all the page can honestly show is the file as it now stands. It says which
+  // reading it is instead of guessing at one: the previous wording ("nothing was kept of what it
+  // replaced") asserted a replacement that a new file never had.
+  function notePreview(row) {
+    const box = row && row.querySelector('.preview');
+    if (!box || box.querySelector('.note')) return;
+    const note = document.createElement('div');
+    note.className = 'note';
+    note.textContent = 'the file as it was written — no copy from before this call, so this is not a diff';
+    box.insertBefore(note, box.firstChild);
   }
 
   function callState(el, state) {
@@ -1907,6 +2045,10 @@
   // Rust (`eclipse_core::diff`) and travel beside the result, live and on reload, so this page
   // paints them instead of re-reading the output — a rule in JavaScript would be a rule no test
   // in this repository can check. The count is the server's `label`, never formatted here.
+  //
+  // `#1611`: this is also where a `write_file` earns its file. The rows arrive with the result —
+  // from the arguments and the checkpoint store's before-copy — and they replace the preview that
+  // was standing in for them: a diff says what changed, which a preview of the new content cannot.
   function applyChange(el, change) {
     if (!el || !change) return;
     const summary = el.querySelector('summary');
@@ -1918,6 +2060,8 @@
     }
     const old = el.querySelector('.out');
     if (old) old.remove();
+    const stood = el.querySelector('.preview');
+    if (stood) stood.remove();
     let box = el.querySelector('.diff');
     if (!box) {
       box = document.createElement('div');
@@ -1925,7 +2069,8 @@
       el.appendChild(box);
     }
     box.textContent = '';
-    for (const row of change.rows || []) {
+    const rows = change.rows || [];
+    for (const row of rows.slice(0, DIFF_ROWS)) {
       const line = document.createElement('div');
       line.className = 'row ' +
         (row.kind === 'add' ? 'add' : row.kind === 'remove' ? 'del' :
@@ -1933,6 +2078,15 @@
       line.textContent = row.text;
       box.appendChild(line);
     }
+    // The cap is a count, never a silent cut (`#1611`), the same bargain the terminal's `… N more`
+    // row strikes.
+    if (rows.length > DIFF_ROWS) {
+      const more = document.createElement('div');
+      more.className = 'more';
+      more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines';
+      box.appendChild(more);
+    }
+    openNewest(el);
   }
 
   // `#812`: the file a call produced, drawn from the path the server put beside the result. The
@@ -3054,7 +3208,8 @@
       const info = calls[i] || {};
       const row = addCall({
         name: c.function.name, args: c.function.arguments, phrase: info.phrase,
-        block: info.block, state: info.state, icon: info.icon, callId: c.id,
+        block: info.block, preview: info.preview, state: info.state, icon: info.icon,
+        callId: c.id,
       });
       // `#1179`: a reloaded card carries the same count a live one ended with.
       if (info.verdict) setVerdict(row, info.verdict);
@@ -5485,6 +5640,107 @@
     return () => clearInterval(timer);
   }
 
+  // `#1612`, `#1613`: the confirm card under `/restart` and `/upgrade`.
+  //
+  // The card *is* the consent. The line that was typed draws it and does nothing at all; only the
+  // press reaches `/api/maintenance/<token>`, so a stray paste cannot restart a box. The server's
+  // words arrive as two lines — what it costs, then what it means on this surface — and the card
+  // stops being a button the moment it is pressed.
+  function maintenanceCard(text, confirm) {
+    const el = document.createElement('div');
+    el.className = 'msg approval maintenance';
+    const said = document.createElement('div');
+    text.split('\n').forEach((line, i) => {
+      const row = document.createElement('div');
+      if (i > 0) { row.className = 'meta'; }
+      row.textContent = line;
+      said.appendChild(row);
+    });
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const press = async (yes) => {
+      for (const b of actions.children) b.disabled = true;
+      try {
+        const r = await post('/api/maintenance/' + encodeURIComponent(confirm.token),
+                             { answer: yes ? 'yes' : 'no' });
+        if (r.status === 401) { location.reload(); return; }
+        const body = await r.json().catch(() => ({}));
+        actions.remove();
+        const line = document.createElement('div');
+        line.className = 'meta';
+        line.textContent = body.text || ('the answer could not be delivered (HTTP ' + r.status + ')');
+        el.appendChild(line);
+        // A queued unit means the process serving this page is about to go: wait for it here
+        // rather than letting the next fetch look like a dead server.
+        if (yes && body.text && body.text.indexOf('queued') === 0) waitForGateway(confirm.verb, false);
+      } catch (e) {
+        const line = document.createElement('div');
+        line.className = 'meta';
+        line.textContent = String(e);
+        el.appendChild(line);
+      }
+    };
+    for (const [label, cls, yes] of [
+      [confirm.verb === 'upgrade' ? 'Upgrade now' : 'Restart the gateway', 'yes', true],
+      ['Cancel', 'no', false],
+    ]) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = cls; b.textContent = label;
+      b.addEventListener('click', () => press(yes));
+      actions.appendChild(b);
+    }
+    el.append(said, actions);
+    log.appendChild(el);
+    follow();
+  }
+
+  // `#1612`, `#1613`: after a restart was queued, wait for the gateway instead of looking dead.
+  //
+  // `/healthz` answers without a session, so the poll works from the moment the process is up — and
+  // the version in it is what makes "back" a fact rather than a guess. Nothing here reloads the
+  // page: a reload would lose the transcript the person was reading.
+  async function waitForGateway(verb, interrupted) {
+    gatewayRestarting = true;
+    status.textContent = 'the gateway is restarting — waiting for it to come back';
+    paintStop(false);
+    // Every card on screen belonged to a run in the process that is going away: after this the
+    // answer has nothing to reach. Taking the buttons off now is the difference between a card that
+    // explains itself and one that invites a press nobody can honour (`#1613`).
+    staleCards('the ' + verb + ' went ahead — this card can no longer be answered');
+    if (interrupted) add('notice', 'the run in flight was interrupted by the ' + verb + ', not lost');
+    const deadline = Date.now() + 120000;
+    let back = null;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 800));
+      try {
+        const r = await fetch('/healthz', { cache: 'no-store' });
+        if (r.ok) { back = await r.json().catch(() => ({})); break; }
+      } catch (e) { /* still down; keep waiting */ }
+    }
+    gatewayRestarting = false;
+    if (!back) {
+      status.textContent = 'the gateway has not come back yet — reload the page when it has';
+      return;
+    }
+    status.textContent = '';
+    add('notice', 'the gateway is back' + (back.version ? ' on ' + back.version : '') +
+                  ' — this page reconnected by itself');
+    refreshSessions();
+    // `#1611` is a different path: a run that died with the process has no frames to reattach to,
+    // so the pane goes back to idle rather than offering a Stop that would cancel nothing.
+    busy = false; setGo('idle'); runId = null;
+    document.dispatchEvent(new CustomEvent('eclipse:run-end'));
+  }
+
+  // Is the gateway gone? One question, asked once — a stream that ends without `done` is either a
+  // restart (someone asked for it, here or in another tab) or a real interruption.
+  async function gatewayGone() {
+    try {
+      const r = await fetch('/healthz', { cache: 'no-store' });
+      return !r.ok;
+    } catch (e) { return true; }
+  }
+
   function showApproval(d) {
     // Built before it is appended so the card lands in one mutation and counts as one event. A card
     // that stole the scroll would be this same bug with a better excuse: it marks the button
@@ -5527,6 +5783,30 @@
     log.appendChild(el);
     status.textContent = 'waiting for your approval…';
     follow();
+  }
+
+  // A card is a question asked by a run, and a run dies with the gateway. When the stream drops
+  // because the process is being replaced, the cards it left have no answer left to give — so they
+  // stop looking answerable, and say why, rather than sitting there as a button that returns
+  // `no longer live` (`#1613`). Both maps, because a question is a card too.
+  function staleCards(why) {
+    for (const [id, p] of pendingApprovals) {
+      pendingApprovals.delete(id);
+      p.stop();
+      p.actions.remove();
+      p.note.textContent = why;
+    }
+    for (const [id, p] of pendingQuestions) {
+      pendingQuestions.delete(id);
+      p.stop();
+      // The same close `resolveQuestion` does (`#1301`): buttons and the typed-answer field both
+      // stop taking input, because a card whose run is gone can only 404.
+      const card = p.note.parentElement;
+      for (const el of card ? card.querySelectorAll('button, input') : []) el.disabled = true;
+      p.note.textContent = why;
+      if (p.clock) p.clock.textContent = '';
+    }
+    paintJump();
   }
 
   function resolveApproval(d) {
@@ -5697,7 +5977,7 @@
         follow();
         break;
       case 'delta':
-        thinking = null; composing = null;
+        thinking = null; dropComposing();
         if (!live) live = add('assistant', '');
         // `#901`: once the server has handed over spans, the answer is drawn from them and the
         // raw text is not appended as well. The partial line waits for its newline, exactly as it
@@ -5707,7 +5987,7 @@
         follow();
         break;
       case 'md':
-        thinking = null; composing = null;
+        thinking = null; dropComposing();
         if (!live) { mdTailReset(); live = add('assistant', ''); }
         mdPaint(live, data.lines || []);
         // `#1020`: `text` is this chunk's raw text and `lines` are the lines it completed. The
@@ -5716,13 +5996,22 @@
         break;
       case 'tool_call_delta':
         // Arguments arriving for a call that is still being composed. What arrives is JSON for a
-        // row that does not exist yet, so the placeholder says that and nothing else: streaming
-        // the payload onto the screen was the wall of text this change removes.
+        // row that does not exist yet, so the placeholder says what is happening and nothing of
+        // what is in it: streaming the payload onto the screen was the wall of text `#166`
+        // removed.
+        //
+        // `#1611`: it says *how much* and *how long*, which is not the payload — a counter is not
+        // a reversal of `#166`, it is the honest remainder of a call that is being written and
+        // cannot yet be named (`tool_call_delta` carries an index and a fragment, no tool name).
         thinking = null; sealLive();
         if (!composing) {
-          composing = add('tool', '→ working out a tool call…');
+          composing = add('tool', '');
           composing.classList.add('composing');
+          composingChars = 0;
+          composingSince = Date.now();
         }
+        composingChars += (data.json || '').length;
+        composing.textContent = composingText();
         // Every arriving chunk, `follow()` included, is the difference between "the pane follows the
         // run" and "the pane follows the run until you touch it" (#339).
         follow();
@@ -5730,8 +6019,10 @@
       case 'tool_call': {
         const row = addCall({
           name: data.name, args: data.arguments, phrase: data.phrase, block: data.block,
-          state: 'running', callId: data.call_id, icon: data.icon,
+          preview: data.preview, state: 'running', callId: data.call_id, icon: data.icon,
         });
+        // The call takes the placeholder's place, which is the point of the placeholder: the row
+        // appears where the clock stood, not under it.
         if (composing) { composing.replaceWith(row); composing = null; }
         // `#1028`: the words streamed before a call are that call's own commentary, and core
         // sends `message` only for a reply with no tool calls, so this text never gets an event of
@@ -5780,6 +6071,9 @@
         // `#656`: an edit arrives with its parsed rows; everything else is still its output.
         if (data.change) applyChange(row, data.change);
         else attachOutput(row, data.output);
+        // `#1611`: a write whose before-state nobody kept shows its preview and says so, rather
+        // than borrowing the diff's authority for a claim it cannot make.
+        if (!data.change && row.dataset.name === 'write_file') notePreview(row);
         if (data.file) applyFile(row, data.file);
         follow();
         break;
@@ -5787,7 +6081,7 @@
       case 'message':
         // The final text is authoritative; it replaces whatever was streamed. The parse comes with
         // it, so the answer on screen is the answer a reload would draw (`#901`).
-        thinking = null; composing = null;
+        thinking = null; dropComposing();
         {
           const box = live || add('assistant', '');
           live = null;
@@ -5811,8 +6105,14 @@
         endBlocks();
         if (deferredLine) { add('command', deferredLine); deferredLine = null; }
         {
-          const row = add('notice', data.text);
-          if (data.kind === 'refusal') row.classList.add('refusal');
+          if (data.confirm) {
+            // `#1612`, `#1613`: an answer that asks before it acts. No plain row: the card carries
+            // the same words and the press the server waits for.
+            maintenanceCard(data.text, data.confirm);
+          } else {
+            const row = add('notice', data.text);
+            if (data.kind === 'refusal') row.classList.add('refusal');
+          }
         }
         // `/new` is a promise, not a switch: the page stops holding a session and the next
         // message opens one. The URL goes with it, so a reload lands on the same blank pane.
@@ -6501,7 +6801,16 @@
         return;
       }
       const finished = await readFrames(resp, mine);
-      if (!finished && streaming === mine) add('error', 'Connection closed before the reply finished');
+      if (!finished && streaming === mine) {
+        // `#1613`: a stream that stops without `done` looks identical whether someone asked for a
+        // restart or the run really was cut off. Ask the gateway — if it is gone, say what is
+        // happening and wait; the run went with the process, which is what the card promised.
+        if (await gatewayGone()) {
+          waitForGateway('restart', true);
+        } else {
+          add('error', 'Connection closed before the reply finished');
+        }
+      }
     } catch (e) {
       if (streaming === mine) add('error', String(e));
     } finally {
@@ -6529,7 +6838,8 @@
         held = null;
         status.textContent = 'the run never started — your message is back in the composer';
       }
-      if (!retainLine) status.textContent = '';
+      // `#1613`: a page watching for a restart owns the status line until the gateway answers.
+      if (!retainLine && !gatewayRestarting) status.textContent = '';
       input.focus();
       // `#723`: the run recorded its children as they finished, so the delegates section has rows
       // now that it did not have when the turn started.

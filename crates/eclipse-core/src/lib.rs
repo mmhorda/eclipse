@@ -32,6 +32,7 @@ pub mod interpolate;
 pub mod judge;
 pub mod loginpath;
 pub mod loops;
+pub mod maintenance;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod md;

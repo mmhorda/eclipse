@@ -316,6 +316,10 @@ enum Cmd {
         /// restarted by hand
         #[arg(long)]
         no_restart: bool,
+        /// Wait this many seconds for live runs to end, instead of refusing on the first one.
+        /// `/upgrade` passes 300: it runs in a detached unit, where a refusal reaches nobody
+        #[arg(long, value_name = "SECS", default_value_t = 0, conflicts_with_all = ["check", "dry_run"])]
+        wait_for_idle: u64,
     },
 }
 
@@ -1430,6 +1434,50 @@ fn archived_list(dir: &std::path::Path, style: &Style) -> Result<String, eclipse
     Ok(out)
 }
 
+/// `/restart` and `/upgrade` from a terminal front (`#1612`, `#1613`), in one place because the two
+/// terminals must answer the same sentence.
+///
+/// Returns the answer and whether the unit was queued: a refusal still carries the cost line, so a
+/// person who is told "no" also knows what the verb would have done. On *these* fronts the process
+/// being replaced is not the one asking, so queueing before the answer cannot lose it — and the
+/// sentence says so, because "this session is its own process" is the fact a terminal user needs.
+pub(crate) fn maintenance_answer(
+    place: Option<&eclipse_core::config::Where>,
+    front: eclipse_core::commands::Front,
+    verb: eclipse_core::maintenance::Verb,
+) -> (String, bool) {
+    use eclipse_core::maintenance as m;
+    let home = place.and_then(|p| p.home.clone());
+    let runs = match &home {
+        Some(home) => m::live_runs(home, place.and_then(|p| p.sessions.clone())),
+        None => Vec::new(),
+    };
+    let said = m::cost(verb, &runs);
+    let Some(state) = home.map(|h| h.join("state")) else {
+        return (
+            format!(
+                "{said}\nthis session has no state directory, so there is no gateway to ask from \
+                 here"
+            ),
+            false,
+        );
+    };
+    let bin = m::binary(&eclipse_core::config::process_env);
+    match m::queue(&state, &bin, verb, &m::Who::new(front)) {
+        Ok(unit) => (
+            format!("{said}\nqueued as {unit}; {}", m::meaning(front, verb)),
+            true,
+        ),
+        Err(why) => (format!("{said}\n{why}"), false),
+    }
+}
+
+/// `/upgrade check`: the read half, asked of the binary that knows how.
+pub(crate) fn maintenance_check() -> anyhow::Result<String> {
+    let bin = eclipse_core::maintenance::binary(&eclipse_core::config::process_env);
+    Ok(eclipse_core::maintenance::check(&bin)?)
+}
+
 /// Run `line` if it is a slash command; `None` means it is a prompt for the model.
 ///
 /// The words come from `commands::COMMANDS`, so `/help` and Tab cannot name something this
@@ -1454,6 +1502,7 @@ fn repl_command(
     effort_now: &dyn Fn() -> eclipse_core::reasoning::InForce,
 ) -> Option<ReplStep> {
     use eclipse_core::commands::{Front, Parsed};
+    use eclipse_core::maintenance::Verb as MaintenanceVerb;
     if !line.starts_with('/') {
         return None;
     }
@@ -1522,6 +1571,33 @@ fn repl_command(
             };
             ReplStep::Say(report.trim_end().to_string())
         }
+        // `#1613`: restart the gateway this session talks to. Answered before anything moves, and
+        // the sentence says what it means here — this prompt is its own process.
+        "/restart" => {
+            let (said, queued) = maintenance_answer(place, Front::Repl, MaintenanceVerb::Restart);
+            if queued {
+                ReplStep::Say(said)
+            } else {
+                ReplStep::Refused(said)
+            }
+        }
+        // `#1612`: the read half takes no card and no detach — `upgrade --check` does not take the
+        // session lock, so asking mid-turn is not a conflict. The apply half is queued like the
+        // restart, with the one difference a person needs to hear: this interface keeps the binary
+        // it was started with.
+        "/upgrade" if arg.trim() == "check" => match maintenance_check() {
+            Ok(said) => ReplStep::Say(said),
+            Err(why) => ReplStep::Refused(format!("{why:#}")),
+        },
+        "/upgrade" if arg.trim().is_empty() => {
+            let (said, queued) = maintenance_answer(place, Front::Repl, MaintenanceVerb::Upgrade);
+            if queued {
+                ReplStep::Say(said)
+            } else {
+                ReplStep::Refused(said)
+            }
+        }
+        "/upgrade" => ReplStep::Refused("/upgrade takes `check`, or nothing".to_string()),
         // `#230`: the job table, and the two things you do to a job while working. Read verbs only
         // — `add` and `remove` refuse and name the CLI, because a job is a file with a schedule and a
         // tool policy, and validating that while it is typed is what `cron add` is for. The table is
@@ -3839,11 +3915,13 @@ async fn real_main() -> Result<()> {
             check,
             dry_run,
             no_restart,
+            wait_for_idle,
         }) => {
             let opts = upgrade::Opts {
                 check: *check,
                 dry_run: *dry_run,
                 no_restart: *no_restart,
+                wait_for_idle: *wait_for_idle,
             };
             match run_upgrade(&cli, opts) {
                 Ok(upgrade::Verdict::Behind) => std::process::exit(1),
@@ -6062,7 +6140,14 @@ async fn real_main() -> Result<()> {
                 // `#1495`: a named session has already been proved to exist at boot, so a miss
                 // here is not a case any more — the screen never opens on an unknown id.
                 let history = match cli.session.as_deref() {
-                    Some(id) => Some(tui::app::blocks_from(&agent.store().load_records(id)?)),
+                    Some(id) => {
+                        let records = agent.store().load_records(id)?;
+                        // `#1611`: the store, so a resumed write row draws its diff.
+                        Some(tui::app::blocks_from(
+                            &records,
+                            agent.tools().checkpoints().map(|c| c.as_ref()),
+                        ))
+                    }
                     None => None,
                 };
                 let model = status.model.clone();
