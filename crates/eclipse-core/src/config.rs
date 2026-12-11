@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 20;
+pub const CONFIG_VERSION: u32 = 21;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1029,6 +1029,11 @@ pub struct ToolsConfig {
     /// The `patch` tool: a targeted edit of a file that already exists. Same default as
     /// `write_file`, because it is the same side effect, more carefully aimed.
     pub patch: Policy,
+    /// Whether `write_file` and `patch` format what they wrote (`#1619`): `auto` runs the project's
+    /// own `format` command from `.eclipse/environment.json`, then the built-in table, for a
+    /// project whose own files say it wants a formatter; `off` stops all of it, in every project.
+    /// A formatter never fails an edit — it is a sentence on the result, not a verdict on the write.
+    pub format: crate::format::Mode,
     /// The `memory` tool: write a durable fact to `MEMORY.md`, which is loaded into every later
     /// system prompt of the session. `ask` by default: clean writes still run silently, and only
     /// writes carrying a verbatim run from a tool result in the same turn prompt (`#482`).
@@ -1193,6 +1198,7 @@ impl Default for ToolsConfig {
             write_file: Policy::Allow,
             rewrite_guard_bytes: default_rewrite_guard(),
             patch: Policy::Allow,
+            format: crate::format::Mode::Auto,
             memory: Policy::Ask,
             shell: Policy::Ask,
             fetch: Policy::Ask,

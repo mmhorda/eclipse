@@ -5078,7 +5078,13 @@ impl Agent {
 /// it costs one string parse where guessing costs a wrong verdict.
 fn written_path(tool: &str, output: &str) -> Option<std::path::PathBuf> {
     let path = match tool {
-        "write_file" => output.strip_prefix("wrote ")?.split_once(" to ")?.1,
+        // `#1619`: the sentence now carries a formatter note after the path
+        // (`wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)`), and the path is what the
+        // ledger needs — not the note. Cut at the note rather than at the end of the line.
+        "write_file" => {
+            let rest = output.strip_prefix("wrote ")?.split_once(" to ")?.1;
+            rest.split(" (").next().unwrap_or(rest)
+        }
         "patch" => output.strip_prefix("patched ")?.split_once(" — ")?.0,
         _ => return None,
     };
@@ -11017,6 +11023,16 @@ memory = {memory:?}
         assert_eq!(
             written_path("write_file", "wrote 12 bytes to /w/a b/c.txt").as_deref(),
             Some(std::path::Path::new("/w/a b/c.txt"))
+        );
+        // `#1619`: the sentence carries the formatter's note after the path, and the ledger wants
+        // the path — a note read as part of it would put a file in `wrote` that does not exist.
+        assert_eq!(
+            written_path(
+                "write_file",
+                "wrote 812 bytes to /w/src/lib.rs (rustfmt: 24 lines changed)"
+            )
+            .as_deref(),
+            Some(std::path::Path::new("/w/src/lib.rs"))
         );
         assert_eq!(
             written_path(

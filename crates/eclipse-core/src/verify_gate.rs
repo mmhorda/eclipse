@@ -493,7 +493,7 @@ pub fn inspect(
 /// the advice `rewritten_recipe_note` hands the model, and it has to be advice it can follow
 /// (`#1514`). A recipe this process cannot read back is counted as changed, because "the same
 /// promise" is not something to assume.
-fn written_by_this_run(
+pub(crate) fn written_by_this_run(
     recipe: &Path,
     wrote: &[PathBuf],
     run_started: SystemTime,

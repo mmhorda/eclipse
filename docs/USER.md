@@ -814,6 +814,48 @@ The next run in that directory is held to it normally. That is what makes a mode
 safe: a model can raise the bar or lower it, but it can never award itself a tick in the same breath,
 and a weakened recipe shows up in the diff and in the report.
 
+#### An edit is formatted, when the project says how
+
+`write_file` and `patch` run the project's formatter on what they just wrote, so an edit lands the
+way the project wants it rather than one gate later. The result says what happened, on the same line
+as the write:
+
+```text
+wrote 812 bytes to src/lib.rs (rustfmt: 24 lines changed)
+wrote 812 bytes to README.md (no formatter for .md)
+wrote 812 bytes to src/broken.rs (rustfmt exited 3; file left as written)
+patched src/lib.rs — 1 edit(s), 4 line(s) → 4 line(s) each. (rustfmt: 1 line changed)
+```
+
+The note is not decoration. Reformatting moves the lines the model's next `patch` anchors on, so the
+result has to say the bytes on disk are no longer the bytes it wrote — and `patch`'s own line counts
+keep describing the edit, not the formatter.
+
+**Which formatter** is the project's answer first and a table second. A recipe may name one command,
+as argv with a literal `$FILE`:
+
+```json
+{"version": 1, "recipe": {"format": ["rustfmt", "--edition", "2021", "$FILE"]}}
+```
+
+With no `format` key, a small table decides by extension — `rustfmt` for `.rs`, `prettier` then
+`biome` for JS/TS/JSON/CSS/Markdown/YAML/HTML, `clang-format` for C and C++, `ruff` for Python,
+`gofmt` for Go — and **only when your project shows it wants one**: a `Cargo.toml` above the file, a
+`prettier` dependency or config file, a `biome.json`, a `.clang-format`, a Ruff config or
+`[tool.ruff]`, a `go.mod`. A project that never opted into a formatter never has to opt out: you get
+`no formatter for .md`, which is the whole answer, and nothing is ever installed for you.
+
+`"format": []` in a recipe says *not this project*, and beats the table. `[tools] format = "off"` is
+the blunt switch: nothing formats, anywhere. `[tools] shell = "deny"` also stops it, because a
+formatter is a program; under the default `ask` the built-in table still runs — you already approved
+the write, and this is the tool finishing it — while a command your project declared waits for an
+approval an edit cannot ask for, and the sentence says so.
+
+**A formatter never fails an edit.** A missing binary, a syntax error, a formatter that exits non-zero
+— each is a sentence, and the file keeps exactly the bytes the model wrote; a formatter that half-wrote
+and then failed has them written back. `eclipse doctor` prints one line naming the formatters it can
+find, so a project that gets no formatting says why.
+
 ### A key nothing reads: `config check`
 
 A typo in the config is not an error. `shell_allowist = ["ls"]` loads, the file looks right, and the

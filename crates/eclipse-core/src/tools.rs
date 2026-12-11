@@ -687,10 +687,12 @@ impl ToolRegistry {
             )),
             cfg.search_files,
         );
+        let format = crate::format::Step::from_config(cfg);
         r.register(
             Arc::new(
                 WriteFile::new(root.clone(), scripts_dir.clone())
-                    .guard_bytes(cfg.rewrite_guard_bytes),
+                    .guard_bytes(cfg.rewrite_guard_bytes)
+                    .with_format(format.clone()),
             ),
             cfg.write_file,
         );
@@ -702,10 +704,9 @@ impl ToolRegistry {
         // `patch` edits a file `write_file` could have written, so it is built over the same
         // roots rather than its own set of rules that could drift.
         r.register(
-            Arc::new(crate::tools_patch::Patch::new(WriteFile::new(
-                root.clone(),
-                scripts_dir.clone(),
-            ))),
+            Arc::new(crate::tools_patch::Patch::new(
+                WriteFile::new(root.clone(), scripts_dir.clone()).with_format(format),
+            )),
             cfg.patch,
         );
         r.register(
@@ -1657,6 +1658,10 @@ pub struct WriteFile {
     /// rest of the session; a 44 KB file rewritten once is ~12k tokens of context forever. 0
     /// switches the guard off.
     guard_bytes: usize,
+    /// What formats this project, and whether this run may run it (`#1619`). Held here rather than
+    /// in `Patch` because `patch` is built over a `WriteFile`: one implementation of the step, so
+    /// the two tools cannot drift on what "formatted" means.
+    format: crate::format::Step,
 }
 
 impl WriteFile {
@@ -1687,7 +1692,32 @@ whole file stays in the conversation afterwards.",
             scripts,
             description,
             guard_bytes: 0,
+            format: crate::format::Step::default(),
         }
+    }
+
+    /// The formatter this run's `[tools]` table described (`#1619`).
+    pub(crate) fn with_format(mut self, step: crate::format::Step) -> Self {
+        self.format = step;
+        self
+    }
+
+    /// Format the file this call just wrote, inside the caller's edit lock, and return the note to
+    /// append to its sentence.
+    ///
+    /// The path is recorded first: `#1272`'s rule is that a recipe this run wrote is reported and
+    /// never executed, and the write that created `.eclipse/environment.json` is exactly that case.
+    /// Nothing here can fail — the bytes are on disk before this is called, and a formatter is a
+    /// sentence about them, not a verdict on the edit.
+    pub(crate) async fn format_after_write(&self, path: &Path) -> Option<String> {
+        self.format.record(path);
+        let loaded = crate::verify::resolve_in(&self.root, crate::verify::store_dir().as_deref())
+            .ok()
+            .flatten();
+        self.format
+            .apply(&self.root, loaded.as_ref(), path)
+            .await
+            .note()
     }
 
     /// Refuse to clobber an existing file **at least** `bytes` long unless the call says `force`.
@@ -1993,11 +2023,15 @@ again with `force: true` if the file really has to be replaced whole.",
                 ))
             })?;
         written?;
-        Ok(format!(
-            "wrote {} bytes to {}",
-            content.len(),
-            path.display()
-        ))
+        // Formatted before the sentence and before `_edit` is dropped (`#1619`): the guard covers
+        // the formatter too, so a `patch` racing this write never reads a half-formatted file.
+        let note = self.format_after_write(&path).await;
+        let mut sentence = format!("wrote {} bytes to {}", content.len(), path.display());
+        if let Some(note) = note {
+            sentence.push(' ');
+            sentence.push_str(&note);
+        }
+        Ok(sentence)
     }
 }
 
@@ -4776,6 +4810,147 @@ mod tests {
         assert!(!out.is_error, "{}", out.output);
         assert!(workspace.join("notes/a.txt").is_file());
         assert!(!scripts.exists(), "a workspace write must not create it");
+    }
+
+    /// `#1619`: a write of unformatted Rust lands formatted, and the sentence names the formatter
+    /// and how many lines it moved. The real `rustfmt`, once — a fake would prove the plumbing and
+    /// nothing about the thing the plumbing is for.
+    #[tokio::test]
+    async fn write_file_formats_unformatted_rust_and_says_how_many_lines_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"probe\"\n",
+        )
+        .unwrap();
+        let raw = "fn main(){let x=1;println!(\"{}\",x);}\n";
+        let out = WriteFile::new(dir.path().to_path_buf(), None)
+            .call(json!({"path": "src/lib.rs", "content": raw}))
+            .await
+            .unwrap();
+
+        assert!(out.starts_with("wrote "), "{out}");
+        let note = out
+            .split_once(" (")
+            .map(|(_, note)| note)
+            .unwrap_or_default();
+        assert!(
+            note.starts_with("rustfmt: "),
+            "the sentence names the formatter: {out}"
+        );
+        assert!(
+            note.ends_with("lines changed)") || note.ends_with("line changed)"),
+            "{out}"
+        );
+        let moved: usize = note["rustfmt: ".len()..]
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(moved >= 1, "and says how much it moved: {out}");
+
+        let on_disk = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
+        assert_ne!(
+            on_disk, raw,
+            "the bytes on disk are not the bytes the model wrote"
+        );
+        assert!(
+            on_disk.starts_with("fn main() {\n"),
+            "rustfmt's own indentation is on disk: {on_disk:?}"
+        );
+    }
+
+    /// The non-case the issue insists on: nothing matches, the bytes are the model's exactly, and
+    /// the result says `no formatter` rather than leaving it to be guessed.
+    #[tokio::test]
+    async fn a_file_with_no_formatter_lands_byte_identical_and_says_no_formatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = WriteFile::new(dir.path().to_path_buf(), None)
+            .call(json!({"path": "README.md", "content": "# one\n"}))
+            .await
+            .unwrap();
+        assert!(out.ends_with("(no formatter for .md)"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+            "# one\n"
+        );
+    }
+
+    /// `#1619`: the formatter runs inside `lock_for_edit`, under the same guard as the write, so a
+    /// `patch` on the same path can never read the half-formatted file a formatter writes in place.
+    #[tokio::test]
+    async fn formatting_holds_the_edit_lock_so_a_racing_patch_never_sees_half_formatted_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        // Empty for a moment, then the real content. That window is exactly what the lock is for:
+        // without it the racing `patch` reads an empty file and reports `old_string not found`.
+        let formatter = dir.path().join("slow.sh");
+        std::fs::write(
+            &formatter,
+            "#!/bin/sh\nprintf '' > \"$1\"\nsleep 0.4\nprintf 'formatted\\n' > \"$1\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&formatter).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&formatter, perms).unwrap();
+
+        let eclipse = dir.path().join(".eclipse");
+        std::fs::create_dir_all(&eclipse).unwrap();
+        std::fs::write(
+            eclipse.join("environment.json"),
+            format!(
+                "{{\"version\":1,\"recipe\":{{\"format\":[\"{}\",\"$FILE\"]}}}}",
+                formatter.display()
+            ),
+        )
+        .unwrap();
+
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+
+        // A run that began after the recipe was written: the state every real run is in.
+        let step = crate::format::Step::new(
+            crate::format::Mode::Auto,
+            crate::verify_gate::Consent::Granted,
+            crate::format::Ledger::new(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            ),
+        );
+        let write = WriteFile::new(dir.path().to_path_buf(), None).with_format(step.clone());
+        let patch = crate::tools_patch::Patch::new(
+            WriteFile::new(dir.path().to_path_buf(), None).with_format(step),
+        );
+
+        let racing = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            patch
+                .call(json!({
+                    "path": "a.txt",
+                    "old_string": "formatted\n",
+                    "new_string": "formatted\npatched\n"
+                }))
+                .await
+        };
+        let (wrote, patched) = tokio::join!(
+            write.call(json!({"path": "a.txt", "content": "raw\n"})),
+            racing
+        );
+        let wrote = wrote.expect("the write succeeds");
+        assert!(wrote.contains("(slow.sh: "), "{wrote}");
+        let patched = patched.unwrap_or_else(|e| {
+            panic!("the patch waited for the lock and then found the formatted file: {e}")
+        });
+        assert!(
+            patched.contains("1 edit(s)") && patched.contains("a.txt"),
+            "the patch found the formatted bytes: {patched}"
+        );
+        assert!(
+            patched.contains("-formatted\n+formatted\n+patched"),
+            "the patch read the formatted bytes, never the half-written ones: {patched}"
+        );
+        // The patch's own format step then ran on what it wrote, and this fake always writes the
+        // same line — so the file is the formatter's, which is the point: every write is formatted.
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "formatted\n");
     }
 
     /// The expensive mistake this guards against: the model rewrites a 50 KB file to change two

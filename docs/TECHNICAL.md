@@ -66,6 +66,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
+| `format` | `#1619`: what formats a project's files, and what the formatter did. `Mode` (`auto`/`off`, the `[tools] format` key), `candidates` / `resolve` (the project's own `format` argv first, then the built-in extension table, each built-in gated by a *requirement* the project has to show), `run` (spawn, 10 s bound, restore-on-failure) and `Step`, the formatter as `write_file` and `patch` hold it, with the `Ledger` that stands in for the runtime's `wrote`. |
 | `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`), `Check` (the once-per-period notice) and `Watch` (the badge: the same comparison, read again by whoever has a line to keep it on). |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
@@ -1568,6 +1569,61 @@ a `Retry`: the note tells the model to run `eclipse verify --save` there and say
 will and will not invent, and the loop hands it one turn. The bound is `MAX_ATTEMPTS`, the same budget
 a failing phase gets, so a model that will not declare cannot loop; when it is spent the sentence goes
 back to `Notify` and the run ends with it. `warn` never asks.
+
+
+## An edit is formatted, when the project says how (`#1619`)
+
+A run that writes Rust lands the model's own indentation, and the first thing with an opinion about
+it used to be `cargo fmt` inside the gate — one red gate, a whole model round trip spent
+re-indenting, and clippy's real findings never printed that round. `format` moves that to the edit:
+both write tools run the formatter before they answer, inside the edit lock, and the answer carries
+one parenthesis about what it did.
+
+**Why inside the lock.** `write_file` and `patch` each take `lock_for_edit` across their whole
+read-modify-write (`#779`, `#847`). The format step runs inside that guard, after the write and
+before the sentence, so a `patch` racing a `write_file` on one path never reads a half-formatted
+file — and a formatter that hangs can never hold the lock past `TIMEOUT` (10 s, with `kill_on_drop`
+doing the killing). The patch's diff is rendered from the bytes the edit read and spliced, never
+re-read after the formatter moved them: a model shown a diff it did not make learns the wrong lesson
+about its own edit.
+
+**Resolution is argv, and it is the project's answer first.** A candidate is an array of arguments
+with a literal `$FILE` element replaced in place — never a shell string, so there is no
+interpolation surface. A recipe's `"format": ["rustfmt", "--edition", "2021", "$FILE"]` is tried
+first; absent, the built-in table decides by extension (`rustfmt`, `prettier` then `biome`,
+`clang-format`, `ruff`, `gofmt`). An argv with no `$FILE` is reported and not run.
+
+**A requirement is not "the command exists".** A built-in entry runs only when the project shows it
+opted in: a `Cargo.toml` walking up from the file, `prettier` in a `package.json`'s dependencies or a
+prettier config file, a `biome.json`, a `.clang-format`, a Ruff config or `[tool.ruff]`, a `go.mod`.
+The walk is bounded at the workspace root, so a `Cargo.toml` in `/tmp` cannot claim a `TempDir`. A
+project that never opted in must not have to opt out: an unmet requirement is silence in resolution
+and `(no formatter for .md)` in the sentence, never a failure. Nothing is ever installed to satisfy
+one. `format: []` in the recipe is the per-project opt-out and beats the table; `[tools] format =
+"off"` is the blunt switch and beats everything.
+
+**A recipe command is project data that runs a program**, so it inherits `#1272` rather than growing
+a second copy of it. `verify_gate::written_by_this_run` is called with the write tools' own `Ledger`
+— the paths this process wrote and its first write — so a run that just wrote
+`.eclipse/environment.json` is told its `format` command was not run. And it needs the consent a
+typed command needs (`verify_gate::consent` on `[tools] shell`): `deny` stops the whole step, and
+`ask` — the shipped default — still runs the built-in table, because the model has already asked for
+the write and the table is this tool completing it, while the project's own command waits for a card
+an edit cannot raise. Both are said in the sentence rather than failing silently.
+
+**Never a failure, always a sentence.** Every outcome is `Ok`: `(rustfmt: 24 lines changed)`,
+`(no formatter for .md)`, `(rustfmt exited 2; file left as written)`, `(formatting skipped: …)`. A
+formatter that exits non-zero has the pre-format bytes written back, because "exits non-zero" and
+"touched nothing" are different claims and only one of them is worth making. `lines_changed` is
+measured line by line between what the tool wrote and what is on disk — count-for-count when the
+line counts match (a re-indent is the case that matters), else after trimming a common prefix and
+suffix — with no diff crate. The count is not decoration: reformatting moves the anchors the model's
+next `patch` depends on.
+
+**The child gets a recipe command's environment.** `childenv::scrub` plus the recipe's declared
+`env` names, the same two calls `verify::execute` makes, so a formatter needs `PATH` and a toolchain
+in `CARGO_HOME` needs the project to have said so. `doctor` probes the six binaries once and prints
+`formatters: rustfmt 1.8.0, prettier absent`, so a project that gets no formatting says why.
 
 
 ## Resuming: blocks are rebuilt, not re-run

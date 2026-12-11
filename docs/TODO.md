@@ -33,7 +33,8 @@ loopback dashboard). Sessions in SQLite with search and cross-session recall; ap
 of process plus a third `smart` mode; providers as routes with fallback, an `aux` route and typed
 provider options; skills, plugins (command, and MCP over stdio and Streamable HTTP), profiles,
 scripts, `execute_code`, deferred tools, structured output, scheduled jobs and flares; shell
-isolation through bubblewrap; an `eclipse verify` gate that runs after a run writes files.
+isolation through bubblewrap; both write tools formatting what they wrote, and an `eclipse verify`
+gate that runs after a run writes files.
 
 The dashboard is a program, not a viewer: a transcript with folds and a gateway card, a session
 rail, the settings catalogue, a panel above the composer, and three panes on the same workspace —
@@ -70,6 +71,13 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 **0.30.0 is released.** What is next is the 0.30.0 delta audit's seventy-one findings — #1503–#1573,
 filed against `v0.28.5..v0.30.0` — and then the list below and the tails. The next release is cut
 once that list is empty, and the number it carries is Max's call.
+
+**Formatting is on the edit now** (`#1619`): `write_file` and `patch` run the project's own `format`
+command from `.eclipse/environment.json` — or the built-in table, for a project whose files say it
+wants one — under the edit lock, before the sentence, and the sentence says what moved. A formatter
+never fails an edit. `[tools] format` (`auto`/`off`) turns it off, and the recipe's `format: []` opts
+one project out; the shape is v21 for the new key. What the next round has to decide is whether the
+built-in table grows (Ruby, PHP, Kotlin) or waits for a project to ask.
 
 ### Later — asked for, not scheduled
 
