@@ -805,16 +805,33 @@ pub async fn speak_bytes(
     // the only evidence there is, and refusing the body rejected a reply the caller asked for.
     // `#1406`: that exemption is for *headerless audio*, not for any body — a 200 carrying an HTML
     // error page or a JSON message is the endpoint talking, in every format including `pcm`.
-    if container_of(&audio).is_none() {
+    // `#1547`: and a container only vouches for audio when it *is* one. `sniff_media`'s table knows
+    // PNG, JPEG, GIF and MP4 as well, so "a header was recognised" stood in for "this is audio" and
+    // a proxy that answered with a screenshot had it written out as speech. The line `mime_for`
+    // already draws is the same one: an `audio/*` container, or WebM, which is what a recorder
+    // produces — and a body whose header names a container is not headerless, so the declared
+    // format cannot excuse it either.
+    let sniffed = sniff_media(&audio);
+    let spoken = sniffed
+        .as_ref()
+        .is_some_and(|media| media.mime.starts_with("audio/") || media.mime == "video/webm");
+    if !spoken {
+        let named = sniffed.as_ref().map(|media| media.name);
         let head: String = String::from_utf8_lossy(&audio[..audio.len().min(200)])
             .chars()
             .take(160)
             .collect();
         let head = crate::redact::redact(head.trim(), &[]).text;
-        if declared != "pcm" || looks_like_text(&head, &content_type) {
-            let (what, hint) = if head.starts_with('<') || content_type.contains("html") {
+        if named.is_some() || declared != "pcm" || looks_like_text(&head, &content_type) {
+            let (what, hint) = if let Some(name) = named {
                 (
-                    "an HTML page",
+                    format!("a {name} file"),
+                    "the endpoint, or a proxy in front of it, served a picture or a video where \
+                     speech was asked for",
+                )
+            } else if head.starts_with('<') || content_type.contains("html") {
+                (
+                    "an HTML page".to_string(),
                     "the endpoint, or a proxy in front of it, is answering with an error page",
                 )
             } else if head.starts_with('{')
@@ -822,18 +839,19 @@ pub async fn speak_bytes(
                 || content_type.contains("json")
             {
                 (
-                    "JSON",
+                    "JSON".to_string(),
                     "the endpoint answered with a structured message instead of audio",
                 )
             } else if content_type.starts_with("text/") {
                 (
-                    "a text body",
+                    "a text body".to_string(),
                     "the endpoint answered with text instead of audio",
                 )
             } else {
                 (
-                    "not audio",
-                    "no RIFF/WAVE, ID3 or MPEG, ADTS AAC, OggS, fLaC, WebM or ftyp header in the body",
+                    "not audio".to_string(),
+                    "no RIFF/WAVE, ID3 or MPEG, ADTS AAC, OggS, fLaC, WebM or ftyp header in the \
+                     body",
                 )
             };
             let content_type = if content_type.is_empty() {
@@ -1445,6 +1463,38 @@ mod tests {
             "\u{fffd}\u{fffd}",
             "application/octet-stream"
         ));
+    }
+
+    /// `#1547`: a container only vouches for audio when it *is* one. `container_of` answers with the
+    /// name of whatever `sniff_media` recognised, and that table knows PNG, JPEG, GIF and MP4 — so a
+    /// proxy answering `200` with a screenshot had it accepted as speech and written to the
+    /// workspace as `speech-*.mp3`. `mime_for` draws the line the same way: an `audio/*` container,
+    /// or WebM.
+    #[tokio::test]
+    async fn a_picture_or_a_video_is_not_speech() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0u8; 64]);
+        let (base, _seen) = mock_tts("image/png", png.clone()).await;
+        let err = speak_bytes(&local_route(&base, "tts"), "hi", None, "mp3")
+            .await
+            .expect_err("a PNG body is not audio");
+        assert!(err.contains("PNG file"), "{err}");
+
+        // `pcm` is the exemption for a *headerless* body. A body with a header is not headerless,
+        // so the declared format cannot excuse it (`#1087`/`#1406` narrowed to what they meant).
+        let (base, _seen) = mock_tts("image/png", png).await;
+        let err = speak_bytes(&local_route(&base, "tts"), "hi", None, "pcm")
+            .await
+            .expect_err("a PNG body is not headerless samples either");
+        assert!(err.contains("PNG file"), "{err}");
+
+        // And a real container is still accepted, so the rule is not "refuse everything".
+        let wav = silent_wav_one_second();
+        let (base, _seen) = mock_tts("audio/wav", wav.clone()).await;
+        let got = speak_bytes(&local_route(&base, "tts"), "hi", None, "wav")
+            .await
+            .expect("a WAV body is speech");
+        assert_eq!(got, wav);
     }
 
     async fn mock_stt(

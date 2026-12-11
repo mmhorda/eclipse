@@ -594,6 +594,11 @@ fn place(
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
     }
+    // `#1550`: the digest is taken from the stage, *before* the rename. The directory that is
+    // renamed in is the directory the digest describes, so this is the same answer — and a failure
+    // here leaves the stage to be removed with nothing installed, instead of a skill directory on
+    // disk that the ledger never heard of and `install` will refuse to overwrite.
+    let digest = digest_stage(&stage)?;
     std::fs::rename(&stage, &target).map_err(|e| Error::io_write(&target, e))?;
     Ok(Installed {
         kind,
@@ -606,8 +611,25 @@ fn place(
         },
         commit,
         installed_ms: now_ms(),
-        digest: digest_dir(&target)?,
+        digest,
     })
+}
+
+/// The digest of a staged copy, taken while it is still the stage (`#1550`, `#1551`).
+///
+/// The order is the fix. `digest_dir` used to be asked *after* the copy was renamed into place, so
+/// an error there left a directory nobody manages: no ledger entry in `place`, and in `update` the
+/// new files against the old digest with `.previous` still beside them. Asking before the move is
+/// the same digest — the paths are relative to the directory — and a failure has nothing installed
+/// to undo.
+fn digest_stage(stage: &Path) -> Result<String, Error> {
+    match digest_dir(stage) {
+        Ok(digest) => Ok(digest),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(stage);
+            Err(e)
+        }
+    }
 }
 
 /// Every `SKILL.md` (or `plugin.toml`) in a staged directory has to parse.
@@ -996,12 +1018,16 @@ pub fn update(kind: Kind, name: &str, dest: &Path, ledger_path: &Path) -> Result
         let _ = std::fs::remove_dir_all(&stage);
         return Err(e);
     }
+    // `#1551`: the digest of the new copy is taken while it is still the stage. Asking after
+    // `swap_in` meant a failure there left the new files installed against the old ledger digest
+    // (so every later `update` called them locally edited) with `.previous` sitting beside them.
+    let digest = digest_stage(&stage)?;
     let backup = dest.join(format!(".{name}.previous"));
     let _ = std::fs::remove_dir_all(&backup);
     swap_in(&target, &stage, &backup)?;
 
     let mut entry = entry;
-    entry.digest = digest_dir(&target)?;
+    entry.digest = digest;
     entry.commit = checkout.commit.clone();
     entry.installed_ms = now_ms();
     ledger.record(entry);

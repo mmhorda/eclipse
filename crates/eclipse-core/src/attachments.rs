@@ -226,20 +226,58 @@ impl Store {
         let out_name = format!("{stem}-{MAX_EDGE}.{ext}");
         let working = dir.join(out_name);
         let copy_edge: u32;
-        if !working.exists() {
+        let working_bytes: usize;
+        // `#1546`: a copy already at this name is only evidence of a derived copy if it can
+        // actually be carried. Before this, `working.exists()` was the whole test, so a copy that
+        // an earlier run left oversized or empty was trusted for ever — every later attach returned
+        // the error below without ever asking the helper again. One that does not fit is a copy
+        // that was never finished, so it is derived again (`rename` replaces it).
+        if let Some(bytes) = carriable(&working) {
+            // `#1397`: the copy is what the LRU prune sees for a re-attached picture, so it has to
+            // age with it — otherwise a session that keeps showing the same photo has its working
+            // copy pruned before its original and the next turn has nothing to send.
+            touch(&working);
+            restrict(&working, 0o600);
+            copy_edge = edge_of_copy(&working).unwrap_or(MAX_EDGE);
+            working_bytes = bytes;
+        } else {
             // Shrink into a temp name and rename, for the same reason the original is written that
             // way (`#774`): a half-written copy is a corrupt picture handed to the model, and the
             // exists-check below cannot tell it from a finished one.
             let tmp = temp_beside(&working);
             match shrink(helper, &original, &tmp, ext) {
                 Ok(edge) => {
+                    // `#1546`: the copy is measured *before* it becomes the store's working file.
+                    // It used to be renamed in and checked afterwards, so a refused copy stayed on
+                    // disk, counted against the budget — and `prune_keeping` had already spent
+                    // other sessions' files on it. A copy no request can carry is not a copy.
+                    let copy_len = std::fs::metadata(&tmp)
+                        .map(|m| m.len() as usize)
+                        .unwrap_or(0);
+                    if copy_len == 0 || copy_len > WIRE_LIMIT_BYTES {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(format!(
+                            "the copy of this picture came out at {} KB, {}; nothing was written \
+                             for it. The original is kept at {} — pass that path instead, and the \
+                             agent can work on it at full size",
+                            copy_len / 1024,
+                            if copy_len == 0 {
+                                "empty".to_string()
+                            } else {
+                                format!(
+                                    "over the {} KB a request may carry",
+                                    WIRE_LIMIT_BYTES / 1024
+                                )
+                            },
+                            original.display()
+                        ));
+                    }
                     // `#1397`: the copy is a second file out of the same budget, and it went in
                     // without the original's `make_room` — so a store already near
                     // `max_total_bytes` went over it by up to `WIRE_LIMIT_BYTES`. The question
                     // here is not "make room for N more" but "am I still inside the budget with
                     // this file in it": the temporary copy is in the store directory, so
                     // `total_bytes()` has counted it since it was written.
-                    let copy_len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
                     let keep = [original.as_path(), tmp.as_path()];
                     if self.total_bytes() > self.max_total_bytes {
                         // `keep` is the attach in progress: the original is the file the
@@ -275,32 +313,13 @@ impl Store {
                     // The step's edge is a limit, not a result: a 1200 px photo shrunk at the 2048
                     // step is still 1200 px. The file itself is the answer when it can be read.
                     copy_edge = edge_of_copy(&working).unwrap_or(edge);
+                    working_bytes = copy_len;
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e);
                 }
             }
-        } else {
-            // `#1397`: the copy is what the LRU prune sees for a re-attached picture, so it has to
-            // age with it — otherwise a session that keeps showing the same photo has its working
-            // copy pruned before its original and the next turn has nothing to send.
-            touch(&working);
-            restrict(&working, 0o600);
-            copy_edge = edge_of_copy(&working).unwrap_or(MAX_EDGE);
-        }
-        let working_bytes = std::fs::metadata(&working)
-            .map(|m| m.len() as usize)
-            .unwrap_or(0);
-        if working_bytes == 0 || working_bytes > WIRE_LIMIT_BYTES {
-            return Err(format!(
-                "the copy at {} is {} KB, still over the {} KB a request may carry — the original \
-                 is kept at {}",
-                working.display(),
-                working_bytes / 1024,
-                WIRE_LIMIT_BYTES / 1024,
-                original.display()
-            ));
         }
         Ok(Stored {
             working,
@@ -1018,6 +1037,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn edge_of_copy(path: &Path) -> Option<u32> {
     let bytes = std::fs::read(path).ok()?;
     dimensions(&bytes).map(|(w, h)| w.max(h))
+}
+
+/// A working copy that can actually go on a request: its size, or `None` when there is no copy at
+/// that name, or the one there is is empty or past [`WIRE_LIMIT_BYTES`] (`#1546`).
+fn carriable(path: &Path) -> Option<usize> {
+    let len = std::fs::metadata(path).ok()?.len() as usize;
+    (len > 0 && len <= WIRE_LIMIT_BYTES).then_some(len)
 }
 
 /// A name nothing else is using, beside `path`: the same directory, so the rename that installs it
@@ -1792,5 +1818,51 @@ mod tests {
             after > aged,
             "the copy's clock moved with the re-attach: {after:?} vs {aged:?}"
         );
+    }
+
+    /// `#1546`: a copy no request can carry is refused *before* it becomes the store's working file.
+    /// It used to be renamed in and measured afterwards, so the refused copy stayed on disk,
+    /// counted against the budget, and the prune it had already paid for was spent for nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_over_the_wire_limit_is_not_installed() {
+        let (big, _) = over_the_target();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("attachments");
+        let oversized = vec![0u8; WIRE_LIMIT_BYTES + 1024];
+        let store = Store::new(root.clone(), u64::MAX)
+            .with_helper(Some(Helper::Magick(fake_magick(dir.path(), &oversized))));
+        let why = store
+            .keep("s1", "photo.png", "image/png", &big)
+            .expect_err("a copy that is still over the wire limit is not a copy");
+        assert!(why.contains("over the"), "{why}");
+        assert!(why.contains("original is kept at"), "{why}");
+        let left: Vec<_> = std::fs::read_dir(root.join("s1"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(left.len(), 1, "the original, and no copy: {left:?}");
+        assert_eq!(std::fs::read(&left[0]).unwrap(), big);
+    }
+
+    /// `#1546`: a copy an earlier run left behind that does not fit is not evidence that the picture
+    /// was shrunk — it is the reason every later attach failed. `working.exists()` was the whole
+    /// test, so the poisoned copy was trusted for ever and the helper was never asked again.
+    #[cfg(unix)]
+    #[test]
+    fn a_working_copy_left_by_an_earlier_run_is_derived_again() {
+        let (big, copy) = over_the_target();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("attachments"), u64::MAX)
+            .with_helper(Some(Helper::Magick(fake_magick(dir.path(), &copy))));
+        let first = store.keep("s1", "photo.png", "image/png", &big).unwrap();
+        // What a run before this fix left at that name: the copy is there, and it is empty.
+        std::fs::write(&first.working, b"").unwrap();
+        let again = store
+            .keep("s1", "photo.png", "image/png", &big)
+            .unwrap_or_else(|why| panic!("the empty copy was trusted: {why}"));
+        assert!(again.resized);
+        assert_eq!(std::fs::read(&again.working).unwrap(), copy);
     }
 }
