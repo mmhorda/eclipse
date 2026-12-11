@@ -3472,8 +3472,15 @@ async fn lane_command(
             let Some(id) = session.clone().filter(|id| !id.is_empty()) else {
                 // No conversation to file and no grant to drop: the answer is the promise it always
                 // was, and a card asking about nothing would be friction with no slip to prevent.
-                let answer =
-                    eclipse_web::verb::serve(&state, Front::Telegram, command, arg, None).await;
+                let answer = eclipse_web::verb::serve(
+                    &state,
+                    Front::Telegram,
+                    command,
+                    arg,
+                    None,
+                    Some(bot_name),
+                )
+                .await;
                 return Some(LaneAnswer::Text(answer.text));
             };
             if !state.store.owns_bot_row(bot_name, &id) {
@@ -3515,9 +3522,15 @@ async fn lane_command(
             Some(resume_in_lane(&state, bot_name, chat, arg).await)
         }
         Parsed::Run(command, arg) => {
-            let answer =
-                eclipse_web::verb::serve(&state, Front::Telegram, command, arg, session.as_deref())
-                    .await;
+            let answer = eclipse_web::verb::serve(
+                &state,
+                Front::Telegram,
+                command,
+                arg,
+                session.as_deref(),
+                Some(bot_name),
+            )
+            .await;
             if answer.clear_session {
                 // `#1494`: `(bot, chat) → session id` is a pointer, so starting a new conversation
                 // is "drop the pointer", and only a row the lane owns gets filed on the way out.
@@ -3560,10 +3573,16 @@ async fn lane_command(
 /// move this chat onto one. The pointer it writes belongs to `(bot, chat)`, which is the key the
 /// standing grants already use, so a group and a DM with the same bot keep separate conversations.
 async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> LaneAnswer {
-    let rows = match state.store.list() {
+    // `#1494`: the same list a person reads everywhere else — a lane's own conversation is in it,
+    // badged, so `/resume` can move this chat back onto one it filed.
+    let rows = match state.store.list_all() {
         Ok(rows) => rows,
         Err(why) => return LaneAnswer::Text(format!("could not read the store: {why}")),
     };
+    // A row with no messages is not a conversation yet — the lane's own row exists from the moment
+    // this chat runs a command, and offering it here would push every real conversation down a
+    // number. It stays reachable by id, which is the precise form.
+    let rows: Vec<_> = rows.into_iter().filter(|r| r.messages > 0).collect();
     let arg = arg.trim();
     if arg.is_empty() {
         if rows.is_empty() {

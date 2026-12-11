@@ -4107,8 +4107,11 @@ Bot tokens live in `.env` (or the process environment), never in `config.toml`: 
 secret. If `token_env` is omitted or its variable is unset, the gateway skips that Telegram lane and
 surfaces the reason in `GET /api/problems` and stderr rather than taking the dashboard down.
 
-Every Telegram message routed to `<name>` runs on that bot's agent and reuses its single
-`origin = "bot:<name>"` session — the same transcript you see in the Bots tab.
+Every Telegram message routed to `<name>` runs on that bot's agent and reuses the conversation this
+chat is pointed at — its own `origin = "bot:<name>"` row until `/resume` moves it — the same
+transcript you see in the Bots tab and, since `#1494`, in the dashboard sidebar and
+`eclipse sessions list`, badged `[bot · <name>]`. The badge is provenance, not ownership: open one
+of those rows in the dashboard and the dashboard's agent answers it.
 
 **The lane marks the message it answers.** ⚡ the moment the lane accepts it — before anything is
 downloaded, so it answers *did it land* no matter how long the turn takes — then 🧠 once the turn
@@ -4462,7 +4465,10 @@ would be a second scheduler.
 
 A session is a row in a SQLite database, `<state>/sessions/sessions.db`, with one row per
 message. The `sessions` subcommands work on that database directly and do not need a
-provider configured.
+provider configured. The list carries every conversation — including the ones a Telegram lane
+holds, badged `[bot · <name>]`, and the children a `delegate` call ran, badged
+`[subagent of <parent> · <route>]` — because a conversation you had on your phone is one you should
+be able to find on the box that ran it (`#1494`).
 
 ```sh
 eclipse sessions list                       # newest first, with titles and previews

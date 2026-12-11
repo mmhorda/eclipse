@@ -142,27 +142,24 @@ pub async fn pick_model(
     ))
 }
 
-/// The agent a conversation's turns run on: the bot's when it has one, the dashboard's otherwise.
+/// The agent a command acts on: the front's own (`#1494`).
 ///
-/// The same resolution `/compress` and every run use (`#573`), asked here by the one verb that used
-/// to skip it (`#1437`).
+/// The lane hands its bot name, because a lane answers on its bot's agent whatever row the
+/// transcript lives in. Everything else — the dashboard, which is the only other caller — acts on
+/// the dashboard's own agent, whichever `origin` the row has: the row says who *wrote* it, not who
+/// may continue it.
 fn conversation_agent(
     st: &AppState,
-    session: Option<&str>,
+    bot: Option<&str>,
 ) -> Result<std::sync::Arc<eclipse_core::runtime::Agent>, String> {
-    match session.filter(|id| !id.is_empty()) {
-        Some(id) => st
-            .agent_for(id)?
-            .ok_or_else(|| crate::app::unconfigured(st)),
+    match bot {
+        Some(name) => match st.bots().agent(name) {
+            Some(Ok(agent)) => Ok(std::sync::Arc::clone(agent)),
+            Some(Err(why)) => Err(why.clone()),
+            None => Err(format!("bot `{name}` is not declared")),
+        },
         None => st.agent().ok_or_else(|| crate::app::unconfigured(st)),
     }
-}
-
-/// Whether this is the dashboard's own agent rather than a bot's — the one `/model` always meant.
-fn is_dashboards_own(st: &AppState, agent: &std::sync::Arc<eclipse_core::runtime::Agent>) -> bool {
-    st.agent()
-        .map(|own| std::sync::Arc::ptr_eq(&own, agent))
-        .unwrap_or(false)
 }
 
 /// Run one command and answer it. `front` is what to call the interface in a sentence: the
@@ -175,6 +172,7 @@ pub async fn serve(
     command: &Command,
     arg: &str,
     session: Option<&str>,
+    bot: Option<&str>,
 ) -> Answer {
     let arg = arg.trim();
     match command.name {
@@ -199,29 +197,16 @@ pub async fn serve(
         "/model" if st.agent().is_none() => Answer::refused(crate::app::unconfigured(st)),
         "/model" => match arg.is_empty() {
             true => Answer::said(model_readout(st)),
-            // `#1437`: *whose* model this moves is the conversation's question, not the process's.
-            // A `/model` typed in a `bot:<name>` tab posts to `/api/chat` with the bot's session id,
-            // and `apply_model` takes `st.agent()` — so the person's own model moved while the bot
-            // kept its own, and "the next turn uses it" was false in the very conversation it was
-            // drawn in. The Telegram lane special-cases this exact line; the bot tab did not.
-            false => match conversation_agent(st, session) {
-                Ok(agent) if !is_dashboards_own(st, &agent) => {
-                    match pick_model(&agent, arg, None).await {
-                        Ok(said) => Answer::said(said),
-                        Err(why) => Answer::refused(why),
-                    }
-                }
-                Ok(_) => match apply_model(st, Some(arg.to_string()), None).await {
-                    Ok(answer) => Answer::said(format!(
-                        "model: {} (the next turn uses it; config.toml is not touched)",
-                        answer["model"].as_str().unwrap_or("?")
-                    )),
-                    Err((_, why)) => Answer::refused(why),
-                },
-                // A bot that is declared and broken, or gone from `[bots]`: nothing here can move,
-                // and the refusal is the one `agent_for` wrote. Silently moving the person's agent
-                // instead is exactly the bug.
-                Err(why) => Answer::refused(why),
+            // `#1494`: the front decides whose model this moves, so there is one answer — the
+            // dashboard's own. `#1437`'s bot-tab branch is gone with the flip: a `bot:` row opened
+            // in the dashboard is answered by the dashboard's agent, so its model is the one this
+            // moves, and the lane does `/model` itself (`lane_command`).
+            false => match apply_model(st, Some(arg.to_string()), None).await {
+                Ok(answer) => Answer::said(format!(
+                    "model: {} (the next turn uses it; config.toml is not touched)",
+                    answer["model"].as_str().unwrap_or("?")
+                )),
+                Err((_, why)) => Answer::refused(why),
             },
         },
         // `#172`: a goal is a row the runtime judges at the end of every turn, so the gateway can
@@ -311,23 +296,17 @@ pub async fn serve(
         "/cron" => Answer::said(cron_readout(st)),
         // The dashboard has no `/bg`, no registry of its own and no composer to return to: the
         // table refuses it before this module is asked. This arm is what `/compress` is for.
-        // `#573`: the session's own agent, so `/compress` in a `bot:<name>` conversation compacts
-        // that bot's context rather than setting a flag on the human's agent that never runs it.
+        // `#1494`: the front's own agent, so `/compress` on the lane compacts the bot's context and
+        // `/compress` in the dashboard compacts the dashboard's — whichever row the transcript is.
         "/compress" => {
-            let agent = match session {
-                Some(id) => st.agent_for(id),
-                // No session yet: nothing to compact, and the dashboard's agent is what the next
-                // turn will run on.
-                None => Ok(st.agent()),
-            };
+            let agent = conversation_agent(st, bot);
             match agent {
-                Ok(Some(agent)) => {
+                Ok(agent) => {
                     agent.compress_now();
                     Answer::said(
                         "compacting: the older turns are replaced with the handoff on the next request",
                     )
                 }
-                Ok(None) => Answer::refused(crate::app::unconfigured(st)),
                 Err(why) => Answer::refused(why),
             }
         }
@@ -730,11 +709,11 @@ mod tests {
         )
     }
 
-    /// `#1437`: `/model <name>` always called `apply_model`, which takes `st.agent()` — so in a
-    /// `bot:<name>` conversation it moved the person's agent and left the bot on its own, while the
-    /// answer said "the next turn uses it" in the conversation where it did not.
+    /// `#1494`, reversing `#1437`: the front decides whose agent a verb acts on. `/model` here moves
+    /// the dashboard's own — even when the conversation in hand is one a lane wrote — because the
+    /// dashboard is what will answer in it; the lane's `/model` is its own arm.
     #[tokio::test]
-    async fn model_in_a_bot_conversation_moves_the_bots_agent_and_not_the_persons() {
+    async fn model_moves_the_fronts_agent_not_the_rows_origin() {
         use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
@@ -760,29 +739,40 @@ mod tests {
             .find(|c| c.name == "/model")
             .expect("`/model` is in the table");
 
-        let answer = serve(&st, Front::Web, command, "picked-model", Some("bot-conv-1")).await;
+        let answer = serve(
+            &st,
+            Front::Web,
+            command,
+            "picked-model",
+            Some("bot-conv-1"),
+            None,
+        )
+        .await;
         assert!(!answer.refused, "{}", answer.text);
+        assert_eq!(
+            mine.model().as_deref(),
+            Some("picked-model"),
+            "the dashboard's next turn uses it: {}",
+            answer.text
+        );
         assert_eq!(
             bot.model().as_deref(),
-            Some("picked-model"),
-            "the bot's next turn uses it: {}",
-            answer.text
-        );
-        assert_eq!(
-            mine.model().as_deref(),
-            Some("my-model"),
-            "and the person's own agent is untouched"
+            Some("bot-model"),
+            "the bot's own agent is its lane's business"
         );
 
-        // With no session there is one agent to move, and it is the dashboard's own — that is the
-        // case `/model` always meant, and it still has to work.
-        let answer = serve(&st, Front::Web, command, "second-model", None).await;
-        assert!(!answer.refused, "{}", answer.text);
-        assert_eq!(
-            mine.model().as_deref(),
-            Some("second-model"),
-            "{}",
-            answer.text
+        // And the rule underneath: the front's name resolves to its own agent.
+        assert!(std::sync::Arc::ptr_eq(
+            &conversation_agent(&st, Some("nox")).unwrap(),
+            &bot
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &conversation_agent(&st, None).unwrap(),
+            &mine
+        ));
+        assert!(
+            conversation_agent(&st, Some("ghost")).is_err(),
+            "a bot that is not declared is a refusal, not the dashboard's agent"
         );
     }
 
