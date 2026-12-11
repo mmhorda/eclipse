@@ -2266,18 +2266,29 @@ fn one_line(s: &str) -> String {
 /// In cells, because a wide character is one `char` and two columns (`#409`). The tail is kept
 /// rather than the head, so the cursor is always visible; one cell is reserved for the character
 /// under it.
+///
+/// Walked a cluster at a time (`#1556`): `👩‍🔬` is six `char`s and two columns, so counting `char`s
+/// under-filled the window and could leave `first` between the join and the glyph it joins — half a
+/// glyph drawn at the left edge.
 fn prompt_window(chars: &[char], cursor: usize, room: usize) -> (usize, usize) {
     let cursor = cursor.min(chars.len());
     let tail = room.saturating_sub(1);
+    // Each cluster's first `char` and its cells: the window can only start on one of these.
+    let text: String = chars[..cursor].iter().collect();
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    for cluster in text.graphemes(true) {
+        clusters.push((at, UnicodeWidthStr::width(cluster)));
+        at += cluster.chars().count();
+    }
     let mut cells = 0;
     let mut first = cursor;
-    while first > 0 {
-        let w = unicode_width::UnicodeWidthChar::width(chars[first - 1]).unwrap_or(0);
+    for &(start, w) in clusters.iter().rev() {
         if cells + w > tail {
             break;
         }
         cells += w;
-        first -= 1;
+        first = start;
     }
     (first, cells)
 }
@@ -2390,10 +2401,14 @@ fn wrap_spans(text: &str, width: usize) -> (Vec<String>, Vec<usize>) {
             // A word longer than the line — a base64 blob, a minified JSON line — is cut where the
             // cells run out, walking it once (`#777`). Measuring and re-copying the remainder on
             // every step made this quadratic, and it runs over the whole transcript every frame.
+            //
+            // A cluster at a time, not a `char` (`#1555`): `👩‍🔬` is billed as six `char`s and drawn
+            // as two columns, so counting `char`s wrapped twice as early and could cut between the
+            // join and the glyph it joins.
             let mut start = 0usize;
             let mut piece_at = word_at;
-            for (at, ch) in word.char_indices() {
-                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            for (at, cluster) in word.grapheme_indices(true) {
+                let cw = UnicodeWidthStr::width(cluster);
                 if used > 0 && used + cw > width {
                     out.push(word[start..at].to_string());
                     starts.push(piece_at);
@@ -3153,6 +3168,38 @@ mod tests {
         assert_eq!(prompt_window(&narrow, 6, 4), (3, 3));
         // A cursor past the end is clamped, not trusted.
         assert_eq!(prompt_window(&narrow, 99, 20), (0, 6));
+    }
+
+    /// `#1556`: the window starts on a cluster boundary and counts cells. `👩‍🔬` is three `char`s
+    /// and two columns, so a `char` walk both under-filled the window and could leave `first`
+    /// between the join and the glyph it joins — half a glyph drawn at the left edge.
+    #[test]
+    fn the_prompt_window_starts_on_a_cluster_boundary() {
+        let glyph = "👩\u{200d}🔬";
+        let text = glyph.repeat(2);
+        let chars: Vec<char> = text.chars().collect();
+        // Four cells, one reserved for the character under the cursor: three hold one glyph and not
+        // two, so the window starts at the boundary before the second one.
+        let (first, cells) = prompt_window(&chars, chars.len(), 4);
+        assert_eq!((first, cells), (3, 2));
+        assert_eq!(
+            chars[..first].iter().collect::<String>(),
+            glyph,
+            "the prefix is a whole glyph, not a join without its base"
+        );
+    }
+
+    /// `#1555`: a word longer than the line is cut between glyphs, never inside one, and each piece
+    /// is measured in cells — `👩‍🔬` is three `char`s and two columns, so a `char` walk wrapped twice
+    /// as early as the terminal needed.
+    #[test]
+    fn an_overlong_word_is_cut_between_glyphs_not_inside_one() {
+        let glyph = "👩\u{200d}🔬";
+        let text = glyph.repeat(4);
+        // Three cells a row: one glyph fits, two do not, and no row starts with a lone join.
+        let rows = wrap(&text, 3);
+        assert_eq!(rows, vec![glyph.to_string(); 4]);
+        assert_eq!(rows.concat(), text, "nothing is dropped at a cut");
     }
 
     /// `#1302`: the prompt soft-wraps. A sentence three panes wide draws on three rows, the whole
