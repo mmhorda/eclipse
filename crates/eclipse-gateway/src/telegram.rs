@@ -941,6 +941,19 @@ fn run_lane_thread(
                                     message_id: id,
                                 },
                             );
+                    } else if let LaneAnswer::Card {
+                        slot: Some(slot), ..
+                    } = &answer
+                    {
+                        // `#1523`: the send failed, so there is no message to press — and the
+                        // token it minted is now unreachable: `CARDS` would hold it for the life of
+                        // the process. The slot has nothing to point at either (it is only written
+                        // on success), so both halves go.
+                        cards()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&slot.token);
+                        forget_card(&slot.key.0, chat_id, &turn_base, &slot.token);
                     }
                 });
             }
@@ -2621,16 +2634,23 @@ fn answer_messages(answer: &LaneAnswer) -> Vec<String> {
     }
 }
 
-/// A card's text, clipped to `max` UTF-16 units with the cut said in the body (`#1293`).
+/// A card's text, clipped to `max` UTF-16 units with the size of the cut said in the body
+/// (`#1293`, `#1522`).
 ///
 /// The mark is inside the message on purpose: a body that stops mid-sentence reads as the whole
-/// answer, and a person deciding on a button under it cannot see the part that was dropped.
+/// answer, and a person deciding on a button under it cannot see the part that was dropped. It
+/// names how much was dropped as well as that something was: "clipped" alone leaves the reader
+/// guessing whether a clause or a page went missing.
 fn clip_card(text: &str, max_units: usize) -> String {
-    const MARK: &str = "\n… (clipped)";
-    if text.encode_utf16().count() <= max_units {
+    let total = text.encode_utf16().count();
+    if total <= max_units {
         return text.to_string();
     }
-    let room = max_units.saturating_sub(MARK.encode_utf16().count());
+    // Room for the mark at its widest — a count that never fits inside the ceiling it is there to
+    // respect would be the same 400 in a smaller box.
+    const HEAD: &str = "\n… (clipped, ";
+    const TAIL: &str = " more)";
+    let room = max_units.saturating_sub(HEAD.len() + TAIL.len() + 12);
     let mut out = String::new();
     let mut used = 0usize;
     for ch in text.chars() {
@@ -2641,7 +2661,7 @@ fn clip_card(text: &str, max_units: usize) -> String {
         out.push(ch);
         used += width;
     }
-    out.push_str(MARK);
+    out.push_str(&format!("{HEAD}{}{TAIL}", total - used));
     out
 }
 
@@ -3082,11 +3102,37 @@ fn retoken(bot: &str, chat: i64, api_base: &str, token: &str) {
 
 /// A card that has been answered is no longer a picker: the message stays, the slot goes
 /// (`#1127`), so the next `/model` draws a fresh card instead of editing a dead one.
-fn forget_card(bot: &str, chat: i64, api_base: &str) {
-    card_slots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&slot_key(bot, chat, api_base));
+///
+/// `#1523`: only when the slot still names *this* card. The slot is per conversation while `CARDS`
+/// is per token, so a press on an older card (or on a gate card, which never takes a slot) must not
+/// take the live picker's slot with it — that is the same dead slot from the other direction.
+fn forget_card(bot: &str, chat: i64, api_base: &str, token: &str) {
+    let mut slots = card_slots().lock().unwrap_or_else(|e| e.into_inner());
+    let key = slot_key(bot, chat, api_base);
+    if slots.get(&key).is_some_and(|slot| slot.token == token) {
+        slots.remove(&key);
+    }
+}
+
+/// A press whose card becomes a plain message (`#1523`): the outcome, the text, and no slot.
+///
+/// Every arm that answers without a keyboard is a card nobody can press again — a route that
+/// listed no models, a bot that cannot run, an archive the store refused. Leaving the slot behind
+/// meant the *next* `/model` or `/new` in that chat rewrote the dead message in place and the
+/// person never saw a fresh card.
+fn settled(
+    bot: &str,
+    chat: i64,
+    api_base: &str,
+    token: &str,
+    toast: String,
+    text: String,
+) -> Pressed {
+    forget_card(bot, chat, api_base, token);
+    Pressed {
+        toast,
+        redraw: Some((text, no_keyboard())),
+    }
 }
 
 /// One press on one card (`#1095`): a route chosen, a model chosen, back, or nothing.
@@ -3122,10 +3168,7 @@ async fn press(
             // `#1205`: the card is live, so it is redrawn without buttons rather than left as a
             // picker that cannot act.
             let said = format!("bot `{}` cannot run: {why}", card.bot);
-            return Pressed {
-                toast: said.clone(),
-                redraw: Some((said, no_keyboard())),
-            };
+            return settled(&card.bot, chat, api_base, token, said.clone(), said);
         }
         None => return stale_press(),
     };
@@ -3180,6 +3223,9 @@ async fn press(
             if let Some(reply) = reply {
                 let _ = reply.send(i);
             }
+            // A gate card never takes a slot (the run that drew it is the one waiting), so this
+            // only keeps a *press on it* from being the exception to the rule above (`#1523`).
+            forget_card(&card.bot, chat, api_base, token);
             Pressed {
                 toast: String::new(),
                 redraw: Some((done[i].clone(), no_keyboard())),
@@ -3191,13 +3237,14 @@ async fn press(
             };
             let route = rows[i].id.clone();
             match eclipse_web::verb::models_on(agent, Some(&route)).await {
-                Ok(models) if models.is_empty() => Pressed {
-                    toast: format!("route `{route}` lists no models"),
-                    redraw: Some((
-                        format!("route `{route}` lists no models — /model <name> still sets one"),
-                        no_keyboard(),
-                    )),
-                },
+                Ok(models) if models.is_empty() => settled(
+                    &card.bot,
+                    chat,
+                    api_base,
+                    token,
+                    format!("route `{route}` lists no models"),
+                    format!("route `{route}` lists no models — /model <name> still sets one"),
+                ),
                 Ok(models) => {
                     let Some(token) = card_token() else {
                         return stale_press();
@@ -3227,13 +3274,14 @@ async fn press(
                         redraw: Some((format!("route: `{route}`\npick the model:"), markup)),
                     }
                 }
-                Err(why) => Pressed {
-                    toast: "the endpoint would not list its models".to_string(),
-                    redraw: Some((
-                        format!("the endpoint would not list its models on `{route}`: {why}"),
-                        no_keyboard(),
-                    )),
-                },
+                Err(why) => settled(
+                    &card.bot,
+                    chat,
+                    api_base,
+                    token,
+                    "the endpoint would not list its models".to_string(),
+                    format!("the endpoint would not list its models on `{route}`: {why}"),
+                ),
             }
         }
         CardKind::Models {
@@ -3271,7 +3319,7 @@ async fn press(
             let model = options[i].clone();
             // The card has been answered: the message becomes the answer and stops being a
             // picker (`#1127`).
-            forget_card(&card.bot, chat, api_base);
+            forget_card(&card.bot, chat, api_base, token);
             match eclipse_web::verb::pick_model(agent, &model, route.as_deref()).await {
                 Ok(said) => Pressed {
                     toast: "model switched".to_string(),
@@ -3312,7 +3360,7 @@ async fn press(
                 // message again: a read-out has nothing to press, so it carries no card and no
                 // keyboard (`#1480`). The slot goes with the card — nothing here can be answered,
                 // and a live `✖ Close` was a button whose only job was deleting the message.
-                forget_card(&card.bot, chat, api_base);
+                forget_card(&card.bot, chat, api_base, token);
                 let (toast, text) =
                     match session_readout(&state, &card.bot, None, Some(&archive)).await {
                         Ok(text) => ("new session".to_string(), text),
@@ -3326,7 +3374,7 @@ async fn press(
             Some(1) => {
                 // Saying so is the whole of the cancel: the store row is still open and the grants
                 // are still there, because nothing in this arm touched either.
-                forget_card(&card.bot, chat, api_base);
+                forget_card(&card.bot, chat, api_base, token);
                 Pressed {
                     toast: "the session is untouched".to_string(),
                     redraw: Some((
@@ -4850,6 +4898,11 @@ impl Lane {
             .enumerate()
             .map(|(i, label)| (label.clone(), format!("{token}:{i}")))
             .collect();
+        // `#1522`: a card is one message (`#1293`), and a question the person cannot see is a
+        // question that was never asked — `sendMessage` answers 400 to a body past 4096 units, a
+        // 400 is not retried, and this returned `None`, which reads as "nobody answered" and
+        // denies the call. The command list in an approval card is as long as the command is.
+        let body = clip_card(text, TELEGRAM_MAX_MESSAGE_CHARS);
         let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
         // `#1140`: everything from here to the answer is owned by one guard, so a cancelled run
         // cannot leave a live card behind.
@@ -4876,7 +4929,7 @@ impl Lane {
             &self.token,
             self.chat_id,
             Reply::card(
-                text,
+                &body,
                 None,
                 self.thread,
                 &if inline {
@@ -5432,7 +5485,21 @@ mod tests {
                                     let parse_mode = v["parse_mode"].as_str().map(str::to_string);
                                     let markup =
                                         v.get("reply_markup").filter(|m| !m.is_null()).cloned();
-                                    if parse_mode.is_some() && rej.swap(false, Ordering::SeqCst) {
+                                    // `#1522`: the ceiling, the way Telegram enforces it — a body
+                                    // past 4096 UTF-16 units is a 400 the lane does not retry, so a
+                                    // card that went out whole never went out at all.
+                                    let units =
+                                        v["text"].as_str().unwrap_or("").encode_utf16().count();
+                                    if units > TELEGRAM_MAX_MESSAGE_CHARS {
+                                        (
+                                            "400 Bad Request",
+                                            format!(
+                                                "{{\"ok\":false,\"description\":\"Bad Request: \
+                                                 message is too long ({units})\"}}"
+                                            ),
+                                        )
+                                    } else if parse_mode.is_some() && rej.swap(false, Ordering::SeqCst)
+                                    {
                                         // Telegram's own answer to unbalanced markdown.
                                         (
                                             "400 Bad Request",
@@ -6519,6 +6586,100 @@ mod tests {
         assert!(
             json.contains("\"tok:x\""),
             "and the way out is the close payload: {json}"
+        );
+    }
+
+    /// `#1523`: a card that never reached the chat leaves no token behind. `CARDS` is keyed by
+    /// token, so a failed `sendMessage` used to strand an entry no press can ever reach, for the
+    /// life of the process.
+    #[tokio::test]
+    async fn a_card_that_never_reached_the_chat_leaves_no_token_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        // A bot name of its own: `CARDS` is process-wide and the suite runs in parallel.
+        let st =
+            test_state_with_provider(dir.path(), "nox-undrawn", &format!("{}/v1", tg.base_url));
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox-undrawn"]);
+        // Every attempt to answer is refused, so the card is never in the chat.
+        tg.throttle_next("sendMessage", 3);
+
+        let ours = || -> Vec<String> {
+            cards()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(_, card)| card.bot == "nox-undrawn")
+                .map(|(token, _)| token.clone())
+                .collect()
+        };
+        // The card is minted when the lane answers `/model`, and its `sendMessage` then fails:
+        // the 429 gives it a ~2 s window, so a 10 ms poll sees it before it goes.
+        tg.push(serde_json::json!([update_text(730, "/model", None)]));
+        let drawn = tokio::time::timeout(Duration::from_secs(10), async {
+            while ours().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(drawn.is_ok(), "`/model` never drew a card");
+
+        let gone = tokio::time::timeout(Duration::from_secs(15), async {
+            while !ours().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        adapters.shutdown();
+        assert!(
+            gone.is_ok(),
+            "a card that was never sent kept its token live: {:?}",
+            ours()
+        );
+    }
+
+    /// `#1523`: a press that turns a card into a plain message takes the card's slot with it, so
+    /// the next `/model` in that chat draws a fresh card instead of rewriting the dead message.
+    #[tokio::test]
+    async fn a_pressed_card_stops_being_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let st = test_state_with_provider(dir.path(), "nox-slot", &format!("{}/v1", tg.base_url));
+        let card = model_card(&st, "nox-slot", 95).await;
+        let LaneAnswer::Card { slot, .. } = card else {
+            panic!("`/model` draws a card");
+        };
+        let slot = slot.expect("a slot");
+        // The card is in the chat, which is what gives the slot a message.
+        card_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                slot_key(&slot.key.0, 95, &tg.base_url),
+                LiveCard {
+                    token: slot.token.clone(),
+                    message_id: 4242,
+                },
+            );
+
+        // A press that answers without a keyboard (here: the ✖ Close path's "closed" arm is not
+        // reachable from a bare card, so this is the Routes step with an endpoint that says
+        // nothing) must clear the slot.
+        let pressed = settled(
+            "nox-slot",
+            95,
+            &tg.base_url,
+            &slot.token,
+            "no".into(),
+            "no".into(),
+        );
+        assert!(pressed.redraw.is_some());
+        assert!(
+            card_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot_key("nox-slot", 95, &tg.base_url))
+                .is_none(),
+            "a plain message kept the picker's slot"
         );
     }
 
@@ -7665,6 +7826,53 @@ mod tests {
         )
         .await
         .expect("a card is rewritten on the retry");
+    }
+
+    /// `#1522`: a gate card past the ceiling is clipped, not lost. `sendMessage` refuses a body over
+    /// 4096 UTF-16 units with a 400 that is not retried, so an unclipped card never appeared — and
+    /// `Lane::gate` read that as "nobody answered" and denied the call.
+    #[tokio::test]
+    async fn a_gate_card_past_the_ceiling_is_clipped_and_still_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", calls)]);
+        let tg = FakeTelegram::start(vec![]).await;
+        let gate = gate_on(&tg);
+        let pending = Pending::new(
+            "",
+            "shell",
+            "rm -rf /tmp/x ".repeat(600),
+            "{\"forever\":true}".to_string(),
+        );
+
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.answer(&pending).await }
+        });
+        let sent = wait_for_sends(&tg, 1).await;
+        assert_eq!(sent.len(), 1, "the card never reached the chat: {sent:?}");
+        assert!(
+            sent[0].text.encode_utf16().count() <= TELEGRAM_MAX_MESSAGE_CHARS,
+            "the card went out over the ceiling: {}",
+            sent[0].text.encode_utf16().count()
+        );
+        assert!(
+            sent[0].text.contains("(clipped, "),
+            "the card does not say it was cut: {}",
+            sent[0].text
+        );
+
+        // And it is still a question: the button allows the call.
+        let data = button_at(&sent[0], 0).expect("an Allow button");
+        let pressed = press(st, None, 42, &tg.base_url, &data).await;
+        assert_eq!(
+            pressed.redraw.expect("the card is rewritten").0,
+            "✅ allowed — running it"
+        );
+        assert!(
+            matches!(asked.await.unwrap().decision, Decision::Allow),
+            "a clipped card could not be answered"
+        );
     }
 
     /// `#1095`: a press is an update of its own kind. It is not a message (it must never become a
@@ -9143,7 +9351,10 @@ allowed_chats = []
             "over the ceiling: {}",
             clipped.encode_utf16().count()
         );
-        assert!(clipped.contains("(clipped)"), "the body says it: {clipped}");
+        assert!(
+            clipped.contains("(clipped, "),
+            "the body says it, and says how much: {clipped}"
+        );
         assert!(clipped.starts_with("model: big"), "the head survives");
     }
 
@@ -9159,7 +9370,7 @@ allowed_chats = []
             clipped.encode_utf16().count()
         );
         assert!(clipped.contains('𝕏'), "the pair survived the cut");
-        assert!(clipped.contains("(clipped)"), "the body says it");
+        assert!(clipped.contains("(clipped, "), "the body says it");
         assert_eq!(
             clipped.chars().filter(|ch| *ch == 'x').count(),
             4_000,
