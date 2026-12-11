@@ -3859,6 +3859,8 @@ async fn bot_turn(
     // synchronous `Fn(AgentEvent)`, so the one thing it can do is hand the event to a task — that
     // task owns the message, and the answer waits for it at the end of the turn.
     let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
+    // `#1521`: whether the block has said its first word yet, so the turn knows when it may detach.
+    let drew = Arc::new(tokio::sync::Notify::new());
     // `#1174`: a tool this build has never heard of is described by the tool itself, so the block
     // needs the registry the run dispatches through.
     let progress = tokio::spawn(progress_block(
@@ -3866,6 +3868,7 @@ async fn bot_turn(
         Some(Arc::clone(agent.tools())),
         reactor.clone(),
         progress_rx,
+        Arc::clone(&drew),
     ));
     // `#1485`: the sender is cloned rather than moved, because the memory write reports through this
     // same channel from a task that outlives the run — and the block is what draws its line.
@@ -3908,11 +3911,36 @@ async fn bot_turn(
     // to finish.
     drop(opts);
     drop(progress_tx);
-    let mut progress = progress;
-    if retain_started.load(Ordering::Relaxed) {
+    settle_progress(progress, drew, retain_started.load(Ordering::Relaxed)).await;
+    (
+        result.map(|run| run.reply).map_err(|e| format!("{e:#}")),
+        // `#1487`: `/stop`, Ctrl-C or a shutdown drops the run — that is not a failure, and the
+        // message keeps whatever stage it had.
+        cancel.is_cancelled(),
+    )
+}
+
+/// Finish the block before the answer goes out (`#1170`, `#1485`, `#1521`).
+///
+/// A turn with no write to report settles its block, then answers. A turn that handed a memory
+/// write to the background cannot: the write's 🧠 line arrives after the run, and an answer that
+/// overtook it put "🧠 retaining…" below the reply as a second notification ping.
+///
+/// So the block is detached instead — but only once it has said its first word. It used to be
+/// detached the moment the run returned, which was before its first `sendMessage` had come back,
+/// and the answer went out during it (`#1521`). `drew` is what the block notifies when that
+/// attempt has been made, successfully or not; the wait is bounded, because a Telegram that
+/// stopped answering must not hold the answer.
+async fn settle_progress(
+    mut progress: tokio::task::JoinHandle<Option<i64>>,
+    drew: Arc<tokio::sync::Notify>,
+    retain_started: bool,
+) {
+    if retain_started {
         // `#1485`: the block's last line is the write's, and the write can take half a minute — the
         // answer is ready now and must not wait for a bank. An edit does not notify, so the block
         // gains its line where it sits, above the answer, and costs no second ping.
+        let _ = tokio::time::timeout(PROGRESS_SETTLE, drew.notified()).await;
         tokio::spawn(async move {
             tokio::select! {
                 _ = &mut progress => {}
@@ -3920,18 +3948,11 @@ async fn bot_turn(
             }
         });
     } else {
-        // Unchanged: a turn with no write to report settles its block, then the answer goes out.
         tokio::select! {
             _ = &mut progress => {}
             _ = tokio::time::sleep(PROGRESS_SETTLE) => progress.abort(),
         }
     }
-    (
-        result.map(|run| run.reply).map_err(|e| format!("{e:#}")),
-        // `#1487`: `/stop`, Ctrl-C or a shutdown drops the run — that is not a failure, and the
-        // message keeps whatever stage it had.
-        cancel.is_cancelled(),
-    )
 }
 
 /// How often the progress block may be rewritten while a turn runs (`#1170`).
@@ -4492,6 +4513,10 @@ fn clip_units(text: &str, max: usize) -> String {
 /// the one thing it can do is hand the event over. This is the task on the other end, and the task
 /// the answer waits for.
 ///
+/// `drew` is notified once the block has *attempted* its first message (`#1521`): the turn detaches
+/// the block when a memory write is in flight, and it must not do that while that first
+/// `sendMessage` is still on the wire — the 🧠 line would land below the answer as a second ping.
+///
 /// `#1174`: drawn in HTML, with a plain rendering of the same entries behind it. The fallback is
 /// not `send_message`'s — dropping a parse mode off an HTML payload shows a person `<blockquote>`
 /// for the rest of the turn — so the block owns both and stays plain once it has fallen back.
@@ -4500,6 +4525,7 @@ async fn progress_block(
     registry: Option<Arc<eclipse_core::tools::ToolRegistry>>,
     reactor: Reactor,
     mut events: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    drew: Arc<tokio::sync::Notify>,
 ) -> Option<i64> {
     let mut state = match registry {
         Some(registry) => Progress::default().with_registry(registry),
@@ -4537,6 +4563,10 @@ async fn progress_block(
                         message_id = drawn.message_id;
                         flavour = drawn.flavour;
                         shown = drawn.text;
+                        // `#1521`: the first word is in the chat (or the chat refused it, which is
+                        // just as final). The turn's own task is waiting on this before it lets the
+                        // answer go.
+                        drew.notify_one();
                     }
                 }
             },
@@ -6058,7 +6088,13 @@ mod tests {
         let lane = reaction_lane(&tg, 42);
         let reactor = Reactor::new(lane.clone(), 9, true);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let block = tokio::spawn(progress_block(lane, None, reactor, rx));
+        let block = tokio::spawn(progress_block(
+            lane,
+            None,
+            reactor,
+            rx,
+            Arc::new(tokio::sync::Notify::new()),
+        ));
         tx.send(AgentEvent::Delta("let me look that up".into()))
             .unwrap();
         tx.send(AgentEvent::ToolCall {
@@ -8768,6 +8804,40 @@ allowed_chats = []
             items,
             error: (!ok).then(|| "the bank did not answer".to_string()),
         }
+    }
+
+    /// `#1521`: a turn that hands its memory write to the background detaches the progress block —
+    /// but only once the block has put its first message in the chat. Detached sooner, the answer
+    /// went out during that `sendMessage` and the 🧠 line arrived under the reply as a second
+    /// notification.
+    #[tokio::test]
+    async fn a_write_in_flight_is_announced_before_the_answer_goes_out() {
+        let tg = FakeTelegram::start(vec![]).await;
+        let lane = reaction_lane(&tg, 42);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let drew = Arc::new(tokio::sync::Notify::new());
+        let block = tokio::spawn(progress_block(
+            lane.clone(),
+            None,
+            Reactor::new(lane, 1, false),
+            rx,
+            Arc::clone(&drew),
+        ));
+
+        // The run is over with its write in flight, and the block has drawn nothing yet.
+        let settle = tokio::spawn({
+            let drew = Arc::clone(&drew);
+            async move { settle_progress(block, drew, true).await }
+        });
+        tx.send(AgentEvent::Retain { report: None }).unwrap();
+        settle.await.expect("the tail settles");
+
+        // The answer is sent straight after this: the block must already be in the chat.
+        let sent = tg.sent.lock().unwrap().clone();
+        assert!(
+            sent.iter().any(|s| s.text.contains("retaining")),
+            "the turn detached before the block said anything: {sent:?}"
+        );
     }
 
     /// `#1485`: the memory write is one line at the bottom of the block, replaced in place when the
