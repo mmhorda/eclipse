@@ -1822,12 +1822,20 @@ A cancelled run returns `Error::Cancelled` and:
   the next run, exactly like a crash.
 
 Front-ends: the CLI cancels on SIGINT (a second SIGINT exits 130 at once), the dashboard
-on `POST /api/runs/:id/cancel` (or the `/stop` word). A closed response body **cancels** the
-run: the SSE stream's own state carries a drop guard holding the run's `Cancel` (`#851`), so a
-tab closed, a reload or a lost connection stops the turn at its next boundary and hands the
-chat slot back, keeping only the rows the turn had already written. `#643` had it the other
-way — the run belonged to the gateway and finished anyway — but the page has no re-attach
-route, so that turn spent the rest of its budget for nobody.
+on `POST /api/runs/:id/cancel` (or the `/stop` word). A closed response body **does not** cancel
+the run (`#1601`): a run's events go into a per-run frame log (`crates/eclipse-web/src/runhub.rs`)
+and a response body is one reader of it. Each frame carries a monotonic `seq`; the log is bounded
+by frame count and by serialized bytes, oldest evicted first, and eviction through a seq is
+recorded so an attachment that asked for one of those frames is told it missed them
+(`truncated`) instead of drawing a transcript with a hole in it. `GET /api/runs/:id/stream?since=N`
+replays from a seq and then goes live; `POST /api/chat` answers with an attachment at 0, so the
+first paint and a reattach are one code path. `GET /api/sessions/:id/run` names the run in flight
+for a session and the store row its own message took, which is how a reloaded page — which knows a
+session, never a run id — paints `seq <= start_seq` from the transcript and the run from then on
+without drawing any row twice. Rendering happens once, in the run's writer (markdown parse, the
+file a call produced), so two attachments cannot disagree about what the turn said. `#851`
+cancelled on hang-up and `#643` let the turn continue unaddressable; both existed because there
+was nothing to reattach to, and the log is that thing.
 
 **`/stop` is the word for that token** (`#645`), and each front end reaches the *same* handle its
 gesture does rather than growing a second path. The full-screen interface holds the run in
@@ -2592,6 +2600,29 @@ Decisions the shape is built around:
   working directory is `escalate`, and so is a call whose effect the judge cannot read. Both
   answers used to name a destructive call, and the live route split that class both ways:
   `rmdir <dir>` escalated while `rm -rf <dir>` was denied, three times out of three.
+- **The page a refusal must rest on (`#1112`, `#1271`, `#1603`).** `Pending::facts` is filled by the
+  tool: a file tool reports its own `path`, `shell` reports the paths its command carries
+  (`tools::path_facts_from_text` — prose, because a command's targets are words), and
+  `execute_code` reports the paths in its **string literals** (`tools::path_facts_from_literals` →
+  `judge::literal_paths`). The prose scanner run over a program reads every call expression and
+  every comment as a place on disk — `re.S`, `m.group(1`, and `//` as a directory outside every read
+  root — and the judge ruled on that page: it escalated a file that existed, then refused it. A
+  `deny` that contradicts the page (`contradicts_facts`) or that claims scope while naming no path
+  (`claims_scope_against_the_page`) is downgraded to `escalate`; both can only turn a refusal into a
+  question, never into permission.
+- **A program that declares its interpreter inside itself (`#1603`).** `language` is a field of the
+  call, not a line of the program. `tools_exec::inline_language` reads a leading `language: <name>`,
+  and `call_scoped` refuses with the field to pass, instead of running python under `sh` and
+  answering `import: not found` — a message about the wrong language.
+- **A refusal follows the effect, and an answer spends it (`#1271`, `#1603`).** `Judge::refused` keeps,
+  per denial, the paths the call would *write* (`judge::write_paths`: a write tool's `path`, a shell
+  command's targets, and nothing for a program, which is caught by its bytes instead) plus the body
+  it would have written. `follows_a_refusal` matches a later write to that path or that text, and
+  the card names the path. It used to keep every path the call named, so a denied program that only
+  *read* a file put the file under taint for the rest of the turn, and `same_path` compared two
+  slash-only words as the empty path — twelve cards in one turn, every one of them about `//`. The
+  entry is dropped when the person answers `Allow` to the card it raised (`forget_refusal`): the
+  promise was "cannot run *without a card*", and the card has been answered.
 - **It is installed per run, and only where a card can appear (`#826`).**
   `Agent::run_checked` wraps the caller's approver when `judge_approvals` is set — because the
   context the judge needs, the user's ask, is a run's, and because every front (REPL, interface,

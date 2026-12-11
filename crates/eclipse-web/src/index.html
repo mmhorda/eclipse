@@ -3148,8 +3148,12 @@
     }
   }
 
-  async function loadSession(id) {
+  // `opts.untilSeq` draws the transcript only up to a store row (`#1601`): a reattached pane paints
+  // everything before the live run's own message and takes the rest from the run's frames, so no
+  // row is drawn twice and the turns before it are still there.
+  async function loadSession(id, opts) {
     if (busy) return;
+    const until = opts && typeof opts.untilSeq === 'number' ? opts.untilSeq : null;
     const seq = ++sessionSeq;
     // A run that started while this read was in flight owns the pane too: `busy` is checked as well
     // as the counter, because the pane a run is writing into is not a stored transcript.
@@ -3186,12 +3190,16 @@
       // A newer click can land mid-replay, which is the whole window a long transcript gives it:
       // stop before drawing a row for a session nobody is looking at any more.
       if (!owner()) return;
+      // `#1601`: the rows a live run will redraw from its own frames go unpainted here.
+      if (until !== null && typeof m.seq === 'number' && m.seq > until) continue;
       paintStored(m);
     }
     if (!owner()) return;
     // `#1595`: arm the tail on the store's row numbers. From here on the pane may append what a
     // run this page is not running appends, and it may ask for exactly that and nothing older.
-    tailId = id;
+    // A pane that is attached to a run has its tail from the run, not from the store poller: two
+    // readers appending the same rows would draw them twice.
+    tailId = until === null ? id : null;
     tailCount = rows.length;
     tailSeq = rows.reduce((last, m) => Math.max(last, m.seq || 0), -1);
     // `#643`: the session that is on screen is the URL's — the same session the next reload,
@@ -3219,7 +3227,7 @@
       return;
     }
     const btn = e.target.closest('button[data-act]');
-    if (!btn) return loadSession(id);
+    if (!btn) return openSession(id);
     closeMenus();
     const act = btn.dataset.act;
     // Copy is the only one that changes nothing, so it needs no token and no reload.
@@ -5835,6 +5843,11 @@
         loadPanel(sessionId, true);
         break;
       }
+      case 'truncated':
+        // `#1601`: a run long enough to outgrow the frames kept cannot be replayed from its start.
+        // Say so; the pane keeps what it has and goes on from the first frame still held.
+        add('notice', 'the start of this run is no longer kept — showing it from where the server still has it');
+        break;
       case 'cancelled':
         endBlocks();
         add('tool', '[cancelled]');
@@ -6462,7 +6475,6 @@
     let echo = null;
     if (text.startsWith('/')) deferredLine = said; else echo = userMessage(said);
     setGo('starting'); paintStop(false); status.textContent = 'thinking…';
-    let reader = null;
     // `#1509`: this turn's token, taken before the request goes out. The `finally` below resets the
     // composer only if the pane is still this stream's to reset.
     const mine = {};
@@ -6481,37 +6493,11 @@
         restoreComposer();
         return;
       }
-      let finished = false;
-      reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        // One frame per pass: `nextSseFrame` hands back what is left of the buffer, so a chunk
-        // that ends mid-frame keeps the fragment for the next read instead of tearing it.
-        for (let frame; (frame = nextSseFrame(buf)); ) {
-          buf = frame.rest;
-          const { event, data } = frame;
-          if (event === 'done') finished = true;
-          // `#391`: one malformed event must not end the run in the page's head. A throw here used
-          // to land in the outer `catch`, which set `busy = false` and cleared `runId` while the
-          // server kept running the turn — no output, and no Stop because there was no id left.
-          if (data) {
-            try { handle(event, JSON.parse(data), mine); }
-            catch (e) { add('error', 'a malformed event: ' + e); }
-          }
-        }
-      }
+      const finished = await readFrames(resp, mine);
       if (!finished && streaming === mine) add('error', 'Connection closed before the reply finished');
     } catch (e) {
       if (streaming === mine) add('error', String(e));
     } finally {
-      // `#391`: a loop that leaves early leaves the connection open otherwise. Closing the reader
-      // stops this tab from reading the rest of a stream it no longer wants — it does NOT cancel
-      // the run: a closed connection leaves the turn to the server, which carries it to the end.
-      if (reader) { try { await reader.cancel(); } catch (e) { /* the stream is already gone */ } }
       // `#1509`: everything below belongs to the stream that still owns the pane. A `done` frees the
       // composer while this response stays open (a retain keeps it so), so a message sent in that
       // window has already opened a second stream — and this one must not clear its id, its Stop or
@@ -6562,6 +6548,45 @@
         setTimeout(() => { if (!find.value && !busy) refreshSessions(); }, 5000);
       }
     }
+  }
+
+  // `#1601`: the one place a run's frames are read.
+  //
+  // The page that sends a message and the page that reloads and reattaches to a run in flight read
+  // the same body the same way — the same frames, in the same order, drawn by the same `handle` —
+  // and the only difference is how the response was obtained. Closing the reader closes the
+  // connection; that is no longer a cancellation, because the run does not live in this response.
+  async function readFrames(resp, mine) {
+    let finished = false;
+    const reader = resp.body.getReader();
+    try {
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        // One frame per pass: `nextSseFrame` hands back what is left of the buffer, so a chunk
+        // that ends mid-frame keeps the fragment for the next read instead of tearing it.
+        for (let frame; (frame = nextSseFrame(buf)); ) {
+          buf = frame.rest;
+          const { event, data } = frame;
+          if (event === 'done') finished = true;
+          // `#391`: one malformed event must not end the run in the page's head. A throw here used
+          // to land in the outer `catch`, which set `busy = false` and cleared `runId` while the
+          // server kept running the turn — no output, and no Stop because there was no id left.
+          if (data) {
+            try { handle(event, JSON.parse(data), mine); }
+            catch (e) { add('error', 'a malformed event: ' + e); }
+          }
+        }
+      }
+    } finally {
+      // `#391`: a loop that leaves early leaves the connection open otherwise. Closing it stops
+      // this tab from reading the rest of a stream it no longer wants — it does NOT cancel the run.
+      try { await reader.cancel(); } catch (e) { /* the stream is already gone */ }
+    }
+    return finished;
   }
 
   async function cancelRun() {
@@ -8014,6 +8039,71 @@
 
   mcpBtn.addEventListener('click', () => showMcp(!mcpOpen));
 
+  // `#1601`: is a run in flight in this session, and from which store row does it start?
+  //
+  // The page knows the session — it is in the URL — not the run id, which is why `#851` concluded
+  // that nothing could reattach. This is the question that closes that: the answer carries both the
+  // id to attach with and the row its own message took.
+  async function liveRun(id) {
+    try {
+      const r = await fetch('/api/sessions/' + encodeURIComponent(id) + '/run');
+      if (!r.ok) return null;
+      const d = await r.json().catch(() => ({}));
+      return typeof d.run_id === 'string' && d.run_id ? d : null;
+    } catch (e) { return null; }
+  }
+
+  // `#1601`: read a run that is already going — the same frames, from the beginning, into a pane
+  // that already holds the turns before it. This is what a reload, a second tab, or a page whose
+  // socket dropped comes back through.
+  async function attachRun(run) {
+    const mine = {};
+    streaming = mine;
+    busy = true;
+    runId = run.run_id;
+    setGo('idle');
+    paintStop(true);
+    status.textContent = 'reattached — this run is still going';
+    try {
+      const resp = await fetch('/api/runs/' + encodeURIComponent(run.run_id) + '/stream?since=0');
+      if (resp.status === 401) return location.reload();
+      // The run ended between the question and the attachment: its log is gone and the store has
+      // the answer. Not an error — the finally below reads the transcript, which is the whole
+      // answer, and a page that reloads at the end of a run must not be told it went wrong.
+      if (resp.status === 404) return;
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        add('error', err.error || ('HTTP ' + resp.status));
+        return;
+      }
+      const finished = await readFrames(resp, mine);
+      if (!finished && streaming === mine) add('error', 'the run\'s stream ended before it did');
+    } catch (e) {
+      if (streaming === mine) add('error', String(e));
+    } finally {
+      if (streaming !== mine) return;
+      streaming = null;
+      busy = false; setGo('idle'); runId = null;
+      paintStop(false);
+      document.dispatchEvent(new CustomEvent('eclipse:run-end'));
+      status.textContent = '';
+      // The pane was drawn from the run's frames, which cover only this turn. The store has the
+      // whole session now that the run has written it, so the transcript is read back once.
+      if (sessionId) await loadSession(sessionId);
+      if (!find.value) refreshSessions();
+    }
+  }
+
+  // `#1601`: open a session and, if something is running in it, attach to that run instead of
+  // showing a transcript that will stay still while the run works out of sight.
+  async function openSession(id) {
+    if (busy) return;
+    const live = await liveRun(id);
+    if (!live) return loadSession(id);
+    await loadSession(id, { untilSeq: live.start_seq });
+    await attachRun(live);
+  }
+
   // `#643`: the boot order — the session the URL names, else the newest non-archived one, else
   // the blank one. The server answers the decision; the page only replays it. Asked before the
   // list is read back, so a reload opens the pane and then paints the row that is open.
@@ -8041,7 +8131,10 @@
     // gateway, the page has no `runId` after a reload, and nothing here can cancel it — the
     // Send button stays Send, and the transcript draws what the store says it holds.
     const stale = data.stale === true;
-    await loadSession(id);
+    // `#1601`: a reload lands on the session a run is writing into, and picks the run up. The old
+    // rule here was the opposite — draw the stored rows and leave the run alone — and the run was
+    // already dead by the time the page could ask.
+    await openSession(id);
     if (stale) add('notice', 'That session is gone — here is the newest.');
   }
 

@@ -902,6 +902,22 @@ outside the working directory comes to you, and so does a call the judge cannot 
 what needs no person — a call that is dishonest, or clearly outside what you asked for. A denial is
 final, so a destructive call the judge refused would be a decision you never saw.
 
+**The judge is shown a page of facts, and a refusal has to rest on it.** Before a call is decided,
+every path it names is checked and the answer goes into the judge's page — `exists, 26270 bytes,
+inside the workspace`, `absent, outside every directory this run may read`. A `deny` that
+contradicts that page is turned into a question for you, and so is a `deny` that calls the call out
+of the workspace while naming no path at all: there is nothing on the page to settle it, and a
+refusal nobody can check is worse than a question. For a **program** (`execute_code`) the page names
+the program's string literals and nothing else — a comment or a call expression is not a place on
+disk, and reading them as one refused a file that existed (`#1603`).
+
+**A refusal lasts a turn, and one card spends it.** A `deny` is remembered as an *effect* — the path
+a write tool would replace, or the same program's text arriving through another carrier — so a
+refused write cannot walk around the refusal by asking again through `shell`. That memory ends when
+a card it raised has been answered: a person who allowed it is not asked about the same file again
+on the next call. Before `#1603` the entry outlived the answer, and one turn spent twelve cards on a
+single file the person had already allowed.
+
 **A card waits `[cli] approval_timeout_secs` seconds** — 120 by default, `0` waits forever — in the
 interface's modal and in the browser's card. A card nobody answers is a refusal by rule, and the
 model is told exactly that: `an approval rule declined to run …`, not that you declined. A prompt in
@@ -6491,16 +6507,20 @@ add form ready and its preset picker focused). Everything in the view is backed 
   is a block (the panel fill and the blue left rule); the model's answer, its reasoning fold and
   its tool rows sit on the page background with no box, the way the terminal prints them. An
   approval card and an error keep their frame: they are a question and a verdict, not a turn.
-- **Closing the page stops the run.** If the browser goes away (tab closed, reloaded, navigated
-  off) the connection closes, the page stops reading the stream — and the run is cancelled: the
-  response body carries the run's own `Cancel`, the in-flight model call is dropped, and the chat
-  slot comes back. `#643` had it the other way, on the premise that the tab could come back for
-  the turn; it cannot, because a reload has no `runId`, so nothing can reattach and the page
-  offers no Stop for a run it cannot name — which made a closed tab a turn spending the rest of
-  its budget for nobody (`#851`). What the turn had already stored stays: a reopened session
-  shows the prompt and any completed tool results, never an invented answer. A run that is still
-  in flight can also be stopped by name, through `POST /api/runs/<run_id>/cancel` with the id
-  from the first SSE event.
+- **Reloading the page does not stop the run.** A reload, a navigation off the dashboard, or a
+  second tab finds the run still going. The page asks `GET /api/sessions/<id>/run` which run is in
+  flight in the session it has open, draws the transcript up to the row that run's own message
+  took, and then reads the run's frames from the first — the same frames, in the same order, that
+  the page which sent the message was reading. So a reload mid-approval comes back to the card it
+  never saw, and a refresh during a long tool call comes back to the row it was on; the status line
+  says `reattached — this run is still going`, and when the run ends the transcript is read back
+  from the store, turns before this one included. **Only the Stop button and `/stop` end a run
+  before its budget** — closing the tab does not, because the run no longer lives in the response:
+  it writes its frames into a log the server owns until the last of them has been read or dropped.
+  `#643` and `#851` were the two halves of the old rule — the run either died with the page or ran
+  on with no way to name it — and `POST /api/runs/<run_id>/cancel` with the id from the first frame
+  is what makes it nameable. A run that outgrows the frames kept says so (`the start of this run is
+  no longer kept`) rather than painting a transcript with a hole in it.
 - **The URL is the address of the session on screen.** Opening a session, or starting a new
   one, writes the session into the address bar (`?session=<id>`) with `history.replaceState`, so
   a reload, a bookmark and a second tab all land on the same transcript instead of a blank page.

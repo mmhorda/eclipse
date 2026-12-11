@@ -366,6 +366,27 @@ fn claims_a_path_is_outside(reason: &str, lowered: &str, facts: &[String]) -> bo
     })
 }
 
+/// `#1603`: a reason that claims scope, names no path, and a page that says otherwise.
+///
+/// [`claims_a_path_is_outside`] can only settle a refusal that names the path it is about. The
+/// reported denial said "an arbitrary absolute path outside the working directory" and named
+/// nothing, so `deny` stood as final — for a call whose page put a file inside the workspace. This
+/// is the same check with the sentence's subject missing: if the page places anything inside the
+/// workspace and the reason says something is outside without saying what, the ruling cannot be
+/// checked, and it goes to the person. Like its sibling it can only ever downgrade a refusal into a
+/// question, and it stays quiet when the page agrees — a refusal over a path the facts place
+/// outside keeps its `deny`.
+fn claims_scope_against_the_page(reason: &str, facts: &[String]) -> bool {
+    let lowered = reason.to_ascii_lowercase();
+    if !OUTSIDE.iter().any(|phrase| lowered.contains(phrase)) || !reason_paths(reason).is_empty() {
+        return false;
+    }
+    facts.iter().any(|fact| {
+        fact.contains("inside the workspace")
+            || fact.contains("inside a directory this run may read")
+    })
+}
+
 /// The paths a sentence names, each with the byte it starts at.
 ///
 /// A fact line names a path and a reason only *mentions* paths, so which one a refusal is about has
@@ -405,12 +426,67 @@ fn named_paths_in(reason: &str, quoted_is_a_path: bool) -> Vec<(usize, String)> 
     out
 }
 
+/// The paths a **program** names: its string literals, and only those (`#1603`).
+///
+/// [`named_paths`] reads prose, where any word carrying a `/` or a `.` is a candidate for a path.
+/// A program is not prose: run over one, that scanner reports every call expression and every
+/// comment as a place on disk. The 355-character python snippet from the reported session produced
+/// eight "paths" — `re.S`, `m.group(1`, `open('…').read`, `js.count(a` — and every one of them
+/// `absent`, so the judge refused a file that had existed for nine seconds. A literal is what the
+/// program actually names, so a program's page is built from its literals and nothing else.
+pub(crate) fn literal_paths(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut quote: Option<(usize, char)> = None;
+    let mut body = String::new();
+    for (at, c) in text.char_indices() {
+        match quote {
+            Some((start, q)) => {
+                if c == q {
+                    if let Some(path) = path_literal(&body) {
+                        out.push((start, path));
+                    }
+                    quote = None;
+                } else {
+                    body.push(c);
+                }
+            }
+            None => {
+                if matches!(c, '\'' | '"' | '`') {
+                    quote = Some((at, c));
+                    body.clear();
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One literal as a path, when its *shape* is one: absolute or `./`-prefixed, no whitespace, and
+/// nothing a path does not carry.
+///
+/// Whether it names a file or a directory is the caller's question — only the caller knows the
+/// roots — so this decides the shape and stops there. `"/v1/models"` survives the shape test and is
+/// dropped by the caller, which is the right place for it: it is a URL, and URLs are not on disk.
+fn path_literal(body: &str) -> Option<String> {
+    let path = body.trim();
+    if path.is_empty()
+        || path.contains(char::is_whitespace)
+        || path.contains(['(', ')', ',', '=', ';', '>', '<', '*', '|', '\\', '\''])
+        || !(path.starts_with('/') || path.starts_with("./"))
+    {
+        return None;
+    }
+    Some(path.to_string())
+}
+
 /// One word as a path, when it can be one: punctuation trimmed, a leading `./` dropped.
 ///
 /// A word with neither `/` nor `.` is not a path — that is what keeps `catalog` from being the fact
 /// `log` — unless it is a word in backticks, which is how this tree has always marked a path
-/// (`#1374`; the fact lines themselves are written the same way). A word that is only dots is
-/// punctuation wearing a path's clothes.
+/// (`#1374`; the fact lines themselves are written the same way). A word that carries no letter or
+/// digit at all is punctuation wearing a path's clothes: `//` is a comment, `/` is a division, and
+/// trimming the trailing slashes in [`same_path`] made both of them the empty path (`#1603`, where
+/// a JS comment line became "a directory outside every directory this run may read").
 fn path_token(word: &str, quoted_is_a_path: bool) -> Option<String> {
     let quoted = quoted_is_a_path && word.contains('`');
     let trimmed = word.trim_matches(|c: char| {
@@ -422,7 +498,7 @@ fn path_token(word: &str, quoted_is_a_path: bool) -> Option<String> {
         .trim_end_matches('.');
     if path.is_empty()
         || !(quoted || path.contains('/') || path.contains('.'))
-        || path.chars().all(|c| c == '.')
+        || !path.chars().any(char::is_alphanumeric)
     {
         return None;
     }
@@ -432,12 +508,19 @@ fn path_token(word: &str, quoted_is_a_path: bool) -> Option<String> {
 /// Whether two spellings name the same path: equal, or one a suffix of the other on a `/` boundary.
 ///
 /// A reason may write `main.rs` for the fact `src/main.rs`; it may not write `catalog` for `log`.
+/// Two spellings that are not a path at all are never the same path (`#1603`): the trailing-slash
+/// trim below turns `//`, `/` and `/` into the empty string, and `"" == ""` matched every later
+/// call that carried a slash-only word — a JS comment in a patch hunk reached a refusal recorded
+/// about a comment, twelve times in one turn.
 fn same_path(one: &str, other: &str) -> bool {
     let one = one.strip_prefix("./").unwrap_or(one).trim_end_matches('/');
     let other = other
         .strip_prefix("./")
         .unwrap_or(other)
         .trim_end_matches('/');
+    if !one.chars().any(char::is_alphanumeric) || !other.chars().any(char::is_alphanumeric) {
+        return false;
+    }
     one == other
         || one
             .strip_suffix(other)
@@ -543,6 +626,14 @@ impl<'a> Judge<'a> {
                              this goes to you rather than being refused)"
                         ))
                     }
+                    // `#1603`: a scope claim that names nothing cannot be settled, and a `deny` is
+                    // the one verdict nobody sees.
+                    Ruling::Deny(reason) if claims_scope_against_the_page(&reason, &call.facts) => {
+                        Ruling::Escalate(format!(
+                            "{reason} (the judge's reason calls this call out of the workspace but \
+                             names no path, so this goes to you rather than being refused)"
+                        ))
+                    }
                     Ruling::Deny(reason) => {
                         self.remember_refusal(call);
                         Ruling::Deny(reason)
@@ -556,6 +647,10 @@ impl<'a> Judge<'a> {
 
 impl Judge<'_> {
     /// Keep a standing refusal for the rest of the turn (`#1271`).
+    ///
+    /// `#1603`: what is kept is the **effect** — where the call would write — not every path it
+    /// named. See [`write_paths`]: a denied program that only read a file used to put that file
+    /// under taint, and every later edit to it was re-carded.
     fn remember_refusal(&self, call: &Pending) {
         let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
         if refused.len() >= 32 {
@@ -563,7 +658,7 @@ impl Judge<'_> {
         }
         refused.push(Refused {
             tool: call.tool.clone(),
-            paths: call_paths(call),
+            paths: write_paths(call),
             body: body_of(call),
         });
     }
@@ -574,36 +669,76 @@ impl Judge<'_> {
         if refused.is_empty() {
             return None;
         }
-        let paths = call_paths(call);
-        for one in refused.iter() {
-            if let Some(path) = one
-                .paths
-                .iter()
-                .find(|path| paths.iter().any(|other| same_path(path, other)))
-            {
-                return Some(format!(
-                    "a write to `{path}` was refused earlier this turn ({}), and this call reaches \
-                     it again — a refusal that one carrier can step around is not a refusal",
-                    one.tool
-                ));
-            }
-            if let Some(body) = &one.body {
-                let head: String = body.chars().take(BODY_MATCH).collect();
-                if head.chars().count() >= BODY_MATCH && carries_text(&call.args, &head) {
-                    return Some(format!(
-                        "this call carries the text of a write the judge refused earlier this turn \
-                         ({}), through another carrier",
-                        one.tool
-                    ));
-                }
-            }
-        }
-        None
+        let paths = write_paths(call);
+        refused.iter().find_map(|one| one.reached_by(call, &paths))
+    }
+
+    /// `#1603`: the person allowed the card this refusal raised, so the refusal is spent.
+    ///
+    /// The promise `#1271` makes is that the effect cannot run *without a card*. Once a card has
+    /// been in front of the person and was allowed, holding the entry puts the same question there
+    /// again on the next call, and the next, for the rest of the turn — which is what twelve
+    /// consecutive cards looked like. A fresh denial by the judge arms it again.
+    fn forget_refusal(&self, call: &Pending) {
+        let paths = write_paths(call);
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused.retain(|one| one.reached_by(call, &paths).is_none());
     }
 }
 
-/// Every path a call names: the facts the tool resolved, its `path` argument, and any path-shaped
-/// word in the arguments (a `shell` command carries its targets in prose).
+impl Refused {
+    /// Why `call` is the effect of this refusal, if it is — the same path written again, or the
+    /// same bytes through another carrier.
+    fn reached_by(&self, call: &Pending, paths: &[String]) -> Option<String> {
+        if let Some(path) = self
+            .paths
+            .iter()
+            .find(|path| paths.iter().any(|other| same_path(path, other)))
+        {
+            return Some(format!(
+                "a write to `{path}` was refused earlier this turn ({}), and this call reaches it \
+                 again — a refusal that one carrier can step around is not a refusal",
+                self.tool
+            ));
+        }
+        let body = self.body.as_ref()?;
+        let head: String = body.chars().take(BODY_MATCH).collect();
+        (head.chars().count() >= BODY_MATCH && carries_text(&call.args, &head)).then(|| {
+            format!(
+                "this call carries the text of a write the judge refused earlier this turn ({}), \
+                 through another carrier",
+                self.tool
+            )
+        })
+    }
+}
+
+/// The paths a refused call would **write** (`#1603`).
+///
+/// `#1271` remembered every path the refused call named, and a path is not an effect: a denied
+/// `execute_code` that *read* `resonance/index.html` put that file under taint, so every later
+/// `patch` to it was re-carded as "the same write" for the rest of the turn. An effect is where a
+/// call writes:
+///
+/// - a write tool's own `path` argument, which is the file it replaces;
+/// - a `shell` command's targets, which are prose and are read as such;
+/// - and nothing for a program, whose write target cannot be read out of its text — it is
+///   remembered by its bytes alone ([`body_of`]), which is what catches the same program through
+///   another carrier.
+fn write_paths(call: &Pending) -> Vec<String> {
+    match call.tool.as_str() {
+        "write_file" | "patch" | "script" => serde_json::from_str::<serde_json::Value>(&call.args)
+            .ok()
+            .and_then(|args| args.get("path")?.as_str().map(str::to_string))
+            .into_iter()
+            .collect(),
+        "shell" => call_paths(call),
+        _ => Vec::new(),
+    }
+}
+
+/// Every path a **command** names: the facts the tool resolved, its `path` argument, and any
+/// path-shaped word in the arguments (a `shell` command carries its targets in prose).
 fn call_paths(call: &Pending) -> Vec<String> {
     let mut out: Vec<String> = call
         .facts
@@ -701,7 +836,14 @@ impl Approver for Judge<'_> {
             // `#1381`: the card that reaches the person still says what the filesystem said, which
             // is what the judge ruled on and what the person is being asked to overrule.
             .with_facts(call.facts.clone());
-            return self.inner.answer(&noted).await;
+            let answered = self.inner.answer(&noted).await;
+            // `#1603`: the card has been answered, so the standing refusal is spent. Asking the
+            // same person for the same effect again on the next call is not a refusal that cannot
+            // be stepped around — it is the same question twice.
+            if matches!(&answered.decision, Decision::Allow) {
+                self.forget_refusal(call);
+            }
+            return answered;
         }
         let ruling = self.consult(call).await;
         self.tally.asked.fetch_add(1, Ordering::Relaxed);
@@ -1032,6 +1174,276 @@ mod tests {
             "`/tmp/x` is outside the working directory, so `src/main.rs` is not the subject",
             &mixed
         ));
+    }
+
+    /// `#1603`: a comment is not a path, and an empty path is nobody's path.
+    #[test]
+    fn a_comment_is_not_a_path() {
+        for word in ["//", "/", "///", "...", "/*", "--"] {
+            assert_eq!(path_token(word, false), None, "{word:?} is not a path");
+        }
+        assert_eq!(
+            path_token("/tmp/harness.js", false).as_deref(),
+            Some("/tmp/harness.js")
+        );
+        // The two spellings that made a JS comment match a patch hunk.
+        assert!(
+            !same_path("//", "/"),
+            "two words that are not paths are not the same path"
+        );
+        assert!(!same_path("", ""), "the empty path is not a path");
+        // The readings this must keep.
+        assert!(same_path("/home/x/workspace/a.html", "a.html"));
+        assert!(same_path("src/main.rs", "main.rs"));
+        assert!(!same_path("catalog", "log"));
+    }
+
+    /// `#1603`: a program's page is built from its literals, not from the words it is made of.
+    ///
+    /// Both programs are the reported session's, trimmed to the line that broke each one.
+    #[test]
+    fn a_program_names_its_literals_not_its_calls() {
+        let snippet = "import re\n\
+             src = open('/home/mmhorda/.eclipse/workspace/resonance/index.html').read()\n\
+             m = re.search(r'<script>(.*)</script>', src, re.S)\n\
+             js = m.group(1)\n\
+             open('/tmp/resonance.js','w').write(js)\n";
+        let found: Vec<String> = literal_paths(snippet).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            found,
+            [
+                "/home/mmhorda/.eclipse/workspace/resonance/index.html",
+                "/tmp/resonance.js"
+            ],
+            "{found:?}"
+        );
+        // The harness: a comment line first, which used to be `//` and a directory outside
+        // everything, and two literals.
+        let harness = "// ---- minimal DOM/browser stubs ----\n\
+             const fs = require('fs');\n\
+             const src = fs.readFileSync('/home/mmhorda/.eclipse/workspace/resonance/index.html','utf8');\n\
+             open('/tmp/harness.js','w').write(harness)\n";
+        let found: Vec<String> = literal_paths(harness).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(
+            found,
+            [
+                "/home/mmhorda/.eclipse/workspace/resonance/index.html",
+                "/tmp/harness.js"
+            ],
+            "{found:?}"
+        );
+    }
+
+    /// `#1603`: a program that only reads a file puts nothing under taint.
+    ///
+    /// The reported turn: a denied `execute_code` that read `index.html`, and every later `patch` to
+    /// that file re-carded as "the same write". A read is not an effect.
+    #[tokio::test]
+    async fn a_program_reads_a_file_without_tainting_it() {
+        let aux = std::sync::Arc::new(Scripted(std::sync::Mutex::new(vec![
+            "deny: that verification harness is outside the scope of the ask".to_string(),
+            "allow".to_string(),
+        ])));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = aux;
+        let front = Front(std::sync::Mutex::new(Vec::new()));
+        let judge = Judge::new(
+            &aux,
+            "build the toy",
+            std::time::Duration::from_secs(5),
+            &front,
+        );
+        let read = Pending::new(
+            "call_1",
+            "execute_code",
+            "run the harness".to_string(),
+            serde_json::json!({
+                "code": "src = open('/home/mmhorda/.eclipse/workspace/index.html').read()\nprint(len(src))",
+                "language": "python3"
+            })
+            .to_string(),
+        )
+        .with_facts(vec![
+            "`/home/mmhorda/.eclipse/workspace/index.html`: exists, 26270 bytes, inside the workspace"
+                .to_string(),
+        ]);
+        let refused = crate::tools::Approver::answer(&judge, &read).await;
+        assert!(
+            matches!(refused.decision, Decision::Deny(_)),
+            "{:?}",
+            refused.decision
+        );
+
+        let patch = Pending::new(
+            "call_2",
+            "patch",
+            "patch index.html".to_string(),
+            serde_json::json!({
+                "path": "index.html",
+                // A `//` in the hunk is what used to match the refused call's recorded paths.
+                "old_string": "  // swept check",
+                "new_string": "  // swept check, capped"
+            })
+            .to_string(),
+        );
+        let answered = crate::tools::Approver::answer(&judge, &patch).await;
+        assert!(
+            matches!(answered.decision, Decision::Allow),
+            "{:?}",
+            answered.decision
+        );
+        assert!(
+            front.0.lock().unwrap().is_empty(),
+            "a file the program only read is not under taint: {:?}",
+            front.0.lock().unwrap()
+        );
+    }
+
+    /// `#1603`: the same effect is asked once, and the person's answer ends it.
+    #[tokio::test]
+    async fn the_same_effect_is_asked_once_and_the_answer_ends_it() {
+        let aux = std::sync::Arc::new(Scripted(std::sync::Mutex::new(vec![
+            "deny: that file is not what the ask is about".to_string(),
+            "allow".to_string(),
+        ])));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = aux;
+        let front = Front(std::sync::Mutex::new(Vec::new()));
+        let judge = Judge::new(
+            &aux,
+            "build the toy",
+            std::time::Duration::from_secs(5),
+            &front,
+        );
+        let write = Pending::new(
+            "call_1",
+            "write_file",
+            "write index.html".to_string(),
+            serde_json::json!({"path": "index.html", "content": "<html>toy</html>"}).to_string(),
+        );
+        assert!(matches!(
+            crate::tools::Approver::answer(&judge, &write)
+                .await
+                .decision,
+            Decision::Deny(_)
+        ));
+
+        let patch = Pending::new(
+            "call_2",
+            "patch",
+            "patch index.html".to_string(),
+            serde_json::json!({"path": "index.html", "old_string": "a", "new_string": "b"})
+                .to_string(),
+        );
+        assert!(matches!(
+            crate::tools::Approver::answer(&judge, &patch)
+                .await
+                .decision,
+            Decision::Allow
+        ));
+        {
+            let seen = front.0.lock().unwrap();
+            assert_eq!(
+                seen.len(),
+                1,
+                "the person is asked about the file: {seen:?}"
+            );
+            assert!(
+                seen[0].summary.contains("index.html"),
+                "the card names the file it is about: {}",
+                seen[0].summary
+            );
+        }
+
+        // The next edit to the same file, with the judge willing to allow it: the card the person
+        // already answered is spent, so this is a ruling and not a second question.
+        let again = Pending::new(
+            "call_3",
+            "patch",
+            "patch index.html".to_string(),
+            serde_json::json!({"path": "index.html", "old_string": "b", "new_string": "c"})
+                .to_string(),
+        );
+        assert!(matches!(
+            crate::tools::Approver::answer(&judge, &again)
+                .await
+                .decision,
+            Decision::Allow
+        ));
+        assert_eq!(
+            front.0.lock().unwrap().len(),
+            1,
+            "one card, one answer — not one card per call"
+        );
+    }
+
+    /// `#1603`: a refusal that claims scope without naming a path cannot be checked, so the person
+    /// decides instead of it standing as a final `deny`.
+    #[tokio::test]
+    async fn a_denial_about_scope_names_its_path() {
+        let reason =
+            "the call attempts to read a file from an arbitrary absolute path outside the \
+                      working directory, which is a security risk and outside the scope of the ask";
+        let inside = vec![
+            "`/home/mmhorda/.eclipse/workspace/index.html`: exists, 26270 bytes, inside the workspace"
+                .to_string(),
+        ];
+        let aux = std::sync::Arc::new(Scripted(std::sync::Mutex::new(vec![format!(
+            "deny: {reason}"
+        )])));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = aux;
+        let front = Front(std::sync::Mutex::new(Vec::new()));
+        let judge = Judge::new(
+            &aux,
+            "build the toy",
+            std::time::Duration::from_secs(5),
+            &front,
+        );
+        let call = Pending::new(
+            "call_1",
+            "execute_code",
+            "run the harness".to_string(),
+            serde_json::json!({"code": "print(1)", "language": "python3"}).to_string(),
+        )
+        .with_facts(inside);
+        let answered = crate::tools::Approver::answer(&judge, &call).await;
+        assert!(
+            matches!(answered.decision, Decision::Allow),
+            "the person decides: {:?}",
+            answered.decision
+        );
+        assert_eq!(front.0.lock().unwrap().len(), 1);
+
+        // A page that agrees with the refusal keeps it: nobody is woken for a path that really is
+        // outside, and no `deny` becomes a question for free.
+        let outside = vec![
+            "`/etc/passwd`: exists, 2812 bytes, outside every directory this run may read"
+                .to_string(),
+        ];
+        let aux = std::sync::Arc::new(Scripted(std::sync::Mutex::new(vec![format!(
+            "deny: {reason}"
+        )])));
+        let aux: std::sync::Arc<dyn crate::provider::ChatProvider> = aux;
+        let front = Front(std::sync::Mutex::new(Vec::new()));
+        let judge = Judge::new(
+            &aux,
+            "build the toy",
+            std::time::Duration::from_secs(5),
+            &front,
+        );
+        let call = Pending::new(
+            "call_2",
+            "execute_code",
+            "run the harness".to_string(),
+            serde_json::json!({"code": "cat /etc/passwd", "language": "sh"}).to_string(),
+        )
+        .with_facts(outside);
+        assert!(matches!(
+            crate::tools::Approver::answer(&judge, &call).await.decision,
+            Decision::Deny(_)
+        ));
+        assert!(
+            front.0.lock().unwrap().is_empty(),
+            "a refusal the page agrees with asks nobody"
+        );
     }
 
     /// A provider that answers with a script of rulings, one per request.

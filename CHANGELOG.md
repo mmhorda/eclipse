@@ -6,6 +6,73 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.31.3] — 2026-12-11
+
+### A reload is not a stop
+
+A dashboard run died the moment the page was reloaded. `#851` put the run's own `Cancel` in the
+SSE body's state as a drop guard, on the premise that a reload leaves nothing to reattach with —
+true, because a reload drops the `runId` — so a dropped stream could only mean nobody was reading,
+and the turn stopped at its next boundary. In a real session that is a task, one tool call and a
+blank answer: prompt at 15:37:32, a `skill_view` call at 15:38:35, a reload, and nothing else ever
+(`#1601`).
+
+A run's events now go into a frame log the run owns (`crates/eclipse-web/src/runhub.rs`): every
+frame carries a monotonic `seq`, and the log is bounded by frame count and by serialized bytes,
+oldest evicted first, with the eviction watermark kept so an attachment that missed frames is told
+so instead of painting a transcript with a hole in it. `POST /api/chat` answers with an attachment
+at 0 — the first paint and a reattach are one code path — and `GET /api/runs/:id/stream?since=N`
+replays from a seq and then goes live. A page that reloaded can find the run without a run id,
+because `GET /api/sessions/:id/run` answers which run is in flight in a session and the store row
+its own message took; the pane paints `seq <= start_seq` from the transcript and the run from
+there, so no row is drawn twice and the turns before it stay on screen. Rendering happens once, in
+the run's writer, so two pages reading one turn cannot disagree about what it said.
+
+A closed connection no longer cancels anything: the Stop button and `/stop` are the only stops
+before the run's own iteration budget.
+`a_dropped_page_does_not_stop_the_run_and_the_next_one_replays_it` drops the response body
+mid-approval, reads the run back through the stream route — approval card and tool call included —
+answers the approval from the new page and reads the answer to the end;
+`a_closed_connection_leaves_the_run_running_until_it_is_stopped` holds the other half: the dropped
+page costs the page its socket, the model call stays in flight, the chat slot stays taken, and the
+Stop button's route still stops it.
+
+### A program is not prose, and a refusal is spent by the card that answers it
+
+One turn asked the person for fifteen approvals to build a single `index.html`: 26 KB written, a
+`node --check`, a headless DOM/canvas harness that found a real tunneling bug, and then **twelve
+cards in a row, one every second**, each reading the same sentence: a write to `//` was refused
+earlier this turn by `execute_code`, and this call reaches it again (`#1603`). Two defects stacked.
+
+The judge rules on a page of facts about the paths a call names, and `execute_code` got its page by
+running the **prose** scanner over the program: a word carrying a `/` or a `.` is a path, so a
+355-character python snippet produced eight "paths" — `re.S`, `m.group(1`, `open('…').read` — all
+reported `absent`, and the harness produced seventy-two, the first of which made `//`, a JS comment,
+*"a directory outside every directory this run may read"*. The judge read that page and was right to
+distrust it: it escalated a file that had existed for nine seconds, then refused one. A program's
+page is now built from its **string literals** (`tools::path_facts_from_literals`,
+`judge::literal_paths`); `shell` keeps the prose scanner, whose targets really are words. And
+because the refusal said "an arbitrary absolute path outside the working directory" without naming
+one, no check could settle it — `deny` is final, so it stood. A scope claim that names no path is
+now a question (`claims_scope_against_the_page`), like a `deny` that contradicts the page.
+
+That one final `deny` then poisoned the turn. `#1271` remembers what a turn already refused so the
+same write cannot come back through another carrier, and it remembered every path the refused call
+named — including the file the program had only **read**. So every later `patch` to `index.html` was
+"the same write", and `same_path`, which trims trailing slashes on both sides, held `//` ≡ `/` ≡
+`""`. `remember_refusal` now keeps the paths a call would **write** (`write_paths`: a write tool's
+`path`; a shell command's targets; nothing for a program, which the body match catches) and the entry
+is dropped when the person allows the card it raised (`forget_refusal`) — the promise was "cannot run
+*without* a card", and that card has been answered.
+
+`a_program_names_its_literals_not_its_calls` and `a_comment_is_not_a_path` hold the page,
+`a_program_puts_only_its_literals_on_the_fact_page` holds it end to end against a real file,
+`a_program_reads_a_file_without_tainting_it` and
+`the_same_effect_is_asked_once_and_the_answer_ends_it` hold the taint, and
+`a_denial_about_scope_names_its_path` holds both directions of the downgrade. Also in that session
+the model wrote `language: python3` as the first line of `code`, ran it under `sh`, and read
+`import: not found`; a leading `language:` line is now refused with the field to pass.
+
 ## [0.31.2] — 2026-12-11
 
 A file row painted with a hairline, and a dashboard that could not see a run it had not started. One
