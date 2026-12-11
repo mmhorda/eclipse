@@ -141,6 +141,15 @@ impl Approver for TtyApprover {
         }
     }
 
+    /// `#1607`: the middle answer, asked above the judge.
+    ///
+    /// `Allow shell for this session` used to stop the *card* and not the *ruling*: the judge
+    /// wraps this gate, so it was consulted first and could deny a tool the person had already
+    /// allowed. The session's answer now outranks it.
+    fn allowed(&self, tool: &str) -> bool {
+        self.session.contains(tool)
+    }
+
     /// `#714`: the question, asked the way this front asks everything — on the terminal, in the
     /// order the rows are printed.
     async fn ask(&self, asked: &eclipse_core::question::Asked) -> eclipse_core::question::Answer {
@@ -492,6 +501,20 @@ fn one_line(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#1607`: `Allow <tool> for this session` is the gate's answer to the judge too.
+    #[test]
+    fn the_session_answer_is_the_gates_answer_to_the_judge() {
+        let session = SessionAllows::new();
+        let gate = TtyApprover::new(Style::plain(), session.clone());
+        assert!(
+            !gate.allowed("shell"),
+            "nothing is allowed before it is said"
+        );
+        session.insert("shell");
+        assert!(gate.allowed("shell"), "and then it is, for this session");
+        assert!(!gate.allowed("patch"), "one tool at a time");
+    }
 
     /// `#1059`: an answer on a pipe is the answer, even when the process also has a terminal.
     #[test]

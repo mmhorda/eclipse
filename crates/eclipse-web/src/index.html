@@ -1585,7 +1585,7 @@
   const jump = document.getElementById('jump');
   // The cards on screen, by id (#339 reads its size to say how many are waiting there).
   const pendingApprovals = new Map();
-  const outcomes = { approved: 'Approved', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };
+  const outcomes = { approved: 'Approved', allow_run: 'Allowed for this run', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };
   let pinned = true;       // the reader is at the bottom, and wants to be carried along
   let unseen = 0;          // events that landed while they were not
 
@@ -5497,18 +5497,25 @@
     note.className = 'meta';
     const actions = document.createElement('div');
     actions.className = 'actions';
-    const decide = async approved => {
+    // `#1607`: three answers, and the middle one is the whole point — twelve edits to one file
+    // are one decision, not twelve. It is the run's, so the next turn asks again.
+    const decide = async (approved, allowForRun) => {
       for (const b of actions.children) b.disabled = true;
       try {
-        const r = await post('/api/approvals/' + encodeURIComponent(d.id), { approved });
+        const r = await post('/api/approvals/' + encodeURIComponent(d.id),
+                             { approved, allow_for_run: !!allowForRun });
         if (r.status === 401) location.reload();
         else if (!r.ok) note.textContent = 'The decision could not be delivered (already answered or expired).';
       } catch (e) { note.textContent = String(e); }
     };
-    for (const [label, approved, cls] of [['Approve', true, 'yes'], ['Deny', false, 'no']]) {
+    for (const [label, cls, run] of [
+      ['Approve', 'yes', () => decide(true)],
+      ['Allow ' + d.tool + ' for this run', 'run', () => decide(true, true)],
+      ['Deny', 'no', () => decide(false)],
+    ]) {
       const b = document.createElement('button');
       b.type = 'button'; b.className = cls; b.textContent = label;
-      b.addEventListener('click', () => decide(approved));
+      b.addEventListener('click', run);
       actions.appendChild(b);
     }
     const stop = countdown(note, d.timeout_secs, () => {
