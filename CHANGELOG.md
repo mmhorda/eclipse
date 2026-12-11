@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A queued message can be taken back on its own (`#1633`)
+
+The steer queue (`#646`) was bounded but not editable: a message typed into a run by mistake could
+only be withdrawn by stopping the run, which also threw away the work the message was meant to
+steer. Every queued bubble in the dashboard now carries a ✖, and `POST
+/api/runs/:id/steer/remove` takes that one message out of the run's queue — the run keeps working
+and never sees the line that was withdrawn. `Steer::remove` matches on the words rather than a
+position, because the run drains from the front and an index the page computed one frame earlier can
+name a different message by the time the press arrives; the text is the key `Steered` already
+carries. The bubble stays in the transcript marked `not read: you took it back` — the same honest
+row a stopped run leaves. The three answers are facts, not errors: dropped (`200`, with the count
+still waiting), the run has settled (`404`, no queue left to take anything back from), and the words
+are no longer waiting (`409` — the run read them at the boundary, or a second press got there
+first). Nothing about the run is cancelled.
+
 ## [0.31.5] — 2026-12-11
 
 ### `/restart`: a surface that replaces the process serving it

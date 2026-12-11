@@ -2096,6 +2096,17 @@ the dashboard's `LiveRun { session, cancel, steer }` are what `esc`, `/stop`,
 its queue in the same call that ends it: a run that will never reach a boundary must not leave text
 looking like a pending turn.
 
+A waiting message can also be **taken back on its own** (`#1633`): `Steer::remove` drops the first
+message whose words match, and `POST /api/runs/:id/steer/remove` puts that behind the bubble the
+dashboard echoed. The words are the identity rather than a position, because the run drains from the
+front — an index the page computed one frame earlier can name a different message by the time the
+press arrives — and the text is already the key `Steered` carries. Stopping the run used to be the
+only way to withdraw a message, which ends the work the message existed to steer. Three answers, each
+a different fact: `200` with the count still waiting, `404` when the run has settled (there is no
+queue to take anything back from), and `409` when the words are no longer waiting — the run read them
+at the boundary, or a second press got there first. Nothing about the run is cancelled, and the
+transcript keeps the bubble marked `not read`, the same honest row a stopped run leaves.
+
 Fronts: the interface turns Enter while busy into a push (`tui/mod.rs`, `steer`); the dashboard posts
 `POST /api/runs/:id/steer`, echoes the bubble, and on `404` — the run settled between the press and
 the request — sends the words as the next turn; `eclipse run`, cron and the gateway's API turns

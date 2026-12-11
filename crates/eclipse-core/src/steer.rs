@@ -120,6 +120,29 @@ impl Steer {
         dropped
     }
 
+    /// Take one waiting message back, answering whether it was still there (`#1633`).
+    ///
+    /// The queue was bounded but not editable: a message typed into a run by mistake could only go
+    /// by stopping the run, which throws away the work the message was meant to steer. So the one
+    /// place a message can be withdrawn is the queue itself, before the boundary reads it.
+    ///
+    /// The **words** are the identity, not a position. The run drains from the front, so an index
+    /// the page computed one frame ago can name a different message by the time a press arrives —
+    /// and the text is already the key the `steered` event uses, so a front has it without asking.
+    /// The first exact match goes: pressing ✕ on one of two identical bubbles drops one of them,
+    /// which is what pressing it on one bubble means.
+    pub fn remove(&self, text: &str) -> bool {
+        let text = text.trim();
+        let mut queue = self.lock();
+        match queue.iter().position(|held| held == text) {
+            Some(at) => {
+                queue.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
         // A panic while holding the queue cannot leave it half-written — a `VecDeque` push is not
         // observable until it returns — so a poisoned lock is still a sound queue.
@@ -211,5 +234,51 @@ mod tests {
         steer.push("b");
         assert_eq!(steer.clear(), 2);
         assert_eq!(steer.clear(), 0, "clearing an empty queue is not an error");
+    }
+
+    #[test]
+    fn one_message_can_be_taken_back_without_touching_the_rest() {
+        let steer = Steer::new();
+        steer.push("check the tests first");
+        steer.push("wrong message");
+        steer.push("and then the changelog");
+        assert!(steer.remove("wrong message"));
+        assert_eq!(
+            steer.drain(),
+            vec!["check the tests first", "and then the changelog"],
+            "the message that went is the one named, and the order of the rest is untouched"
+        );
+    }
+
+    #[test]
+    fn taking_back_words_that_are_not_waiting_says_so_and_drops_nothing() {
+        let steer = Steer::new();
+        steer.push("use the smaller file");
+        // The run already read this one, or a second press beat this one to it: either way the
+        // answer has to be "not there", not a silent drop of somebody else's message.
+        assert!(!steer.remove("use the larger file"));
+        assert!(!steer.remove(""));
+        assert_eq!(steer.waiting(), vec!["use the smaller file"]);
+    }
+
+    #[test]
+    fn removing_one_of_two_identical_messages_leaves_the_other() {
+        let steer = Steer::new();
+        steer.push("continue");
+        steer.push("continue");
+        assert!(steer.remove("continue"));
+        assert_eq!(steer.pending(), 1, "one bubble, one message");
+        assert!(steer.remove("continue"));
+        assert!(steer.is_empty());
+    }
+
+    #[test]
+    fn removing_compares_the_words_as_they_were_queued() {
+        // `push` trims what it holds, so a front that hands back its own untrimmed line still
+        // matches the message it is looking at rather than missing it on trailing space.
+        let steer = Steer::new();
+        steer.push("  check the tests  ");
+        assert!(steer.remove("check the tests\n"));
+        assert!(steer.is_empty());
     }
 }
