@@ -429,11 +429,7 @@ mod tests {
     #[test]
     fn an_unknown_phase_answers_in_json() {
         let root = scratch("bogus-phase");
-        std::fs::write(
-            root.join("package.json"),
-            r#"{"scripts":{"test":"true"}}"#,
-        )
-        .unwrap();
+        std::fs::write(root.join("package.json"), r#"{"scripts":{"test":"true"}}"#).unwrap();
         let args = Args {
             json: true,
             phases: vec!["bogus".into()],

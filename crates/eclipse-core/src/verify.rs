@@ -2316,7 +2316,14 @@ mod tests {
         // The same command with nothing declared fails, which is the state every recipe was in
         // before it could declare anything — the declaration is what makes the difference, not the
         // child's environment in general.
-        let undeclared = execute(&root, Phase::Test, command, &[], Duration::from_secs(30), None);
+        let undeclared = execute(
+            &root,
+            Phase::Test,
+            command,
+            &[],
+            Duration::from_secs(30),
+            None,
+        );
         std::env::remove_var("VERIFY_RECIPE_DECLARED");
         assert_eq!(
             undeclared.verdict,

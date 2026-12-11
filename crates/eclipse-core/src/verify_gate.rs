@@ -1551,7 +1551,10 @@ mod tests {
         assert!(budget.held, "the run is being judged by that recipe now");
         assert_eq!(budget.attempts, 1);
         assert_eq!(
-            std::fs::read_to_string(&runs).unwrap_or_default().lines().count(),
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count(),
             1,
             "the declared recipe ran once"
         );
@@ -1616,7 +1619,10 @@ mod tests {
             "a restored recipe is not a rewrite: {sentence}"
         );
         assert_eq!(
-            std::fs::read_to_string(&runs).unwrap_or_default().lines().count(),
+            std::fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count(),
             2,
             "the restored recipe ran a second time rather than being refused"
         );
