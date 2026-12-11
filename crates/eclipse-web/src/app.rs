@@ -11353,6 +11353,36 @@ mod tests {
         );
     }
 
+    /// `#1509`: `done` frees the composer while the response is still open — a retain rides its own
+    /// task (`#1485`) — so a message sent in that window starts a second turn. The first stream's
+    /// `finally` then cleared the *second* run's id and busy flag: Stop was painted dead, its status
+    /// was wiped, and a third Send started a third concurrent turn instead of steering into the
+    /// second. The reset belongs to the stream that still owns the pane.
+    #[test]
+    fn the_end_of_a_superseded_stream_does_not_reset_the_run_that_replaced_it() {
+        let page = include_str!("index.html");
+        assert!(
+            page.contains("let streaming = null;"),
+            "the page has no stream token, so a `finally` cannot tell whose turn it is ending"
+        );
+        assert!(
+            page.contains("const mine = {};") && page.contains("streaming = mine;"),
+            "the token is not taken before the request goes out"
+        );
+        assert!(
+            page.contains("try { handle(event, JSON.parse(data), mine); }"),
+            "an event does not carry the stream it arrived on"
+        );
+        assert!(
+            page.contains("if (owner && owner !== streaming) return;"),
+            "a late `retain`/`recall` from a superseded run still paints the status line"
+        );
+        assert!(
+            page.contains("if (streaming !== mine) return;"),
+            "the end of a stream resets whoever is in the composer now, not itself"
+        );
+    }
+
     /// `#1332`: the gateway's health is a dot beside the rail toggle and a card behind it, not a
     /// sentence over the composer. The sentence fought the readout for its row, could not wrap, and
     /// was ellipsised exactly where the interesting half lives — and it was grey on grey, so "polling
@@ -12431,7 +12461,7 @@ mod tests {
         // every way out so this tab stops reading a run it can no longer show. Closing the reader
         // does not cancel the turn — the server carries it to the end.
         assert!(
-            html.contains("try { handle(event, JSON.parse(data)); }"),
+            html.contains("try { handle(event, JSON.parse(data), mine); }"),
             "one bad event is contained where it happens"
         );
         assert!(
@@ -21569,7 +21599,7 @@ model = \"small\"
         );
         // `#391` still holds: one malformed frame is a row, not the end of the run.
         assert!(
-            INDEX_HTML.contains("try { handle(event, JSON.parse(data)); }"),
+            INDEX_HTML.contains("try { handle(event, JSON.parse(data), mine); }"),
             "a bad frame stays contained where it happens"
         );
     }
