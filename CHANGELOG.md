@@ -6,6 +6,37 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.31.4] — 2026-12-11
+
+### The card's third answer, on every surface, and above the judge
+
+The dashboard's approval card offered two answers, so a task that edits one file twelve times cost
+twelve clicks — and the twelve cards of `#1603` were exactly that. The terminal has had the middle
+answer since it was written (`Choice::{Once, Session, Deny}`), and a Telegram chat has had it as a
+button; the dashboard did not, and its POST was a bare boolean (`#1607`).
+
+The card now offers `Allow <tool> for this run`: this call and every later call of that tool in the
+same run, then the next turn asks again. The set lives in `Approvals.allowed`, keyed by run id, and
+`RunScope::drop` takes it with the run's pending cards — nothing is written to config, the rule
+`/yolo` follows. The waiting row's channel carries `Approval::{Once, ForRun, Deny}` instead of a
+`bool`, and `POST /api/approvals/:id` takes `{"approved": bool, "allow_for_run": bool}`; a page that
+posts only `approved` still means `once`.
+
+The half that made the middle answer feel like it did nothing is on the other side of the judge.
+`Agent::run_checked` wraps the front's gate in `Judge`, and every front checked its own standing yes
+*inside* `decide` — which the judge reaches only after a ruling. So a person who said "stop asking me
+about `patch`" still paid a consult per patch, and the model could still deny one. `Approver` now
+has `allowed(tool)`, `Judge::answer` reads it first and answers `Allow` with `Decider::User`, and the
+three fronts implement it: `Approvals.allowed` (dashboard), `SessionAllows` (terminal),
+`chat_granted` (Telegram). The person's answer outranks a model's; a `deny` policy still never
+reaches an approver, so nothing widens.
+
+`a_standing_allowance_is_not_put_to_the_judge` holds the root,
+`allow_for_run_answers_this_call_and_the_next_without_a_card` holds the run — including that the
+answer dies with it, and that a different tool still asks —
+`the_card_offers_all_three_answers` holds the wire, and
+`the_session_answer_is_the_gates_answer_to_the_judge` holds the terminal's half.
+
 ## [0.31.3] — 2026-12-11
 
 ### A reload is not a stop

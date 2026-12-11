@@ -186,6 +186,21 @@ pub trait Approver: Send + Sync {
         true
     }
 
+    /// A standing yes the person gave for this run — `Allow <tool> for this run` on a card, or
+    /// `Allow <tool> for this session` in the terminal (`#1607`).
+    ///
+    /// It is asked **above** the judge, because the judge is wrapped around the gate that would
+    /// ask: consulting first meant a person who said "stop asking me about `patch`" paid a ruling
+    /// per call and could still be denied one. Their own answer outranks a model's — the judge is
+    /// there for when nobody is.
+    ///
+    /// Nothing durable comes from this: the answer is the front's own memory, dies with the run or
+    /// the session that took it, and is never a config key. A tool whose policy is `deny` never
+    /// reaches an approver at all, so this cannot widen one.
+    fn allowed(&self, _tool: &str) -> bool {
+        false
+    }
+
     /// The yes/no form, for callers that have no third answer to give. A `Defer` reads as "not
     /// approved", which is the fail-closed direction — but a caller that means to pause a run has
     /// to implement [`decide`](Self::decide) itself, because this loses the distinction.
