@@ -310,20 +310,33 @@ with `around_message_id`."
     }
 
     async fn call_scoped(&self, args: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
-        let named = args["session"]
-            .as_str()
+        // `#1530`: `argtypes` decodes `"5"` before dispatch and leaves anything ambiguous — `5.0`,
+        // `"ten"`, `123` where a string is declared — exactly as it arrived, on purpose, so the
+        // tool is the one that complains. Reading those as absent is how `{"limit": "ten"}`
+        // answered with six rows and `{"query": 123}` searched the wrong thing.
+        let named = str_field(&args, "session")?
             .unwrap_or_default()
             .trim()
             .to_string();
-        let limit = args["limit"].as_u64().unwrap_or(6).clamp(1, 40) as usize;
+        let asked = str_field(&args, "query")?.map(str::trim);
+        let limit = match int_field(&args, "limit")? {
+            Some(n) => n.clamp(1, 40) as usize,
+            None => 6,
+        };
 
         // A search with no session named goes over the whole archive. This is the shape that
         // makes cross-session recall reachable at all: a pointer to "other sessions" that never
         // names one is a dead end, and before this the model could only ask about a session it
         // already knew the id of.
-        if let Some(query) = args["query"].as_str().map(str::trim) {
+        if let Some(query) = asked {
             if query.is_empty() {
                 return Err(ToolError::Failed("query is empty".into()));
+            }
+            // `#1529`: the read path below refuses a session the store does not hold, and this
+            // path answered "no message matches" for the same name — a fact about the archive
+            // that was not a fact. A named session is checked here too.
+            if !named.is_empty() && !self.store.exists(&named) {
+                return Err(ToolError::Failed(format!("no such session {named:?}")));
             }
             // `#1461`: absent means `false`, and a present value that is not a boolean is refused
             // rather than read as `false` — `"children": "yes"` used to search one session's own
@@ -345,18 +358,17 @@ with `around_message_id`."
             return Err(ToolError::Failed(format!("no such session {session:?}")));
         }
 
-        if let Some(seq) = args["around_message_id"].as_i64() {
+        if let Some(seq) = int_field(&args, "around_message_id")? {
             if seq < 0 {
                 return Err(ToolError::Failed(
                     "around_message_id is a row number from a [#N] ref, so it cannot be negative"
                         .into(),
                 ));
             }
-            let window = args["window"]
-                .as_u64()
-                .map(|w| w as usize)
-                .unwrap_or(self.default_window)
-                .min(20);
+            let window = match int_field(&args, "window")? {
+                Some(w) => (w.max(0) as usize).min(20),
+                None => self.default_window,
+            };
             let all = self.store.load(&session).map_err(store_error)?;
             let total = all.len();
             let centre = all
@@ -393,6 +405,32 @@ with `around_message_id`."
             ),
             8_000,
         ))
+    }
+}
+
+/// A whole number the call declared as one, or the refusal that names the argument (`#1530`).
+///
+/// `argtypes` decodes `"5"` before dispatch and leaves anything ambiguous — `5.0`, `"ten"` — as it
+/// arrived, on purpose, so the tool is the one that complains. Reading those as absent is the bug
+/// this exists to prevent: `{"limit": "ten"}` used to answer with six rows rather than say it
+/// could not count.
+fn int_field(args: &Value, key: &str) -> Result<Option<i64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_i64().map(Some).ok_or_else(|| {
+            ToolError::InvalidArgs(format!("`{key}` is a whole number, not {value}"))
+        }),
+    }
+}
+
+/// A string the call declared as one, or the refusal that names the argument (`#1530`).
+fn str_field<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
+        Some(other) => Err(ToolError::InvalidArgs(format!(
+            "`{key}` is a string, not {other}"
+        ))),
     }
 }
 
@@ -743,5 +781,58 @@ mod tests {
             text.contains("loud"),
             "the session that did match is named: {text}"
         );
+    }
+
+    /// `#1529`: the `exists` check sat on the read path only, so a search that named a session
+    /// the store does not hold answered "no message matches" and listed other sessions — a wrong
+    /// answer that reads like a right one, where the same call without `query` says
+    /// `no such session`.
+    #[tokio::test]
+    async fn a_search_in_a_session_that_does_not_exist_says_so() {
+        let err = call(
+            fixture(),
+            json!({ "query": "ports", "session": "nonexistent" }),
+        )
+        .await
+        .expect_err("an unknown session is not a session with no matches");
+        assert!(
+            err.to_string().contains("no such session"),
+            "the refusal names the missing session: {err}"
+        );
+        assert!(err.to_string().contains("nonexistent"), "{err}");
+    }
+
+    /// `#1530`: `argtypes` leaves a value it cannot decode alone *for the tool to refuse*, and
+    /// this tool read every one of them as absent — `{"limit": "ten"}` answered with six rows,
+    /// `{"query": 123}` searched the current session instead of the archive, `{"window": "wide"}`
+    /// narrowed to the default — each a quieter wrong answer than an error.
+    #[tokio::test]
+    async fn an_argument_of_the_wrong_type_is_refused_instead_of_read_as_absent() {
+        let cases = [
+            (json!({ "query": "ports", "limit": "ten" }), "limit"),
+            (json!({ "query": "ports", "limit": 10.5 }), "limit"),
+            (json!({ "query": 123 }), "query"),
+            (json!({ "around_message_id": "five" }), "around_message_id"),
+            (json!({ "around_message_id": 5.0 }), "around_message_id"),
+            (
+                json!({ "around_message_id": 2, "window": "wide" }),
+                "window",
+            ),
+            (json!({ "session": 7 }), "session"),
+        ];
+        for (args, field) in cases {
+            let err = call(fixture(), args.clone())
+                .await
+                .expect_err("a wrong-typed argument is a wrong argument");
+            assert!(
+                err.to_string().contains(&format!("`{field}`")),
+                "{args} is refused by name: {err}"
+            );
+        }
+        // The correctly-typed call still runs.
+        let ok = call(fixture(), json!({ "query": "ports", "limit": 3 }))
+            .await
+            .expect("a whole number is still a limit");
+        assert!(ok.contains("ports"), "{ok}");
     }
 }
