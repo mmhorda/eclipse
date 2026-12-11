@@ -58,6 +58,18 @@ impl Front {
     pub fn keyboard(self) -> bool {
         matches!(self, Front::Tui | Front::Repl)
     }
+
+    /// The front one word, for the places a sentence would be wrong: the marker a restart leaves
+    /// for the gateway that comes up (`maintenance::Marker::front`) and the environment a detached
+    /// unit carries. Stable on purpose — it is written into a file a later build reads.
+    pub fn word(self) -> &'static str {
+        match self {
+            Front::Repl => "repl",
+            Front::Tui => "tui",
+            Front::Web => "web",
+            Front::Telegram => "telegram",
+        }
+    }
 }
 
 // The table reads better with the fronts as bare words: `&[Tui, Repl, Web]` is a sentence,
@@ -212,6 +224,16 @@ pub const COMMANDS: &[Command] = &[
         args: Args::None,
         help: "what the gateway is doing: its state, its age, its port and its jobs",
         fronts: &[Tui, Repl],
+    },
+    // `#1613`: a lane that can restart its own gateway instead of finding a shell. The reply has to
+    // outlive the process that would send it, so the work is queued *after* the answer — see the
+    // `maintenance` module. All four fronts, and the sentence says what it means on each.
+    Command {
+        name: "/restart",
+        aliases: &[],
+        args: Args::None,
+        help: "restart the gateway (it says what that drops, then does it)",
+        fronts: &[Tui, Repl, Web, Telegram],
     },
     Command {
         name: "/goal",
@@ -659,6 +681,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/restart",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -694,6 +717,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/restart",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -797,6 +821,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/restart",
                 "/goal",
                 "/plan",
                 "/loop",
@@ -894,6 +919,7 @@ mod tests {
                 "/stop",
                 "/model",
                 "/id",
+                "/restart",
                 "/goal",
                 "/loop",
                 "/cron",

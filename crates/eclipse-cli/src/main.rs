@@ -1430,6 +1430,44 @@ fn archived_list(dir: &std::path::Path, style: &Style) -> Result<String, eclipse
     Ok(out)
 }
 
+/// `/restart` and `/upgrade` from a terminal front (`#1612`, `#1613`), in one place because the two
+/// terminals must answer the same sentence.
+///
+/// Returns the answer and whether the unit was queued: a refusal still carries the cost line, so a
+/// person who is told "no" also knows what the verb would have done. On *these* fronts the process
+/// being replaced is not the one asking, so queueing before the answer cannot lose it — and the
+/// sentence says so, because "this session is its own process" is the fact a terminal user needs.
+pub(crate) fn maintenance_answer(
+    place: Option<&eclipse_core::config::Where>,
+    front: eclipse_core::commands::Front,
+    verb: eclipse_core::maintenance::Verb,
+) -> (String, bool) {
+    use eclipse_core::maintenance as m;
+    let home = place.and_then(|p| p.home.clone());
+    let runs = match &home {
+        Some(home) => m::live_runs(home, place.and_then(|p| p.sessions.clone())),
+        None => Vec::new(),
+    };
+    let said = m::cost(verb, &runs);
+    let Some(state) = home.map(|h| h.join("state")) else {
+        return (
+            format!(
+                "{said}\nthis session has no state directory, so there is no gateway to ask from \
+                 here"
+            ),
+            false,
+        );
+    };
+    let bin = m::binary(&eclipse_core::config::process_env);
+    match m::queue(&state, &bin, verb, &m::Who::new(front)) {
+        Ok(unit) => (
+            format!("{said}\nqueued as {unit}; {}", m::meaning(front, verb)),
+            true,
+        ),
+        Err(why) => (format!("{said}\n{why}"), false),
+    }
+}
+
 /// Run `line` if it is a slash command; `None` means it is a prompt for the model.
 ///
 /// The words come from `commands::COMMANDS`, so `/help` and Tab cannot name something this
@@ -1454,6 +1492,7 @@ fn repl_command(
     effort_now: &dyn Fn() -> eclipse_core::reasoning::InForce,
 ) -> Option<ReplStep> {
     use eclipse_core::commands::{Front, Parsed};
+    use eclipse_core::maintenance::Verb as MaintenanceVerb;
     if !line.starts_with('/') {
         return None;
     }
@@ -1521,6 +1560,16 @@ fn repl_command(
                 gateway_view::text(&snapshot, place)
             };
             ReplStep::Say(report.trim_end().to_string())
+        }
+        // `#1613`: restart the gateway this session talks to. Answered before anything moves, and
+        // the sentence says what it means here — this prompt is its own process.
+        "/restart" => {
+            let (said, queued) = maintenance_answer(place, Front::Repl, MaintenanceVerb::Restart);
+            if queued {
+                ReplStep::Say(said)
+            } else {
+                ReplStep::Refused(said)
+            }
         }
         // `#230`: the job table, and the two things you do to a job while working. Read verbs only
         // — `add` and `remove` refuse and name the CLI, because a job is a file with a schedule and a

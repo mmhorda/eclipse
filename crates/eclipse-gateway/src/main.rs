@@ -91,6 +91,13 @@ async fn main() -> anyhow::Result<()> {
         schedule::spawn_upgrade_check(prepared.cfg.clone(), dir);
     }
     schedule::spawn_session_prune(state.clone(), prepared.cfg.clone());
+    // `#1612`, `#1613`: a restart or an upgrade asked for from a chat owes that chat one line. The
+    // binary wrote the marker before it restarted this gateway; it is spent here, once, and only
+    // while it is still current — so a stale file says nothing rather than announcing a build this
+    // process is not running.
+    if let Some(dir) = eclipse_core::config::state_dir(&eclipse_core::config::process_env) {
+        telegram::announce_maintenance(&prepared.cfg, &dir);
+    }
     let telegram_adapters = telegram::spawn_from_config(state.clone(), &prepared.cfg);
     let served = startup::serve(
         prepared,
