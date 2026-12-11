@@ -1154,6 +1154,36 @@ fn a_cut_spends_a_character_budget_on_characters() {
     }
 }
 
+/// `#1543`: the word-snap window is 60 *characters*, and `rfind`/`find` answer byte offsets. Where
+/// a character is two bytes the window was half its intended width, so a cut 48 characters past a
+/// space stayed inside the word — the fragment `#1401` set out to remove in the first place.
+#[test]
+fn the_snap_window_is_sixty_characters_not_sixty_bytes() {
+    let alphabet: Vec<char> = "абвгдежзийклмнопрстуфхцчшщъыьэюя".chars().collect();
+    // Three words of fifty Cyrillic characters — a hundred bytes each — then unbroken filler for
+    // the tail half. The cut lands 48 characters after the last space, which is inside the window
+    // when it is counted in characters and outside it when it is counted in bytes.
+    let word = |i: usize| {
+        let mut w = String::new();
+        w.push(alphabet[i % alphabet.len()]);
+        w.extend(std::iter::repeat_n('я', 49));
+        w
+    };
+    let words: Vec<String> = (0..3).map(word).collect();
+    let text = format!("{} {} {} {}", words[0], words[1], words[2], "я".repeat(400));
+    let cut = elide(&text, 300);
+    let (left, right) = cut.split_once(" … ").expect("one elision marker");
+    assert_eq!(
+        left,
+        format!("{} {} {}", words[0], words[1], words[2]),
+        "the cut snapped back to the space; it used to stay 47 characters inside the word: {cut:?}"
+    );
+    assert!(
+        right.chars().all(|c| c == 'я'),
+        "and the tail is unbroken: {right:?}"
+    );
+}
+
 /// The transcript `#1402` needs: `focus` pins the first call line and nothing else, so the call is
 /// protected while the overflow is still unpaid at the answer that belongs to it.
 fn a_pinned_call_and_its_answer(pairs: usize) -> Vec<Message> {
@@ -1291,4 +1321,41 @@ fn a_trimmed_group_goes_whole_or_not_at_all() {
         ],
         "{text:?}"
     );
+}
+
+/// `#1542`: one message with two tool calls answers them interleaved — `Call A`, `Call B`,
+/// `Result A`, `Result B` — because that is how the provider returns them. A group gathered from
+/// the head *onward* missed `Call B` (it sits before `Result A`), so the walk landed on `Result B`
+/// next and gave it up alone: the document kept a call whose answer had been trimmed, which is the
+/// fact the session never had.
+#[test]
+fn a_pair_split_by_an_interleaved_call_goes_whole() {
+    let line = |text: &str, kind: Kind, pair: Option<u32>| Line {
+        text: text.to_string(),
+        kind,
+        keep: false,
+        pair,
+    };
+    let lines = vec![
+        Line {
+            keep: true,
+            ..line("[#1] user: go", Kind::User, None)
+        },
+        line("[#2] → terminal: `a`", Kind::Call, Some(0)),
+        line("[#3] → terminal: `b`", Kind::Call, Some(1)),
+        line("[#4] ← terminal ok: a", Kind::Result, Some(0)),
+        line("[#5] ← terminal ok: b", Kind::Result, Some(1)),
+    ];
+
+    let mut overflow = 10_000;
+    let (kept, dropped) = trim_oldest(&lines, &mut overflow, |_, line| !line.keep);
+    let text: Vec<&str> = kept.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(dropped, 4, "both pairs, four rows: {text:?}");
+    assert_eq!(text, vec!["[#1] user: go"], "{text:?}");
+
+    // And the same property one pair at a time: never a call without its answer, or an answer
+    // without its call.
+    let calls = text.iter().filter(|t| t.contains('→')).count();
+    let answers = text.iter().filter(|t| t.contains('←')).count();
+    assert_eq!(calls, answers, "a stranded half was kept: {text:?}");
 }

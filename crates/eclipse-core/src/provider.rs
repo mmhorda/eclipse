@@ -1376,7 +1376,7 @@ impl OpenAiProvider {
         if parser.truncated() {
             return Err(Error::Provider(ProviderFailure::Truncated {
                 message: format!(
-                    "a line of the stream went over the {} MiB ceiling and the reply was refused",
+                    "a line or event of the stream went over the {} MiB ceiling and the reply was refused",
                     crate::stream::MAX_STREAM_BYTES / (1024 * 1024)
                 ),
                 streamed_chars: received,

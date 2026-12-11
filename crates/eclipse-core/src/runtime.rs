@@ -4277,18 +4277,21 @@ impl Agent {
         // never into the transcript — it describes the turn, not the conversation. Taken once, so a
         // second iteration of the loop cannot merge it twice.
         let recalled = self.take_recall(session_id);
-        let recalled_facts = recalled.as_ref().map(Vec::len).unwrap_or(0);
+        // `#1540`: the count every surface shows is what `render_recall` kept, not what the bank
+        // returned — the budget holds some back, and a line saying "recalled 9" over a block of
+        // three describes a prompt the model never saw.
+        let mut recalled_shown = 0;
         let base_prompt = match &recalled {
-            Some(facts) => format!(
-                "{}\n\n{}",
-                self.system_prompt,
-                crate::memory_bank::render_recall(facts, self.recall.tokens)
-            ),
+            Some(facts) => {
+                let (block, shown) = crate::memory_bank::render_recall(facts, self.recall.tokens);
+                recalled_shown = shown;
+                format!("{}\n\n{}", self.system_prompt, block)
+            }
             None => self.system_prompt.clone(),
         };
-        if recalled_facts > 0 && self.recall.indicator {
+        if recalled_shown > 0 && self.recall.indicator {
             on_event(AgentEvent::Recalled {
-                facts: recalled_facts,
+                facts: recalled_shown,
             });
         }
         let system = Message::system(&base_prompt);
@@ -4722,17 +4725,9 @@ impl Agent {
                 // `#1272`: running the recipe is running a shell command the model did not type,
                 // so it needs the permission a typed one needs rather than a path beside it.
                 // `tools.shell = allow` is the one answer that runs it unattended; `ask` puts the
-                // commands on this run's card, and `deny` — or no shell tool at all — leaves the
-                // recipe for a person.
-                let consent = match self.tools.policy_and_disabled("shell") {
-                    Some((crate::config::Policy::Allow, false)) => {
-                        crate::verify_gate::Consent::Granted
-                    }
-                    Some((crate::config::Policy::Deny, _)) | Some((_, true)) => {
-                        crate::verify_gate::Consent::Refused
-                    }
-                    _ => crate::verify_gate::Consent::Ask,
-                };
+                // commands on this run's card, and `deny` — or no shell tool at all, which
+                // `#1519` found read as `ask` — leaves the recipe for a person.
+                let consent = crate::verify_gate::consent(self.tools.policy_and_disabled("shell"));
                 // `#1422`: the gate can spawn a shell command the model did not type, and an `ask`
                 // card can sit unanswered for as long as the person is away — so the one wait in
                 // this loop that was not raced against the flag was the longest one. Every other
