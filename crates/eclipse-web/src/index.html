@@ -7120,11 +7120,13 @@
       const acts = document.createElement('td');
       acts.className = 'acts';
       if (!bot.problem) {
-        acts.appendChild(rowButton('open', 'open this bot\'s conversation',
+        acts.appendChild(rowButton('read', 'open this bot\'s conversation — the dashboard answers ' +
+          'what it opens; the bot answers its own on its lane',
           () => openBot(bot.name), 'go'));
         acts.appendChild(rowButton('rename', 'name this bot\'s conversation',
           () => renameBot(bot.name)));
-        acts.appendChild(rowButton('clear', 'file this conversation away and start a fresh one',
+        acts.appendChild(rowButton('clear', 'file this conversation away; the next message starts ' +
+          'a new one',
           () => clearBot(bot.name), 'bad'));
       }
       acts.appendChild(rowButton('prompt', 'the instructions this bot runs with',
@@ -7153,10 +7155,13 @@
   }
 
   async function openBot(name) {
-    botsSay('opening ' + name + '…');
     const data = await botWrite(name, 'open');
     if (!data) return;
-    botsSay('');
+    // `#1494`: a bot with no conversation says so instead of being handed an empty one. The lane
+    // starts it, at the bot's first message.
+    if (!data.session_id) return botsSay(data.why || (name + ' has no conversation yet'), true);
+    botsSay('reading ' + name + '’s conversation — the dashboard answers here; ' + name +
+      ' answers its own on its lane');
     await loadSession(data.session_id);
     await refreshSessions();
   }
@@ -7174,8 +7179,8 @@
   }
 
   async function clearBot(name) {
-    if (!window.confirm('File the ' + name + ' conversation away and start a fresh one? The ' +
-      'transcript stays in the archive; the bot keeps its identity.')) return;
+    if (!window.confirm('File the ' + name + ' conversation away? The transcript stays in the ' +
+      'archive, the bot keeps its identity, and its next message starts a new conversation.')) return;
     const data = await botWrite(name, 'clear');
     if (!data) return;
     botsSay('cleared ' + name + ' · ' + data.archived + ' conversation(s) archived');

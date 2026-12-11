@@ -18,6 +18,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   know about: a `bot:` conversation read in the dashboard answers with the dashboard's
   instructions, and its `/model` and `/compress` act on the dashboard's agent.
 
+- **The Bots tab's `open` is now `read`, and nothing in that pane creates a conversation** (`#1494`).
+  `POST /api/bots/<name>/open` returns the conversation the bot is on and `null` when it has none, so
+  a bot that has not spoken says where its first one comes from instead of being handed an empty row.
+  `clear` files the conversation away and leaves the next one to the lane, `rename` answers 409 when
+  there is nothing to name, and the button was relabelled because the dashboard answers what it
+  opens — the bot answers its own turns on its lane. The empty rows those open/clear cycles used to
+  leave behind are what made the pane read `0 msgs · 7 conversations`.
+
 ### Added
 
 - `(bot, chat) → session id`: the Telegram lane holds a pointer per conversation instead of deriving
