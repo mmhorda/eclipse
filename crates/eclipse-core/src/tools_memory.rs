@@ -500,11 +500,22 @@ for anything that belongs in this session's conversation."
                         context: Some("a fact the agent kept about its user".into()),
                         document_id: None,
                     }];
-                    let count = bank.retain(&items).await.map_err(ToolError::Failed)?;
-                    Ok(format!(
-                        "memory: retained {count} item(s) to {} — the bank extracts facts from it",
-                        bank.describe()
-                    ))
+                    let ack = bank.retain(&items).await.map_err(ToolError::Failed)?;
+                    // `#1591`: the tool says what the bank did with the write, because with
+                    // `bank_retain_async` on it is an acceptance and not a finished extraction.
+                    Ok(match ack.operation {
+                        Some(operation) => format!(
+                            "memory: handed {} item(s) to {} — the bank is extracting facts now \
+                             (operation {operation})",
+                            ack.items,
+                            bank.describe()
+                        ),
+                        None => format!(
+                            "memory: retained {} item(s) to {} — the bank extracts facts from it",
+                            ack.items,
+                            bank.describe()
+                        ),
+                    })
                 }
                 // `#1584`: a bank has no edit verb — a fact is an extracted row, not a line in a
                 // file — but `MEMORY.md` does, and it is the file this profile loads every turn.
@@ -619,6 +630,7 @@ mod tests {
                 bank: "hermes-default".into(),
                 budget_tokens: 100,
                 timeout: std::time::Duration::from_secs(5),
+                retain_async: true,
             },
         )
     }

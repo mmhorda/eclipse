@@ -3403,6 +3403,16 @@ asks for it. An ambient recall would anchor a fresh topic on last week's, which 
   sent". The report is written by whichever task ran the write, so the record is now true; the CLI
   and cron keep the await, because the process ends with the turn and a detached write would die
   with it.
+- **The await is an acceptance, not an extraction** (`#1591`). `Bank::retain` sends `async` in its
+  body — `true` by default, `[memory] bank_retain_async` — so the call returns when the bank has
+  taken the document, which is milliseconds, instead of when its model has finished turning it into
+  facts, which is where the 10 s–3 min went. The synchronous form was the whole of a turn's visible
+  latency against a live bank: one answered exchange accepted in 0.02 s and extracted in 14.1 s. What
+  the report can honestly say changed with it: `RetainReport::items` is *accepted*, `operation` is
+  the id the bank named, and `line()` says the bank is extracting rather than that it wrote. A
+  bank that answers synchronously names no operation, and the old sentence stays for it. The
+  consequence to keep in mind is recall freshness: a settled turn's facts are not queryable the
+  instant the next turn starts, so a per-turn recall can miss the exchange that just happened.
 - **The document id is a fingerprint of the content** (`memory_bank::fingerprint`, FNV-1a). A resumed
   run that re-sends the same exchange names the same document, so the bank consolidates instead of
   filing it twice; an id that changed per attempt would defeat its own dedup.

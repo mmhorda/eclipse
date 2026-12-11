@@ -636,6 +636,7 @@ pub fn about(path: &str) -> &'static str {
         ("memory.bank_budget_tokens", "Max tokens one `memory recall` returns (minimum 64); excess is cut with a note"),
         ("memory.bank_allow_cloud", "Allow a bank URL that is not on this machine or this LAN — retaining a transcript off the box is the largest egress it makes"),
         ("memory.bank_retain", "Retain finished runs to the bank: `off` sends nothing, `settled` retains once (refused at load unless `backend = \"hindsight\"`)"),
+        ("memory.bank_retain_async", "Hand a settled retain over and walk away (`true`, the default) or wait for the bank to extract it (`false`)"),
         ("memory.bank_timeout_secs", "Timeout in seconds per bank call (minimum 1; 0 refused; `reflect` always gets at least 120 s)"),
         ("memory.bank_recall", "Open every turn with what the bank ranks for the previous message; recalled in the background, so no answer waits (off = searched only when the model asks)"),
         ("memory.bank_recall_tokens", "Max tokens one per-turn recall puts in the prompt (minimum 64); its own number, not `bank_budget_tokens`"),
