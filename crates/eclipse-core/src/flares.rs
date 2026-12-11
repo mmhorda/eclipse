@@ -1485,6 +1485,7 @@ mod tests {
             DelegateSettings {
                 max_output_bytes: 8000,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
@@ -2091,6 +2092,7 @@ mod tests {
             DelegateSettings {
                 max_output_bytes: 8000,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
@@ -2179,6 +2181,7 @@ mod tests {
             DelegateSettings {
                 max_output_bytes: 8000,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
@@ -2239,6 +2242,7 @@ mod tests {
             DelegateSettings {
                 max_output_bytes: 8000,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },
@@ -2297,6 +2301,7 @@ mod tests {
             DelegateSettings {
                 max_output_bytes: 8000,
                 max_malformed_calls: 3,
+                max_identical_calls: 0,
                 tool_concurrency: 1,
                 lock_wait: std::time::Duration::from_secs(5),
             },

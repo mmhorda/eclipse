@@ -257,7 +257,13 @@ break them, so they are not hooks. `max_consecutive_malformed_tool_calls` (defau
 counts tool calls that could not even be attempted — unknown tool, or arguments that are not
 JSON — and fails the run once the count is reached, because a model stuck in a JSON loop
 otherwise spins to `max_iterations` and reports "no final answer", which points at the model
-instead of at the loop.
+instead of at the loop. `max_identical_tool_calls` (default 3, `0` = off) is the other half of the
+same guarantee: it counts calls that were perfectly *usable* and identical — the tool's name plus
+its arguments after the JSON is normalised, so re-spacing or re-ordering the keys is still the same
+call — warns the model once at the threshold and stops the run at twice it. A repeated call cannot
+have a different answer, so a streak of them is either a model that lost track (worth one sentence,
+which is cheaper than ending a run it could still finish) or one that is degenerating (worth
+ending).
 
 `documents` and `history` are applied by the loop before the provider is asked (the provider
 trait does not grow new fields for them): the system prompt is kept, the conversation after it
