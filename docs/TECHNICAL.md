@@ -5644,8 +5644,10 @@ Deliberately not implemented (the authoritative list is the README TODO):
   Telegram wired as the first long-running gateway adapter (`crates/eclipse-gateway/src/telegram.rs`).
 - Native non-OpenAI-compatible provider APIs.
 - Any plugin execution model other than "run a command" — no WASM, no in-process scripting. MCP is
-  the one other kind (`kind = "mcp"`, stdio JSON-RPC only — no HTTP/SSE transport, resources,
-  prompts, sampling or roots).
+  the one other kind (`kind = "mcp"`; `transport = "stdio"` speaks JSON-RPC over a pipe,
+  `transport = "http"` speaks Streamable HTTP with `Mcp-Session-Id` and an event stream back). What
+  both transports leave unimplemented is the rest of the protocol: resources, prompts, sampling and
+  roots.
 - Plugin signing, a plugin registry, or any sandbox around plugin processes: a plugin is
   trusted local code.
 - Published crates: **done as of 0.13.2** (2026-12-03). All four are on crates.io, published from
