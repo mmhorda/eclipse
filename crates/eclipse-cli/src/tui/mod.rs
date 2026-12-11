@@ -4894,8 +4894,11 @@ mod tests {
         typed(&mut a, "/");
         act(&mut a, key(KeyCode::Down));
         assert_eq!(act(&mut a, key(KeyCode::Tab)), Action::None);
-        assert_eq!(a.input, "/resume");
-        assert_eq!(a.cursor, 7);
+        // `/resume` takes an argument on the lane (`#1494`: `<n|id>`), and the table is one table
+        // for every front, so completion leaves the space that argument would go in. The picker
+        // still opens on Enter either way; an empty argument is not an argument.
+        assert_eq!(a.input, "/resume ");
+        assert_eq!(a.cursor, 8);
         assert!(a.menu.is_none(), "accepting closes it");
         assert!(a.blocks.is_empty(), "and nothing ran");
     }

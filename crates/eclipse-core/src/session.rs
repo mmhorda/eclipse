@@ -2113,6 +2113,96 @@ impl SessionStore {
         })
     }
 
+    /// Whether `id` is this bot's own conversation (`origin = bot:<name>`, `#1494`): what its lane
+    /// may file. A person's `native` row, a child, a flare or another bot's conversation is
+    /// pointed at, never owned — `/new` drops the pointer and leaves those exactly as they are.
+    pub fn owns_bot_row(&self, bot: &str, id: &str) -> bool {
+        self.origin(id)
+            .ok()
+            .flatten()
+            .is_some_and(|origin| origin == format!("{BOT_ORIGIN}{bot}"))
+    }
+
+    /// Where this conversation is pointed (`#1494`): `(bot, chat) → session id`, or `None` for
+    /// "the bot's own conversation", which is what every install had before this existed.
+    pub fn lane_pointer(&self, bot: &str, chat: i64) -> Result<Option<String>> {
+        self.with_db(|db| {
+            let id: Option<String> = db
+                .conn
+                .query_row(
+                    "SELECT session FROM lane_pointers WHERE bot = ?1 AND chat = ?2",
+                    params![bot, chat],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(id)
+        })
+    }
+
+    /// Point this conversation at `id`. The row has to exist: a pointer is a claim about a
+    /// transcript, and a pointer to nothing is how a turn ends up filed under an id nobody has
+    /// (`#1495` is the same mistake on the other front).
+    pub fn point_lane(&self, bot: &str, chat: i64, id: &str) -> Result<()> {
+        if !self.exists(id) {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO lane_pointers (bot, chat, session, at_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(bot, chat) DO UPDATE SET session = ?3, at_ms = ?4",
+                params![bot, chat, id, now_ms() as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drop the pointer and touch nothing else: `/new` on a conversation pointed at a transcript
+    /// this lane does not own (`#1494`). Filing someone else's conversation is the one line in
+    /// this change that can lose work, so the pointer goes and the row stays.
+    pub fn drop_lane_pointer(&self, bot: &str, chat: i64) -> Result<()> {
+        self.with_db(|db| {
+            db.conn.execute(
+                "DELETE FROM lane_pointers WHERE bot = ?1 AND chat = ?2",
+                params![bot, chat],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The session this conversation's next turn belongs to (`#1494`): the pointer when it names a
+    /// row that is still there and still live, otherwise the bot's own conversation, created when
+    /// it has none.
+    ///
+    /// A pointer at a filed or deleted row is not followed. Filing something is not a way to keep
+    /// talking to it, and following a dead id would append a turn to a row nobody can see.
+    pub fn lane_session(&self, bot: &str, chat: i64) -> Result<String> {
+        if let Some(id) = self.lane_pointer(bot, chat)? {
+            if self.live(&id) {
+                return Ok(id);
+            }
+        }
+        self.bot_session(bot)
+    }
+
+    /// Whether `id` names a row that is there and not archived.
+    fn live(&self, id: &str) -> bool {
+        if validate_id(id).is_err() {
+            return false;
+        }
+        self.with_db(|db| {
+            let archived: Option<i64> = db
+                .conn
+                .query_row(
+                    "SELECT archived FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(archived == Some(0))
+        })
+        .unwrap_or(false)
+    }
+
     /// Every conversation `name` has that is still open, newest first: what clearing a bot
     /// archives (`#509`).
     pub fn bot_sessions(&self, name: &str) -> Result<Vec<String>> {
@@ -3791,6 +3881,20 @@ CREATE TABLE IF NOT EXISTS child_runs (
   PRIMARY KEY (parent, session_id)
 );
 CREATE INDEX IF NOT EXISTS child_runs_by_parent ON child_runs(parent, n);
+
+-- `#1494`: where a conversation is pointed — `(bot, chat) → session id`. One row per conversation,
+-- not per bot: a DM and every group the same bot answers are different conversations, which is the
+-- key the standing grants already use (`(bot, chat, tool)`) for the same reason. No row means the
+-- bot's own conversation, which is what `bot_session` answers, so an install that never resumes
+-- anything behaves exactly as it did. The row is a *pointer*, never a copy: dropping it leaves the
+-- transcript it named exactly where it was.
+CREATE TABLE IF NOT EXISTS lane_pointers (
+  bot     TEXT NOT NULL,
+  chat    INTEGER NOT NULL,
+  session TEXT NOT NULL,
+  at_ms   INTEGER NOT NULL,
+  PRIMARY KEY (bot, chat)
+);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
@@ -6254,6 +6358,94 @@ mod tests {
             .map(|s| s.id)
             .collect();
         assert_eq!(archived, vec![mine], "`show archived` is not `show bots`");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#1494`: the lane holds a pointer per conversation, not a derivation. `(bot, chat)` is the
+    // key the standing grants already use, so a DM and a group with the same bot are two
+    // conversations rather than one.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_pointer_moves_the_lane_and_an_empty_one_is_the_bots_own_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let own = store.bot_session("nox").unwrap();
+
+        // No pointer: exactly what every install had before this existed.
+        assert_eq!(store.lane_pointer("nox", 42).unwrap(), None);
+        assert_eq!(store.lane_session("nox", 42).unwrap(), own);
+
+        // A pointer to a row the person wrote: the next turn lands in it.
+        let mine = store.new_id();
+        store
+            .append(&mine, &Message::user("the human's conversation"))
+            .unwrap();
+        store.point_lane("nox", 42, &mine).unwrap();
+        assert_eq!(store.lane_session("nox", 42).unwrap(), mine);
+
+        // Dropping it is not deleting it: the row is still there and the lane is on its own again.
+        store.drop_lane_pointer("nox", 42).unwrap();
+        assert!(store.exists(&mine), "a pointer is not a copy");
+        assert_eq!(store.lane_session("nox", 42).unwrap(), own);
+
+        // A pointer at a filed row is not followed: filing something is not a way to keep talking.
+        store.point_lane("nox", 42, &mine).unwrap();
+        store.set_archived(&mine, true).unwrap();
+        assert_eq!(store.lane_session("nox", 42).unwrap(), own);
+    }
+
+    #[test]
+    fn a_dm_and_a_group_with_one_bot_keep_separate_pointers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let first = store.new_id();
+        store.append(&first, &Message::user("in the dm")).unwrap();
+        let second = store.new_id();
+        store
+            .append(&second, &Message::user("in the group"))
+            .unwrap();
+
+        // 42 is the DM, -1001 the group: one bot, two conversations.
+        store.point_lane("nox", 42, &first).unwrap();
+        store.point_lane("nox", -1001, &second).unwrap();
+        assert_eq!(store.lane_session("nox", 42).unwrap(), first);
+        assert_eq!(store.lane_session("nox", -1001).unwrap(), second);
+
+        // Moving one does not move the other.
+        let elsewhere = store.new_id();
+        store
+            .append(&elsewhere, &Message::user("also the group"))
+            .unwrap();
+        store.point_lane("nox", -1001, &elsewhere).unwrap();
+        assert_eq!(store.lane_session("nox", 42).unwrap(), first);
+        assert_eq!(store.lane_session("nox", -1001).unwrap(), elsewhere);
+
+        // Only a row that exists can be pointed at.
+        assert!(store.point_lane("nox", 7, "1796000000000-4242-0").is_err());
+        assert_eq!(store.lane_pointer("nox", 7).unwrap(), None);
+    }
+
+    /// `#1494`: a lane may file its own conversation and nothing else.
+    #[test]
+    fn only_a_bots_own_row_is_the_lanes_to_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store.append(&mine, &Message::user("mine")).unwrap();
+        let theirs = store.bot_session("nox").unwrap();
+        let other = store.bot_session("lux").unwrap();
+
+        assert!(store.owns_bot_row("nox", &theirs));
+        assert!(
+            !store.owns_bot_row("nox", &mine),
+            "a native row is not the lane's"
+        );
+        assert!(
+            !store.owns_bot_row("nox", &other),
+            "another bot's is not either"
+        );
+        assert!(!store.owns_bot_row("nox", "1796000000000-4242-0"));
     }
 
     #[test]

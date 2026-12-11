@@ -3269,6 +3269,19 @@ async fn press(
                         redraw: Some((said, no_keyboard())),
                     };
                 }
+                // `#1494`: the row that was filed is the row this chat was pointed at, so the
+                // pointer goes with it — a pointer at a filed conversation is not followed, and
+                // leaving it behind would say "this chat is on X" about a transcript it left.
+                if state
+                    .store
+                    .lane_pointer(&card.bot, chat)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(archive.as_str())
+                {
+                    let _ = state.store.drop_lane_pointer(&card.bot, chat);
+                }
                 // The message the question left becomes the read-out (`#1463`), and it becomes a
                 // message again: a read-out has nothing to press, so it carries no card and no
                 // keyboard (`#1480`). The slot goes with the card — nothing here can be answered,
@@ -3415,10 +3428,10 @@ async fn lane_command(
         return None;
     }
     let line = without_target(prompt);
-    // The bot's conversation is the row `bot_session` finds, so a command acts on the
-    // transcript the person is actually reading — the rule `/compress` follows in the
-    // dashboard (`#573`).
-    let session = state.store.bot_session(bot_name).ok();
+    // The conversation is the row this chat is pointed at, or the bot's own when nothing is
+    // (`#1494`), so a command acts on the transcript the person is actually reading — the rule
+    // `/compress` follows in the dashboard (`#573`).
+    let session = state.store.lane_session(bot_name, chat).ok();
     match commands::parse(&line, Front::Telegram) {
         // `/model` is the lane's own (`#1095`): it draws a picker, and it acts on the *bot's*
         // agent. `verb::serve` would answer with the dashboard's read-out sentence and, worse,
@@ -3450,6 +3463,11 @@ async fn lane_command(
         // `#1462`: `/new` files the transcript and drops the grants given for it, and neither can be
         // taken back — so this lane asks first, in the card the pickers already use. Only a press
         // archives; a cancel leaves the row *and* the grants exactly as they were.
+        //
+        // `#1494`: unless the transcript is not the lane's. A pointer at a `native` row is a
+        // conversation the person started somewhere else; `/new` drops the pointer and leaves the
+        // row alone, because filing somebody else's conversation is the one thing here that can
+        // lose work. No card: nothing is about to be filed, so there is nothing to confirm.
         Parsed::Run(command, arg) if command.name == "/new" => {
             let Some(id) = session.clone().filter(|id| !id.is_empty()) else {
                 // No conversation to file and no grant to drop: the answer is the promise it always
@@ -3458,6 +3476,9 @@ async fn lane_command(
                     eclipse_web::verb::serve(&state, Front::Telegram, command, arg, None).await;
                 return Some(LaneAnswer::Text(answer.text));
             };
+            if !state.store.owns_bot_row(bot_name, &id) {
+                return Some(LaneAnswer::Text(unpoint(&state, bot_name, chat, &id)));
+            }
             let Some(token) = card_token() else {
                 return Some(LaneAnswer::Text(
                     "could not ask before starting a new session: no token".to_string(),
@@ -3490,19 +3511,29 @@ async fn lane_command(
                 }),
             })
         }
+        Parsed::Run(command, arg) if command.name == "/resume" => {
+            Some(resume_in_lane(&state, bot_name, chat, arg).await)
+        }
         Parsed::Run(command, arg) => {
             let answer =
                 eclipse_web::verb::serve(&state, Front::Telegram, command, arg, session.as_deref())
                     .await;
             if answer.clear_session {
-                // The lane holds no session id to drop — `bot_session` looks one up on every
-                // message — so starting a new conversation means filing the old row. That is
-                // what the Bots tab's clear does, and what `Answer::clear_session` describes.
-                // The conversation's standing grants go with it (`#1145`): "for this session"
-                // cannot outlive the session it was given for.
+                // `#1494`: `(bot, chat) → session id` is a pointer, so starting a new conversation
+                // is "drop the pointer", and only a row the lane owns gets filed on the way out.
+                // This arm is unreachable for `/new` today (it has its own arm above); it is kept
+                // pointer-safe so a command that grows `clear_session` cannot file someone else's
+                // transcript by accident.
                 forget_grants(bot_name, chat);
                 if let Some(id) = session.as_deref() {
-                    if let Err(why) = state.store.set_archived(id, true) {
+                    if state.store.owns_bot_row(bot_name, id) {
+                        if let Err(why) = state.store.set_archived(id, true) {
+                            return Some(LaneAnswer::Text(format!(
+                                "could not start a new session: {why}"
+                            )));
+                        }
+                    }
+                    if let Err(why) = state.store.drop_lane_pointer(bot_name, chat) {
                         return Some(LaneAnswer::Text(format!(
                             "could not start a new session: {why}"
                         )));
@@ -3519,6 +3550,106 @@ async fn lane_command(
         Parsed::Unknown(_) => Some(LaneAnswer::Text(
             "unknown command — /help lists what this lane serves".to_string(),
         )),
+    }
+}
+
+/// `/resume` in the lane (`#1494`): the numbered list, and the move.
+///
+/// A chat has no picker, so `commands.rs` keeps `/resume` off every front without a screen — this
+/// is the same promise without a keyboard: `1..N` of the store's conversations, and `<n|id>` to
+/// move this chat onto one. The pointer it writes belongs to `(bot, chat)`, which is the key the
+/// standing grants already use, so a group and a DM with the same bot keep separate conversations.
+async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> LaneAnswer {
+    let rows = match state.store.list() {
+        Ok(rows) => rows,
+        Err(why) => return LaneAnswer::Text(format!("could not read the store: {why}")),
+    };
+    let arg = arg.trim();
+    if arg.is_empty() {
+        if rows.is_empty() {
+            return LaneAnswer::Text("🗂 nothing stored yet — the next message starts one".into());
+        }
+        // The list is capped: a chat message is not a page, and an id is the precise form for
+        // anything this does not reach.
+        const SHOWN: usize = 20;
+        let mut text = format!(
+            "🗂 {} stored — `/resume <n>` moves this chat onto one\n\n",
+            rows.len()
+        );
+        for (i, row) in rows.iter().take(SHOWN).enumerate() {
+            text.push_str(&format!("{}. {}\n", i + 1, resume_row(row)));
+        }
+        if rows.len() > SHOWN {
+            text.push_str(&format!(
+                "\n…and {} more — `/resume <id>` takes any of them",
+                rows.len() - SHOWN
+            ));
+        }
+        return LaneAnswer::Text(text);
+    }
+    let id = match arg.parse::<usize>() {
+        Ok(n) if n >= 1 && n <= rows.len() => rows[n - 1].id.clone(),
+        _ => {
+            // An id is the precise form, and the only way to reach a row the list leaves out —
+            // a filed one, which is exactly what `/new`'s read-out names.
+            if !state.store.exists(arg) {
+                return LaneAnswer::Text(format!(
+                    "no session `{arg}` — `/resume` with no argument lists them"
+                ));
+            }
+            arg.to_string()
+        }
+    };
+    // Resuming a filed conversation puts it back in play: `filed: <id> — /resume reaches it` is a
+    // sentence the lane already writes, and a conversation nobody can see is not reached.
+    if let Err(why) = state.store.set_archived(&id, false) {
+        return LaneAnswer::Text(format!("could not resume `{id}`: {why}"));
+    }
+    if let Err(why) = state.store.point_lane(bot, chat, &id) {
+        return LaneAnswer::Text(format!("could not resume `{id}`: {why}"));
+    }
+    let label = match state.store.title(&id).ok().flatten() {
+        Some(title) if !title.trim().is_empty() => title,
+        _ => id.clone(),
+    };
+    LaneAnswer::Text(format!(
+        "📌 this chat is on `{id}` ({label}) — the next message continues it; `/new` starts another."
+    ))
+}
+
+/// Drop the pointer `/new` was pointed at, and say what that did — and did not — do (`#1494`).
+fn unpoint(state: &Shared, bot: &str, chat: i64, id: &str) -> String {
+    // The grants go with it: "for this session" was answered about a conversation this chat is
+    // leaving, and re-asking is the fail-closed side of that.
+    forget_grants(bot, chat);
+    match state.store.drop_lane_pointer(bot, chat) {
+        Ok(()) => format!(
+            "🆕 new session — this chat was pointed at `{id}`, which is not mine to file. The \
+             pointer is dropped and that conversation is untouched; the next message starts one \
+             of mine."
+        ),
+        Err(why) => format!("could not start a new session: {why}"),
+    }
+}
+
+/// One line of the lane's `/resume` list: how long ago, how big, what it is called, and the id —
+/// the id is the precise form, and a list you cannot copy an id out of is a list you cannot leave.
+fn resume_row(row: &eclipse_core::session::SessionInfo) -> String {
+    let size = match row.messages {
+        1 => "1 message".to_string(),
+        n => format!("{n} messages"),
+    };
+    let age = eclipse_core::session::ago_words(row.updated_ms);
+    let label = row.label();
+    let named = if label == row.id {
+        format!("`{}`", row.id)
+    } else {
+        format!("{label} · `{}`", row.id)
+    };
+    if age.is_empty() {
+        format!("{size} · {named}")
+    } else {
+        format!("{age} · {size} · {named}")
     }
 }
 
@@ -3637,9 +3768,11 @@ async fn bot_turn(
             false,
         );
     };
-    let session_id = match state.store.bot_session(&bot_name) {
+    // `#1494`: the pointer this chat holds, or the bot's own conversation when it holds none —
+    // one lookup, so the turn and the commands around it cannot disagree about which row it is.
+    let session_id = match state.store.lane_session(&bot_name, lane.chat_id) {
         Ok(id) => id,
-        Err(e) => return (Err(format!("could not open bot session: {e}")), false),
+        Err(e) => return (Err(format!("could not open this conversation: {e}")), false),
     };
     // `#868`: a Telegram turn used to allocate a private `Cancel` watched only by the lane's
     // shutdown, so `/stop` in a dashboard showing that bot's session answered "nothing is running"
@@ -5823,7 +5956,7 @@ mod tests {
             update_text(301, "/help@nox", None),
             update_text(302, "/stop", None),
             update_text(303, "/nope", None),
-            update_text(304, "/resume", None),
+            update_text(304, "/clear", None),
         ])])
         .await;
 
@@ -6725,8 +6858,14 @@ mod tests {
         let published = tg.published.lock().unwrap().clone();
         assert!(published.contains(&"help".to_string()), "{published:?}");
         assert!(published.contains(&"stop".to_string()), "{published:?}");
+        // `#1494`: `/resume` is the lane's own — a numbered list, not a picker — so it is served
+        // and the client menu offers it.
         assert!(
-            !published.contains(&"resume".to_string()),
+            published.contains(&"resume".to_string()),
+            "a command the lane answers itself is advertised: {published:?}"
+        );
+        assert!(
+            !published.contains(&"clear".to_string()),
             "a command the lane does not serve is not advertised: {published:?}"
         );
         assert!(
@@ -6957,6 +7096,172 @@ mod tests {
             2,
             "the other chat was asked for its own answer"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#1494`: the lane holds a pointer per conversation, so a chat can be moved onto a
+    // conversation the CLI or the dashboard wrote. `/resume` is how it gets there, and `/new`
+    // drops the pointer instead of filing a row it does not own.
+    // ---------------------------------------------------------------------------------------
+
+    /// `#1494`: the conversation a chat resumes is the one its next turn lands in — the store's
+    /// row, not a copy of it, and not a new one beside it.
+    #[tokio::test]
+    async fn a_resumed_conversation_takes_the_next_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = "1796939987426-1677740-6";
+        let tg = FakeTelegram::start(vec![
+            serde_json::json!([update_text(710, "/resume", None)]),
+            serde_json::json!([update_text(711, "/resume 1", None)]),
+            serde_json::json!([update_text(712, "hello from the lane", None)]),
+        ])
+        .await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+        st.store
+            .append(mine, &Message::user("asked on the command line"))
+            .unwrap();
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 3).await;
+        adapters.shutdown();
+
+        assert!(
+            sent.iter()
+                .any(|s| s.text.contains("1. ") && s.text.contains(mine)),
+            "a numbered list that names the row: {:?}",
+            sent.iter().map(|s| s.text.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            sent.iter()
+                .any(|s| s.text.contains("this chat is on") && s.text.contains(mine)),
+            "the move says where it went: {:?}",
+            sent.iter().map(|s| s.text.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 42).unwrap().as_deref(),
+            Some(mine),
+            "the chat is pointed at the conversation the list offered"
+        );
+        let stored = st.store.load_records(mine).unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|r| r.message.content.as_deref() == Some("hello from the lane")),
+            "the turn landed in that row: {stored:?}"
+        );
+    }
+
+    /// `#1494`: `/new` pointed at a person's own conversation drops the pointer and files nothing.
+    /// The row is the thing that must survive; the pointer is the only thing this may take.
+    #[tokio::test]
+    async fn new_on_a_shared_row_drops_the_pointer_and_leaves_the_row_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = "1796939987426-1677740-6";
+        let tg = FakeTelegram::start(vec![
+            serde_json::json!([update_text(720, "/resume 1", None)]),
+            serde_json::json!([update_text(721, "/new", None)]),
+        ])
+        .await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+        st.store.append(mine, &Message::user("mine")).unwrap();
+        let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
+        let sent = wait_for_sends(&tg, 2).await;
+        adapters.shutdown();
+
+        assert!(
+            sent.iter()
+                .any(|s| s.text.contains("not mine to file") && s.text.contains(mine)),
+            "it says what it did not do: {:?}",
+            sent.iter().map(|s| s.text.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            sent.iter().all(|s| s.markup.is_none()),
+            "nothing to confirm: nothing was filed"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 42).unwrap(),
+            None,
+            "the pointer went"
+        );
+        assert!(
+            st.store.list().unwrap().iter().any(|s| s.id == mine),
+            "and the conversation is still open"
+        );
+    }
+
+    /// The numbered list and the number are the same list: `/resume <n>` moves the chat onto the
+    /// row the list drew at `n`, and only in the chat that asked.
+    #[tokio::test]
+    async fn the_numbered_list_and_the_number_agree_per_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let first = st.store.new_id();
+        st.store
+            .append(&first, &Message::user("the older one"))
+            .unwrap();
+        let second = st.store.new_id();
+        st.store
+            .append(&second, &Message::user("the newer one"))
+            .unwrap();
+        let rows = st.store.list().unwrap();
+        assert_eq!(rows[0].id, second, "newest first, as every listing is");
+
+        let listed = resume_in_lane(&st, "nox", 42, "").await;
+        let LaneAnswer::Text(text) = listed else {
+            panic!("a list is a message");
+        };
+        assert!(text.contains("1. ") && text.contains("2. "), "{text}");
+        assert!(
+            text.find(&second).unwrap_or(usize::MAX) < text.find(&first).unwrap_or(0),
+            "row 1 is the newest: {text}"
+        );
+
+        let moved = resume_in_lane(&st, "nox", 42, "1").await;
+        assert!(
+            matches!(&moved, LaneAnswer::Text(t) if t.contains(&second)),
+            "the read-out names the row it moved to"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 42).unwrap().as_deref(),
+            Some(second.as_str())
+        );
+
+        // The group is a different conversation: moving it does not move the DM.
+        let moved = resume_in_lane(&st, "nox", -1001, &first).await;
+        assert!(matches!(&moved, LaneAnswer::Text(t) if t.contains(&first)));
+        assert_eq!(
+            st.store.lane_pointer("nox", 42).unwrap().as_deref(),
+            Some(second.as_str()),
+            "a group and a DM with one bot keep their own pointers"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", -1001).unwrap().as_deref(),
+            Some(first.as_str())
+        );
+    }
+
+    /// A number nobody could have meant, and an id that is not there, are both answers — not a
+    /// silent move to the first row.
+    #[tokio::test]
+    async fn a_resume_that_names_nothing_moves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let only = st.store.new_id();
+        st.store
+            .append(&only, &Message::user("the only one"))
+            .unwrap();
+
+        for arg in ["9", "1796000000000-4242-0"] {
+            let answer = resume_in_lane(&st, "nox", 42, arg).await;
+            assert!(
+                matches!(&answer, LaneAnswer::Text(t) if t.contains("no session")),
+                "`{arg}` is refused: {}",
+                match &answer {
+                    LaneAnswer::Text(text) => text.clone(),
+                    LaneAnswer::Card { text, .. } => text.clone(),
+                }
+            );
+            assert_eq!(st.store.lane_pointer("nox", 42).unwrap(), None);
+        }
     }
 
     /// `#1140`: a run that is cancelled takes its card with it. `/stop` dropped the future the
