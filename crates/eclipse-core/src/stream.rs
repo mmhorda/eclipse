@@ -30,6 +30,10 @@ pub type DeltaFn<'a> = &'a (dyn Fn(Delta) + Send + Sync);
 /// coming, so the heap grows to the size of the stream and the process is OOM-killed mid-turn,
 /// losing the session. The stdio transport already refuses a line this long (`#568`, `mcp.rs`'s
 /// `MAX_LINE`); this is the same figure, for the same reason, on the SSE path.
+///
+/// It is also the ceiling on one *event*, not only on one line (`#1541`): a server that keeps
+/// sending `data:` lines and never the blank line that ends the event would otherwise hold every
+/// byte of them in the parser until the process died.
 pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 /// Incremental SSE decoder. Feed it raw bytes in arbitrary chunks (a chunk may end in
@@ -39,8 +43,18 @@ pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 pub struct SseParser {
     buf: Vec<u8>,
     data: Vec<String>,
+    /// Bytes held in `data`, across its lines: the ceiling is on the event, not on one line.
+    data_bytes: usize,
     /// The line being skipped right now because it went over [`MAX_STREAM_BYTES`].
     skipping: bool,
+    /// The event being discarded right now because it went over [`MAX_STREAM_BYTES`].
+    ///
+    /// `#1541`: the ceiling above bounds one *line*, and a server that never sends a blank line is
+    /// free to keep `data:` lines coming — each under the ceiling, all of them accumulating in
+    /// `data`, and `StreamAccumulator` never sees an event because an event is what a blank line
+    /// delimits. The overflow is refused as a whole event and the parser resynchronises on the
+    /// next blank line, so a half-read event is never handed to the accumulator.
+    dropping: bool,
     /// A line was refused at some point; see [`SseParser::truncated`].
     refused: bool,
 }
@@ -111,9 +125,17 @@ impl SseParser {
     fn line(&mut self, raw: &[u8], events: &mut Vec<String>) {
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         if line.is_empty() {
+            // The event boundary: whatever was accumulating is one event. A refused one is
+            // dropped here rather than delivered half-read (`#1541`), and the parser is ready for
+            // the next event either way.
+            let dropping = std::mem::take(&mut self.dropping);
             if !self.data.is_empty() {
-                events.push(self.data.join("\n"));
+                let joined = self.data.join("\n");
                 self.data.clear();
+                self.data_bytes = 0;
+                if !dropping {
+                    events.push(joined);
+                }
             }
             return;
         }
@@ -125,7 +147,22 @@ impl SseParser {
             None => (line, &b""[..]),
         };
         if field == b"data" {
+            if self.dropping {
+                // The event is already refused; nothing else in it is worth holding.
+                return;
+            }
             let value = value.strip_prefix(b" ").unwrap_or(value);
+            // `#1541`: the ceiling is on the event, not on one line. A server that never sends
+            // its blank line grows this accumulator until the process dies, and every individual
+            // line it sends is under the per-line check in `push`.
+            if self.data_bytes + value.len() > MAX_STREAM_BYTES {
+                self.data.clear();
+                self.data_bytes = 0;
+                self.dropping = true;
+                self.refused = true;
+                return;
+            }
+            self.data_bytes += value.len();
             self.data.push(String::from_utf8_lossy(value).into_owned());
         }
     }
@@ -495,6 +532,44 @@ mod tests {
         assert!(p.truncated(), "a refused line is not an empty one");
         // It resynchronises on the next newline instead of swallowing the rest of the stream.
         assert_eq!(p.push(b"junk\ndata: after\n\n"), ["after"]);
+    }
+
+    /// `#1541`: the ceiling was on one *line*, and an event is not a line — a server that keeps
+    /// sending `data:` lines and never the blank line that ends the event held every byte of them
+    /// in the parser, each line passing the per-line check, until the process died. `#1423`'s
+    /// bound was defeated by the shape of the protocol rather than by a longer line.
+    #[test]
+    fn an_event_that_never_ends_is_refused_at_the_ceiling() {
+        let mut p = SseParser::default();
+        // One push holds sixteen `data:` lines of 64 KiB and no blank line: ~1 MiB, every line
+        // far under the per-line ceiling.
+        let mut chunk = Vec::new();
+        for _ in 0..16 {
+            chunk.extend_from_slice(b"data: ");
+            chunk.extend(std::iter::repeat_n(b'x', 64 * 1024));
+            chunk.push(b'\n');
+        }
+        // Twelve of them is over the ceiling with no event boundary in sight.
+        for _ in 0..12 {
+            assert!(
+                p.push(&chunk).is_empty(),
+                "no blank line, so nothing is assembled yet"
+            );
+        }
+        assert!(
+            p.truncated(),
+            "an event that never ends is refused like a line that never ends"
+        );
+        assert_eq!(
+            p.push(b"\n"),
+            Vec::<String>::new(),
+            "the refused event is dropped whole, not handed over half-read"
+        );
+        assert_eq!(
+            p.push(b"data: after\n\n"),
+            ["after"],
+            "and the stream resynchronises on the boundary"
+        );
     }
 
     /// The same ceiling on the assembled reply: a server sending one short `data:` line per byte
