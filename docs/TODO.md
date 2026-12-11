@@ -10,23 +10,20 @@ is an archive, not a queue. Nothing in it is open.
 
 ## Where we are
 
-- **0.29.0**, dated **2026-12-10** — **beta**; on `develop`, and the tag is Max's call.
-- **221 043 lines of Rust in four crates** — `eclipse-core` 136 116, `eclipse-cli` 49 517,
-  `eclipse-web` 26 030, `eclipse-gateway` 9 380 — plus the hand-written dashboard
-  (`index.html`, 8 542 lines) and a TOML writer that keeps a file's comments.
-- **3 104 test functions**; `fmt` + `clippy -D warnings` clean; CI green on both jobs — `verify`
+- **0.30.0**, dated **2026-12-11** — **beta**; tagged on `main`, with the crates published through
+  `0.29.0`.
+- **225 940 lines of Rust in four crates** — `eclipse-core` 138 339, `eclipse-cli` 50 453,
+  `eclipse-web` 26 319, `eclipse-gateway` 10 829 — plus the hand-written dashboard
+  (`index.html`, 8 584 lines) and a TOML writer that keeps a file's comments.
+- **3 174 test functions**; `fmt` + `clippy -D warnings` clean; CI green on both jobs — `verify`
   running `./verify.sh`, and MSRV 1.95 compiling every target — for every push.
-- **90 release sections** in `CHANGELOG.md`; every tag from `v0.1.0` to `v0.28.5` is a GitHub
+- **93 release sections** in `CHANGELOG.md`; every tag from `v0.1.0` to `v0.30.0` is a GitHub
   release carrying an x86_64 Linux tarball and `SHA256SUMS`.
-- **Config shape v18** (`CONFIG_VERSION`), so `config migrate` and the stamp in a config file both
+- **Config shape v19** (`CONFIG_VERSION`), so `config migrate` and the stamp in a config file both
   have something to say, and `doctor` can warn when they disagree.
-- **Seven issues are open**, every one of them filed *by* the 0.28.5 audit sweep rather than left
-  over from it: #1454 (an `ETXTBSY` race in `loginpath`'s test fixture), #1456 (a blocking verify
-  recipe cannot be cancelled), #1461 (a wrong-typed argument reads as `false` in five tools),
-  #1462 (`/new` discards the session you are reading), #1463 (Telegram has no session card),
-  #1466 (seven more width sites still count chars), #1468 (a setup comment says four policies,
-  there are eight). The sweep's own 82 are closed, M1–M27 are closed, and GitHub is the source of
-  truth for what is left.
+- **What is open is the 0.30.0 delta audit's own list**, #1503–#1573: seventy-one findings filed
+  against `v0.28.5..v0.30.0`, being worked in batches. GitHub is the source of truth for how many
+  are left; this file does not keep a count, because a count here is a stale count tomorrow.
 
 ## What it is now
 
@@ -61,19 +58,18 @@ with `.old` kept for a rollback.
 
 | | | |
 |---|---|---|
+| **0.30.0** | The front decides who answers: a Telegram lane holds a pointer per chat, `origin` becomes provenance rather than routing, and `-s` refuses an id the store does not hold |
+| **0.29.2** | `/new`'s confirmation is one row rather than a card, and the read-out that replaces it is a message with no token to delete |
+| **0.29.1** | The Telegram lane's `/new` confirmation and welcome card are drawn in the lane's own grammar, and the welcome stops offering a model step |
 | **0.29.0** | The audit sweep: 82 fixes and one critical — an upload name that could traverse, `javascript:` in a link target, a password redaction refused to parse, the parent's whole environment reaching `/bin/sh -c`, and a `[[hook]]` that ran unasked |
 | **0.28.5** | A file a turn was handed is one the agent can open; a drop is routed by kind; the store lives under the workspace; the pane previews and writes behind `[web] files_write`; a retain that times out no longer reads as an outage |
-| **0.28.4** | An attached picture is kept on disk whatever its size; the attachments folder is part of the layout from install; the answer no longer waits for the memory bank |
-| **0.28.3** | The gateway card opens upward from the row it hangs from; a message folds at ten lines; a finished plan draws no section; the panel above the composer re-reads itself |
-| **0.28.2** | The gateway's health is a dot beside the session toggle, with the detail in a card behind it |
 Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.29.0 is on `develop` and waiting for its `main` pull request.** The audit sweep is landed, so
-the release is a tag away and the tag is Max's call. Beyond that, seven issues are open — every one
-filed *by* the sweep rather than left over from it, and each named in *Where we are* — then the list
-below and the tails.
+**0.30.0 is released.** What is next is the 0.30.0 delta audit's seventy-one findings — #1503–#1573,
+filed against `v0.28.5..v0.30.0` — and then the list below and the tails. The next release is cut
+once that list is empty, and the number it carries is Max's call.
 
 ### Later — asked for, not scheduled
 
