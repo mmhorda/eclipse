@@ -3745,6 +3745,12 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
     if let Err(why) = state.store.point_lane(bot, chat, &id) {
         return LaneAnswer::Text(format!("could not resume `{id}`: {why}"));
     }
+    // `#1520`: the standing answers go with the pointer. "Allow for this session" was given about
+    // the conversation this chat was on, and a resumed row is a different one — auto-approving a
+    // tool in a transcript nobody was asked about is the one thing a grant must never do. `/new`
+    // and `unpoint` already clear them; a move is the same event, and only after it succeeded
+    // (`#1504`).
+    forget_grants(bot, chat);
     let label = match state.store.title(&id).ok().flatten() {
         Some(title) if !title.trim().is_empty() => title,
         _ => id.clone(),
@@ -7815,6 +7821,31 @@ mod tests {
             "a stale press moved the chat"
         );
         forget_grants("nox", 42);
+    }
+
+    /// `#1520`: a chat moved onto another conversation does not carry its standing answers with it.
+    /// "Allow for this session" was given about the session it is leaving, and auto-approving a
+    /// tool in a transcript nobody was asked about is the one thing a grant must never do. `/new`
+    /// and `unpoint` already cleared them; a resume is the same move.
+    #[tokio::test]
+    async fn a_resumed_conversation_does_not_inherit_the_grants_of_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        let other = st.store.new_id();
+        st.store
+            .append(&other, &Message::user("the one being resumed"))
+            .unwrap();
+        grant_for_chat("nox", 92, "shell");
+
+        let moved = resume_in_lane(&st, "nox", 92, &other).await;
+        assert!(
+            matches!(&moved, LaneAnswer::Text(t) if t.contains(&other)),
+            "the resume did not happen"
+        );
+        assert!(
+            !chat_granted("nox", 92, "shell"),
+            "the resumed conversation inherited a standing grant from the one the chat left"
+        );
     }
 
     /// `#1140`: a run that is cancelled takes its card with it. `/stop` dropped the future the
