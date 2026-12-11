@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use thiserror::Error;
 
 /// The file a project commits to say how it is verified.
@@ -524,10 +524,12 @@ pub fn detect(root: &Path) -> Option<Recipe> {
             // takes every `<script …>…</script>` body and joins them; a body-less element
             // (`src`, or an empty tag) contributes nothing and never leaves the group empty, which
             // is the `None.group()` crash this recipe used to hand back (`#1375`).
-            build: vec!["python3 -c \"import re;h=open('index.html').read();\
+            build: vec!["js=$(python3 -c \"import os,re,tempfile;\
+                 h=open('index.html').read();\
                  b=[s for s in re.findall(r'<script\\b[^>]*>(.*?)</script>',h,re.S) if s.strip()];\
-                 open('/tmp/eclipse-verify-app.js','w').write('\\n'.join(b))\" \
-                 && node --check /tmp/eclipse-verify-app.js"
+                 f=tempfile.mkstemp(prefix='eclipse-verify-app-',suffix='.js');\
+                 os.write(f[0],'\\n'.join(b).encode());os.close(f[0]);print(f[1])\") \
+                 && node --check \"$js\"; rm -f \"$js\""
                 .into()],
             evidence: vec![
                 "index.html in the project root".into(),
@@ -917,13 +919,11 @@ fn serve(
         );
     };
 
-    let log = std::env::temp_dir().join(format!(
-        "eclipse-verify-start-{}-{}.log",
-        std::process::id(),
-        port
-    ));
-    let sink = match std::fs::File::create(&log) {
-        Ok(file) => file,
+    // A name this run made rather than one anybody can predict or sit in front of (`#1516`):
+    // `File::create` at a fixed path follows a symlink planted there and truncates whatever it
+    // points at, and two runs at once would share one log.
+    let (log, sink) = match fresh_temp_file("eclipse-verify-start-", ".log") {
+        Ok((path, file)) => (path, file),
         Err(e) => {
             return (
                 outcome(
@@ -1198,6 +1198,42 @@ fn end_group(child: &mut std::process::Child) {
 fn end_group(child: &mut std::process::Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// A file created exclusively under a name nobody can predict, in this process's temp directory.
+///
+/// `#1516`: two names here used to be fixed — `/tmp/eclipse-verify-app.js` in the detected HTML
+/// recipe and `eclipse-verify-start-<pid>-<port>.log` for a `start` phase's log. Both are wrong in
+/// the same two ways: a second run writes the first one's file (so a verdict is about a script that
+/// is not in the tree), and `File::create` follows a symlink planted at a predictable path and
+/// truncates whatever it points at. `create_new` is the `O_EXCL` half and the clock plus a counter
+/// is the unpredictable-name half, so a collision is a retry rather than somebody else's file.
+fn fresh_temp_file(prefix: &str, suffix: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NTH: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir();
+    let mut refused = None;
+    for _ in 0..64 {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.subsec_nanos())
+            .unwrap_or(0);
+        let nth = NTH.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(
+            "{prefix}{}-{nanos:09}-{nth}{suffix}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => refused = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(refused.unwrap_or_else(|| std::io::Error::other("could not create a temporary file")))
 }
 
 /// Give a child the variables its recipe named, from this process's own environment.
@@ -2287,6 +2323,43 @@ mod tests {
             Verdict::Fail,
             "an undeclared variable is still not inherited: {:?}",
             undeclared.note
+        );
+    }
+
+    /// `#1516`: a temp file this run made, not a name anybody can predict or sit in front of.
+    #[test]
+    fn a_fresh_temp_file_never_reuses_a_name() {
+        let (first, _held) = fresh_temp_file("eclipse-verify-test-", ".log").unwrap();
+        let (second, _held) = fresh_temp_file("eclipse-verify-test-", ".log").unwrap();
+        assert_ne!(first, second, "two runs would have shared one file");
+        for path in [&first, &second] {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            assert!(
+                meta.file_type().is_file(),
+                "{} is not a plain file this process created",
+                path.display()
+            );
+        }
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+    }
+
+    /// `#1516`: and the detected static-HTML build creates its own script rather than writing a
+    /// fixed `/tmp/eclipse-verify-app.js` — which 0.30 began executing for real, so two verifies at
+    /// once judged each other's file and a symlink planted at that path was truncated.
+    #[test]
+    fn the_detected_html_build_names_its_own_script() {
+        let root = scratch("static-unique");
+        std::fs::write(root.join("index.html"), "<script>const a = 1;</script>").unwrap();
+        let proposed = detect(&root).expect("a single-file app is a recognised shape");
+        let build = proposed.build.join(" ");
+        assert!(
+            !build.contains("/tmp/"),
+            "the build still writes a fixed path: {build}"
+        );
+        assert!(
+            build.contains("mkstemp"),
+            "the script is created exclusively, in a name of its own: {build}"
         );
     }
 
