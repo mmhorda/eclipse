@@ -101,6 +101,8 @@ pub enum Status {
 pub enum Ended {
     /// `--times` reached.
     Times,
+    /// The schedule named one moment, and that moment has run.
+    Once,
     /// `--until` answered yes.
     Until,
     /// `/loop stop`.
@@ -113,6 +115,7 @@ impl Ended {
     pub fn sentence(self) -> &'static str {
         match self {
             Ended::Times => "it reached the number of ticks it was given",
+            Ended::Once => "its one moment has passed",
             Ended::Until => "its condition was met",
             Ended::Stopped => "it was stopped",
             Ended::Failed => "it failed",
@@ -235,6 +238,15 @@ impl State {
                     if self.fired >= limit {
                         return self.end(Ended::Times);
                     }
+                }
+                // `#1563`: `once <moment>` is a bound the schedule itself carries, and
+                // `Schedule::Once::next_due` answers that same instant for ever — so re-arming a
+                // one-shot loop put it back behind `now_ms` and left it due on every sweep. The
+                // moment has run, so the loop is over, exactly as `--times` ends it after its last
+                // tick. A *skipped* tick is not this: that moment has not run, and answering it
+                // again is what makes a late tick late rather than never (cron.rs says the same).
+                if matches!(self.schedule(), Ok(Schedule::Once { .. })) {
+                    return self.end(Ended::Once);
                 }
             }
             Outcome::Skipped(why) => {
@@ -1069,6 +1081,34 @@ mod tests {
         assert_eq!(state.ended, Some(Ended::Times));
         assert_eq!(state.next_due_ms, 0);
         assert!(!state.due(999_999));
+    }
+
+    /// `#1563`: `once <moment>` is a schedule the parser takes, and `Schedule::Once::next_due`
+    /// answers the same instant for ever — so a one-shot loop that had run re-armed itself to a
+    /// moment already past and was due on every sweep, re-running its prompt for ever.
+    #[test]
+    fn a_loop_with_one_moment_ends_once_that_moment_has_run() {
+        let Request::Start(spec) = parse("once 2026-12-11T09:00 go").unwrap() else {
+            panic!()
+        };
+        let at = spec.schedule.next_due(0);
+        let mut state = State::start("s1", spec, Owner::Cli, 0);
+        assert_eq!(state.next_due_ms, at);
+        // A busy session loses the minute, not the moment: that tick has not run, so it stays owed.
+        state.record(at, Outcome::Skipped("a run is in flight".into()));
+        assert_eq!(state.status, Status::Running);
+        assert!(state.due(at + 60_000), "a skipped moment is late, not gone");
+
+        state.record(at + 60_000, Outcome::Ran);
+        assert_eq!(state.status, Status::Ended);
+        assert_eq!(state.ended, Some(Ended::Once));
+        assert_eq!(state.next_due_ms, 0);
+        assert!(
+            !state.due(at + 60_001),
+            "nothing is due after the one moment"
+        );
+        let line = state.readout(at + 60_001);
+        assert!(line.contains("one moment"), "{line}");
     }
 
     #[test]
