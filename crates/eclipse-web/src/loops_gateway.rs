@@ -258,9 +258,13 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
             return;
         }
         // Swallowed, a failure here left `next_due_ms` unchanged, so the same loop fired again on
-        // the very next sweep, every five seconds (#752).
+        // the very next sweep, every five seconds (#752). `#1511`: this arm returned without
+        // writing anything either, which is the same state `record_unrun` was added to end — the
+        // record still said `Running` with a due time already gone. A tick that cannot start is a
+        // failed tick, so it is recorded as one: re-armed, counted, and ended after three.
         Err(why) => {
             eprintln!("loop tick for {session} could not start: {why}");
+            record_unrun(root, state, now, format!("the tick could not start: {why}")).await;
             return;
         }
     }
@@ -278,6 +282,36 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
     let ended = eclipse_core::session::now_ms() as i64;
     if let Err(why) = agent.loop_tick_end(&root, &mut state, ended, tick).await {
         eprintln!("loop tick for {session} ran but could not be recorded: {why}");
+        // `#1511`: the turn ran and the record that would have re-armed it was never written, so
+        // the disk still held the past due moment this tick was fired for and the next sweep fired
+        // the same loop at once — turn after turn, at whatever a turn costs.
+        //
+        // Not blindly, though: `loop_tick_end` saves before it asks the `--until` question and
+        // again after it, so an `Err` from the second save leaves a record that is already correct.
+        // Counting that as a failed tick would spend one of the three a loop gets for no reason.
+        // The state to repair is the one the audit found — `Running`, still due — so the record is
+        // read back first.
+        let probe_root = root.clone();
+        let probe_session = session.clone();
+        let repair = tokio::task::spawn_blocking(move || -> bool {
+            match loops::load(&probe_root, &probe_session) {
+                Ok(Some(stored)) => stored.status == Status::Running && stored.next_due_ms <= ended,
+                // A record that cannot be read is the same failure again; `record_unrun` reads it
+                // too, and answers without writing anything.
+                Ok(None) | Err(_) => false,
+            }
+        });
+        // `Ok(true)` is a record still waiting to be re-armed; `Ok(false)`, or a panic in the
+        // blocking pool, is a record that needs nothing from here.
+        if matches!(repair.await, Ok(true)) {
+            record_unrun(
+                root,
+                state,
+                ended,
+                format!("the tick's record could not be written: {why}"),
+            )
+            .await;
+        }
     }
 }
 

@@ -130,9 +130,18 @@ fn resolve(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
 /// them moved an attachment the turn was holding into `<state>/trash`, and an upload named at the
 /// store dropped a file where the turn is told those originals are.
 fn resolve_write(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
-    let asked = asked.trim();
-    let asked = if asked.is_empty() { "." } else { asked };
-    confine_write(scope, asked)
+    let named = confine_write(scope, asked)?;
+    let real =
+        std::fs::canonicalize(&named).map_err(|e| format!("`{asked}` cannot be resolved: {e}"))?;
+    // The reader's own two refusals, applied to the route that destroys: a secret file and a hidden
+    // root are not written through the page either.
+    if is_secret_file(&real) {
+        return Err(format!(
+            "`{asked}` is a secret file (`.env` and its variants); the page does not touch it"
+        ));
+    }
+    refuse_hidden(scope, &real, asked)?;
+    Ok(real)
 }
 
 /// Resolve against the one root a write may use, and refuse anything that leaves it.
@@ -145,24 +154,52 @@ fn resolve_write(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
 /// them moved an attachment the turn was holding into `<state>/trash`, and an upload named at the
 /// store dropped a file where the turn is told the person's originals are. `Scope::root` says "the
 /// one root a write would use", and this is where that sentence is kept.
+///
+/// **The name, not the target** (`#1527`). This answers with the path as it was asked for, after
+/// `confine` has proved its nearest existing ancestor is inside the root; it does not
+/// `canonicalize` the last component, because a symbolic link is a name of its own. A remove that
+/// resolved first moved the file a link pointed at and left the link dangling in the workspace —
+/// and could not remove a dangling link at all. A caller that needs the file behind the name
+/// resolves it itself and makes its refusals there ([`resolve_write`] is that caller).
 fn confine_write(scope: &Scope, asked: &str) -> Result<PathBuf, String> {
-    let path = eclipse_core::tools::confine(&scope.root, asked).map_err(|_| {
+    let asked = asked.trim();
+    let asked = if asked.is_empty() { "." } else { asked };
+    let outside = || {
         format!(
             "`{asked}` is outside the workspace `{}`, the one directory this pane writes into",
             scope.root.display()
         )
-    })?;
-    let real =
-        std::fs::canonicalize(&path).map_err(|e| format!("`{asked}` cannot be resolved: {e}"))?;
-    // The reader's own two refusals, applied to the route that destroys: a secret file and a hidden
-    // root are not written or moved through the page either.
-    if is_secret_file(&real) {
-        return Err(format!(
-            "`{asked}` is a secret file (`.env` and its variants); the page does not touch it"
-        ));
+    };
+    match eclipse_core::tools::confine(&scope.root, asked) {
+        Ok(named) => Ok(named),
+        Err(why) => {
+            // `#1527`: `confine` proves the nearest *existing* ancestor canonicalises inside the
+            // root — and for a link whose target is gone, that ancestor is the link itself, so it
+            // answers "cannot resolve" and a broken row could never be cleaned up. A link is a name
+            // in the workspace whatever it points at, so the directory it sits in is the honest
+            // question here; the callers that need the target (the reader, and the upload) resolve
+            // it themselves and refuse there.
+            let (dir, name) = match asked.rsplit_once('/') {
+                Some((dir, name)) => (if dir.is_empty() { "." } else { dir }, name),
+                // A row at the top of the workspace is a name, not a path: its directory is the
+                // root, which is the one thing `confine` never has to resolve.
+                None => (".", asked),
+            };
+            let Ok(parent) = eclipse_core::tools::confine(&scope.root, dir) else {
+                return Err(outside());
+            };
+            let named = parent.join(name);
+            match std::fs::symlink_metadata(&named) {
+                Ok(meta) if meta.file_type().is_symlink() => Ok(named),
+                // Not a link: `confine`'s refusal was about the path, and it stands.
+                _ => Err(if why.to_string().contains("outside the workspace") {
+                    outside()
+                } else {
+                    format!("`{asked}` cannot be resolved")
+                }),
+            }
+        }
     }
-    refuse_hidden(scope, &real, asked)?;
-    Ok(real)
 }
 
 /// Refuse a path under one of the roots the shell's own sandbox hides.
@@ -835,6 +872,30 @@ fn put_file(scope: &Scope, dir: &str, body: &PutBody) -> Result<serde_json::Valu
     let target =
         eclipse_core::tools::confine(&scope.root, &target_dir.join(name).to_string_lossy())
             .map_err(|e| e.to_string())?;
+    // `#1528`: `confine` proves the nearest *existing* ancestor is inside the root and answers the
+    // joined path, so a link that stays inside the workspace passes it — `notes.md -> .env` — and
+    // `OpenOptions` then followed the link: `.env` was truncated and `restrict_private` chmodded it
+    // 0600. `#1432` closed the link that leaves the workspace; this closes the one that stays.
+    // Nothing this route writes is worth a second name, so a link at the target is refused rather
+    // than resolved, and the reader's two refusals are applied to whatever it does resolve to in
+    // case a later change lets one through.
+    if std::fs::symlink_metadata(&target)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{name} is a symbolic link: this pane writes files, not through them"
+        ));
+    }
+    if let Ok(real) = std::fs::canonicalize(&target) {
+        if is_secret_file(&real) {
+            return Err(format!(
+                "{name} resolves to a secret file (`.env` and its variants); the page does not \
+                 touch it"
+            ));
+        }
+        refuse_hidden(scope, &real, name)?;
+    }
     // Created exclusively unless the caller asked to replace. `exists()` followed by a write is a
     // race, and `Path::exists` follows a link — so a *dangling* one answered "nothing here" and the
     // write then created the file it pointed at.
@@ -866,11 +927,18 @@ fn put_file(scope: &Scope, dir: &str, body: &PutBody) -> Result<serde_json::Valu
 /// It never unlinks. The target lands in `<state>/trash/<unix seconds>/<name>` — the same tree, so a
 /// restore is a move back, and a misclick costs a search rather than the file. A directory only goes
 /// if the page passes the entry count it drew, which is a confirmation rather than a silent `rm -r`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct RemoveBody {
     /// What the row showed: the number of entries in the directory. A file needs none.
     #[serde(default)]
     pub entries: Option<usize>,
+    /// Set once the person has been told about the entries the pane cannot draw (`#1526`): a
+    /// `.env` and its variants, and anything under a root the shell hides, are never rows, so a
+    /// directory holding only those reads as *empty* and would otherwise move with no confirmation
+    /// at all. Default false, so an older page — or any client that does not know the field —
+    /// cannot take them unasked.
+    #[serde(default)]
+    pub unseen: bool,
 }
 
 pub async fn remove(
@@ -899,7 +967,7 @@ pub async fn remove(
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     off_thread!(
-        move || remove_path(&scope, &path, body.entries, &trash),
+        move || remove_path(&scope, &path, &body, &trash),
         "the remove did not finish"
     )
 }
@@ -907,14 +975,20 @@ pub async fn remove(
 fn remove_path(
     scope: &Scope,
     asked: &str,
-    entries: Option<usize>,
+    body: &RemoveBody,
     trash: &Path,
 ) -> Result<serde_json::Value, String> {
     // `#1434`: both writes resolve against the one root a write may use. `resolve` searches every
     // read root, so a `path=` naming an attachment the turn is holding moved it into
     // `<state>/trash` — and the later `view_image`/`read_file` on that path failed against a file
     // the page had just told the person was there.
-    let target = resolve_write(scope, asked)?;
+    //
+    // `#1527`: and it is the *row* that moves, not the file behind it. `resolve_write` used to
+    // `canonicalize`, so removing a link renamed its target into the trash and left the link
+    // dangling in the workspace — and a *dangling* link could not be removed at all, because
+    // `canonicalize` answered `NotFound` for it. The refusals below still read the resolved form:
+    // a link is a second name for whatever it points at.
+    let target = confine_write(scope, asked)?;
     if target == scope.root {
         return Err("that is the workspace itself, not something in it".to_string());
     }
@@ -932,30 +1006,54 @@ fn remove_path(
             "`{asked}` is a secret file this build will not touch"
         ));
     }
-    let real = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-    if scope
-        .hidden
-        .iter()
-        .any(|h| real.starts_with(h) || real == *h)
-    {
+    // `symlink_metadata`: the link's own type and the link's own target, which is what decides
+    // whether this row is a directory (the rules below) and whether something refuses it.
+    let own =
+        std::fs::symlink_metadata(&target).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
+    let real = std::fs::canonicalize(&target).ok();
+    if real.as_deref().map(is_secret_file).unwrap_or(false) {
         return Err(format!(
-            "`{asked}` is inside a directory the shell hides; the pane will not remove it"
+            "`{asked}` is a link to a secret file this build will not touch"
         ));
     }
-    let meta = std::fs::metadata(&target).map_err(|e| format!("`{asked}` cannot be read: {e}"))?;
-    if meta.is_dir() {
+    // A dangling link has no target to hide behind, but its own name can still sit under a root the
+    // shell hides — so the raw path is compared when there is nothing to resolve.
+    match real.as_deref() {
+        Some(real) => refuse_hidden(scope, real, asked)?,
+        None => refuse_hidden(scope, &target, asked)?,
+    }
+    // A link to a directory is a link: it holds nothing itself, so the entry count does not apply
+    // to it and moving it destroys nothing behind it.
+    if own.is_dir() {
         // `#1433`: the count the page can send. `read_dir().count()` counted the rows the listing
         // never draws — a `.env`, a hidden root, everything past `LIST_CAP` — so `entries` could
         // never match and a project folder holding a secret was refused for ever; and
         // `unwrap_or(0)` moved a directory it could not even list with no confirmation at all.
         // The cap is part of the answer: the page cannot name more rows than it was given.
-        let count = drawable(&target, &hidden_roots(scope), asked)?
-            .len()
-            .min(LIST_CAP);
-        if count > 0 && entries != Some(count) {
+        let listed = drawable(&target, &hidden_roots(scope), asked)?;
+        let count = listed.len().min(LIST_CAP);
+        if count > 0 && body.entries != Some(count) {
             return Err(format!(
                 "`{asked}` holds {count} entries: say how many you saw before this removes a \
                  directory that is not empty"
+            ));
+        }
+        // `#1526`: the count above is the count the page *drew*, and an entry the listing refuses
+        // to draw was never covered by it. A directory holding only `.env` therefore counted zero
+        // and moved with no confirmation at all — the one route that can take a secret out of the
+        // workspace, and the `.env` prohibition with it. The unseen entries have to be consented to
+        // on their own, which keeps `#1433`'s rule (the count stays the count the page showed)
+        // without letting the rows it hides pass unasked.
+        let on_disk = std::fs::read_dir(&target)
+            .map_err(|e| format!("`{asked}` cannot be listed: {e}"))?
+            .flatten()
+            .count();
+        let unseen = on_disk.saturating_sub(listed.len());
+        if unseen > 0 && !body.unseen {
+            return Err(format!(
+                "`{asked}` also holds {unseen} entries this pane never draws (a `.env` and its \
+                 variants, a path the shell hides): they are not rows, so that confirmation cannot \
+                 cover them — ask again with `unseen: true` to move the directory whole"
             ));
         }
     }
@@ -977,11 +1075,71 @@ fn remove_path(
         dest = into.join(format!("{n}-{name}"));
         n += 1;
     }
-    std::fs::rename(&target, &dest).map_err(|e| format!("`{asked}` could not be moved: {e}"))?;
+    move_into_trash(&target, &dest).map_err(|e| format!("`{asked}` could not be moved: {e}"))?;
     Ok(serde_json::json!({
         "path": asked,
         "moved": dest.display().to_string(),
     }))
+}
+
+/// Move a row into the trash, across filesystems when there are two of them (`#1512`).
+///
+/// The trash lives under `<state>`, and the workspace is wherever the person's files are — `/mnt`, a
+/// USB disk, a repo on another pool. `rename` answers `EXDEV` across those, so the pane's only
+/// destructive verb was dead exactly where a workspace is most likely to be. Copy-then-remove is
+/// the same outcome at a different cost, which is why it is the fallback and not the rule.
+fn move_into_trash(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_tree(from, to)?;
+            remove_tree(from)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Copy a file, a directory tree or a link, without following the links inside it.
+///
+/// A link is copied as a link: following it would duplicate the bytes of a file the row only names,
+/// and — for a link out of the workspace — copy something this pane cannot read.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            return std::os::unix::fs::symlink(std::fs::read_link(from)?, to);
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a symbolic link cannot be copied on this host",
+            ));
+        }
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        // Permissions last: a directory copied `r-x` would refuse the entries still to come.
+        std::fs::set_permissions(to, meta.permissions())?;
+        return Ok(());
+    }
+    std::fs::copy(from, to)?;
+    Ok(())
+}
+
+/// Remove what [`copy_tree`] copied — the link itself, never what it points at.
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 /// 0600 on a file this route created: the workspace is the person's, but a page that can write is a
@@ -1164,7 +1322,8 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join("sub.txt"), "x").unwrap();
 
-        let said = remove_path(&scope, "gone.txt", None, trash.path()).expect("a remove");
+        let said = remove_path(&scope, "gone.txt", &RemoveBody::default(), trash.path())
+            .expect("a remove");
         assert!(
             !dir.path().join("gone.txt").exists(),
             "it is out of the workspace"
@@ -1178,21 +1337,41 @@ mod tests {
         );
 
         // Three refusals: the workspace itself, the repository's own metadata, and a path above it.
-        let why = remove_path(&scope, "", None, trash.path()).expect_err("the root");
+        let why =
+            remove_path(&scope, "", &RemoveBody::default(), trash.path()).expect_err("the root");
         assert!(why.contains("workspace itself"), "{why}");
-        let why = remove_path(&scope, ".git", None, trash.path()).expect_err(".git");
+        let why =
+            remove_path(&scope, ".git", &RemoveBody::default(), trash.path()).expect_err(".git");
         assert!(why.contains(".git"), "{why}");
         assert!(
-            remove_path(&scope, "../outside", None, trash.path()).is_err(),
+            remove_path(&scope, "../outside", &RemoveBody::default(), trash.path()).is_err(),
             "a path above the root is not removable"
         );
 
         // A directory with entries only goes when the page says how many it saw.
         std::fs::create_dir_all(dir.path().join("full")).unwrap();
         std::fs::write(dir.path().join("full/one.txt"), "x").unwrap();
-        let why = remove_path(&scope, "full", Some(0), trash.path()).expect_err("not confirmed");
+        let why = remove_path(
+            &scope,
+            "full",
+            &RemoveBody {
+                entries: Some(0),
+                unseen: false,
+            },
+            trash.path(),
+        )
+        .expect_err("not confirmed");
         assert!(why.contains("1 entries"), "{why}");
-        remove_path(&scope, "full", Some(1), trash.path()).expect("confirmed");
+        remove_path(
+            &scope,
+            "full",
+            &RemoveBody {
+                entries: Some(1),
+                unseen: false,
+            },
+            trash.path(),
+        )
+        .expect("confirmed");
         assert!(!dir.path().join("full").exists());
     }
 
@@ -1428,7 +1607,8 @@ mod tests {
             "the preview still opens it"
         );
 
-        let why = remove_path(&scope, &asked, None, trash.path()).expect_err("a read root");
+        let why = remove_path(&scope, &asked, &RemoveBody::default(), trash.path())
+            .expect_err("a read root");
         assert!(why.contains("outside the workspace"), "{why}");
         assert!(
             attachment.exists(),
@@ -1469,13 +1649,234 @@ mod tests {
         let drawn = listed["entries"].as_array().unwrap().len();
         assert_eq!(drawn, 1, "the `.env` is not a row: {listed}");
 
-        let why = remove_path(&scope, "project", Some(2), trash.path())
-            .expect_err("a count the page cannot send");
+        let why = remove_path(
+            &scope,
+            "project",
+            &RemoveBody {
+                entries: Some(2),
+                unseen: false,
+            },
+            trash.path(),
+        )
+        .expect_err("a count the page cannot send");
         assert!(why.contains("holds 1 entries"), "{why}");
 
-        remove_path(&scope, "project", Some(drawn), trash.path())
-            .expect("the count the page drew is the count it is asked for");
+        // `#1526`: that count is the rows the page *drew*, and the `.env` was not one of them — so
+        // the person has never seen it and a "1 entries" yes cannot cover it. Refused once, in
+        // words that say what is being asked, and moved only when the caller says it knows.
+        let why = remove_path(
+            &scope,
+            "project",
+            &RemoveBody {
+                entries: Some(drawn),
+                unseen: false,
+            },
+            trash.path(),
+        )
+        .expect_err("the rows the pane never draws need their own word");
+        assert!(
+            why.contains("1 entries this pane never draws"),
+            "a directory holding a `.env` moved on the count alone: {why}"
+        );
+        assert!(
+            root.path().join("project/.env").exists(),
+            "the refused remove moved the directory anyway"
+        );
+
+        remove_path(
+            &scope,
+            "project",
+            &RemoveBody {
+                entries: Some(drawn),
+                unseen: true,
+            },
+            trash.path(),
+        )
+        .expect("the count the page drew is the count it is asked for");
         assert!(!root.path().join("project").exists());
+    }
+
+    /// `#1526`, the shape the count could not see: a directory holding *only* what the listing
+    /// refuses to draw counted zero, so it was "empty" — moved with no confirmation at all, and the
+    /// `.env` prohibition bypassed by putting the secret in a folder.
+    #[test]
+    fn a_directory_holding_only_what_the_listing_hides_is_not_called_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = scope_for(root.path());
+        let trash = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("secrets")).unwrap();
+        std::fs::write(root.path().join("secrets/.env"), "TOKEN=secret\n").unwrap();
+
+        let listed = list_dir(&scope, "secrets", false).expect("a listing");
+        assert_eq!(
+            listed["entries"].as_array().unwrap().len(),
+            0,
+            "the `.env` is not a row: {listed}"
+        );
+
+        for entries in [None, Some(0)] {
+            let why = remove_path(
+                &scope,
+                "secrets",
+                &RemoveBody {
+                    entries,
+                    unseen: false,
+                },
+                trash.path(),
+            )
+            .expect_err("an unseen entry is not an empty directory");
+            assert!(why.contains("never draws"), "{entries:?}: {why}");
+            assert!(root.path().join("secrets/.env").exists(), "{entries:?}");
+        }
+
+        remove_path(
+            &scope,
+            "secrets",
+            &RemoveBody {
+                entries: None,
+                unseen: true,
+            },
+            trash.path(),
+        )
+        .expect("told about them, the person may still move the folder");
+        assert!(!root.path().join("secrets").exists());
+    }
+
+    /// `#1527`: the remove resolved the row through `canonicalize`, so a link's *target* went to the
+    /// trash and the row stayed behind as a dangling link — and a row that was already dangling
+    /// could not be removed at all, because there was nothing to resolve.
+    #[cfg(unix)]
+    #[test]
+    fn a_remove_moves_the_link_and_never_the_file_behind_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let scope = scope_for(root.path());
+        let trash = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(".env"), "TOKEN=secret\n").unwrap();
+        std::fs::write(root.path().join("real.txt"), "the file itself").unwrap();
+        symlink("real.txt", root.path().join("link.txt")).unwrap();
+
+        let said = remove_path(&scope, "link.txt", &RemoveBody::default(), trash.path())
+            .expect("the row goes");
+        assert!(
+            std::fs::symlink_metadata(root.path().join("link.txt")).is_err(),
+            "the link is still in the workspace"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("real.txt")).unwrap(),
+            "the file itself",
+            "the file the link named was moved instead of the link"
+        );
+        let moved = std::path::PathBuf::from(said["moved"].as_str().unwrap());
+        assert!(
+            std::fs::symlink_metadata(&moved)
+                .expect("the trash entry")
+                .file_type()
+                .is_symlink(),
+            "the trash got the link, not what it pointed at: {moved:?}"
+        );
+
+        // A dangling link names nothing, so there is nothing to refuse — and before this it could
+        // not be removed at all.
+        symlink("nowhere-at-all.txt", root.path().join("dead.txt")).unwrap();
+        remove_path(&scope, "dead.txt", &RemoveBody::default(), trash.path())
+            .expect("a dangling link is a row like any other");
+        assert!(std::fs::symlink_metadata(root.path().join("dead.txt")).is_err());
+
+        // The refusals still read the resolved form: a link to a secret is a secret (`#943`).
+        symlink(".env", root.path().join("sneaky.txt")).unwrap();
+        let why = remove_path(&scope, "sneaky.txt", &RemoveBody::default(), trash.path())
+            .expect_err("a link to a secret");
+        assert!(why.contains("link to a secret file"), "{why}");
+        assert!(
+            root.path().join(".env").exists()
+                && std::fs::symlink_metadata(root.path().join("sneaky.txt")).is_ok(),
+            "the refused remove took something with it"
+        );
+    }
+
+    /// `#1512`: the trash lives under `<state>` and the workspace is wherever the person's files
+    /// are, so `rename` answered `EXDEV` — and the pane's only destructive verb was dead exactly
+    /// where a workspace most often is. The fallback is a copy, then a removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_remove_across_filesystems_copies_instead_of_failing() {
+        use std::os::unix::fs::MetadataExt;
+
+        // A second filesystem is the trigger, and one filesystem cannot be made to answer `EXDEV`.
+        // Where the host has only one — a container with `/dev/shm` on the same mount — there is no
+        // case to make here, which is the same rule the fifo test follows.
+        let elsewhere = std::path::Path::new("/dev/shm");
+        let root = tempfile::tempdir().unwrap();
+        let here = std::fs::metadata(root.path()).unwrap().dev();
+        let Some(there) = std::fs::metadata(elsewhere).ok().map(|m| m.dev()) else {
+            return;
+        };
+        if here == there {
+            return;
+        }
+        let trash = tempfile::tempdir_in(elsewhere).unwrap();
+        let scope = scope_for(root.path());
+        std::fs::create_dir(root.path().join("work")).unwrap();
+        std::fs::write(root.path().join("work/one.txt"), "one").unwrap();
+        std::fs::create_dir(root.path().join("work/deep")).unwrap();
+        std::fs::write(root.path().join("work/deep/two.txt"), "two").unwrap();
+
+        let said = remove_path(
+            &scope,
+            "work",
+            &RemoveBody {
+                entries: Some(2),
+                unseen: false,
+            },
+            trash.path(),
+        )
+        .expect("a cross-device move is a move");
+        assert!(!root.path().join("work").exists(), "the original stayed");
+        let moved = std::path::PathBuf::from(said["moved"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(moved.join("one.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("deep/two.txt")).unwrap(),
+            "two",
+            "the tree went across whole"
+        );
+    }
+
+    /// The half of `#1512` a single filesystem can still prove: the copy keeps the tree's shape and
+    /// copies a link *as* a link, because following one would duplicate bytes the row only names.
+    #[cfg(unix)]
+    #[test]
+    fn the_cross_device_copy_keeps_the_tree_and_the_links_it_finds() {
+        use std::os::unix::fs::symlink;
+
+        let from = tempfile::tempdir().unwrap();
+        let to = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(from.path().join("a/b")).unwrap();
+        std::fs::write(from.path().join("a/b/f.txt"), "bytes").unwrap();
+        symlink("../b/f.txt", from.path().join("a/link")).unwrap();
+        let dest = to.path().join("a");
+
+        copy_tree(&from.path().join("a"), &dest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("b/f.txt")).unwrap(),
+            "bytes"
+        );
+        let link = dest.join("link");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("the link")
+                .file_type()
+                .is_symlink(),
+            "the copy followed the link instead of copying it"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            std::path::Path::new("../b/f.txt")
+        );
     }
 
     /// The mirror image of the same bug: a directory whose entries cannot be read is not an empty
@@ -1499,7 +1900,8 @@ mod tests {
             return;
         }
 
-        let why = remove_path(&scope, "locked", None, trash.path()).expect_err("it cannot be read");
+        let why = remove_path(&scope, "locked", &RemoveBody::default(), trash.path())
+            .expect_err("it cannot be read");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(why.contains("cannot be listed"), "{why}");
         assert!(
