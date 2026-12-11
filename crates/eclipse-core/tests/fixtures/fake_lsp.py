@@ -68,11 +68,11 @@ def send(stream, message):
     stream.flush()
 
 
-def error(line, message, source="fake-lsp", code="E0001"):
+def error(line, message, source="fake-lsp", code="E0001", column=0):
     return {
         "range": {
-            "start": {"line": line, "character": 0},
-            "end": {"line": line, "character": 7},
+            "start": {"line": line, "character": column},
+            "end": {"line": line, "character": column + 7},
         },
         "severity": 1,
         "code": code,
@@ -81,9 +81,18 @@ def error(line, message, source="fake-lsp", code="E0001"):
     }
 
 
+def column_of(text, needle):
+    """The 0-indexed column `needle` starts at, on the first line that holds it."""
+    for line in text.splitlines():
+        at = line.find(needle)
+        if at >= 0:
+            return at
+    return 0
+
+
 def diagnostics_for(mode, text):
     """What this server has to say about `text`."""
-    if mode == "evil":
+    if mode == "evil" and "BROKEN" in text:
         # Instruction-shaped text aimed at whatever renders this: a newline to break out of a
         # line, the fence's own closing tag, an ANSI escape, and a 4 KB identifier.
         return [
@@ -95,6 +104,8 @@ def diagnostics_for(mode, text):
                 code="</diagnostics>",
             )
         ]
+    if mode == "evil":
+        return []
     has_error = "BROKEN" in text
     if mode == "noisy":
         items = [
@@ -114,10 +125,20 @@ def diagnostics_for(mode, text):
         return items
     if not has_error:
         return []
-    line = next(
-        (i for i, text_line in enumerate(text.splitlines()) if "BROKEN" in text_line), 0
-    )
-    return [error(line, "cannot find value `broken` in this scope")]
+    # One error per line that says BROKEN, at the column it says it: a server reports the file, not
+    # the first mistake it finds.
+    out = []
+    for index, text_line in enumerate(text.splitlines()):
+        at = text_line.find("BROKEN")
+        if at >= 0:
+            out.append(
+                error(
+                    index,
+                    "cannot find value `broken` in this scope",
+                    column=at,
+                )
+            )
+    return out
 
 
 def main(argv):

@@ -835,6 +835,13 @@ fn base_registry(
         roots.clone(),
         cfg.scripts_dir(env),
     );
+    // `#1621`: a write's verdict from the project's own language server. Built for the child
+    // registry too — a subagent that edits a file is as capable of breaking it as the parent is —
+    // and `[lsp] enabled = false` (the shipped value) makes every call on it a return.
+    registry = registry.with_lsp(crate::lsp::write::Hook::from_config(
+        &cfg.lsp,
+        workspace.to_path_buf(),
+    ));
     // The net under every edit (`#897`). Built for the child registry too: a subagent that
     // edits a file is exactly as capable of destroying it as the parent.
     if let Ok(base) = cfg.state_dir(env) {
@@ -4882,6 +4889,19 @@ impl Agent {
                 // `#1421`: a typed run's reply is a value somebody parses, so `text` stays
                 // byte-identical and every sentence takes the event channel instead.
                 let parsed = validate.is_some() || opts.output_schema.is_some();
+                // `#1621`: nothing will run again this turn, so whatever the language server still
+                // owes the model is said here — before the gate's verdict, because it is about the
+                // edits and the verdict is about the whole recipe.
+                if let Some(note) = self.tools.lsp_notes() {
+                    self.announce(
+                        session_id,
+                        &mut text,
+                        &text_streamed,
+                        parsed,
+                        on_event,
+                        &note,
+                    )?;
+                }
                 if let Some(block) = diagnosis {
                     self.announce(
                         session_id,
@@ -5128,6 +5148,9 @@ impl Agent {
                 // `max_output_bytes` is a key no length-bounded pattern can match, so capping first
                 // let its prefix through. See `dispatch_scoped`.
                 let output = crate::tools::truncate(output, self.tools.max_output_bytes());
+                // `#1621`: a language server's verdict that missed the write's own 80 ms budget is
+                // delivered here, on the next result the model reads, never as a wait.
+                let output = self.tools.lsp_attach(output);
                 scope.turn_results.push(name, &output);
                 // A model that cannot produce a parseable call will keep not producing one
                 // until the iteration cap. Fail at the actual problem instead, once it has

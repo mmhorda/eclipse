@@ -26,9 +26,9 @@
 //! a hard inline budget (`wait_timeout`, 80 ms by default); a verdict slower than that budget is
 //! deferred, not waited for. The write's own latency is the one number this feature may not move.
 //!
-//! **Only what the edit introduced.** `baseline` (in the write-path half of `#1621`) keeps
-//! pre-write bytes and post-write diagnostics and diffs them: an error already in the file is not
-//! this edit's.
+//! **Only what the edit introduced.** [`baseline`] keeps the pre-write verdict and the post-write one
+//! and diffs them: an error already in the file is not this edit's, and one an edit introduced stays
+//! reported (once) across a second edit of the same file.
 //!
 //! **The server's text is untrusted input.** Diagnostic messages are built from user-controlled
 //! identifiers and paths, so rendering goes through [`crate::diagnostics::sanitize`] and the fenced
@@ -45,15 +45,19 @@
 //! | [`framing`] | `Content-Length` framing over any byte stream, by hand |
 //! | [`client`] | one server process: handshake, document sync, `publishDiagnostics`, shutdown |
 //! | [`registry`] | `(server, root)` → client: spawn once, multi-root attach, broken set, idle reap |
+//! | [`baseline`] | the pre/post diff, the per-path verdicts, the undelivered notes, the compact block |
+//! | [`write`] | the hook the two write tools call after the edit lock is dropped, and its budget |
 //!
 //! Incremental `didChange` ranges are deliberately **not** implemented in this first cut: the
 //! client sends the whole document on every sync. A wrong range corrupts the server's view of the
 //! file, and every diagnostic it publishes afterwards is a lie — full text costs one copy of a file
 //! the edit already held in memory.
 
+pub mod baseline;
 pub mod client;
 pub mod framing;
 pub mod registry;
+pub mod write;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

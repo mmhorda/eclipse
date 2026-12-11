@@ -81,18 +81,21 @@ off both rungs, and the command still needs the consent `[tools] shell` already 
 is v22 for the new key. What is left of the trio is the language server (`#1621`), which reuses this
 sanitizer and is a second opinion on top of the CLI check, not a replacement for it.
 
-**A language server is a client now, and the write is not wired to it yet** (`#1621`, first half):
-`crates/eclipse-core/src/lsp/` speaks LSP by hand — `Content-Length` framing, the handshake with
-`initializationOptions` passed through verbatim, full-text document sync, `publishDiagnostics` routed
-per URI, the server→client requests answered (`workspace/configuration` with nulls, because
-`rust-analyzer` publishes nothing until it gets one), sibling worktrees as separate roots, a
-multi-root server *attached* rather than spawned twice, a broken set that names a failure once and
-never retries it, and idle clients reaped on a timer. `[lsp]` is the shape v23 key set, `enabled =
-false` ships, and off means no child, no task, no server read — the test asserts no process starts,
-not merely that no verdict arrives. `doctor` lists found / absent / broken with the timeout each cost.
-What is left is the half that touches an edit: the pre/post baseline diff, the 80 ms inline budget,
-the deferred verdict on the next tool result, and the latency-is-unchanged test. Same issue, second
-PR — `#1621` closes only when that lands.
+**A language server's opinion, on the edit** (`#1621`, both halves): `crates/eclipse-core/src/lsp/`
+speaks LSP by hand — `Content-Length` framing, the handshake with `initializationOptions` passed
+through verbatim, full-text document sync, `publishDiagnostics` routed per URI, the server→client
+requests answered (`workspace/configuration` with nulls, because `rust-analyzer` publishes nothing
+until it gets one), sibling worktrees as separate roots, a multi-root server *attached* rather than
+spawned twice, a broken set that names a failure once, and idle clients reaped on a timer. On the edit,
+`write_file` and `patch` hand the pre- and post-write text to a hook **after** the edit lock is
+dropped; it spawns the check and waits for the verdict for at most `wait_timeout` (80 ms), so a fast
+server's answer rides in the edit's own result and anything slower is delivered on the next tool
+result or the turn's closing note. Only the difference against the pre-write verdict is reported, a
+second edit of one file inherits the first's baseline and replaces its note (reported once), and the
+block is `diagnostics`'s own fence and sanitizer with a language server's header. `[lsp]` is shape
+v23, `enabled = false` ships and is a complete no-op — the test asserts no process starts — and
+`doctor` lists found / absent / broken with the timeout each cost. `wait_mode = "deferred"` is the
+zero-cost mode; `inline` is the 80 ms one, and that is the whole trade.
 
 **Formatting is on the edit now** (`#1619`): `write_file` and `patch` run the project's own `format`
 command from `.eclipse/environment.json` — or the built-in table, for a project whose files say it

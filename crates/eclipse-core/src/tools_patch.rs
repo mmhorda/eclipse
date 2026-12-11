@@ -380,7 +380,7 @@ impl Tool for Patch {
         let path = self.files.resolve(path_arg)?;
         // Held from before the read to after the rename (#779): two concurrent edits of one file
         // would otherwise both start from the same old content.
-        let _edit = crate::tools::lock_for_edit(&path).await;
+        let edit = crate::tools::lock_for_edit(&path).await;
         // Stat before reading: `ReadFile` refuses a non-regular file and caps the size up front
         // (#416), and `patch` is the same class of reader. Without this, a FIFO in the workspace
         // blocks the call for ever and a multi-gigabyte file reaches memory before the limit below
@@ -498,7 +498,7 @@ impl Tool for Patch {
         // or network filesystem it used to block a worker for the length of the write, and the
         // event loop shares that runtime. The edit lock above is still held across it.
         let target = path.clone();
-        let body = after;
+        let body = after.clone();
         let Some(written) = tokio::task::spawn_blocking(move || replace_file(&target, &body))
             .await
             .ok()
@@ -515,9 +515,23 @@ impl Tool for Patch {
         // formatter moved the file (`#1619`). A model shown a diff it did not make learns the wrong
         // lesson about its own edit.
         let note = self.files.format_after_write(&path).await;
+        // `#1621`: the verdict is asked for **after** the edit lock is released (a server round trip
+        // inside it would serialise every edit in the process behind a network-ish wait), and the
+        // text it is asked about is the text this edit left — read back here, while the guard still
+        // holds the path, because a formatter may have moved lines.
+        let lsp = self.files.lsp();
+        let post = if lsp.enabled() {
+            crate::lsp::write::snapshot(&path)
+                .await
+                .unwrap_or_else(|| after.clone())
+        } else {
+            after.clone()
+        };
+        drop(edit);
+        let verdict = lsp.after_write(&path, Some(&before), &post).await;
         let relaxed = found.iter().any(|h| h.relaxed);
         Ok(format!(
-            "patched {} — {} edit(s), {} line(s) → {} line(s) each{}.{}\n{}",
+            "patched {} — {} edit(s), {} line(s) → {} line(s) each{}.{}{}\n{}",
             path.display(),
             found.len(),
             line_count(old).max(1),
@@ -528,6 +542,9 @@ impl Tool for Patch {
                 ""
             },
             note.map(|note| format!(" {note}")).unwrap_or_default(),
+            verdict
+                .map(|verdict| format!(" {verdict}"))
+                .unwrap_or_default(),
             render_diff(&before, &found, new)
         ))
     }

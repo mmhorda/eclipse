@@ -814,11 +814,47 @@ are broken, with the one timeout each cost this session. A server that cannot st
 then left alone (`broken_retry_seconds`, `0` = for the session), so a missing binary cannot cost you
 a wait on every edit.
 
-What reaches the model, and when, is the other half of this issue and is not wired yet: today
-`[lsp] enabled = true` gets you a client and a `doctor` line, and an edit does not yet carry a
-verdict. The rule it will keep is the one that matters while it lands — **an edit never waits for a
-server**: a verdict that is not there within `wait_timeout` arrives with the next tool result
-instead of being waited for.
+#### What a language server's verdict says, and when
+
+An edit is checked by the server that owns the file, and **the edit never waits for it**:
+
+```
+$ eclipse run "add the score counter"
+…
+patch src/game.rs — 1 edit(s), 1 line(s) → 2 line(s) each (rustfmt: 1 line changed)
+lsp: 1 new error in src/game.rs
+<diagnostics>
+src/game.rs:41:7: error[E0308]: mismatched types
+</diagnostics>
+```
+
+**Only what the edit introduced.** The server's verdict for the text before the edit is compared with
+its verdict for the text after, and only the difference is reported. A file that already had three
+errors and gets a fourth reports one — and a second edit in the same turn is diffed against the same
+baseline, so an error neither edit fixed is reported once, not twice.
+
+**When the verdict arrives:**
+
+| | |
+| --- | --- |
+| it lands within `wait_timeout` (80 ms) | in the edit's own result, as above |
+| it does not | with the next tool result, or — when no tool runs again — as the turn's closing note. Never as a wait. |
+| `wait_mode = "deferred"` | never in the edit's result: always the next tool result |
+| `[lsp] enabled = false`, or `wait_mode = "off"` | nothing at all. No process, no task, no read of the server list. |
+| the server is slow, cold, or hung | the write is unaffected. A cold server costs the write nothing (the spawn is not waited for), and the verdict is deferred. |
+| the server could not start | one sentence, once per session: ``lsp: `rust-analyzer` could not be started: … (no verdict for this edit)``. `broken_retry_seconds` decides when it is tried again (`0` = never). |
+| the file a server publishes nothing about (a push-only server on a clean file) | nothing, and that is not a failure — an edit that says nothing is an edit nobody found fault with |
+
+**A compact report.** Errors only, at most twenty per file, a 12 KB cap with `…and N more`, 1-indexed
+line and column. The message is the server's own text, and it is treated as untrusted: newlines
+collapsed, control characters dropped, `<`/`>`/`&` escaped, so a diagnostic in a hostile repository
+cannot close the block it is rendered in. One class of false positive is filtered per language: a
+Python type checker's "has no attribute" for an attribute a mixin provides, which is roughly a tenth
+of every line an agent would otherwise read.
+
+**One note per file.** Two edits of one file in one turn leave one note — the newer one, whose diff
+already accounts for the older edit's error — so a model editing in a loop is told about a mistake
+once, and only while it is still there.
 
 #### Which project it judges
 
