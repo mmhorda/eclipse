@@ -1949,10 +1949,13 @@ guess. Writes take a lock and replace the file atomically: the CLI and the dashb
 interleave, and a crash cannot leave half a file. Every change shows up in the transcript as
 `memory: …`, so nothing is remembered behind your back.
 
-`patch` needs `old` (the text that identifies the entry) and takes an optional `text`: **omitting
-it deletes the entry**, which is deliberate — and a `text` that is not a string is refused rather
-than read as "omitted", because the two outcomes are an edit and a deletion and only one of them
-can be undone.
+`patch` needs `old` (the text that identifies the entry) and `text` (the replacement), and `remove`
+takes the entry to delete: it is the only verb that deletes. A `patch` with no replacement used to
+delete the entry as a documented shorthand, and that cost a real session its line — a model refused
+for the spelling it had from the `patch` tool (`old_string` / `new_string`) dropped the replacement
+on the next call and was told the edit had succeeded (`#1588`). Both spellings are read now, a
+`patch` with no replacement is refused with `remove` named, and a `text` that is not a string is
+refused for the same reason.
 
 By hand:
 
