@@ -1702,7 +1702,8 @@ whole file stays in the conversation afterwards.",
     pub(crate) fn resolve(&self, requested: &str) -> Result<PathBuf, ToolError> {
         let in_workspace = confine(&self.root, requested);
         let Some(scripts) = &self.scripts else {
-            return in_workspace;
+            return in_workspace
+                .map_err(|e| ToolError::Failed(format!("{e}{}", memory_file_hint(requested))));
         };
         if let Ok(path) = in_workspace {
             return Ok(path);
@@ -1710,9 +1711,10 @@ whole file stays in the conversation afterwards.",
         let outside = || {
             ToolError::Failed(format!(
                 "path `{requested}` is outside the workspace ({}) and outside the scripts \
-directory ({})",
+directory ({}){}",
                 self.root.display(),
-                scripts.display()
+                scripts.display(),
+                memory_file_hint(requested)
             ))
         };
         let joined = normalize(&self.root.join(requested));
@@ -1723,6 +1725,27 @@ directory ({})",
         let canon = std::fs::canonicalize(scripts)
             .map_err(|e| ToolError::Failed(format!("{}: {e}", scripts.display())))?;
         confine(&canon, rest).map_err(|_| outside())
+    }
+}
+
+/// The sentence a refusal carries when the path is one of a profile's memory files.
+///
+/// `MEMORY.md` is written through `Memory` — its lock, its budget and its atomic rename — so
+/// `write_file` and `patch` stay fenced out of the memory directory, deliberately. But the prompt
+/// spells that file's absolute path out and tells the model it owns it, so the model reaches for
+/// `patch` first (`#1584`): a refusal that does not name the door costs the turn, and the model
+/// that guesses next may reach for `shell`, which bypasses the lock and the budget entirely.
+fn memory_file_hint(requested: &str) -> &'static str {
+    let name = Path::new(requested)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if matches!(name, "MEMORY.md" | "USER.md" | "AGENT.md") {
+        " — a memory file is edited with the `memory` tool (`action: \"patch\"`, \"remove\" or \
+         \"add\"`), which holds its lock and its budget; `write_file` and `patch` stay out of the \
+         memory directory"
+    } else {
+        ""
     }
 }
 
@@ -4964,6 +4987,41 @@ mod tests {
         assert!(line.ends_with("(scripts directory)"), "{line}");
         let line = tool.describe_call(&json!({"path": "a.txt", "content": "x"}));
         assert!(!line.contains("scripts"), "{line}");
+    }
+
+    /// The memory fence names the tool that can write the file (`#1588`).
+    ///
+    /// The prompt spells `MEMORY.md`'s absolute path out and tells the model it owns the file, so
+    /// the model reaches for `patch` first and reads a refusal that names the workspace and the
+    /// scripts directory — two doors it has no reason to knock on — then guesses. The guess that
+    /// works is `shell`, which bypasses the lock and the budget, so the refusal has to name
+    /// `memory` instead.
+    #[test]
+    fn a_refused_memory_file_write_names_the_memory_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("scripts"));
+        let tool = WriteFile::new(workspace, Some(scripts));
+        let home = tmp.path().join(".eclipse/memory/MEMORY.md");
+
+        let err = tool
+            .resolve(&home.display().to_string())
+            .expect_err("the memory directory is not a write root");
+        let said = err.to_string();
+        assert!(said.contains("outside the workspace"), "{said}");
+        assert!(said.contains("`memory` tool"), "the door is named: {said}");
+        assert_eq!(
+            tool.resolve(&home.display().to_string())
+                .err()
+                .map(|e| e.to_string()),
+            Some(said.clone()),
+            "the refusal is the one that carries the hint"
+        );
+
+        // A path that is not a memory file gets the plain refusal, so the sentence stays a signal.
+        let err = tool
+            .resolve(&tmp.path().join("elsewhere/notes.txt").display().to_string())
+            .expect_err("outside both roots");
+        assert!(!err.to_string().contains("`memory` tool"), "{err}");
     }
 
     #[cfg(unix)]
