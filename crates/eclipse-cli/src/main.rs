@@ -5914,6 +5914,18 @@ async fn real_main() -> Result<()> {
                     _ => bail!("nothing configured yet; run `eclipse setup` when you are ready"),
                 }
             }
+            // `#1495`: before either front draws — a first frame and a first prompt both say
+            // "this session is open" to the person reading them — and before the retention policy
+            // runs, because a command that is going to be refused should delete nothing.
+            //
+            // `#1553`: here, and not after `tui::boot_banner` and `Agent::from_config_progress`,
+            // which is where it used to sit. A refusal that arrives after the screen has been
+            // cleared and the MCP servers started is a refusal on a screen the person can no longer
+            // read, for a session that was never going to open.
+            if let Some(id) = cli.session.as_deref() {
+                let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+                open_named_session(&store, &cfg, id)?;
+            }
             // Decided before the agent is built because the hooks need to know where their
             // reports go: stderr for the REPL, a note on the screen for the full-screen UI.
             let tui_ok =
@@ -5997,12 +6009,8 @@ async fn real_main() -> Result<()> {
                 warn_about_plugins(&agent);
                 warn_about_skills(&agent);
             }
-            // `#1495`: before either front draws — a first frame and a first prompt both say
-            // "this session is open" to the person reading them — and before the retention policy
-            // runs, because a command that is going to be refused should delete nothing.
-            if let Some(id) = cli.session.as_deref() {
-                open_named_session(agent.store(), &cfg, id)?;
-            }
+            // The retention policy runs after the session check above, because a command that is
+            // going to be refused should delete nothing.
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
             // One switch for both front ends and for the spawner. What it starts as is what
