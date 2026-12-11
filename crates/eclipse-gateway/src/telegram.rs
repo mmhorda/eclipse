@@ -3335,14 +3335,25 @@ async fn press(
             // The press *is* the confirmation (`#1462`): this is the only place the grants go and
             // the row gets filed, which is what makes a slip recoverable.
             Some(0) => {
-                forget_grants(&card.bot, chat);
+                // `#1503`: the card names the row it was drawn for, and the chat can have moved
+                // since — a `/resume` neither invalidates a `NewSession` card nor takes its slot.
+                // Filing the row named on a card nobody is looking at any more, with the grants of
+                // the row they *are* on, is three wrong outcomes out of one stale press.
+                if !still_on(&state, &card.bot, chat, &archive) {
+                    let said = format!(
+                        "⌛ this card was drawn for `{archive}` and this chat is no longer on it — \
+                         nothing was filed. `/new` draws a fresh card."
+                    );
+                    return settled(&card.bot, chat, api_base, token, said.clone(), said);
+                }
+                // `#1504`: the grants go only once the row really was filed. Taken first, a store
+                // error left the chat's standing approvals gone and the conversation they were
+                // given for still open and still answering.
                 if let Err(why) = state.store.set_archived(&archive, true) {
                     let said = format!("could not start a new session: {why}");
-                    return Pressed {
-                        toast: said.clone(),
-                        redraw: Some((said, no_keyboard())),
-                    };
+                    return settled(&card.bot, chat, api_base, token, said.clone(), said);
                 }
+                forget_grants(&card.bot, chat);
                 // `#1494`: the row that was filed is the row this chat was pointed at, so the
                 // pointer goes with it — a pointer at a filed conversation is not followed, and
                 // leaving it behind would say "this chat is on X" about a transcript it left.
@@ -3745,15 +3756,21 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
 
 /// Drop the pointer `/new` was pointed at, and say what that did — and did not — do (`#1494`).
 fn unpoint(state: &Shared, bot: &str, chat: i64, id: &str) -> String {
-    // The grants go with it: "for this session" was answered about a conversation this chat is
-    // leaving, and re-asking is the fail-closed side of that.
-    forget_grants(bot, chat);
     match state.store.drop_lane_pointer(bot, chat) {
-        Ok(()) => format!(
-            "🆕 new session — this chat was pointed at `{id}`, which is not mine to file. The \
-             pointer is dropped and that conversation is untouched; the next message starts one \
-             of mine."
-        ),
+        Ok(()) => {
+            // `#1504`: the grants go only once the pointer really went. Taken first, a store error
+            // left the chat's standing approvals gone and the conversation they were given for
+            // still the one it answers into — fail-closed, but silently, and nothing said so.
+            //
+            // "For this session" was answered about a conversation this chat is leaving, and
+            // re-asking is the fail-closed side of that.
+            forget_grants(bot, chat);
+            format!(
+                "🆕 new session — this chat was pointed at `{id}`, which is not mine to file. The \
+                 pointer is dropped and that conversation is untouched; the next message starts one \
+                 of mine."
+            )
+        }
         Err(why) => format!("could not start a new session: {why}"),
     }
 }
@@ -5879,6 +5896,25 @@ mod tests {
         Arc::new(st)
     }
 
+    /// A `Shared` over `store`, for the tests that need a store which cannot answer (`#1504`).
+    fn state_on(store: SessionStore) -> Shared {
+        let agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        Arc::new(AppState::new(
+            Some(agent),
+            store,
+            "test-model".into(),
+            None,
+            WEB_TOKEN.into(),
+            Duration::from_secs(3600),
+        ))
+    }
+
     /// One stubbed update carrying a text message, optionally in a forum topic.
     fn update_text(id: i64, text: &str, thread: Option<i64>) -> serde_json::Value {
         let mut message = serde_json::json!({
@@ -7692,6 +7728,93 @@ mod tests {
             Some(minted.as_str()),
             "the empty row was filed by a `/new` that promised nothing was"
         );
+    }
+
+    /// `#1504`: the grants go only once the state change succeeded. A store that cannot write (a
+    /// full, read-only or busy state dir) used to take the chat's standing approvals and leave the
+    /// conversation they were given for still open and still answering — every later identical call
+    /// asks again, and nothing said what was lost.
+    #[test]
+    fn a_failed_pointer_drop_keeps_the_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        // A store that cannot open: the path is a file, so every write fails the way a full or
+        // read-only state directory does.
+        let path = dir.path().join("state");
+        std::fs::write(&path, b"not a directory").unwrap();
+        let st = state_on(SessionStore::new(path));
+
+        grant_for_chat("nox", 91, "shell");
+        let said = unpoint(&st, "nox", 91, "1796939987426-1-1");
+        assert!(
+            said.starts_with("could not start a new session"),
+            "a store that cannot write answered `{said}`"
+        );
+        assert!(
+            chat_granted("nox", 91, "shell"),
+            "the grants went with a pointer that never moved"
+        );
+        forget_grants("nox", 91);
+    }
+
+    /// `#1503`: a `/new` card names the row it was drawn for, and a press is only about that row.
+    /// `/resume` between the card and the ✅ neither invalidates the card nor takes its slot, so the
+    /// press used to archive a row nobody was looking at — and drop the grants of the row the chat
+    /// was actually on.
+    #[tokio::test]
+    async fn a_new_press_after_a_resume_files_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tg = FakeTelegram::start(vec![]).await;
+        let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
+        let drawn = st.store.new_id();
+        st.store.begin_bot(&drawn, "nox").expect("the bot's row");
+        st.store
+            .append(&drawn, &Message::user("what the card is about"))
+            .unwrap();
+        let elsewhere = st.store.new_id();
+        st.store
+            .append(&elsewhere, &Message::user("where the chat moves"))
+            .unwrap();
+
+        let answer = lane_command(st.clone(), "nox", 42, "/new").await;
+        let Some(LaneAnswer::Card { text, slot, .. }) = answer else {
+            panic!("`/new` on a live conversation asks first");
+        };
+        assert!(
+            text.contains(&drawn),
+            "the card names what it files: {text}"
+        );
+        let token = slot.expect("the card has a slot").token;
+
+        // The chat moves before anybody presses, and the standing answer is given where it moved
+        // to — a resume clears what the chat had before (`#1520`).
+        let moved = resume_in_lane(&st, "nox", 42, &elsewhere).await;
+        assert!(matches!(&moved, LaneAnswer::Text(t) if t.contains(&elsewhere)));
+        grant_for_chat("nox", 42, "shell");
+
+        let pressed = press(st.clone(), None, 42, &tg.base_url, &format!("{token}:0")).await;
+        assert!(
+            pressed.toast.contains("no longer on it"),
+            "the stale press answered `{}`",
+            pressed.toast
+        );
+        assert!(
+            st.store
+                .list_all_with_archived()
+                .unwrap()
+                .iter()
+                .any(|row| row.id == drawn && !row.archived),
+            "the press filed the row the card was drawn for"
+        );
+        assert!(
+            chat_granted("nox", 42, "shell"),
+            "the press dropped the grants of the conversation the chat was actually on"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 42).unwrap().as_deref(),
+            Some(elsewhere.as_str()),
+            "a stale press moved the chat"
+        );
+        forget_grants("nox", 42);
     }
 
     /// `#1140`: a run that is cancelled takes its card with it. `/stop` dropped the future the
