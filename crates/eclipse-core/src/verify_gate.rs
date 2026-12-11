@@ -218,7 +218,21 @@ pub async fn gate(
     let (at, loaded) = match nearest(&root, workspace) {
         // A recipe that cannot be read is a finding in itself, and worth saying once. It does not
         // retry: the model cannot fix a file it was not asked to write.
-        Err(why) => return Decision::Notify(format!("verification: {why}")),
+        //
+        // `#1537`: unless this run is already being held to it. Then the same edit is the exam
+        // being torn up — `#1377`'s rewrite in its other spelling — and ending the `block` loop
+        // here would leave the failing tree behind, so it spends a retry like any other rewrite.
+        Err(why) => {
+            return if budget.held && mode == Gate::Block && budget.attempts < MAX_ATTEMPTS {
+                budget.attempts += 1;
+                Decision::Retry {
+                    note: unreadable_recipe_note(&root, &why),
+                    sentence: format!("verification: {why}"),
+                }
+            } else {
+                Decision::Notify(format!("verification: {why}"))
+            };
+        }
         // Nothing declared anywhere up to the workspace: said once, because a project nobody
         // declared a way to check is the reason this gate exists. Silence here was the whole
         // failure - a 33 KB game, no recipe, and nothing said.
@@ -559,6 +573,20 @@ fn rewritten_recipe_note(path: &Path) -> String {
          of passing it, which is why it was not run. Put it back the way it was and fix what the \
          recipe reported, or leave it alone and say plainly what still fails.",
         path.display()
+    )
+}
+
+/// The same thing said to the model when the recipe it is being held to no longer parses.
+///
+/// `#1537`: the corrupt branch is `rewritten_recipe_note` in its other spelling — the exam is not
+/// just edited but broken — and the advice is the same, because the fix is the same.
+fn unreadable_recipe_note(root: &Path, why: &str) -> String {
+    format!(
+        "{} cannot be read any more, and it is the recipe this run is already being held to: {why}. \
+         Breaking it replaces the check instead of passing it, which is why nothing was run. Put it \
+         back the way it was and fix what the recipe reported, or leave it alone and say plainly \
+         what still fails.",
+        root.join(verify::RECIPE_FILE).display()
     )
 }
 
@@ -1167,6 +1195,85 @@ mod tests {
             panic!("a spent budget states it and stops: {decision:?}");
         };
         assert!(sentence.contains("rewritten by this run"), "{sentence}");
+        assert_eq!(budget.attempts, 2, "and does not spend another");
+    }
+
+    /// `#1537`: corrupting the recipe while the run is being held to it is a rewrite, not an ending.
+    ///
+    /// The valid-JSON rewrite branch has spent a retry since `#1377`; the corrupt one returned
+    /// `Notify` and left the `block` loop with the failing tree still in front of it. Same edit,
+    /// same diagnosis, same retry — the exam is broken rather than replaced.
+    #[tokio::test]
+    async fn breaking_the_recipe_while_held_costs_a_retry_rather_than_ending_the_run() {
+        let (root, _) = report_for("corrupt-while-held", Some("exit 1"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let run_started = SystemTime::now();
+        let wrote = vec![root.join("game.cpp")];
+        let mut budget = Budget::default();
+
+        assert!(matches!(
+            gate(
+                Gate::Block,
+                Evidence {
+                    wrote: &wrote,
+                    workspace: &root,
+                    run_started
+                },
+                &mut budget,
+                Consent::Granted,
+                &AllowAll,
+                None
+            )
+            .await,
+            Decision::Retry { .. }
+        ));
+        assert!(budget.held, "the run is being judged by that recipe now");
+        assert_eq!(budget.attempts, 1);
+
+        // The retry turn overwrites the recipe with something that is not JSON at all.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join(verify::RECIPE_FILE), "{ not json").unwrap();
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Retry { note, .. } = decision else {
+            panic!("a broken exam still costs a retry, it does not end the run: {decision:?}");
+        };
+        assert!(
+            note.contains("already being held to"),
+            "says which promise was broken: {note}"
+        );
+        assert!(note.contains("Put it back"), "and what to do: {note}");
+        assert_eq!(budget.attempts, 2, "the retry is spent against the budget");
+
+        // Past the budget it is stated — still never a pass, and still not a loop.
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a spent budget states it: {decision:?}");
+        };
+        assert!(sentence.contains("not a recipe"), "{sentence}");
         assert_eq!(budget.attempts, 2, "and does not spend another");
     }
 
