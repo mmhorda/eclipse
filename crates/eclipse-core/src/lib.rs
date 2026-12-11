@@ -19,6 +19,7 @@ pub mod context_files;
 pub mod contextbar;
 pub mod cron;
 pub mod deliver;
+pub mod diagnostics;
 pub mod diff;
 pub mod doctor;
 pub mod dotenv;

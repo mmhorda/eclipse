@@ -3703,9 +3703,10 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
     // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan`, `#714` added
-    // `question` and `#1190` added `view_image`, so every count here moved by one each time.
+    // `question`, `#1190` added `view_image` and `#1620` added `diagnostics`, so every count here
+    // moved by one each time.
     // `shell` is disabled in this config and so is not in the offered set.
-    assert!(listed.contains("19 offered to the model"), "{listed}");
+    assert!(listed.contains("20 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);
@@ -3763,9 +3764,9 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         flat(&listed).contains("shell ask builtin deferred Run a command"),
         "{listed}"
     );
-    // Nineteen built-ins, of which one is deferred, plus the three that reach it.
+    // Twenty built-ins, of which one is deferred, plus the three that reach it.
     assert!(
-        listed.contains("22 tools, 21 offered to the model"),
+        listed.contains("23 tools, 22 offered to the model"),
         "{listed}"
     );
     assert!(listed.contains("tool_search"), "{listed}");
@@ -3781,9 +3782,9 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     let listed = stdout(&run(plain.path(), &["tools", "list"]));
     assert!(!listed.contains("tool_search"), "{listed}");
     // `#350` added `skill_search`, `#171` added `flares`, `#657` added `plan`, `#714` added
-    // `question` and `#1190` added `view_image`; every count here moved by one each time, and with
-    // nothing deferred there is no bridge to add three more.
-    assert!(listed.contains("19 offered to the model"), "{listed}");
+    // `question`, `#1190` added `view_image` and `#1620` added `diagnostics`; every count here moved
+    // by one each time, and with nothing deferred there is no bridge to add three more.
+    assert!(listed.contains("20 offered to the model"), "{listed}");
 
     // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:
     // the document says what may be called and still describes what may not.

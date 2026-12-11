@@ -178,6 +178,18 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
                 format!("Editing {path}{}", if every { ", every match" } else { "" }),
             )
         }
+        // `#1620`: the call says what it is asking about, and never prints the arguments as JSON.
+        "diagnostics" => match args["paths"].as_array().filter(|paths| !paths.is_empty()) {
+            Some(paths) => Call::new(
+                icon,
+                format!(
+                    "Diagnosing {} file{} this run wrote",
+                    paths.len(),
+                    if paths.len() == 1 { "" } else { "s" }
+                ),
+            ),
+            None => Call::new(icon, "Diagnosing the files this run wrote"),
+        },
         "search_files" => {
             let pattern = arg(&args, "pattern").unwrap_or("");
             let named = args["target"].as_str() == Some("files");
@@ -343,6 +355,12 @@ pub fn verdict(name: &str, output: &str, is_error: bool) -> String {
         "patch" => patch_verdict(output),
         "shell" | "script" => shell_verdict(output),
         "search_files" => search_verdict(output),
+        // `#1620`: the block's first line is the fence. What a fold should show is what the build
+        // said — errors first, or the sentence naming the files a clean run checked.
+        "diagnostics" => match output.lines().skip(1).find(|line| !line.trim().is_empty()) {
+            Some(line) => clip(flatten(line), 140),
+            None => clip(flatten(first_non_empty(output)), 140),
+        },
         "fetch" => match output
             .lines()
             .next()
@@ -775,6 +793,7 @@ mod tests {
             ("delegate", r#"{"prompt":"do a thing"}"#),
             ("cronjob_manage", r#"{"action":"list"}"#),
             ("view_image", r#"{"path":"shot.png"}"#),
+            ("diagnostics", r#"{"paths":["src/lib.rs"]}"#),
         ];
         let cfg = crate::config::ToolsConfig::default();
         let mut registry =

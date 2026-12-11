@@ -740,6 +740,48 @@ writes the exam does not sit it. And the gate takes the permission a typed comma
 and `deny` leaves it alone and reports `unverified`. A subagent's writes count too — a delegated child
 inherits its parent's gate, so a run that only delegates is still judged.
 
+#### What your edit broke: `diagnostics`
+
+A run that has written files can ask the project's own build command what it broke, without waiting
+for the end of the run:
+
+```text
+$ eclipse run "add the score counter"
+…
+diagnostics
+<diagnostics>
+build: 1 error, 0 warnings in the files this run wrote
+src/game.js:41:7: error: TS2322: Type 'string' is not assignable to type 'number'.
+</diagnostics>
+```
+
+`diagnostics` runs the `build` command from the project's recipe and reports **only** findings
+located in files this run wrote — four hundred pre-existing warnings and one new error give you the
+one. Errors come first, at most twenty per file, and the block ends with `…and N more` rather than a
+flood. A clean build names the files it checked (`no diagnostics in the 3 files this run wrote:
+src/lib.rs, src/main.rs, tests/a.rs`), because an empty answer reads as a failure. A build that
+failed for a reason no finding explains — a missing toolchain, a link error with no source line —
+says so with its exit code and the first line it printed, so a broken build never reads as a clean
+one. `paths` narrows the report to some of the files this run wrote; it cannot widen it.
+
+**When a diagnostic reaches the model, and when it does not:**
+
+| | |
+| --- | --- |
+| the model asks | `diagnostics` returns the block. It runs the build the project declared, so it needs the permission a typed command needs: `tools.shell = allow` runs it, `ask` puts *that one command* on a card, `deny` refuses and says nothing was checked. |
+| the end of a run that wrote files | the same build runs once, and its block is stated **before** the verification verdict. Bounded at 20 seconds: past that the turn ends with `diagnostics: still running (build), no verdict this turn` rather than waiting for a compiler. |
+| the model already asked, and has written nothing since | nothing. The answer is already in the transcript and the build is not run twice. |
+| `[agent] verify_gate = off` | nothing. A run whose gate is off asked for silence. |
+| `[tools] diagnostics = "deny"` | nothing, in either place. |
+| the project declares no recipe | the sentence naming the file to write — never an invented `cargo check`. `diagnostics` says it at once; at the end of a run the gate's own sentence covers the same ground. |
+| the recipe may only run on a card (`tools.shell = ask`) | the tool asks; the end-of-run rung stays silent, because the gate's card is already naming those commands. |
+| the recipe was written by this run | reported, never executed: nothing is proven about the files you wrote. The run that writes the exam does not sit it. |
+
+A note on the last row, and on a run whose `build` is a `cargo check` of a large tree: the findings
+come from the bounded tail of the build's output, so a build that prints more than four kilobytes of
+warnings before its errors can hide some of them. Errors first is the mitigation; a project whose
+`build` prints a wall of noise wants a quieter command in `.eclipse/environment.json`.
+
 #### Which project it judges
 
 A run's writes are judged against the directory they landed in, not against the configured workspace.
