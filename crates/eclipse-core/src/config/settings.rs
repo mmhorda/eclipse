@@ -738,6 +738,7 @@ pub fn about(path: &str) -> &'static str {
         ("tools.fetch", "Policy (`allow`/`ask`/`deny`) to fetch a URL over HTTP; `ask` prompts in CLI/web and refuses unattended"),
         ("tools.fetch_html", "`text` renders HTML responses as plain text; `raw` returns the source"),
         ("tools.fetch_timeout_secs", "Timeout in seconds for one `fetch` HTTP request"),
+        ("tools.format", "Whether `write_file` and `patch` format what they wrote: `auto` runs the project's own formatter, `off` never formats"),
         ("tools.max_output_bytes", "Tool output is cut to this many bytes before the model sees it"),
         ("tools.memory", "Policy (`allow`/`ask`/`deny`) for saving durable facts; `ask` prompts in CLI/web on tainted writes only, refuses unattended"),
         ("tools.patch", "Policy (`allow`/`ask`/`deny`) for targeted edits to existing files; `ask` prompts in CLI/web and refuses unattended"),
@@ -962,6 +963,9 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "cli.reasoning_display" => &["folded", "full", "hidden"],
         "web.reasoning_display" => &["folded", "full", "hidden"],
         "tools.fetch_html" => &["text", "raw"],
+        // Two words, and a settings form that offers nothing for a key that only accepts them is
+        // the trap `#424` was filed about (`#1619`).
+        "tools.format" => &["auto", "off"],
         "tools.shell_ask" => &["dangerous", "always"],
         "tools.shell_isolate" => &["off", "process", "fs"],
         "update.check" => &["daily", "weekly", "off"],

@@ -24,6 +24,7 @@ pub mod doctor;
 pub mod dotenv;
 pub mod error;
 pub mod flares;
+pub mod format;
 pub mod goals;
 pub mod hooks;
 pub mod html;
