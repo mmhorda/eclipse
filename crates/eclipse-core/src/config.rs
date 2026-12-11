@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 22;
+pub const CONFIG_VERSION: u32 = 23;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1791,6 +1791,11 @@ pub struct Config {
     pub provider: ProviderConfig,
     pub agent: AgentConfig,
     pub tools: ToolsConfig,
+    /// `[lsp]`: a language server's opinion of an edit (`#1621`). `enabled = false` by default, and
+    /// off is a complete no-op: no child, no task, no server parsed for use. A run that wants one
+    /// declares `[[lsp.server]]` entries and switches it on.
+    #[serde(default)]
+    pub lsp: crate::lsp::LspConfig,
     /// `[search]`: the SearXNG instance `web_search` asks. Empty `url` means there is no search
     /// tool at all — not a tool that fails, a tool the model is never told about.
     pub search: SearchConfig,
@@ -2659,6 +2664,9 @@ impl Config {
         cfg.context.validate()?;
         cfg.audio.validate()?;
         cfg.tools.validate()?;
+        // `#1621`: a `[[lsp.server]]` with no command or no extensions can never run, and two
+        // servers with one name make the registry's `(server, root)` key ambiguous.
+        cfg.lsp.validate()?;
         // `#509`: a bot name is parsed back out of `origin` and spelled into a URL, so a name
         // that cannot survive either is a startup error rather than a tab that never lists it.
         cfg.validate_bots()?;
@@ -3907,6 +3915,7 @@ const SECTION_ORDER: &[&str] = &[
     "provider",
     "agent",
     "tools",
+    "lsp",
     "checkpoints",
     "search",
     "flares",

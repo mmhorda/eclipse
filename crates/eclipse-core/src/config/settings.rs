@@ -763,6 +763,15 @@ pub fn about(path: &str) -> &'static str {
         ("tools.tool_search", "Policy (`allow`/`ask`/`deny`) to search deferred tools by keyword; `ask` prompts in CLI/web and refuses unattended"),
         ("tools.workspace_root", "Directory file tools are confined to; unset = current working directory"),
         ("tools.write_file", "Policy (`allow`/`ask`/`deny`) to create or overwrite workspace files; `ask` prompts in CLI/web and refuses unattended"),
+        // [lsp] (`#1621`): a language server's opinion of an edit, off by default.
+        ("lsp.broken_retry_seconds", "Seconds before a server that failed to start is tried again; 0 = never in this session"),
+        ("lsp.enabled", "Run a language server at all; `false` spawns no process, starts no task, and a write never waits on one"),
+        ("lsp.idle_reap_seconds", "Seconds a client with no traffic stays running before it is shut down (floor 30)"),
+        ("lsp.install_strategy", "How a missing server could be obtained: `none`, and nothing is ever installed"),
+        ("lsp.max_baselines", "How many files' pre-write baselines are kept, so an error already in a file is not reported as this edit's"),
+        ("lsp.server", "`[[lsp.server]]` entries: `name`, `command` (argv array), `extensions`, `env`, `initialization`; `[]` = no server declared"),
+        ("lsp.wait_mode", "When a verdict is delivered: `inline` inside the edit, `deferred` with the next tool result, `off` no check at all"),
+        ("lsp.wait_timeout", "Milliseconds a write may spend waiting for a verdict before it is deferred (80 is the shipped budget)"),
         // [update]
         ("update.check", "How often the update check asks: `daily`, `weekly` or `off`"),
         ("update.releases", "Mirror URL for release checks/downloads; empty = public GitHub repository"),
@@ -807,6 +816,10 @@ pub fn section_about(section: &str) -> Option<&'static str> {
         "tools" => Some(
             "Which built-in tools exist, their approval policies (`allow`/`ask`/`deny`), \
              workspace confinement, timeouts and shell sandboxing.",
+        ),
+        "lsp" => Some(
+            "An optional language server's opinion of an edit: off by default, nothing is ever \
+             installed, and an edit never waits for a verdict longer than `wait_timeout`.",
         ),
         "checkpoints" => Some(
             "Automatic shadow-git snapshots taken before the agent edits files, with per-project \
@@ -968,6 +981,10 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         // Two words, and a settings form that offers nothing for a key that only accepts them is
         // the trap `#424` was filed about (`#1619`).
         "tools.format" => &["auto", "off"],
+        // `#1621`: three words and one word, and a settings form that offers nothing for a closed
+        // set is the trap `#424` was filed about.
+        "lsp.wait_mode" => &["inline", "deferred", "off"],
+        "lsp.install_strategy" => &["none"],
         "tools.shell_ask" => &["dangerous", "always"],
         "tools.shell_isolate" => &["off", "process", "fs"],
         "update.check" => &["daily", "weekly", "off"],

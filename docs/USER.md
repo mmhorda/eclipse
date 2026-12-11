@@ -782,6 +782,44 @@ come from the bounded tail of the build's output, so a build that prints more th
 warnings before its errors can hide some of them. Errors first is the mitigation; a project whose
 `build` prints a wall of noise wants a quieter command in `.eclipse/environment.json`.
 
+#### A language server's opinion: `[lsp]`
+
+`diagnostics` compiles the project when the model asks. A language server is the other half of that:
+it already has the file open, so after the edit that breaks a signature it knows within a hundred
+milliseconds, without a build. It is **off unless you turn it on**, and nothing is ever installed for
+you:
+
+```toml
+[lsp]
+enabled = true
+wait_timeout = 80            # ms
+
+[[lsp.server]]
+name = "rust-analyzer"
+command = ["rust-analyzer"]
+extensions = [".rs"]
+```
+
+`command` is an argv array, never a shell string, and `initialization` (free-form JSON) is passed
+through to the server verbatim, because those options are the server's own vocabulary —
+`rust-analyzer` wants `cargo.features`, `clangd` wants `compileFlags`. `extensions` decides which
+files a server is asked about; the root a server is started in is the nearest project marker above
+the file, so two git worktrees get two servers rather than one server reading the wrong tree, and a
+server that accepts several workspace folders gets the second root attached instead of a second
+process.
+
+`eclipse doctor` answers the three questions worth asking, one line each: which servers it found (and
+where), which are absent from `PATH` — they stay absent, since nothing is ever installed — and which
+are broken, with the one timeout each cost this session. A server that cannot start is named once and
+then left alone (`broken_retry_seconds`, `0` = for the session), so a missing binary cannot cost you
+a wait on every edit.
+
+What reaches the model, and when, is the other half of this issue and is not wired yet: today
+`[lsp] enabled = true` gets you a client and a `doctor` line, and an edit does not yet carry a
+verdict. The rule it will keep is the one that matters while it lands — **an edit never waits for a
+server**: a verdict that is not there within `wait_timeout` arrives with the next tool result
+instead of being waited for.
+
 #### Which project it judges
 
 A run's writes are judged against the directory they landed in, not against the configured workspace.
