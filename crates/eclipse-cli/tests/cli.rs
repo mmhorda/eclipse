@@ -1298,6 +1298,204 @@ fn a_mistyped_session_id_names_the_one_it_meant() {
     );
 }
 
+/// `#1554`: a flare run keeps the session it was given out of the retention sweep. Every other
+/// front passes that session as the one the policy must not delete; `FlaresCmd::Run` passed `None`,
+/// so `flares run -s <id>` could prune the very conversation it was about to write to.
+///
+/// The other half of the report — that `-s <unknown>` should be refused here as the interactive `-s`
+/// is — is not a defect. `run` and `flares run` are documented to *name a new session*
+/// (`docs/USER.md`, "Resuming a session with `-s`"), and
+/// `a_session_running_in_another_process_is_refused_not_interleaved` depends on it.
+#[test]
+fn a_flare_run_keeps_the_session_it_was_given_out_of_the_prune() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse/state/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    // The session the run names is the oldest, so a sweep that does not protect it deletes it.
+    seed_aged_session(&dir, "named", 1_000);
+    seed_aged_session(&dir, "recent", now);
+    write_config(
+        home.path(),
+        "[sessions]\nauto_prune = true\nretention_keep_count = 1\n",
+    );
+
+    let out = run_behind_a_dead_provider(home.path(), &["-s", "named", "flares", "run", "hi"]);
+    assert!(
+        !out.status.success(),
+        "the provider is dead, so the run does not answer: {out:?}"
+    );
+    // The row comes back either way — the run writes its own prompt under that id — so what proves
+    // the conversation survived is the transcript the policy was supposed to keep: with `None` the
+    // sweep deletes it and the id is refilled from the new prompt alone.
+    let shown = stdout(&run(home.path(), &["sessions", "show", "named"]));
+    assert!(
+        shown.contains("q named"),
+        "the conversation the run was given survived the sweep: {shown}"
+    );
+}
+
+/// `#1553`: `-s` is answered before the work the screen is cleared for. The registry starts every
+/// configured MCP server, and this one writes a pid the moment it is spawned — so a refusal that
+/// leaves the marker behind is a refusal that did the work first. `--plain` because a pipe is not a
+/// terminal; the banner is drawn at that same point, which is what moving the check is about.
+#[cfg(unix)]
+#[test]
+fn an_unknown_session_is_refused_before_any_server_starts() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session(home.path(), "kept");
+    let marker = home.path().join("spawned");
+    let script = home.path().join(".eclipse/plugins/counting/server.py");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, COUNTING_MCP).unwrap();
+    write_plugin(
+        home.path(),
+        "counting",
+        &format!(
+            "name = \"counting\"\n\n[[mcp]]\nname = \"counting\"\ncommand = \"python3\"\n\
+             args = [\"{}\", \"{}\"]\ntimeout_secs = 15\n",
+            script.display(),
+            marker.display()
+        ),
+    );
+    write_config(home.path(), "[plugins]\nenabled = [\"counting\"]\n");
+
+    let missing = "1796000000000-4242-0";
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--plain", "-s", missing])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr(&out).contains(missing),
+        "the refusal names the id: {}",
+        stderr(&out)
+    );
+    assert!(
+        !marker.exists(),
+        "a server was started for a session that was never going to open"
+    );
+}
+
+/// `#1557`: a column is padded in cells, and padded before the name is coloured. `{:<width$}`
+/// measured the escape sequences a styled name carries, so on a terminal no row was padded at all
+/// and every row put SOURCE wherever its own name happened to end.
+///
+/// The trigger the audit names — a wide job, tool or MCP name — cannot happen: all three are
+/// validated to `[A-Za-z0-9_-]`, because each names a file or a directory. What is reachable is the
+/// coloured spelling of the same defect, and the padding rule that fixes it is the same one.
+#[cfg(unix)]
+#[test]
+fn a_coloured_server_name_still_leaves_the_column_where_it_belongs() {
+    use std::os::unix::io::FromRawFd;
+
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[[mcp]]\nname = \"s\"\ncommand = \"/nonexistent/a\"\n\n\
+         [[mcp]]\nname = \"longer\"\ncommand = \"/nonexistent/b\"\n",
+    );
+
+    // A pty, because colour is off in a pipe — and with colour off the padding is never asked to
+    // see past an escape sequence, which is the whole of what this pins.
+    let (master, slave) = pty();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["mcp", "list"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TERM", "xterm-256color")
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .stdin(Stdio::null())
+        .stdout(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .stderr(unsafe { Stdio::from_raw_fd(libc::dup(slave)) })
+        .spawn()
+        .unwrap();
+    // SAFETY: each `Stdio` above owns a duplicate; this descriptor is ours alone.
+    unsafe { libc::close(slave) };
+    let status = child.wait().unwrap();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        // SAFETY: one read into a buffer of the length given, on the master side this test owns.
+        let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut _, buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n as usize]);
+    }
+    // SAFETY: the master side is closed once, after this test is done reading it.
+    unsafe { libc::close(master) };
+
+    assert!(status.success(), "{status:?}");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(
+        text.contains('\u{1b}'),
+        "no colour reached the pty, so nothing was proved: {text:?}"
+    );
+    let visible: Vec<String> = text.lines().map(without_escapes).collect();
+    let header = visible
+        .iter()
+        .find(|line| line.contains("NAME"))
+        .expect("a header row");
+    let column = header.find("SOURCE").unwrap();
+    let rows: Vec<&String> = visible
+        .iter()
+        .filter(|line| line.contains("config:mcp:"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{visible:?}");
+    for row in rows {
+        assert_eq!(
+            row.find("config:mcp:"),
+            Some(column),
+            "the SOURCE column moved on this row: {row:?}"
+        );
+    }
+}
+
+/// The visible text of a line: what a terminal would draw, with its colour sequences removed.
+fn without_escapes(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // One CSI sequence: `ESC [`, then parameters, then a final byte that ends it.
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The CLI with a provider that answers on nobody's port: enough to get past config loading and to
+/// the code a test is about, without a model to talk to.
+fn run_behind_a_dead_provider(home: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
 /// Spawn the CLI with a mock provider that accepts the request and then never answers, so
 /// the run stays in the model call. Returns the base URL, a receiver that fires once the
 /// request arrived, and the server thread.
