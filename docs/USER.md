@@ -5615,8 +5615,9 @@ menu; only typing a single `/` does. The letters `j` and `k` are typed like any 
 list, not a mode with motions, and eating them made `/tasks` impossible to type. The menu does not
 open over an approval or the session list.
 
-Commands are the same in the plain REPL except that `/clear`, `/resume` and `/model` are
-only here (see [The REPL](#the-repl)).
+Commands are the same in the plain REPL except for the seven it does not carry: `/clear`,
+`/resume`, `/model`, `/stop`, `/activity`, `/cancel` and `/route` are only here (see
+[The REPL](#the-repl)); `/help` in the REPL lists what it does have.
 
 **When it is not a terminal**, or with `--plain`, you get the line-based REPL instead: the
 same panel and readout, but printed above the prompt rather than painted. Piping the agent
