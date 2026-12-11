@@ -4277,18 +4277,21 @@ impl Agent {
         // never into the transcript — it describes the turn, not the conversation. Taken once, so a
         // second iteration of the loop cannot merge it twice.
         let recalled = self.take_recall(session_id);
-        let recalled_facts = recalled.as_ref().map(Vec::len).unwrap_or(0);
+        // `#1540`: the count every surface shows is what `render_recall` kept, not what the bank
+        // returned — the budget holds some back, and a line saying "recalled 9" over a block of
+        // three describes a prompt the model never saw.
+        let mut recalled_shown = 0;
         let base_prompt = match &recalled {
-            Some(facts) => format!(
-                "{}\n\n{}",
-                self.system_prompt,
-                crate::memory_bank::render_recall(facts, self.recall.tokens)
-            ),
+            Some(facts) => {
+                let (block, shown) = crate::memory_bank::render_recall(facts, self.recall.tokens);
+                recalled_shown = shown;
+                format!("{}\n\n{}", self.system_prompt, block)
+            }
             None => self.system_prompt.clone(),
         };
-        if recalled_facts > 0 && self.recall.indicator {
+        if recalled_shown > 0 && self.recall.indicator {
             on_event(AgentEvent::Recalled {
-                facts: recalled_facts,
+                facts: recalled_shown,
             });
         }
         let system = Message::system(&base_prompt);
