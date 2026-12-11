@@ -387,6 +387,11 @@ impl ChildApprover<'_> {
             format!("[subagent on {}] {}", self.route, call.summary),
             call.args.clone(),
         )
+        // `#1534`: `dispatch_scoped` resolves what the filesystem says about the paths a call
+        // names (`#1112`) and the gate and the judge read it from here. Rebuilding the `Pending`
+        // without them left a judge inside a subagent unable to contradict a refusal about a file
+        // it knew nothing about.
+        .with_facts(call.facts.clone())
     }
 
     /// `Defer` means "nobody has answered yet" and a child's call has nowhere to wait (#866): the
@@ -2591,5 +2596,42 @@ for line in sys.stdin:
         );
         let none = describe_children(&[run("big", None, None, 1, false)]).unwrap();
         assert!(none.contains("tokens not reported by the server"), "{none}");
+    }
+
+    /// `#1534`: `dispatch_scoped` resolves what the filesystem says about the paths a call names
+    /// and hands it to the gate and the judge in `Pending::facts`. The `Pending` rebuilt for a
+    /// child dropped them, so inside a subagent a judge could not contradict a refusal about a
+    /// file it had no facts for.
+    #[test]
+    fn a_childs_approval_request_keeps_the_facts_the_parent_resolved() {
+        struct Allow;
+
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for Allow {
+            async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+                crate::approvals::Decision::Allow
+            }
+        }
+
+        let inner = Allow;
+        let child = ChildApprover {
+            inner: &inner,
+            route: "writer",
+        };
+        let parent = crate::approvals::Pending::new(
+            "call-1",
+            "write_file",
+            "write notes.md".to_string(),
+            "{}".to_string(),
+        )
+        .with_facts(vec![
+            "notes.md: not there yet, inside the workspace".to_string()
+        ]);
+        let marked = child.marked(&parent);
+        assert_eq!(marked.summary, "[subagent on writer] write notes.md");
+        assert_eq!(
+            marked.facts, parent.facts,
+            "the facts travel with the request"
+        );
     }
 }
