@@ -996,40 +996,6 @@ impl AppState {
         self
     }
 
-    /// The agent a session's turn runs on (`#509`).
-    ///
-    /// A session whose `origin` is `bot:<name>` runs on that bot's own agent — its instructions,
-    /// its memory, its skills — and every other session runs on the dashboard's. This is the whole
-    /// of the send path: the row decides, so a transcript opened from the Bots tab is that bot's
-    /// conversation whether it was opened there or by id.
-    pub(crate) fn agent_for(
-        &self,
-        session: &str,
-    ) -> std::result::Result<Option<Arc<Agent>>, String> {
-        // No id means no row to read: the dashboard's own agent, which is the ordinary case for a
-        // turn that has not been given a session yet. Anything else that goes wrong is reported,
-        // because folding it into "this session has no origin" runs a bot's conversation on the
-        // person's agent with the person's instructions and tools (`#850`).
-        if session.is_empty() {
-            return Ok(self.agent());
-        }
-        let origin = self
-            .store
-            .origin(session)
-            .map_err(|e| format!("could not read the origin of session {session}: {e}"))?;
-        let Some(name) = origin.as_deref().and_then(|o| o.strip_prefix("bot:")) else {
-            return Ok(self.agent());
-        };
-        let bots = self.bots();
-        match bots.agent(name) {
-            Some(Ok(agent)) => Ok(Some(Arc::clone(agent))),
-            Some(Err(why)) => Err(format!("bot `{name}` cannot run: {why}")),
-            None => Err(format!(
-                "this session belongs to bot `{name}`, which is no longer declared in `[bots]`"
-            )),
-        }
-    }
-
     /// Claim a session's loop tick for this process. `false` when another sweep already has it.
     pub fn claim_tick(&self, session: &str) -> bool {
         self.ticking
@@ -2102,7 +2068,7 @@ async fn index(
     // filter asks the server for the rest (`#240`).
     // A store that cannot be read is that sentence on the page (`#775`): `unwrap_or_default()`
     // turned a locked or corrupt store into "no sessions", which reads as "everything is gone".
-    let (listed, store_error) = match blocking(move || store.list()).await {
+    let (listed, store_error) = match blocking(move || store.list_all()).await {
         Some(Ok(list)) => (list, None),
         Some(Err(e)) => (
             Vec::new(),
@@ -2564,9 +2530,9 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
     let all = list.archived.unwrap_or(0) != 0;
     let Some(listed) = blocking(move || {
         if all {
-            store.list_with_archived()
+            store.list_all_with_archived()
         } else {
-            store.list()
+            store.list_all()
         }
     })
     .await
@@ -2589,6 +2555,9 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                         // knows it. Null for a session that has never finished a turn, which the
                         // page draws as `--` rather than as a zero.
                         "cost": s.cost,
+                        // `#1494`: where the row came from, so the sidebar can badge a lane's
+                        // conversation instead of filtering it out. `native` needs no badge.
+                        "origin": s.origin,
                         "subagent": s.subagent().map(|o| json!({"parent": o.parent, "route": o.route})),
                     })
                 })
@@ -7836,8 +7805,15 @@ async fn chat(
                     return Err(error(StatusCode::BAD_REQUEST, e.to_string()));
                 }
             }
-            let answer =
-                verb::serve(&st, Front::Web, command, arg, req.session_id.as_deref()).await;
+            let answer = verb::serve(
+                &st,
+                Front::Web,
+                command,
+                arg,
+                req.session_id.as_deref(),
+                None,
+            )
+            .await;
             return Ok(notice_stream(answer));
         }
         Parsed::Elsewhere(command) => {
@@ -7890,14 +7866,14 @@ async fn chat(
     let (message, pictures) = compose_turn(&st, &req.message, &req.attachments, &session_id)
         .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
-    // `#509`: the row decides which agent answers. A session whose `origin` is `bot:<name>` runs
-    // on that bot's agent — its instructions, its own memory file, the skills it declared — and
-    // every other session runs on the dashboard's own. The page sends no second field: the
-    // transcript opened from the Bots tab is the same transcript opened by id.
-    let agent = match st.agent_for(&session_id) {
-        Ok(Some(agent)) => agent,
-        Ok(None) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st))),
-        Err(why) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, why)),
+    // `#1494`, reversing `#509` on purpose: **the front decides who answers**, and `origin` is
+    // provenance — who wrote the row, not who may continue it. This is the dashboard, so the
+    // dashboard's agent answers, whichever transcript the person opened; a row a lane wrote still
+    // says so in the sidebar (`origin` draws the badge) and the Bots tab still groups by it. The
+    // other half of the same rule is the lane, which always answers on its own bot's agent.
+    let agent = match st.agent() {
+        Some(agent) => agent,
+        None => return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st))),
     };
 
     let Some(permit) = st.try_chat_slot() else {
@@ -17809,26 +17785,18 @@ mod tests {
         );
     }
 
+    /// `#1494`: there is no origin lookup left on the answering path, so an id nothing can parse is
+    /// no longer a way to lose a turn — the dashboard answers on its own agent whatever the row id
+    /// looks like. (`#850`'s guard was about a *lookup* failing; the lookup is gone.)
     #[test]
-    fn a_failed_origin_lookup_is_an_error_and_not_the_human_agent() {
+    fn an_odd_session_id_still_gets_the_dashboards_agent() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path(), true);
-        // `#850`: a lookup that could not answer used to be folded into "this session has no
-        // origin", which runs the turn on the person's own agent with the person's instructions
-        // and tools. A malformed id is the one reachable way to make `origin` fail without
-        // breaking the file underneath it.
-        let got = st.agent_for("has/a/slash");
-        assert!(got.is_err(), "the failure is reported, not swallowed");
-        let said = got.err().unwrap_or_default();
-        assert!(said.contains("origin"), "{said}");
-
-        // No id at all is not a failure: a turn that has not been given a session yet runs on the
-        // dashboard's agent, and an unknown-but-well-formed id reads as no origin.
-        for session in ["", "an-unknown-session"] {
-            let picked = st.agent_for(session).expect("the dashboard's agent");
+        for session in ["", "an-unknown-session", "has/a/slash"] {
+            let picked = st.agent().expect("the dashboard's agent");
             assert!(
-                picked.is_some(),
-                "`{session:?}` fell back to the dashboard's agent"
+                !picked.system_prompt().is_empty(),
+                "`{session:?}` has no agent to answer on"
             );
         }
     }
@@ -19496,7 +19464,8 @@ adapter = "telegram"
             "the row the send path reads its identity from"
         );
 
-        // The human's own list does not carry it — the promise the Sessions tab is built on.
+        // `#1494`, reversing `#509`: the sidebar carries it now, badged — a conversation held on a
+        // phone is one a person can open where they read their own.
         let mine = body_text(
             app.clone()
                 .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
@@ -19505,8 +19474,12 @@ adapter = "telegram"
         )
         .await;
         assert!(
-            !mine.contains(&id),
-            "a bot's conversation reached the sidebar: {mine}"
+            mine.contains(&id),
+            "a lane's conversation is missing from the sidebar: {mine}"
+        );
+        assert!(
+            mine.contains("bot:nox"),
+            "the row does not say where it came from: {mine}"
         );
 
         // And the bot itself has an agent with its own prompt, which is what makes the turn run
@@ -19516,12 +19489,13 @@ adapter = "telegram"
         assert!(agent.system_prompt().contains("you are nox"));
     }
 
-    /// `#573`: every path that runs a turn asks the same question the send path asks — whose
-    /// conversation is this? A background tick, a goal's continuation and `/compress` used to
-    /// take `st.agent`, which put a bot's `/loop` under the human's instructions, memory and
-    /// skills. `agent_for` is the one answer they all read now.
+    /// `#1494`, reversing `#573`/`#509` on purpose: **the front decides who answers**, and `origin`
+    /// is provenance. A `bot:<name>` row opened in the dashboard runs on the dashboard's agent — its
+    /// instructions, its memory, its skills — while the row keeps saying `bot:nox` so the sidebar
+    /// and the Bots tab can still show where it came from. The lane is the other half of the rule:
+    /// it always answers on its bot's agent, whichever row its pointer names.
     #[tokio::test]
-    async fn a_bot_session_runs_on_the_bots_agent_on_every_path() {
+    async fn a_lane_row_in_the_dashboard_runs_on_the_dashboards_agent() {
         let dir = tempfile::tempdir().unwrap();
         let (st, _) = bot_state(dir.path());
         let app = router(st.clone());
@@ -19546,51 +19520,47 @@ adapter = "telegram"
 
         let bots = st.bots();
         let bot = bots.agent("nox").unwrap().as_ref().unwrap();
-        let agent = st.agent_for(&id).unwrap().expect("a session's agent");
-        assert!(
-            std::sync::Arc::ptr_eq(&agent, bot),
-            "the bot's conversation would run on another agent"
-        );
-        assert!(
-            agent.system_prompt().contains("you are nox"),
-            "the turn would run under the dashboard's instructions: {}",
-            agent.system_prompt()
-        );
-
-        // A session the human owns, and an id with no row at all, both answer with the
-        // dashboard's agent — the fallback must not swallow the ordinary case.
         let own = st.agent().expect("the dashboard's own agent");
-        for session in ["an-unknown-session", ""] {
-            let picked = st
-                .agent_for(session)
-                .unwrap()
-                .expect("the dashboard's agent");
-            assert!(
-                std::sync::Arc::ptr_eq(&picked, &own),
-                "`{session}` did not fall back to the dashboard's agent"
-            );
-        }
 
-        // `/compress` is answered by that same agent, so the row says what happened instead of
-        // refusing or compacting the human's context.
+        // `/compress` is answered by the front's agent, so the row says what happened instead of
+        // refusing or compacting the bot's context from the dashboard.
         let answered = crate::verb::serve(
             &st,
             Front::Web,
             eclipse_core::commands::lookup("/compress").expect("the command is in the table"),
             "",
             Some(&id),
+            None,
         )
         .await;
         assert!(!answered.refused, "{}", answered.text);
         assert!(answered.text.contains("compacting"), "{}", answered.text);
         assert!(
-            bot.compaction_armed(),
-            "`/compress` in the bot's conversation did not arm the bot's agent"
+            own.compaction_armed(),
+            "`/compress` in the dashboard did not arm the dashboard's agent"
         );
         assert!(
-            !own.compaction_armed(),
-            "the bot's `/compress` armed the human's agent — the context it compacts is not its own"
+            !bot.compaction_armed(),
+            "the dashboard's `/compress` armed the bot's agent — the front decides, not the row"
         );
+
+        // The same verb handed the lane's bot arms the bot's agent instead: the rule is the front,
+        // and both halves of it are one function.
+        let answered = crate::verb::serve(
+            &st,
+            Front::Telegram,
+            eclipse_core::commands::lookup("/compress").expect("the command is in the table"),
+            "",
+            Some(&id),
+            Some("nox"),
+        )
+        .await;
+        assert!(!answered.refused, "{}", answered.text);
+        assert!(
+            bot.compaction_armed(),
+            "the lane's `/compress` did not arm its own bot's agent"
+        );
+        assert!(bot.system_prompt().contains("you are nox"));
     }
 
     #[tokio::test]

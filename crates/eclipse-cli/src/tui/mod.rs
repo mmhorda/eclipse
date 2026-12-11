@@ -1363,13 +1363,18 @@ fn ask_sessions(l: &Loop, app: &mut App) {
     l.handle.spawn(async move {
         let listed = agent
             .store()
-            .list()
+            // `#1494`: a lane's conversation is in the list a person picks from, badged — the
+            // picker is how you reach one from the terminal.
+            .list_all()
             .map(|infos| {
                 infos
                     .into_iter()
                     .map(|s| {
-                        // A child shows what it is; the title still wins when there is one.
-                        let preview = if s.subagent().is_some() {
+                        // A child shows what it is, and so does a lane's conversation (`#1494`):
+                        // `[bot · nox]` is the badge that says whose row it is, drawn from the same
+                        // `tagged_label` the other two fronts read. The title still wins when there
+                        // is one.
+                        let preview = if s.subagent().is_some() || s.is_bot() {
                             s.tagged_label()
                         } else {
                             s.preview

@@ -5281,29 +5281,33 @@ async fn real_main() -> Result<()> {
             match action {
                 SessionsCmd::List { archived } => {
                     // `--archived` is the same listing with the filed-away rows back in it, marked:
-                    // a second method would be a second ordering rule (`#240`).
+                    // a second method would be a second ordering rule (`#240`). `#1494`: a lane's
+                    // conversation is one of these rows, badged rather than filtered out.
                     let list = if *archived {
-                        store.list_with_archived()?
+                        store.list_all_with_archived()?
                     } else {
-                        store.list()?
+                        store.list_all()?
                     };
                     if list.is_empty() {
                         println!("no sessions in {}", store.dir().display());
                     }
                     for s in list {
-                        // A child is listed, and says whose it is: it is not a conversation.
-                        let origin = s
-                            .subagent()
-                            .map(|o| {
-                                format!(
-                                    "{} ",
-                                    style.amber(&format!(
-                                        "[subagent of {} \u{b7} {}]",
-                                        o.parent, o.route
-                                    ))
-                                )
-                            })
-                            .unwrap_or_default();
+                        // A child is listed, and says whose it is: it is not a conversation. Neither
+                        // is a lane's row a person's own, and it says so in the same bracket
+                        // (`#1494`) — the badge the dashboard and the picker draw.
+                        let origin = if let Some(o) = s.subagent() {
+                            format!(
+                                "{} ",
+                                style.amber(&format!(
+                                    "[subagent of {} \u{b7} {}]",
+                                    o.parent, o.route
+                                ))
+                            )
+                        } else if let Some(name) = s.bot() {
+                            format!("{} ", style.amber(&format!("[bot \u{b7} {name}]")))
+                        } else {
+                            String::new()
+                        };
                         // Pinned sessions come first and say so, so the order is explained
                         // rather than looking like a bug in the timestamps.
                         let pin = if s.pinned {

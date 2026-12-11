@@ -95,30 +95,23 @@ async fn sweep_goals(st: &Shared) {
 /// One goal turn: the run, and nothing else — the judge happens inside the runtime, at the end of
 /// the run, so a goal's next turn is decided by the same code whichever front started it.
 ///
-/// `#573`: the agent comes from the session's origin, not from the dashboard. A `/goal` in a
-/// `bot:<name>` conversation is that bot's continuation, and running it on the human's agent handed
-/// it the human's instructions, memory and skills — the isolation `#509` exists to provide.
+/// `#1494`, reversing `#573` on purpose: a loop or a goal is **the dashboard's** scheduler, so its
+/// turns run on the dashboard's agent whichever `origin` the row carries. `origin` is who wrote the
+/// transcript, not who continues it — the front decides, and this front is the dashboard. A
+/// `bot:<name>` row is still readable here, and the lane still answers its own turns on the bot's.
 async fn goal_turn(st: Shared, session: &str, prompt: &str) {
-    let agent = match st.agent_for(session) {
-        Ok(Some(agent)) => agent,
+    let agent = match st.agent() {
+        Some(agent) => agent,
         // `#1435`: the same early return the tick had, with the same consequence — the goal kept
         // `wants_turn()` true with `turns` untouched, so the sweeper claimed the session again five
         // seconds later, for ever. A turn the goal cannot spend is a turn it has spent.
-        Ok(None) => {
+        None => {
             record_goal_failure(
                 &st,
                 session,
                 "this session has no agent to run the turn on".into(),
             )
             .await;
-            return;
-        }
-        Err(why) => {
-            // No `tracing` in this crate: the server's own voice is stderr, as in startup.rs. This
-            // is the case an operator has to see — a bot that is no longer declared cannot run
-            // the goal it left behind, and a silent return would look like a working timer.
-            eprintln!("goal turn not run: {why}");
-            record_goal_failure(&st, session, why).await;
             return;
         }
     };
@@ -239,16 +232,15 @@ async fn sweep_loops(st: &Shared) {
 /// One tick: probe, run, record.
 async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
     let session = state.session.clone();
-    // `#573`: a loop's turns belong to the session's own agent. A loop started in a
-    // `bot:<name>` conversation used to tick on the human's agent, which is the isolation hole
-    // `#509` closes everywhere else.
-    let agent = match st.agent_for(&session) {
-        Ok(Some(agent)) => agent,
+    // `#1494`: a loop is the dashboard's scheduler, so its turns run on the dashboard's agent
+    // whichever `origin` the row carries — the front decides, and this front is the dashboard.
+    let agent = match st.agent() {
+        Some(agent) => agent,
         // `#1435`: a loop whose agent cannot be resolved is not a loop that keeps ticking. The
         // record used to be left untouched, so `next_due_ms` stayed in the past and the sweeper
         // fired the same loop on every pass — one `eprintln` per five seconds for the life of the
         // process, with the row still saying `Running` and a due time already gone.
-        Ok(None) => {
+        None => {
             record_unrun(
                 root,
                 state,
@@ -256,11 +248,6 @@ async fn tick(st: Shared, root: PathBuf, mut state: State, now: i64) {
                 "this session has no agent to run the tick on".into(),
             )
             .await;
-            return;
-        }
-        Err(why) => {
-            eprintln!("loop tick not run for {session}: {why}");
-            record_unrun(root, state, now, why).await;
             return;
         }
     };
@@ -485,13 +472,24 @@ mod tests {
     /// `next_due_ms` stayed in the past and the sweeper fired the same loop on every pass — one
     /// `eprintln` per five seconds for the life of the process, with the row still saying `Running`
     /// and a due time already gone.
+    ///
+    /// `#1494` moved the case, not the rule: the front decides, so a `bot:` row is no longer the way
+    /// to have no agent. An install with no provider configured is — there is nothing for the tick
+    /// to run on at all.
     #[tokio::test]
     async fn a_tick_whose_agent_is_gone_re_arms_instead_of_firing_for_ever() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
-        let st = dashboard(&root, std::time::Duration::ZERO);
-        // A `bot:<name>` conversation whose bot is no longer in `[bots]`: `agent_for` answers `Err`.
-        st.store.begin_bot("bot-conv-1", "ghost").unwrap();
+        let store = SessionStore::new(root.join("sessions"));
+        let st: Shared = Arc::new(AppState::new(
+            None,
+            store.clone(),
+            "stub-model".into(),
+            None,
+            "0123456789abcdef0123456789abcdef".into(),
+            std::time::Duration::from_secs(3_600),
+        ));
+        store.begin_bot("bot-conv-1", "ghost").unwrap();
         let now = eclipse_core::session::now_ms() as i64;
         let state = due("bot-conv-1", now);
         loops::save(&root, &state).unwrap();
@@ -507,11 +505,6 @@ mod tests {
             stored.next_due_ms > now,
             "the record was not re-armed, so the next sweep fires it again: {} <= {now}",
             stored.next_due_ms
-        );
-        let note = stored.note.as_deref().unwrap_or_default();
-        assert!(
-            note.contains("no longer declared"),
-            "the row has to say what is wrong: {note}"
         );
     }
 

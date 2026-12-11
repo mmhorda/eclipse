@@ -2104,6 +2104,10 @@ directory outside the workspace `write_file` may write.
   that predicate satisfied (`archived = 0 OR ?1`), which is what `sessions list --archived`,
   `GET /api/sessions?archived=1` and the page's `show archived` filter call. One statement, one
   ordering rule, two callers — a second query would be a second order to keep in step.
+  `list_all()`/`list_all_with_archived()` are the same pair with `include_bots` set (`#1494`):
+  a lane's conversation is one a person can open, so `sessions list`, the `/resume` picker and
+  the sidebar read those, and every row says where it came from through `SessionInfo::tagged_label`
+  (`[bot · nox]`, `[subagent · route]`, `[flare · run/n]`) — a badge, not a filter.
 - **`pinned` is a column, not a title prefix or a sidecar**: it survives a rename, a title that
   is never set, and a delete of every other file. It is `INTEGER NOT NULL DEFAULT 0`, and
   `Db::open` adds it with a `PRAGMA table_info`-guarded `ALTER TABLE` — `CREATE TABLE IF NOT

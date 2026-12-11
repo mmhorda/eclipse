@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Changed
+
+- **The front decides who answers; `origin` is provenance.** This reverses `#509` on purpose
+  (`#1494`). A `bot:<name>` row opened in the dashboard now runs on the dashboard's agent — its
+  instructions, memory file and skills — and a `native` row continued from Telegram runs on that
+  bot's, because a conversation is continued by the front it is continued from, not by whoever
+  happened to write its first message. The row still records where it came from: `sessions list`,
+  the `/resume` picker and the dashboard sidebar now include a lane's conversations, badged
+  `[bot · nox]` instead of hidden, and the Bots tab still groups by `origin`. The consequence to
+  know about: a `bot:` conversation read in the dashboard answers with the dashboard's
+  instructions, and its `/model` and `/compress` act on the dashboard's agent.
+
 ### Added
 
 - `(bot, chat) → session id`: the Telegram lane holds a pointer per conversation instead of deriving

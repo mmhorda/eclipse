@@ -2654,7 +2654,10 @@
   // person typed, and it is never markup.
   function labelOf(s) {
     const child = s.subagent ? '[subagent · ' + s.subagent.route + '] ' : '';
-    return child + (s.title || s.preview || s.id);
+    // `#1494`: a conversation a lane holds says whose it is, in the same bracket the terminal's
+    // `sessions list` and the picker draw. `origin` is provenance, not ownership.
+    const lane = s.origin && s.origin.indexOf('bot:') === 0 ? '[bot · ' + s.origin.slice(4) + '] ' : '';
+    return child + lane + (s.title || s.preview || s.id);
   }
 
   function sessionRow(s) {

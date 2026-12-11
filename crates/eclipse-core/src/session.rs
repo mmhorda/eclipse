@@ -3041,6 +3041,21 @@ impl SessionStore {
         })
     }
 
+    /// The human's list with the lanes' conversations in it (`#1494`): what `sessions list`, the
+    /// TUI `/resume` picker and the dashboard sidebar read now that a conversation held on a phone
+    /// is one a person can open. The origin is drawn as a badge rather than filtered out — `#509`
+    /// hid these to keep a bot's traffic out of a person's list, and a conversation you had with
+    /// your own bot is your traffic.
+    pub fn list_all(&self) -> Result<Vec<SessionInfo>> {
+        self.list_rows(false, true)
+    }
+
+    /// [`list_all`](Self::list_all) with the filed-away rows back in it, marked: the same pair
+    /// `list`/`list_with_archived` makes for the human's list.
+    pub fn list_all_with_archived(&self) -> Result<Vec<SessionInfo>> {
+        self.list_rows(true, true)
+    }
+
     /// Full-text search over the stored messages, newest first.
     ///
     /// Uses SQLite's FTS5 when the bundled library has it and `LIKE` when it does not — both are
@@ -6446,6 +6461,33 @@ mod tests {
             "another bot's is not either"
         );
         assert!(!store.owns_bot_row("nox", "1796000000000-4242-0"));
+    }
+
+    /// `#1494`: the human's list carries a lane's conversation now — badged, not filtered — while
+    /// `list()` keeps the old answer for the callers that still want it (the Bots tab's grouping,
+    /// `--continue`).
+    #[test]
+    fn the_humans_list_carries_a_lanes_conversation_with_its_badge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store.append(&mine, &Message::user("mine")).unwrap();
+        let theirs = store.bot_session("nox").unwrap();
+        store.append(&theirs, &Message::user("the lane's")).unwrap();
+
+        let listed = store.list_all().unwrap();
+        assert_eq!(listed.len(), 2, "the lane's row is in the list: {listed:?}");
+        let row = listed
+            .iter()
+            .find(|s| s.id == theirs)
+            .expect("the lane's row");
+        assert_eq!(row.tagged_label(), "[bot \u{b7} nox] the lane's");
+
+        assert_eq!(
+            store.list().unwrap().len(),
+            1,
+            "`list()` is the old answer, for the callers that still ask for it"
+        );
     }
 
     #[test]
