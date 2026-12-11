@@ -3953,17 +3953,27 @@ async fn choose_reasoning(
 /// Turn the dial — the body of `POST /api/reasoning`, and what `/reasoning <level>` in the composer
 /// runs (`#254`, `#275`). `None` is `clear_session`: "back to the file".
 ///
-/// Refuses a level this route cannot take with the policy's own sentence, because a clamp reported
-/// as a success is the failure mode the menu exists to prevent.
+/// This front's agent; the lane resolves its own and calls [`apply_reasoning_on`] (`#1525`).
 pub(crate) async fn apply_reasoning(
     st: &AppState,
     level: Option<String>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    use eclipse_core::provider::Reasoning;
-    use eclipse_core::reasoning::Wire;
     let Some(agent) = st.agent() else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
     };
+    apply_reasoning_on(&agent, level)
+}
+
+/// Turn `agent`'s dial, whichever front handed it over (`#1525`).
+///
+/// Refuses a level this route cannot take with the policy's own sentence, because a clamp reported
+/// as a success is the failure mode the menu exists to prevent.
+pub(crate) fn apply_reasoning_on(
+    agent: &Agent,
+    level: Option<String>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    use eclipse_core::provider::Reasoning;
+    use eclipse_core::reasoning::Wire;
     match level {
         Some(level) => {
             let level = level.trim().to_lowercase();
@@ -4022,7 +4032,7 @@ pub(crate) async fn apply_reasoning(
         }
         None => agent.reasoning().clear_session(),
     }
-    Ok(reasoning_json(&agent))
+    Ok(reasoning_json(agent))
 }
 
 async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
