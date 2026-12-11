@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 18;
+pub const CONFIG_VERSION: u32 = 19;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1910,7 +1910,7 @@ impl FlaresConfig {
 /// the list, with the agent's ordinary prompt. What each key overrides is *only* that bot's run —
 /// the instructions are added to the system prompt rather than replacing it, and nothing here
 /// changes what the human's own sessions see.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BotConfig {
     /// The file this bot's instructions are read from, relative to this profile's directory
@@ -1941,10 +1941,35 @@ pub struct BotConfig {
     /// the owner's model budget and ran the bot's allow-policy tools. A bot that answers in a
     /// group needs that group's (negative) id here as well.
     pub allowed_chats: Vec<i64>,
+    /// Whether this bot puts a reaction on the message it answers (`#1487`). On by default.
+    ///
+    /// A reaction costs no message, no notification and no scroll, and it is the only thing on
+    /// this lane that says *it landed* while a turn with a 5–28 s memory write in it is still
+    /// running. The switch exists because a reaction lands on **a person's own message**, which is
+    /// not quite the consent `allowed_chats` gives: a chat can want answers and no marks.
+    pub reactions: bool,
     /// Deliberately rejected by [`Config::validate_bots`]: bot tokens live in `.env` only, never
     /// in `config.toml`.
     #[serde(default, skip_serializing)]
     pub(crate) token: Option<String>,
+}
+
+/// A bot that declares nothing is still a bot — and it reacts, because [`BotConfig::reactions`]
+/// is on unless the file says otherwise. Written out rather than derived for that one `true`
+/// (`#[serde(default)]` on the struct fills every absent key from this).
+impl Default for BotConfig {
+    fn default() -> Self {
+        Self {
+            instructions: None,
+            skills: None,
+            memory: None,
+            adapter: None,
+            token_env: None,
+            allowed_chats: Vec::new(),
+            reactions: true,
+            token: None,
+        }
+    }
 }
 
 /// The adapters this build can actually drive (`#509`). A name that is not here is reported by
@@ -2099,6 +2124,22 @@ pub struct MemoryConfig {
     /// How long one bank call may take. A bank that is down must cost this much and no more;
     /// `reflect` asks the bank to run a model, so it gets at least 120 s whatever this says.
     pub bank_timeout_secs: u64,
+    /// Whether every turn starts with what the bank already knows about the last message (`#1486`).
+    ///
+    /// Off by default, and deliberately: consulting a bank on every turn is a decision about what
+    /// goes into the prompt, not a courtesy. The recall is paid for in the background at the end
+    /// of the previous turn, so the turn that reads it waits for nothing — which is also why the
+    /// line it draws describes the *previous* message (see `bank_recall_indicator`).
+    pub bank_recall: bool,
+    /// What one per-turn recall may spend, in tokens. Its own number, not
+    /// [`MemoryConfig::bank_budget_tokens`]: a retain hands a whole transcript over once, while a
+    /// recall puts facts into a live prompt where they compete with the window and the verbatim
+    /// tail — the two want to move independently.
+    pub bank_recall_tokens: usize,
+    /// Whether the turn says that it was recalled for (`🧠 recalled N memories`), on every front.
+    /// The display is separate from the behaviour, so a chat that wants the facts without the line
+    /// can have them, and a quiet line costs nothing to put back.
+    pub bank_recall_indicator: bool,
 }
 
 impl Default for MemoryConfig {
@@ -2111,6 +2152,9 @@ impl Default for MemoryConfig {
             bank_allow_cloud: false,
             bank_retain: RetainWhen::Off,
             bank_timeout_secs: crate::memory_bank::DEFAULT_TIMEOUT_SECS,
+            bank_recall: false,
+            bank_recall_tokens: crate::memory_bank::DEFAULT_RECALL_TOKENS,
+            bank_recall_indicator: true,
         }
     }
 }
@@ -2161,6 +2205,17 @@ impl MemoryConfig {
                 return Err(Error::Config(
                     "memory.bank_retain = \"settled\" needs memory.backend = \"hindsight\": the \
                      file backend has no bank to hand a finished run's transcript to"
+                        .into(),
+                ));
+            }
+            // `#1486`: the same refusal for the other direction. A recall setting with no bank
+            // would be accepted and silently do nothing, which reads on every surface as a bank
+            // that never has anything to say.
+            if self.bank_recall {
+                return Err(Error::Config(
+                    "memory.bank_recall needs memory.backend = \"hindsight\": the file backend \
+                     builds no bank, so there is nothing to recall from — set the backend and a \
+                     bank_url, or leave this off"
                         .into(),
                 ));
             }
@@ -2248,6 +2303,16 @@ impl MemoryConfig {
                  floor and {} is the default",
                 self.bank_budget_tokens,
                 crate::memory_bank::DEFAULT_BUDGET_TOKENS
+            )));
+        }
+        // `#1486`: a recall that may spend nothing is a recall that puts nothing in the prompt, and
+        // the same floor the tool's own budget gets is the honest one.
+        if self.bank_recall && self.bank_recall_tokens < 64 {
+            return Err(Error::Config(format!(
+                "memory.bank_recall_tokens: {} is too small for a recall to put in a prompt; 64 is \
+                 the floor and {} is the default",
+                self.bank_recall_tokens,
+                crate::memory_bank::DEFAULT_RECALL_TOKENS
             )));
         }
         if self.bank_timeout_secs == 0 {
@@ -5805,6 +5870,74 @@ model = "qwen-3.6-35b-a3b"
             .unwrap();
     }
 
+    /// `#1486`: a recall that could never fire is refused at load, the way `bank_retain` with a
+    /// file backend is — an accepted setting that can never do anything is the failure the
+    /// catalogue and `doctor` exist to catch.
+    #[test]
+    fn a_recall_that_could_never_fire_is_refused_by_name() {
+        let cfg =
+            Config::from_toml_str("[memory]\nbackend = \"file\"\nbank_recall = true\n").unwrap();
+        let err = cfg.memory.validate().unwrap_err().to_string();
+        assert!(err.contains("memory.bank_recall"), "{err}");
+        assert!(
+            err.contains("memory.backend") && err.contains("hindsight"),
+            "the sentence names the key that fixes it: {err}"
+        );
+
+        let err = Config::from_toml_str(
+            "[memory]\nbackend = \"hindsight\"\nbank_url = \"http://127.0.0.1:9177\"\n\
+             bank = \"hermes-default\"\nbank_recall = true\nbank_recall_tokens = 8\n",
+        )
+        .unwrap()
+        .memory
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("memory.bank_recall_tokens"),
+            "a budget too small for one fact is refused: {err}"
+        );
+    }
+
+    /// `#1486`: the recall knobs are settings too, and the two that matter are on unless the file
+    /// says otherwise — a person who has a bank and no opinion gets the facts, and the line that
+    /// says where they came from.
+    #[test]
+    fn the_recall_keys_are_settings_a_person_can_set() {
+        use crate::config::settings::set_in_text;
+        let cfg = Config::default();
+        assert!(
+            !cfg.memory.bank_recall,
+            "consulting a bank on every turn is a decision, not a default"
+        );
+        assert_eq!(
+            cfg.memory.bank_recall_tokens,
+            crate::memory_bank::DEFAULT_RECALL_TOKENS
+        );
+        assert!(cfg.memory.bank_recall_indicator);
+
+        let mut text = String::new();
+        // The backend first, because `bank_recall` on a file backend is refused — a key that could
+        // never fire is not a setting, it is a typo with consequences.
+        for (key, value) in [
+            (
+                "memory.bank_url",
+                toml::Value::String("http://127.0.0.1:9177".into()),
+            ),
+            ("memory.bank", toml::Value::String("hermes-default".into())),
+            ("memory.backend", toml::Value::String("hindsight".into())),
+            ("memory.bank_recall", toml::Value::Boolean(true)),
+            ("memory.bank_recall_tokens", toml::Value::Integer(400)),
+            ("memory.bank_recall_indicator", toml::Value::Boolean(false)),
+        ] {
+            text = set_in_text(&text, key, &value).expect("a settable key");
+        }
+        let cfg = Config::from_toml_str(&text).unwrap();
+        assert!(cfg.memory.bank_recall);
+        assert_eq!(cfg.memory.bank_recall_tokens, 400);
+        assert!(!cfg.memory.bank_recall_indicator);
+    }
+
     /// `#802`: the keys are settings, so `config set` finds them — flat scalars in `[memory]`, with
     /// `bank_` on the ones that belong to the bank, and the catalogue is derived from the struct.
     #[test]
@@ -6090,6 +6223,30 @@ total_iterations = 2
             !path.starts_with("/srv/notes"),
             "the absolute path is not a bot's memory: {}",
             path.display()
+        );
+    }
+
+    /// `#1487`: a bot marks the messages it answers unless the file says otherwise.
+    ///
+    /// The key is per bot rather than per lane because a bot is what has a token and a chat list —
+    /// and two bots can share one token, where "this one reacts, that one does not" has to be
+    /// sayable.
+    #[test]
+    fn a_bot_reacts_unless_the_file_says_otherwise() {
+        let declared = "[bots.nox]\nadapter = \"telegram\"\ntoken_env = \"NOX_TG_TOKEN\"\n\
+                        allowed_chats = [42]\n";
+        let cfg = Config::from_toml_str(declared).expect("a bot with no opinion loads");
+        assert!(
+            cfg.bots["nox"].reactions,
+            "an absent key must be on: a chat that says nothing wants the mark"
+        );
+        assert!(BotConfig::default().reactions);
+
+        let cfg = Config::from_toml_str(&format!("{declared}reactions = false\n"))
+            .expect("the switch loads");
+        assert!(
+            !cfg.bots["nox"].reactions,
+            "`reactions = false` was not read, so a chat that asked for no marks gets them"
         );
     }
 

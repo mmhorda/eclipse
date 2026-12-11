@@ -193,6 +193,21 @@ impl EventPrinter {
                 }
                 *state = PrintState::default();
             }
+            // `#1485`: nothing here. A REPL or a one-shot run prints the answer and is read for it;
+            // the retain's line belongs to a front that is still open when the bank answers, and
+            // this one has no status row to put it on. The store's record is `memory-retain.json`.
+            AgentEvent::Retain { .. } => {}
+            // `#1486`: the recall happened before the first request, so it is drawn where the run
+            // starts — a person watching a REPL should see the archive being consulted, and a
+            // piping caller wants it on the diagnostic stream with the tool calls, not in the
+            // answer it is about to capture.
+            AgentEvent::Recalled { facts } => {
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    style.dim(&format!("🧠 recalled {facts} memories"))
+                );
+            }
             // A printer writes the lines in order, so it needs no id (`#366`).
             AgentEvent::ToolCall {
                 name, arguments, ..

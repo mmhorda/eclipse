@@ -6,6 +6,58 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-11
+
+The session model changed shape, and one decision was reversed on purpose. A Telegram lane holds a
+pointer per chat (`(bot, chat) → session id`) instead of deriving the bot's single row, so a
+conversation started on one front is reachable from the others: `sessions list`, the `/resume` picker
+and the dashboard sidebar carry a lane's rows, badged `[bot · name]`. The reversal is **the front
+decides who answers** — `origin` becomes provenance — so a `bot:` transcript read in the dashboard
+runs on the dashboard's agent. The Bots tab follows it: `open` is `read`, and nothing there mints a
+conversation. `-s` with an id the store does not hold now refuses at boot instead of opening an empty
+session under a stranger's id.
+
+### Changed
+
+- **The front decides who answers; `origin` is provenance.** This reverses `#509` on purpose
+  (`#1494`). A `bot:<name>` row opened in the dashboard now runs on the dashboard's agent — its
+  instructions, memory file and skills — and a `native` row continued from Telegram runs on that
+  bot's, because a conversation is continued by the front it is continued from, not by whoever
+  happened to write its first message. The row still records where it came from: `sessions list`,
+  the `/resume` picker and the dashboard sidebar now include a lane's conversations, badged
+  `[bot · nox]` instead of hidden, and the Bots tab still groups by `origin`. The consequence to
+  know about: a `bot:` conversation read in the dashboard answers with the dashboard's
+  instructions, and its `/model` and `/compress` act on the dashboard's agent.
+
+- **The Bots tab's `open` is now `read`, and nothing in that pane creates a conversation** (`#1494`).
+  `POST /api/bots/<name>/open` returns the conversation the bot is on and `null` when it has none, so
+  a bot that has not spoken says where its first one comes from instead of being handed an empty row.
+  `clear` files the conversation away and leaves the next one to the lane, `rename` answers 409 when
+  there is nothing to name, and the button was relabelled because the dashboard answers what it
+  opens — the bot answers its own turns on its lane. The empty rows those open/clear cycles used to
+  leave behind are what made the pane read `0 msgs · 7 conversations`.
+
+### Added
+
+- `(bot, chat) → session id`: the Telegram lane holds a pointer per conversation instead of deriving
+  the bot's one row, so a chat can be moved onto a conversation the CLI or the dashboard wrote and
+  the next message continues that transcript. `/resume` on the lane answers a numbered list (`1..N`
+  of the stored conversations, with age, size and id) and `/resume <n|id>` moves this chat; the
+  pointer is written down, so it survives a restart, and a DM and a group with the same bot keep
+  their own. `/new` pointed at somebody else's conversation drops the pointer and archives nothing —
+  filing is only ever done to the lane's own `bot:<name>` row (`#1494`).
+
+### Fixed
+
+- `eclipse -s <id>` refuses an id the store does not hold instead of opening an empty session with
+  that id in the header. The refusal is one line, exits non-zero, and carries the full id, the
+  sessions directory it searched and the two commands that find the right one; when one row is
+  close it names it (`did you mean 1796939987426-1677740-6 (…)`), matched on the tail of the id,
+  the millisecond stamp, or a title holding what was typed. The first message typed into the blank
+  screen used to mint a `native` row under the id that found nothing, filing a conversation under
+  someone else's session (`#1495`). The startup block prints the session id in full rather than
+  eight characters of the tail, so it can be compared with the id that was typed.
+
 ## [0.29.2] — 2026-12-10
 
 ### Fixed

@@ -1510,6 +1510,10 @@
     stop.hidden = !on;
   }
   let busy = false;
+  // `#1485`: whether the status line was last written by the memory write rather than by the run.
+  // The write can land after the run's own `done` — a retain is handed to its own task — so the end
+  // of the stream must not clear a line that is newer than the run.
+  let retainLine = false;
   // `#646`: bubbles drawn for text that has not been read by the run yet, oldest first. The server
   // confirms each read with its own `steered` event, and the text is the key: the message the model
   // read is the message that was echoed.
@@ -2650,7 +2654,10 @@
   // person typed, and it is never markup.
   function labelOf(s) {
     const child = s.subagent ? '[subagent · ' + s.subagent.route + '] ' : '';
-    return child + (s.title || s.preview || s.id);
+    // `#1494`: a conversation a lane holds says whose it is, in the same bracket the terminal's
+    // `sessions list` and the picker draw. `origin` is provenance, not ownership.
+    const lane = s.origin && s.origin.indexOf('bot:') === 0 ? '[bot · ' + s.origin.slice(4) + '] ' : '';
+    return child + lane + (s.title || s.preview || s.id);
   }
 
   function sessionRow(s) {
@@ -5656,6 +5663,35 @@
         steerQueue = [];
         break;
       case 'error': endBlocks(); add('error', data.message); break;
+      // `#1485`: the run is over when the server says so, not when this response closes. A retain
+      // handed to its own task keeps the stream open for as long as the bank takes, and the
+      // composer must not wait for a bank. Idempotent with the reset at the end of the stream.
+      case 'done':
+        if (busy) { busy = false; setGo('idle'); runId = null; paintStop(false); }
+        break;
+      // `#1486`: the turn opens with what the previous one's background recall found. It arrives
+      // before the first request, so it is the first thing the status line says about a turn — and
+      // the run's own `thinking…` takes the line back as soon as it starts, which is right: the
+      // archive has already answered.
+      case 'recall':
+        status.textContent = '🧠 recalled ' + data.facts +
+          (data.facts === 1 ? ' memory' : ' memories');
+        break;
+      // `#1485`: the settled memory write. `thinking…` becomes `retaining…` while the bank has the
+      // turn, and N facts — or the refusal — when it answers. This arrives after the answer, so it
+      // is the last thing the status line says about a turn.
+      case 'retain':
+        if (data.started) {
+          status.textContent = 'retaining…';
+          retainLine = true;
+        } else if (data.ok) {
+          status.textContent = '🧠 ' + data.items + (data.items === 1 ? ' fact' : ' facts');
+          retainLine = true;
+        } else {
+          status.textContent = '🧠 bank unreachable';
+          retainLine = true;
+        }
+        break;
     }
   }
 
@@ -6210,6 +6246,7 @@
     // disowned rather than left to paint a stored transcript over this turn.
     disownRead();
     busy = true;
+    retainLine = false;
     runStopped = false;
     endBlocks();
     clearStats();
@@ -6295,7 +6332,8 @@
         held = null;
         status.textContent = 'the run never started — your message is back in the composer';
       }
-      status.textContent = ''; input.focus();
+      if (!retainLine) status.textContent = '';
+      input.focus();
       // `#723`: the run recorded its children as they finished, so the delegates section has rows
       // now that it did not have when the turn started.
       loadPanel(sessionId, true);
@@ -7082,11 +7120,13 @@
       const acts = document.createElement('td');
       acts.className = 'acts';
       if (!bot.problem) {
-        acts.appendChild(rowButton('open', 'open this bot\'s conversation',
+        acts.appendChild(rowButton('read', 'open this bot\'s conversation — the dashboard answers ' +
+          'what it opens; the bot answers its own on its lane',
           () => openBot(bot.name), 'go'));
         acts.appendChild(rowButton('rename', 'name this bot\'s conversation',
           () => renameBot(bot.name)));
-        acts.appendChild(rowButton('clear', 'file this conversation away and start a fresh one',
+        acts.appendChild(rowButton('clear', 'file this conversation away; the next message starts ' +
+          'a new one',
           () => clearBot(bot.name), 'bad'));
       }
       acts.appendChild(rowButton('prompt', 'the instructions this bot runs with',
@@ -7115,10 +7155,13 @@
   }
 
   async function openBot(name) {
-    botsSay('opening ' + name + '…');
     const data = await botWrite(name, 'open');
     if (!data) return;
-    botsSay('');
+    // `#1494`: a bot with no conversation says so instead of being handed an empty one. The lane
+    // starts it, at the bot's first message.
+    if (!data.session_id) return botsSay(data.why || (name + ' has no conversation yet'), true);
+    botsSay('reading ' + name + '’s conversation — the dashboard answers here; ' + name +
+      ' answers its own on its lane');
     await loadSession(data.session_id);
     await refreshSessions();
   }
@@ -7136,8 +7179,8 @@
   }
 
   async function clearBot(name) {
-    if (!window.confirm('File the ' + name + ' conversation away and start a fresh one? The ' +
-      'transcript stays in the archive; the bot keeps its identity.')) return;
+    if (!window.confirm('File the ' + name + ' conversation away? The transcript stays in the ' +
+      'archive, the bot keeps its identity, and its next message starts a new conversation.')) return;
     const data = await botWrite(name, 'clear');
     if (!data) return;
     botsSay('cleared ' + name + ' · ' + data.archived + ' conversation(s) archived');

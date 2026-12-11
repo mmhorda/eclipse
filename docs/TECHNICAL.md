@@ -576,8 +576,10 @@ literal appears in no list.
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
 `CONFIG_VERSION` is stamped as `config_version = 3` at the top of the file — the shape of the file,
 not the release, and metadata rather than a setting (`config set` refuses it). It moved to 2 when
-0.16.0 added `[search]`, and to 3 when `#509` slice 3 added `[gateway] telegram_poll_timeout_secs`;
-`tests/config_shape.rs` freezes the shipped key list per version, so a key
+0.16.0 added `[search]`, to 3 when `#509` slice 3 added `[gateway] telegram_poll_timeout_secs`, and
+to 19 when `#1487` gave a bot `reactions` and `#1486` gave `[memory]` its three `bank_recall` keys —
+one bump for both, because they shipped together (`tests/config_shape.rs` freezes the shipped key list per
+version, so a key
 added without the bump fails the suite instead of shipping as a no-op (`#702`).
 `plan(ours, base, theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
 
@@ -2102,6 +2104,10 @@ directory outside the workspace `write_file` may write.
   that predicate satisfied (`archived = 0 OR ?1`), which is what `sessions list --archived`,
   `GET /api/sessions?archived=1` and the page's `show archived` filter call. One statement, one
   ordering rule, two callers — a second query would be a second order to keep in step.
+  `list_all()`/`list_all_with_archived()` are the same pair with `include_bots` set (`#1494`):
+  a lane's conversation is one a person can open, so `sessions list`, the `/resume` picker and
+  the sidebar read those, and every row says where it came from through `SessionInfo::tagged_label`
+  (`[bot · nox]`, `[subagent · route]`, `[flare · run/n]`) — a badge, not a filter.
 - **`pinned` is a column, not a title prefix or a sidecar**: it survives a rename, a title that
   is never set, and a delete of every other file. It is `INTEGER NOT NULL DEFAULT 0`, and
   `Db::open` adds it with a `PRAGMA table_info`-guarded `ALTER TABLE` — `CREATE TABLE IF NOT
@@ -2134,6 +2140,18 @@ directory outside the workspace `write_file` may write.
   `Skipped{would_remove}`; it never deletes more than 10 at once (it skips entirely
   instead) and never deletes the session being resumed with `-s`. The web server never
   prunes.
+- **`-s` opens or refuses, and never creates** (`#1495`). `real_main` asks
+  `SessionStore::exists` once, before either front draws — the TUI's first frame and the plain
+  REPL's prompt both tell a person "this session is open" — and `bail!`s with the full id,
+  `Config::sessions_dir(&process_env)` and the two commands that find the right one.
+  `SessionStore::nearest` is the one lookup behind `did you mean`: a suffix match on the last eight
+  characters (the window `status::short_session` truncates to), a prefix match on the millisecond
+  stamp, or `title LIKE`, with a structural match ranked above a title match and the newest row
+  inside either. `append_seq` still creates the row it is handed — that is what a **new** session
+  does — so the refusal at boot, not a change to the store's write path, is what stops a blank
+  screen minting a `native` row under an id that found nothing. `eclipse run -s` keeps its
+  documented create-if-missing behaviour: a script naming its own id is not the gesture of
+  reopening a conversation.
 
 ## Plugins
 
@@ -2227,9 +2245,19 @@ report, not the registry.
 the workspace and `starting mcp servers…` while the process is still an ordinary program, so a
 terminal shows its first lines in milliseconds. The registry is built behind them, and
 `Plugins::with_progress` names each server as it starts and each result as it settles — the same
-sentence the Telegram lane already prints for a tool call. `Terminal::enter` then takes a `clear`
-flag: with a banner already on screen it leaves the scrollback alone and draws the live region under
-those lines.
+sentence the Telegram lane already prints for a tool call.
+
+**And it is painted on a cleared screen** (`#1488`). `#1251` moved the banner ahead of the registry
+build, which left the startup clear stranded: it lived in `Terminal::enter`, whose parameter was
+always false because its only caller passed `!booted` and `booted` was `true` at its only
+construction — dead code behind a flag, and the banner started under whatever the shell had last
+printed, reading as one document with it. The clear is now the first write of `boot_screen`, the
+function `boot_banner` calls, so the order is structural rather than a convention: `start_clear()` is
+`farewell::prefix(ClearOnExit::Screen)` — `2J` then `H`, the visible screen and the cursor, never
+`3J`, because the scrollback is the reader's copy/paste history and the same reasoning decides both
+ends of a session. `booted` and `Terminal::enter`'s flag are gone; the interactive start is one
+ordered function and `the_clear_is_written_before_the_banner` asserts the order into a `Vec<u8>` sink,
+so a later move of the banner above the clear fails a test instead of quietly returning to the bug.
 
 **Why one entry per server.** The manifest has `[[tool]]`, one tool per block, and `[[mcp]]`, one
 *server* per block, because a filesystem server lists fourteen tools and nobody wants fourteen
@@ -3365,6 +3393,56 @@ asks for it. An ambient recall would anchor a fresh topic on last week's, which 
 - **The document id is a fingerprint of the content** (`memory_bank::fingerprint`, FNV-1a). A resumed
   run that re-sends the same exchange names the same document, so the bank consolidates instead of
   filing it twice; an id that changed per attempt would defeat its own dedup.
+
+**The write reports, and a task that outlives the run is why there are two sinks** (`#1485`). Every
+front that draws a turn got a second half of the settle: `AgentEvent::Retain` carries `None` when the
+bank is handed its copy and `Some(RetainReport)` when it answers, with the same `items` and `ok` the
+state file keeps. The start is emitted through the run's own `on_event`, which is a borrowed
+`&dyn Fn`; the finish *cannot* be, because with `retain_in_background` the write is a `tokio::spawn`
+that outlives the run, and a borrow cannot go with it. So `RunOptions::retain_events` is a
+`RetainSink` — the same closure, owned in an `Arc` — and only the fronts that background the write
+set it: the dashboard (feeding its SSE channel), the Telegram lane (feeding the progress block), and
+nobody else, because `eclipse run` waits for its retain and the OpenAI route has no surface to draw
+on. `Debug` is written by hand for `RetainSink` since a closure is not printable and `RunOptions`
+prints itself.
+
+**The recall is paid for at the end of one turn and read at the start of the next** (`#1486`). A
+synchronous recall would put a cross-encoder rerank in front of every answer — 5–10 s on this box —
+so the work is split. `run_cancellable_with` queues it when the run settles: `Agent::queue_recall`
+spawns a task holding its own `Bank` clone and writes the facts into `Agent::prefetched`, an
+`Arc<Mutex<HashMap<session, Prefetched>>>` (an `Arc` because the task outlives the run, a map because
+two conversations must not read each other's). `drive` takes the entry once, before the loop, and
+merges `memory_bank::render_recall` into that run's system message — never into the transcript,
+because it describes the turn and not the conversation. Three consequences are deliberate rather
+than incidental: the count a front draws describes the *previous* message — the one-turn staleness
+is the price of not waiting, and the block itself says "for the previous message" rather than
+pretending otherwise; an entry older than
+`RECALL_FRESH` (15 min) is dropped, since a recall of a question nobody is asking any more is worse
+than none; and an empty result is stored as nothing at all, so a bank with no opinion produces no
+line and no heading. `AgentEvent::Recalled { facts }` is emitted only when something was merged, and
+carries what *went into the prompt* rather than what the bank returned — a budget can hold facts
+back. The TUI draws it as a note and not as an `Activity`, because by the time it is read the
+archive has already answered.
+
+**A front that answers first must not be held by the block either** (`#1485`). Telegram's progress
+message was settled before the answer went out (`#1170`), which is right for a turn with nothing
+behind it and wrong for one with a write: the block's last line is the write's, and the write takes
+tens of seconds. So the lane waits only when no write started — it watches the sink for a `Retain`
+event — and otherwise hands the block to its own task, bounded by `PROGRESS_RETAIN_TAIL`, which edits
+the message where it sits when the bank answers. An edit does not notify, so the line costs no second
+ping. On the page the same fact moves two other things: `done` frees the composer rather than the
+response closing (the write can keep the stream open), and the end of the stream no longer clears a
+status line the write wrote after the run.
+
+**One verb writes, and the call line says which.** `present::call`'s `memory` arm gives each of the
+four verbs its own phrase — `Recalling facts`, with the query appended and trimmed exactly as the
+`question` arm does it; `Reflecting over memory`; `Noting it down`; `Listing what the bank holds` —
+and only an absent or unknown `action` keeps the older `Updating memory (…)` text, which is what an
+`add` used to draw and what a future verb falls back to. The face is not part of it: `tools::icon`
+already maps `memory | recall` to 🧠, so this is one arm in core and the four surfaces that draw a
+call line (Telegram's progress block, the dashboard transcript through `calls.rs`, the TUI, the
+worker plugin's log) inherit the words without a change of their own. That is the reason the mapping
+lives in `present.rs` and not in any front.
 
 **The probe is not the client.** `doctor` is a synchronous report over a config that may be broken,
 so `memory_bank::probe` is one HTTP/1.1 status line over a `TcpStream` with the caller's timeout: it
@@ -4528,7 +4606,8 @@ them; the guard is what makes the invariant hold in that window.
 The Telegram adapter runs inside `eclipse-gateway` alongside the dashboard and `/v1`, driven by
 `[bots.<name>]` (`adapter = "telegram"`, `token_env = "<VAR>"`). No second runtime and no second
 session store: every matched message runs on the bot's existing `Arc<Agent>` from `AppState::bots`
-and reuses `SessionStore::bot_session(<name>)` (`origin = "bot:<name>"`).
+and reuses `SessionStore::lane_session(<name>, <chat>)` (`#1494`) — the conversation this chat is
+pointed at, or its own `origin = "bot:<name>"` row when it points at nothing.
 
 **One registry per process, N+1 agents (`#1325`).** A bot agent is a second `Agent`, and the ordinary
 constructor builds a plugin registry — so `Agent::for_bot` used to start every `[[mcp]]` server a
@@ -4581,13 +4660,42 @@ messages to its lone bot, whereas a shared lane routes only when addressed (lead
 **Commands are answered, not prompted (`#1095`).** A line that names a row of
 `eclipse_core::commands` is resolved against `Front::Telegram` before the agent sees it
 (`lane_command`), and served by `eclipse_web::verb::serve` — the dashboard's own handler, so the
-two fronts cannot drift; the table's `Front::Telegram` marks are pinned to `Front::Web` by a
-test. `/help` answers `commands::help(Front::Telegram)`, a command the lane lacks answers
+two fronts cannot drift; the table's `Front::Telegram` marks are pinned to `Front::Web` plus the
+one row the lane answers itself (`/resume`) by a test. `/help` answers
+`commands::help(Front::Telegram)`, a command the lane lacks answers
 `Command::unavailable_in`, and a slash line the table does not know is refused rather than
-forwarded (the dashboard made the same call in `#254`). `/new` acts on the conversation
-`bot_session` finds by filing it, because the lane holds no session id to drop. The address
+forwarded (the dashboard made the same call in `#254`). The address
 parser asks the table before it reads `/word` as a bot name, so a bot called `status` still
 serves `/status`, and `/help@bot_username` loses its target before it is parsed.
+
+**A lane holds a pointer, not a derivation (`#1494`).** `lane_pointers(bot, chat, session, at_ms)`
+is `(bot, chat) → session id` — the key the standing grants already use (`(bot, chat, tool)`), so a
+DM and every group the same bot answers are separate conversations. `SessionStore::lane_session`
+answers it: the pointer when it names a row that is there and not archived, otherwise
+`bot_session(<name>)`, which is what every message got before this existed — so an empty pointer is
+today's behaviour and nothing changes for someone who never resumes anything. It is written by
+`/resume` in the lane (`resume_in_lane`): no screen, so no picker — `1..N` of
+`SessionStore::list_all` with the empty rows dropped (`#1494`: the same list a person reads
+everywhere, and a row with no messages is not a conversation yet — the lane's own row exists from
+its first command and would otherwise push every real conversation down a number), with age, size,
+label and id, and `<n|id>` to point this chat there. Resuming a filed row un-files
+it, because `filed: <id> — /resume reaches it` is a sentence the lane already writes and a
+conversation nobody can see is not reached.
+
+**The dashboard's bots pane reads conversations; it does not mint them (`#1494`).**
+`POST /api/bots/<name>/open` answers `SessionStore::bot_conversation` — the same `SELECT` as
+`bot_session` without the `INSERT` — and `{"session_id": null, "why": …}` when the bot has not spoken
+yet, which the pane's `read` button prints. `clear` archives what exists and leaves the next row to
+the lane's first message, and `rename` answers 409 rather than naming a conversation that does not
+exist. Before the front decided who answers, opening a bot had to create its conversation for the
+click to mean "talk to it"; now the dashboard answers whatever it opens, so a row created here is an
+empty line nobody ever talks in — the tab used to leave one behind on every open and every clear.
+
+**`/new` files only what the lane owns (`#1494`).** `SessionStore::owns_bot_row` is the test:
+`origin = bot:<this bot>`. Pointed at a person's `native` row, `/new` drops the pointer and archives
+nothing — no card, because there is nothing to confirm — and the grants for the chat go, since
+"for this session" was answered about a conversation the chat is leaving. Its own row still takes
+the `#1462` card, and the press drops the pointer with the row it filed.
 
 **Membership (`#1095`).** `getUpdates` also subscribes to `my_chat_member`, and every such
 update becomes one log line and never a turn: `membership_note` says whether the chat may be
@@ -4746,6 +4854,26 @@ cannot be trimmed at all: every chunk would need its buttons and a press resolve
 sits on, so a card over 4096 UTF-16 units went out whole, and the 400 that came back is not retried —
 the card never appeared. It is clipped at a character boundary with `… (clipped)` in the body, where
 the person deciding under a button can see that something was dropped (`#1293`).
+
+**The message wears the stage it is in (`#1487`).** `setMessageReaction` is one more call beside
+`sendMessage`, `editMessageText` and `deleteMessage` — same transport, same bounded timeout, same
+`sanitize` on a refusal — and it exists because a turn with a 5–28 s bank write in it leaves a chat
+with exactly one question: *did it land?* The Bot API gives a bot **one reaction per message**, so
+`Reactor` is a stage machine over a single slot rather than a log of glyphs: `Accepted` (⚡, painted
+in the turn's task before `ingest`, so a 300 s download never delays the one mark that says the
+message arrived), `Memory` (🧠, from `touches_memory` over the run's own events —
+`AgentEvent::Retain`, which `#1485` added, or a `memory` call), and the outcome, 🔥 with `is_big`
+set or 💀. The outcome is painted by `run_bot_turn`, the one frame that can tell a `/stop`
+(`cancel.is_cancelled()`) from a failure: a stopped turn keeps whatever stage it was wearing,
+because 💀 would blame the model for somebody's cancellation. A terminal stage is the last word —
+necessary, not decorative, since `#1485`'s background retain can settle *after* the run returned and
+a late 🧠 must not paint over 🔥. Each stage is one replace call and never remove-then-add: Telegram
+replaces a bot's own reaction on a message, and two calls per stage is a lane spending its rate
+limit on itself. A refused reaction mutes the machine for the rest of the turn and says so once,
+the rule `progress_block` already follows for an edit it cannot make. The switch is per bot
+(`[bots.<name>] reactions`, default on, carried on `LaneSpec::reactions`) because a bot is what has
+a token and a chat list — and two bots can share one token under the single-lead rule, where a
+lane-wide flag could not tell them apart.
 
 **The thread and timeout model — why a wedged poll cannot take the dashboard down.**
 

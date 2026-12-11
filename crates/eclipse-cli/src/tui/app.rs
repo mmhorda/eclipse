@@ -73,6 +73,9 @@ pub enum Activity {
     Requesting,
     Streaming,
     Tool(String),
+    /// `#1485`: the run has answered and the bank is taking its copy of the turn. Its own state
+    /// because it happens after the last `Message` and can outlast it by seconds.
+    Retaining,
 }
 
 /// A tool waiting for a decision. The reply channel is how the approval reaches the
@@ -1745,6 +1748,36 @@ impl App {
                 }
                 self.note(NoteKind::Warn, text);
             }
+            // `#1485`: the settled memory write. The start is the status line — the answer is
+            // already on screen and the run is not over until the bookkeeping is — and the finish
+            // is one line saying what the bank kept, because a write that stored nothing and a
+            // bank that was down looked identical from here before.
+            AgentEvent::Retain { report } => match report {
+                None => self.activity = Activity::Retaining,
+                Some(report) => {
+                    self.activity = Activity::Idle;
+                    let words = if !report.ok {
+                        "🧠 bank unreachable".to_string()
+                    } else if report.items == 1 {
+                        "🧠 1 fact".to_string()
+                    } else {
+                        format!("🧠 {} facts", report.items)
+                    };
+                    self.note(NoteKind::Info, words);
+                }
+            },
+            // `#1486`: the recall happened before the first request, so it is a line rather than an
+            // activity — `Activity` is for what is happening now, and by the time this is read the
+            // archive has already answered. It lands above the run's first tool row because the
+            // event does.
+            AgentEvent::Recalled { facts } => {
+                let words = if facts == 1 {
+                    "🧠 recalled 1 memory".to_string()
+                } else {
+                    format!("🧠 recalled {facts} memories")
+                };
+                self.note(NoteKind::Info, words);
+            }
         }
     }
 
@@ -2430,6 +2463,74 @@ pub fn context_passed(status: &Status) -> bool {
 mod tests {
     use super::*;
     use crate::status;
+
+    /// `#1486`: a recall is a line, not an activity — by the time it is read the archive has already
+    /// answered, and the run's own status takes the status row straight back.
+    #[test]
+    fn a_recall_is_one_line_above_what_the_turn_did() {
+        let mut a = app();
+        a.on_event(AgentEvent::Recalled { facts: 3 });
+        assert!(
+            a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text == "🧠 recalled 3 memories")),
+            "the block does not say it was recalled for: {:?}",
+            a.blocks
+        );
+        assert!(
+            matches!(a.activity, Activity::Idle),
+            "a finished recall must not leave the status row busy"
+        );
+        a.on_event(AgentEvent::Recalled { facts: 1 });
+        assert!(
+            a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text == "🧠 recalled 1 memory")),
+            "one memory reads as one memory: {:?}",
+            a.blocks
+        );
+    }
+
+    /// `#1485`: the memory write is a status while it runs and one line when it ends — a bank that
+    /// stored nothing and a bank that was down must not look the same.
+    #[test]
+    fn the_memory_write_shows_on_the_status_line_and_then_says_what_the_bank_kept() {
+        let mut a = app();
+        a.on_event(AgentEvent::Retain { report: None });
+        assert!(
+            matches!(a.activity, Activity::Retaining),
+            "the run has answered and the bank is still working"
+        );
+        let report = |ok: bool, items: usize| eclipse_core::memory_bank::RetainReport {
+            at_ms: 0,
+            ok,
+            bank: "eclipse".into(),
+            url: "http://127.0.0.1:9177".into(),
+            items,
+            error: (!ok).then(|| "the bank did not answer".to_string()),
+        };
+        a.on_event(AgentEvent::Retain {
+            report: Some(report(true, 3)),
+        });
+        assert!(matches!(a.activity, Activity::Idle));
+        assert!(
+            a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text == "🧠 3 facts")),
+            "the block ends with what the bank kept: {:?}",
+            a.blocks
+        );
+        a.on_event(AgentEvent::Retain {
+            report: Some(report(false, 0)),
+        });
+        assert!(
+            a.blocks
+                .iter()
+                .any(|b| matches!(b, Block::Note { text, .. } if text == "🧠 bank unreachable")),
+            "a write that did not land says so: {:?}",
+            a.blocks
+        );
+    }
 
     fn app() -> App {
         App::new(Status::new("m", "h:1", 1000, "/w".into()), "m", "/w", None)

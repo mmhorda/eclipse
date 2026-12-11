@@ -856,6 +856,43 @@ pub fn validate_id(id: &str) -> Result<()> {
     }
 }
 
+/// One row of the `sessions` table, read the way every listing reads it: the column order is the
+/// one the `SELECT` in `list_rows` and `nearest` share, so the two cannot describe a row
+/// differently.
+fn session_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
+    let updated: i64 = r.get(4)?;
+    let messages: i64 = r.get(3)?;
+    let pinned: i64 = r.get(6)?;
+    let archived: i64 = r.get(7)?;
+    let cost: Option<String> = r.get(8)?;
+    Ok(SessionInfo {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        preview: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        messages: messages.max(0) as usize,
+        updated_ms: updated.max(0) as u64,
+        origin: r.get(5)?,
+        pinned: pinned != 0,
+        archived: archived != 0,
+        // A blob that will not parse reads as absent: the row then shows `--` rather than a
+        // number nobody can vouch for.
+        cost: cost.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()),
+    })
+}
+
+/// `%` and `_` are what a `LIKE` pattern means, so a typed id that happens to contain one has to
+/// bring its own escape — otherwise `-s 1796000000000-4242-0` would be a pattern.
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// What [`SessionStore::cancel_flare_run`] did (`#1216`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelRun {
@@ -2030,6 +2067,30 @@ impl SessionStore {
         self.begin_row(id, &format!("{BOT_ORIGIN}{name}"))
     }
 
+    /// The conversation this bot has right now, if it has one — `bot_session` without the create.
+    ///
+    /// `#1494`: the dashboard used to *open* a bot by minting its conversation, and the tab left an
+    /// empty row behind on every click. Since the front decides who answers, a conversation minted
+    /// in the dashboard is one nobody talks in: it starts on the bot's own lane, at its first
+    /// message. So the read is a read.
+    pub fn bot_conversation(&self, name: &str) -> Result<Option<String>> {
+        let origin = format!("{BOT_ORIGIN}{name}");
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id FROM sessions WHERE origin = ?1 AND archived = 0
+                  ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![origin])?;
+            match rows.next()? {
+                Some(row) => {
+                    let id: String = row.get(0)?;
+                    Ok(Some(id))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
     /// The bot's live conversation, creating one when it has none (`#509`).
     ///
     /// One conversation is what "an identity" means: the Bots tab's open button and every later
@@ -2074,6 +2135,96 @@ impl SessionStore {
             tx.commit()?;
             Ok(candidate.clone())
         })
+    }
+
+    /// Whether `id` is this bot's own conversation (`origin = bot:<name>`, `#1494`): what its lane
+    /// may file. A person's `native` row, a child, a flare or another bot's conversation is
+    /// pointed at, never owned — `/new` drops the pointer and leaves those exactly as they are.
+    pub fn owns_bot_row(&self, bot: &str, id: &str) -> bool {
+        self.origin(id)
+            .ok()
+            .flatten()
+            .is_some_and(|origin| origin == format!("{BOT_ORIGIN}{bot}"))
+    }
+
+    /// Where this conversation is pointed (`#1494`): `(bot, chat) → session id`, or `None` for
+    /// "the bot's own conversation", which is what every install had before this existed.
+    pub fn lane_pointer(&self, bot: &str, chat: i64) -> Result<Option<String>> {
+        self.with_db(|db| {
+            let id: Option<String> = db
+                .conn
+                .query_row(
+                    "SELECT session FROM lane_pointers WHERE bot = ?1 AND chat = ?2",
+                    params![bot, chat],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(id)
+        })
+    }
+
+    /// Point this conversation at `id`. The row has to exist: a pointer is a claim about a
+    /// transcript, and a pointer to nothing is how a turn ends up filed under an id nobody has
+    /// (`#1495` is the same mistake on the other front).
+    pub fn point_lane(&self, bot: &str, chat: i64, id: &str) -> Result<()> {
+        if !self.exists(id) {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO lane_pointers (bot, chat, session, at_ms) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(bot, chat) DO UPDATE SET session = ?3, at_ms = ?4",
+                params![bot, chat, id, now_ms() as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Drop the pointer and touch nothing else: `/new` on a conversation pointed at a transcript
+    /// this lane does not own (`#1494`). Filing someone else's conversation is the one line in
+    /// this change that can lose work, so the pointer goes and the row stays.
+    pub fn drop_lane_pointer(&self, bot: &str, chat: i64) -> Result<()> {
+        self.with_db(|db| {
+            db.conn.execute(
+                "DELETE FROM lane_pointers WHERE bot = ?1 AND chat = ?2",
+                params![bot, chat],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The session this conversation's next turn belongs to (`#1494`): the pointer when it names a
+    /// row that is still there and still live, otherwise the bot's own conversation, created when
+    /// it has none.
+    ///
+    /// A pointer at a filed or deleted row is not followed. Filing something is not a way to keep
+    /// talking to it, and following a dead id would append a turn to a row nobody can see.
+    pub fn lane_session(&self, bot: &str, chat: i64) -> Result<String> {
+        if let Some(id) = self.lane_pointer(bot, chat)? {
+            if self.live(&id) {
+                return Ok(id);
+            }
+        }
+        self.bot_session(bot)
+    }
+
+    /// Whether `id` names a row that is there and not archived.
+    fn live(&self, id: &str) -> bool {
+        if validate_id(id).is_err() {
+            return false;
+        }
+        self.with_db(|db| {
+            let archived: Option<i64> = db
+                .conn
+                .query_row(
+                    "SELECT archived FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(archived == Some(0))
+        })
+        .unwrap_or(false)
     }
 
     /// Every conversation `name` has that is still open, newest first: what clearing a bot
@@ -2839,10 +2990,11 @@ impl SessionStore {
 
     /// One query, one `WHERE`, so the two listings cannot disagree about ordering.
     ///
-    /// `include_bots = false` is the human's list (`#509`): a bot's conversation is a session, but
-    /// it is not one a person wrote, and a bot answering on a lane would otherwise push every
-    /// conversation of theirs down the sidebar. The Bots tab is where it shows, through
-    /// [`list_bots`](Self::list_bots), and the search that can reach it says so.
+    /// `include_bots = false` is what the callers that only want a person's own conversations ask
+    /// for — `--continue`, the Bots tab's grouping, the tool-facing search. The lists a person
+    /// reads (`sessions list`, the `/resume` picker, the sidebar) pass `true` since `#1494` and draw
+    /// `origin` as a badge instead of hiding the row: a bot's conversation is a session, and one a
+    /// person had on their phone is one they should be able to find on the box that ran it.
     fn list_rows(&self, include_archived: bool, include_bots: bool) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
             // `rowid DESC` is the tiebreak, not `id DESC`: two rows written in the same
@@ -2858,28 +3010,75 @@ impl SessionStore {
             )?;
             let rows = stmt.query_map(
                 params![i64::from(include_archived), i64::from(include_bots)],
-                |r| {
-                let updated: i64 = r.get(4)?;
-                let messages: i64 = r.get(3)?;
-                let pinned: i64 = r.get(6)?;
-                let archived: i64 = r.get(7)?;
-                let cost: Option<String> = r.get(8)?;
-                Ok(SessionInfo {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    preview: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    messages: messages.max(0) as usize,
-                    updated_ms: updated.max(0) as u64,
-                    origin: r.get(5)?,
-                    pinned: pinned != 0,
-                    archived: archived != 0,
-                    // A blob that will not parse reads as absent: the row then shows `--` rather
-                    // than a number nobody can vouch for.
-                    cost: cost.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()),
-                })
-            })?;
+                session_info,
+            )?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
+    }
+
+    /// The row a mistyped id most likely meant (`#1495`), for a refused `-s`.
+    ///
+    /// Three shapes, because that is how an id gets mistyped rather than invented: the tail the
+    /// screen shows (`short_session` prints the last eight characters, so an id copied off the
+    /// screen *is* a tail), the millisecond prefix two sessions started in the same second share,
+    /// and a title containing what was typed — a remembered name, not a remembered id. A
+    /// structural match beats a title match and the newest row wins inside either, so the answer
+    /// is one row that can be named in a sentence rather than a wall of candidates.
+    pub fn nearest(&self, typed: &str) -> Result<Option<SessionInfo>> {
+        let typed = typed.trim();
+        if typed.is_empty() {
+            return Ok(None);
+        }
+        let tail: String = typed
+            .chars()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        // The typed text is a name, not a pattern: `_` and `%` are matched, not wildcarded.
+        let tail_like = format!("%{}", escape_like(&tail));
+        let prefix_like = format!(
+            "{}-%",
+            escape_like(typed.split('-').next().unwrap_or(typed))
+        );
+        let title_like = format!("%{}%", escape_like(typed));
+        let structural = "id LIKE ?1 ESCAPE '\\' OR id LIKE ?2 ESCAPE '\\'";
+        self.with_db(|db| {
+            let row = db
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived,
+                                last_cost
+                           FROM sessions
+                          WHERE {structural} OR COALESCE(title, '') LIKE ?3 ESCAPE '\\'
+                          ORDER BY CASE WHEN {structural} THEN 0 ELSE 1 END,
+                                   updated_ms DESC, rowid DESC
+                          LIMIT 1"
+                    ),
+                    params![tail_like, prefix_like, title_like],
+                    session_info,
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    /// The human's list with the lanes' conversations in it (`#1494`): what `sessions list`, the
+    /// TUI `/resume` picker and the dashboard sidebar read now that a conversation held on a phone
+    /// is one a person can open. The origin is drawn as a badge rather than filtered out — `#509`
+    /// hid these to keep a bot's traffic out of a person's list, and a conversation you had with
+    /// your own bot is your traffic.
+    pub fn list_all(&self) -> Result<Vec<SessionInfo>> {
+        self.list_rows(false, true)
+    }
+
+    /// [`list_all`](Self::list_all) with the filed-away rows back in it, marked: the same pair
+    /// `list`/`list_with_archived` makes for the human's list.
+    pub fn list_all_with_archived(&self) -> Result<Vec<SessionInfo>> {
+        self.list_rows(true, true)
     }
 
     /// Full-text search over the stored messages, newest first.
@@ -3722,6 +3921,20 @@ CREATE TABLE IF NOT EXISTS child_runs (
   PRIMARY KEY (parent, session_id)
 );
 CREATE INDEX IF NOT EXISTS child_runs_by_parent ON child_runs(parent, n);
+
+-- `#1494`: where a conversation is pointed — `(bot, chat) → session id`. One row per conversation,
+-- not per bot: a DM and every group the same bot answers are different conversations, which is the
+-- key the standing grants already use (`(bot, chat, tool)`) for the same reason. No row means the
+-- bot's own conversation, which is what `bot_session` answers, so an install that never resumes
+-- anything behaves exactly as it did. The row is a *pointer*, never a copy: dropping it leaves the
+-- transcript it named exactly where it was.
+CREATE TABLE IF NOT EXISTS lane_pointers (
+  bot     TEXT NOT NULL,
+  chat    INTEGER NOT NULL,
+  session TEXT NOT NULL,
+  at_ms   INTEGER NOT NULL,
+  PRIMARY KEY (bot, chat)
+);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
@@ -3995,6 +4208,40 @@ mod tests {
             .append(id, &Message::tool_result("c1", "file contents"))
             .unwrap();
         store.append(id, &Message::assistant("done")).unwrap();
+    }
+
+    /// `#1495`: a refused `-s` names the row it probably meant. The tail is what the header draws,
+    /// so it is the shape an id comes back in; the millisecond prefix is what survives an id
+    /// retyped from memory; the title is what survives when the id is gone entirely.
+    #[test]
+    fn a_mistyped_id_finds_the_row_it_meant() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let real = "1796939987426-1677740-6";
+        transcript(&store, real);
+        store
+            .rename(real, "Telegram session response times")
+            .unwrap();
+        transcript(&store, "1796000000000-4242-0");
+
+        // What `short_session` draws: the last eight characters, typed back.
+        let found = store.nearest("…677740-6").unwrap().expect("the tail");
+        assert_eq!(found.id, real);
+
+        // The millisecond stamp, with the middle of the id invented.
+        let found = store
+            .nearest("1796939987426-9-9")
+            .unwrap()
+            .expect("the prefix");
+        assert_eq!(found.id, real);
+
+        // A word from the title, for an id nobody wrote down.
+        let found = store.nearest("response times").unwrap().expect("the title");
+        assert_eq!(found.id, real);
+
+        // A word that matches nothing is still nothing, rather than the newest row.
+        assert!(store.nearest("no-such-session").unwrap().is_none());
+        assert!(store.nearest("   ").unwrap().is_none());
     }
 
     /// `#447`: the verdict a replayed row draws, kept beside the message rather than inside it. A
@@ -6151,6 +6398,121 @@ mod tests {
             .map(|s| s.id)
             .collect();
         assert_eq!(archived, vec![mine], "`show archived` is not `show bots`");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#1494`: the lane holds a pointer per conversation, not a derivation. `(bot, chat)` is the
+    // key the standing grants already use, so a DM and a group with the same bot are two
+    // conversations rather than one.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_pointer_moves_the_lane_and_an_empty_one_is_the_bots_own_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let own = store.bot_session("nox").unwrap();
+
+        // No pointer: exactly what every install had before this existed.
+        assert_eq!(store.lane_pointer("nox", 42).unwrap(), None);
+        assert_eq!(store.lane_session("nox", 42).unwrap(), own);
+
+        // A pointer to a row the person wrote: the next turn lands in it.
+        let mine = store.new_id();
+        store
+            .append(&mine, &Message::user("the human's conversation"))
+            .unwrap();
+        store.point_lane("nox", 42, &mine).unwrap();
+        assert_eq!(store.lane_session("nox", 42).unwrap(), mine);
+
+        // Dropping it is not deleting it: the row is still there and the lane is on its own again.
+        store.drop_lane_pointer("nox", 42).unwrap();
+        assert!(store.exists(&mine), "a pointer is not a copy");
+        assert_eq!(store.lane_session("nox", 42).unwrap(), own);
+
+        // A pointer at a filed row is not followed: filing something is not a way to keep talking.
+        store.point_lane("nox", 42, &mine).unwrap();
+        store.set_archived(&mine, true).unwrap();
+        assert_eq!(store.lane_session("nox", 42).unwrap(), own);
+    }
+
+    #[test]
+    fn a_dm_and_a_group_with_one_bot_keep_separate_pointers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let first = store.new_id();
+        store.append(&first, &Message::user("in the dm")).unwrap();
+        let second = store.new_id();
+        store
+            .append(&second, &Message::user("in the group"))
+            .unwrap();
+
+        // 42 is the DM, -1001 the group: one bot, two conversations.
+        store.point_lane("nox", 42, &first).unwrap();
+        store.point_lane("nox", -1001, &second).unwrap();
+        assert_eq!(store.lane_session("nox", 42).unwrap(), first);
+        assert_eq!(store.lane_session("nox", -1001).unwrap(), second);
+
+        // Moving one does not move the other.
+        let elsewhere = store.new_id();
+        store
+            .append(&elsewhere, &Message::user("also the group"))
+            .unwrap();
+        store.point_lane("nox", -1001, &elsewhere).unwrap();
+        assert_eq!(store.lane_session("nox", 42).unwrap(), first);
+        assert_eq!(store.lane_session("nox", -1001).unwrap(), elsewhere);
+
+        // Only a row that exists can be pointed at.
+        assert!(store.point_lane("nox", 7, "1796000000000-4242-0").is_err());
+        assert_eq!(store.lane_pointer("nox", 7).unwrap(), None);
+    }
+
+    /// `#1494`: a lane may file its own conversation and nothing else.
+    #[test]
+    fn only_a_bots_own_row_is_the_lanes_to_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store.append(&mine, &Message::user("mine")).unwrap();
+        let theirs = store.bot_session("nox").unwrap();
+        let other = store.bot_session("lux").unwrap();
+
+        assert!(store.owns_bot_row("nox", &theirs));
+        assert!(
+            !store.owns_bot_row("nox", &mine),
+            "a native row is not the lane's"
+        );
+        assert!(
+            !store.owns_bot_row("nox", &other),
+            "another bot's is not either"
+        );
+        assert!(!store.owns_bot_row("nox", "1796000000000-4242-0"));
+    }
+
+    /// `#1494`: the human's list carries a lane's conversation now — badged, not filtered — while
+    /// `list()` keeps the old answer for the callers that still want it (the Bots tab's grouping,
+    /// `--continue`).
+    #[test]
+    fn the_humans_list_carries_a_lanes_conversation_with_its_badge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store.append(&mine, &Message::user("mine")).unwrap();
+        let theirs = store.bot_session("nox").unwrap();
+        store.append(&theirs, &Message::user("the lane's")).unwrap();
+
+        let listed = store.list_all().unwrap();
+        assert_eq!(listed.len(), 2, "the lane's row is in the list: {listed:?}");
+        let row = listed
+            .iter()
+            .find(|s| s.id == theirs)
+            .expect("the lane's row");
+        assert_eq!(row.tagged_label(), "[bot \u{b7} nox] the lane's");
+
+        assert_eq!(
+            store.list().unwrap().len(),
+            1,
+            "`list()` is the old answer, for the callers that still ask for it"
+        );
     }
 
     #[test]

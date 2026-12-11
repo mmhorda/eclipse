@@ -413,6 +413,9 @@ pub async fn chat_completions(
         // `#1344`: the gateway outlives the response, and the response was being held open for the
         // bank. A caller that hangs up after the answer is not cancelling a write.
         retain_in_background: true,
+        // `#1485`: nothing to draw here. An API caller reads one JSON body, and there is no surface
+        // for the write's line — the run still reports it to the borrowed sink, which is a no-op.
+        retain_events: None,
     };
     let result = agent
         .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)

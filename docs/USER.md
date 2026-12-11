@@ -1786,6 +1786,9 @@ bank_budget_tokens = 1200                     # what one recall may answer with
 bank_allow_cloud = false                      # a bank off this machine and this LAN is refused
 bank_retain = "off"                           # `settled` also sends each finished run's turn
 bank_timeout_secs = 20
+bank_recall = false                           # `true` opens every turn with what the bank found
+bank_recall_tokens = 800                      # what that recall may put in the prompt
+bank_recall_indicator = true                  # draw `🧠 recalled N memories` when it did
 ```
 
 **Two layers, not one store.** `MEMORY.md` stays what it is: the identity layer, on disk, in every
@@ -1794,11 +1797,31 @@ model decides to look, with a query it writes. That is why nothing from the bank
 session on its own — the same reasoning that keeps `recall-sessions` off by default (see
 [Memory across sessions](#memory-across-sessions-recall-sessions)).
 
+**A turn can also open with the bank** (`#1486`). `bank_recall = true` is the exception to that
+rule, and it is off until you ask: every turn then starts with the facts the bank ranks for the
+*previous* message, merged into that turn's system prompt under `## Recalled from the memory bank`
+and marked as recollection rather than instruction — a fact is somebody's note about the world, and
+the agent may disagree with it. The line `🧠 recalled N memories` says so before the tools do, on
+the dashboard, in the terminal and in the Telegram block, and `bank_recall_indicator = false` keeps
+the facts and drops the line. The recall is paid for in the background when the previous turn ends,
+so no answer ever waits for it: a cross-encoder rerank in front of a reply is 5–10 s on a busy box.
+That is also the one honest oddity — the count describes the *previous* message, not this one. A
+recall that found nothing says nothing, and one more than fifteen minutes old is dropped rather than
+attached to a question nobody asked. `bank_recall_tokens` is its own budget (800 by default) and not
+`bank_budget_tokens`: a retain hands a whole transcript over once, while a recall goes into a live
+prompt where it competes with the window and the verbatim tail.
+
 **The verbs.** With a bank, the `memory` tool offers `recall` (ranked facts, with the score that
 ranked them and the date each was mentioned), `reflect` (the bank's own synthesised answer over
 everything it holds), `add` (retain a fact), and `list` (how much the bank holds). `patch` and
 `remove` do not exist on a bank — a fact is an extracted row, not a line in a file — so the tool says
 so and suggests retaining a correcting fact instead, or editing `MEMORY.md` by hand.
+
+**Each verb reads as itself.** Only one of the four writes, so the call line says which one it is —
+`🧠 Recalling facts: "the compaction budget"`, `🧠 Reflecting over memory`, `🧠 Noting it down`,
+`🧠 Listing what the bank holds` — on every front a call line is drawn: the Telegram progress block,
+the dashboard transcript, the terminal and the worker log. A recall used to read as a write, which
+made a bank that was only being searched look like one that was being changed.
 
 **Privacy is code.** `bank_allow_cloud = false` refuses a `bank_url` that is not on this machine or
 this LAN at load, with the same sentence `[vision]` gives a picture route: retaining a transcript
@@ -1836,6 +1859,19 @@ had already received and answered a moment later (`#1344`). On the dashboard and
 write now finishes behind the answer and records its own outcome — a closed tab, a reload or a hung
 connection is not a person cancelling memory. In the terminal the run still waits for it, because
 `eclipse run` exits as soon as the run returns and a write still in flight would go with it.
+
+**A Telegram turn no longer waits for it either** (`#1485`). The lane was the last front that held
+its reply for the bank — 5–28 s on a local Hindsight — so the model finished, the typing tick kept
+going, and the chat sat empty until the extraction was done. The answer now goes out as soon as the
+run returns and the write finishes behind it.
+
+**And the write says what it did** (`#1485`). The block that a Telegram turn paints gains one last
+line where you read the tool calls: `🧠 retaining…` while the bank has the turn, then `🧠 N facts`,
+or `🧠 bank unreachable` if it could not be reached — a write that stored nothing and a bank that was
+down used to look identical from a chat. The dashboard says the same on its status line, and the
+terminal puts the start on its status row and the count one line under it. The line cannot come
+before the answer: a retain stores a finished turn, so there is nothing to store until the answer
+exists.
 
 **What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
 blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
@@ -4021,6 +4057,7 @@ skills = ["youtube-content"]             # narrows the index to these; unset = e
 memory = "~/.eclipse/bots/nox/MEMORY.md" # unset = <profile>/memory/bots/nox/MEMORY.md
 adapter = "telegram"                     # declared lane; unset = web only
 token_env = "NOX_TELEGRAM_TOKEN"         # .env variable name holding the bot token — never the token itself
+reactions = true                         # mark the message a turn came from; unset = on
 ```
 
 The name is the key: lowercase letters, digits, `-` and `_`, at most 32 characters — it ends up in
@@ -4028,19 +4065,25 @@ an `origin` string, a URL and a prompt, so it cannot carry a `:` or a space. Dec
 **bots** button to the sidebar, beside `scheduled jobs` and `mcp servers`; a config with no `[bots]`
 section renders no button and no pane, so nothing changes for someone who has none.
 
-**Opening one** reuses its conversation: `POST /api/bots/<name>/open` creates the session on first
-use and returns the same id on every later open, which the dashboard loads as an ordinary
-transcript. The session's `origin` is `bot:<name>`, and that string — not a field in the send
-request — is what makes the turn run on that bot's agent, with its instructions, its memory and its
-skills. Talking to a bot in the dashboard and talking to it through an adapter are therefore the
-same run.
+**Reading one** reuses its conversation: `POST /api/bots/<name>/open` returns the id of the
+conversation the bot is on, and the dashboard loads it as an ordinary transcript. It does **not**
+create one (`#1494`) — a bot that has not spoken yet answers "no conversation yet", because the row
+would be empty and nobody would ever talk in it. A conversation starts on the bot's own lane, at its
+first message there.
+
+Whichever front you read it in, **the front answers**: the dashboard's turn in that transcript runs
+on the dashboard's agent with the dashboard's instructions, memory and skills, and the row's
+`origin = "bot:<name>"` says only who wrote it. The bot answers its own turns on its lane. Talking to
+a bot in the dashboard and talking to it through an adapter are therefore *not* the same run — that
+is `#1494`'s deliberate reversal of `#509`, and it is why `open` is labelled `read`.
 
 **What is shared and what is not.** The bot's conversation is a session row like any other, so
-`eclipse sessions show <id>` reads it and a resume works. What it is *not* is one of yours:
-`sessions list`, `sessions list --archived` and `sessions search` answer with the human's
-conversations only, and the `session_search` tool leaves bot rows out unless the call passes
-`bots = true`. Archiving is per conversation; **clear** files a bot's conversation away and starts a
-fresh one, and the bot keeps its identity — its memory file and instructions are untouched.
+`eclipse sessions list` shows it badged `[bot · <name>]`, `eclipse sessions show <id>` reads it and
+`/resume` reaches it. The model's own `session_search` still leaves bot rows out unless the call
+passes `bots = true`, because a bot's transcripts are not a place a person answers a search from.
+Archiving is per conversation; **clear** files a bot's conversation away — it no longer opens the next
+one itself, so its next message in the lane starts a fresh one — and the bot keeps its identity: its
+memory file and instructions are untouched.
 
 **Memory.** A bot writes to its own `MEMORY.md`, never to the human's, and reads its own file at
 startup the way the human's is read. A file that does not exist yet is an empty memory, not an
@@ -4070,8 +4113,20 @@ Bot tokens live in `.env` (or the process environment), never in `config.toml`: 
 secret. If `token_env` is omitted or its variable is unset, the gateway skips that Telegram lane and
 surfaces the reason in `GET /api/problems` and stderr rather than taking the dashboard down.
 
-Every Telegram message routed to `<name>` runs on that bot's agent and reuses its single
-`origin = "bot:<name>"` session — the same transcript you see in the Bots tab.
+Every Telegram message routed to `<name>` runs on that bot's agent and reuses the conversation this
+chat is pointed at — its own `origin = "bot:<name>"` row until `/resume` moves it — the same
+transcript you see in the Bots tab and, since `#1494`, in the dashboard sidebar and
+`eclipse sessions list`, badged `[bot · <name>]`. The badge is provenance, not ownership: open one
+of those rows in the dashboard and the dashboard's agent answers it.
+
+**The lane marks the message it answers.** ⚡ the moment the lane accepts it — before anything is
+downloaded, so it answers *did it land* no matter how long the turn takes — then 🧠 once the turn
+touches the memory bank (`recall`, `reflect`, or the write a settled turn hands over), and 🔥 when
+the answer is out, 💀 if the turn died. One reaction per message is all Telegram allows a bot, so
+each stage replaces the last: a turn that never goes near memory skips 🧠 rather than claiming it,
+a turn you stop with `/stop` keeps whatever it was wearing, and a message that was deleted (or a
+bot without the right) costs one refused call, not one per stage. `reactions = false` under
+`[bots.<name>]` is for a chat that wants answers and no marks on its own messages.
 
 **A call that needs a person is a card.** Three answers, on one row: `✅ Allow`, `🟢 Allow for
 this session`, `⛔ Deny`. The turn waits for the press; the model is told which it was, and the
@@ -4092,8 +4147,9 @@ leaves a reason behind.
 
 **Commands are answered in the chat.** A message that starts with `/` is resolved against the
 same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`, `/id`, `/set`,
-`/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive` — and
-acted on the bot's own `bot:<name>` conversation. The line never reaches the model, so nothing
+`/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive`, `/resume` —
+and acted on the conversation this chat is pointed at (the bot's own `bot:<name>` one until
+something moves it). The line never reaches the model, so nothing
 is spent on it: `/help` lists what the lane serves, `/stop` stops the turn it was sent to stop,
 and `/new` files the conversation the Bots tab shows and opens a new one — asking first, in a card
 that names the conversation it would file and offers `✅ Start a new session` / `⛔ Cancel` on one
@@ -4101,10 +4157,21 @@ row. Answering it leaves a read-out in place of the question — a `🆕` header
 it filed, the provider and model, the context window, effort, approvals and the session it starts —
 and nothing else: no buttons under it, no model picker, and `/model` is how you switch when you
 want to. A command the lane
-does not have says where it lives (`/resume` needs the full-screen interface), and a word the
+does not have says where it lives (`/clear` needs the full-screen interface), and a word the
 table does not know answers `unknown command — /help lists what this lane serves` rather than
 becoming a question about it. On a lane with two or more bots, address a command like any other
 line (`@nox /help`).
+
+**`/resume` moves the chat onto a stored conversation.** A chat has no screen, so there is no
+picker: `/resume` with no argument answers a numbered list of the stored conversations — age,
+size, title and id — and `/resume <n>` or `/resume <id>` points **this chat** at one, so the next
+message continues that transcript instead of the bot's own. The pointer is written down (it
+survives a restart) and it is per conversation, which is the key the standing grants already use:
+a DM and a group with the same bot keep their own, so moving one never moves the other. A
+conversation you filed with `/new` is reachable by id, and resuming it puts it back in the list.
+`/id` answers the session this chat is on. `/new` pointed at somebody else's conversation is
+honest about it: the pointer is dropped, the transcript is left exactly as it was, and nothing is
+filed — only the lane's own `bot:<name>` row gets archived.
 
 **`/model` is a picker, not a sentence.** With no argument it draws one button per model the
 route's endpoint serves, and a provider step first when the configuration declares more than
@@ -4404,7 +4471,10 @@ would be a second scheduler.
 
 A session is a row in a SQLite database, `<state>/sessions/sessions.db`, with one row per
 message. The `sessions` subcommands work on that database directly and do not need a
-provider configured.
+provider configured. The list carries every conversation — including the ones a Telegram lane
+holds, badged `[bot · <name>]`, and the children a `delegate` call ran, badged
+`[subagent of <parent> · <route>]` — because a conversation you had on your phone is one you should
+be able to find on the box that ran it (`#1494`).
 
 ```sh
 eclipse sessions list                       # newest first, with titles and previews
@@ -4427,6 +4497,16 @@ eclipse sessions prune --keep-days 30       # delete sessions older than 30 days
 **Picking up where you left off.** `eclipse -c` (or `--continue`) reopens the most recently
 used session for this profile — no id to remember. `-s <id>` is still the precise form, and
 `-c run "…"` continues the newest session for a single prompt.
+
+**`-s` opens one session or says which one it means — it never creates.** An id the store does not
+hold stops the CLI before it draws anything: a non-zero exit and one line carrying the id in full,
+the sessions directory it searched, and the two commands that find the right one (`eclipse sessions
+list`, `eclipse sessions search <a word you remember>`). When exactly one row is close it says so —
+`did you mean 1796939987426-1677740-6 (Telegram session response times)` — matched on the tail of the
+id, on the millisecond stamp two sessions started in the same second share, or on a word from the
+title. A session that exists and is genuinely empty still opens, and says
+`this session has no messages yet`. `eclipse run -s <id>` is the front that creates an id it is
+given; the interactive `-s` is for reopening a conversation you already have.
 
 A session a [`delegate`](#subagents-delegate) child ran in is listed too, marked `[subagent of <parent> · <route>]`; `-c` skips it.
 
@@ -5402,6 +5482,11 @@ Rules worth knowing:
 `eclipse` with no arguments opens the interface: the transcript is printed into your terminal's
 own scrollback as it happens, with a composer and a readout held at the bottom of the screen. Your
 terminal scrolls it, selects it and copies it, and the right-click menu is your terminal's.
+
+The screen is cleared before the banner, so the first thing you read is `eclipse <version> <workspace>`
+rather than the tail of whatever the shell last printed. Only the visible screen is cleared: what you
+scrolled past is still one wheel notch away, because that is your copy/paste history and the program
+does not own it. `[cli] clear_on_exit` is the other end of the same session and does not change this.
 
 ```
  ◐ eclipse 0.2.0 · inkling-2-mini · 1795859523909-402458-0 · ~/projects/x
