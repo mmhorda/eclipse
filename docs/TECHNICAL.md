@@ -67,6 +67,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
 | `format` | `#1619`: what formats a project's files, and what the formatter did. `Mode` (`auto`/`off`, the `[tools] format` key), `candidates` / `resolve` (the project's own `format` argv first, then the built-in extension table, each built-in gated by a *requirement* the project has to show), `run` (spawn, 10 s bound, restore-on-failure) and `Step`, the formatter as `write_file` and `patch` hold it, with the `Ledger` that stands in for the runtime's `wrote`. |
+| `diagnostics` | `#1620`: what the project's own `build` command says about the files this run wrote. `parse` (rustc's long form and the short form gcc/`--message-format=short`/tsc print, from **both** streams, locations only), `sanitize` (collapse, drop control characters, escape `<`/`>`/`&`, cap — shared with `#1621`), `only_written` (canonical or component-suffix match against the run's ledger), `render` (errors first, 20 per file, a 12 KB block, `…and N more`) and `check`, which runs `verify::run` with `only: Some(vec![Build])`. Public also as the `diagnostics` tool. |
 | `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`), `Check` (the once-per-period notice) and `Watch` (the badge: the same comparison, read again by whoever has a line to keep it on). |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
@@ -1625,6 +1626,77 @@ next `patch` depends on.
 in `CARGO_HOME` needs the project to have said so. `doctor` probes the six binaries once and prints
 `formatters: rustfmt 1.8.0, prettier absent`, so a project that gets no formatting says why.
 
+
+## What your edit broke: `diagnostics` (`#1620`)
+
+**Two rungs, one module.** The model may ask — the `diagnostics` tool — and a run that wrote files
+and did not ask is told at the end of its turn. Both go through `diagnostics::check`, which is
+`plan` (resolve the project, find the nearest recipe, refuse in four named cases) then
+`run_planned` (run the `build` phase, parse, filter, render). A tool that made its own build and a
+rung that made its own report would be two answers about one tree.
+
+**The command is the project's, never ours.** `cargo check` invented for a tree that never declared
+it compiles something nobody builds, and its findings are about code no one asked about — the same
+rule `#1229` holds for the gate. A project with no recipe gets the sentence naming
+`.eclipse/environment.json`, and a recipe with no `build` gets the sentence naming the key. There is
+no `check` phase: `Phase` is `Bootstrap | Build | Test | Start`, so the tool runs `build` and says
+so. `Options { only: Some(vec![Phase::Build]) }` reports the siblings as unverified rather than
+pretending they passed.
+
+**One ledger, held by the run.** `wrote` was a local `Vec` in the run loop, which is fine until a
+*tool* has to read it. It is now `RunScope::writes` (`tools::RunWrites`: paths in insertion order,
+one entry each), which is the list the verify gate judges and the list the tool filters against —
+built from the scope at the gate's call site, so `verify_gate::inspect` keeps its `&[PathBuf]`
+signature and neither reader can drift from the other. It is the `#549` lesson applied twice:
+per-run, not per-agent. The ledger also records whether `diagnostics` has already answered for it,
+which is how the run-end rung avoids running one build twice in a turn; a write clears the mark.
+
+**A finding has a location or it is dropped.** Two emit shapes, because a project's declared command
+is not ours to change: `path:line:col: error: msg` (gcc, `cargo --message-format=short`, and tsc's
+`path(line,col): error TS2322: msg`) and rustc's long form, where the location is the ` --> ` line
+after an `error[E0308]:` header. rustc's secondary arrows belong to the same finding, not to a
+second one, and `error: could not compile` has no location and is therefore not a finding — it is
+the *failure* line, and a build that failed for a reason no finding explains says so with its exit
+code and the first line it printed. Otherwise a missing toolchain would read as a clean run.
+
+**`cargo check` writes to stderr.** Both streams are parsed (each separately, so a header on one
+cannot claim an arrow on the other), and both are what `verify::execute` already merges into the
+4 KB tail the report carries — which is the bound the findings come from, not a second capture.
+
+**Only the files this run wrote.** `only_written` canonicalises both sides where the filesystem can
+answer and falls back to a component-suffix match where it cannot, because a compiler prints
+`./src/lib.rs` relative to the directory it ran in while the ledger holds the absolute path a tool
+resolved. Four hundred pre-existing warnings and one new error hand the model the one.
+
+**The output is untrusted text, so the sanitizer shipped with the tool.** `sanitize` collapses
+`\r\n`, drops control characters, escapes `<`, `>` and `&`, and caps; the block is fenced in
+`<diagnostics>`…`</diagnostics>`, a marker a message cannot forge *because* the escaping happens
+first. `#1621` reuses this rather than growing a second one, which is why it is public and knows
+nothing about findings.
+
+**Bounds, and a sentence at the bound.** Errors before warnings, twenty findings per file, a 12 KB
+block, then `…and N more`. A warning flood teaches a model to ignore the block. A clean build names
+the files it checked — an empty string reads as a failure, and "no diagnostics" with no subject is a
+sentence about nothing.
+
+**The run-end rung is bounded, and never extends the turn.** `RUN_END_BUDGET` is 20 s, enforced by
+`verify::Options::timeout`, which kills the child group — so a compiler that hangs costs the turn a
+sentence (`diagnostics: still running (build), no verdict this turn`), not the turn. The rung runs
+only when the run wrote files, `[agent] verify_gate` is not `off`, `[tools] diagnostics` is not
+`deny`, the tool is in this registry, `tools.shell` is `allow` (under `ask` the gate's own card
+already names the same commands, and a second card asking about a subset is the question nobody
+reads), and `diagnostics` has not already answered for this ledger. Its block is stated **before**
+the gate's verdict, through the same `Agent::announce` the gate's sentence uses, so a `warn` run
+says what the edits broke and then what the whole recipe said.
+
+**`#1272` holds through both rungs.** A recipe this run wrote is reported, never executed — by the
+tool and by the rung — and the block says nothing was proven. The tool also decides consent from
+`verify_gate::consent` on the registry's `shell` policy, exactly as the gate does, and asks with
+`approved_build`, a card naming the `build` command only (`#1513`: consent is to what was shown).
+Registration left `diagnostics` out of `flares::READ_TOOLS`/`WRITE_TOOLS` on purpose — a flare holds
+no `shell`, and a read-only flare that can compile arbitrary project code is not read-only — and the
+other tool-name tables (`judge::write_paths`, `compact::FILE_VERBS`, `checkpoints::mutating_path`)
+need no entry because it writes nothing and returns a block rather than a file.
 
 ## Resuming: blocks are rebuilt, not re-run
 

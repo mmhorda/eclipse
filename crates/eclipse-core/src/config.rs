@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 21;
+pub const CONFIG_VERSION: u32 = 22;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -1034,6 +1034,12 @@ pub struct ToolsConfig {
     /// project whose own files say it wants a formatter; `off` stops all of it, in every project.
     /// A formatter never fails an edit — it is a sentence on the result, not a verdict on the write.
     pub format: crate::format::Mode,
+    /// The `diagnostics` tool (`#1620`): run the project's own declared `build` command and report
+    /// only the findings it locates in files this run wrote. `allow` by default — it is the point of
+    /// the feature, and it inherits the gate's own rule rather than adding a second one: the command
+    /// it runs is project data, so the `shell` consent still decides whether it may run at all
+    /// (`#1272`). `deny` switches off both the tool and the run-end rung.
+    pub diagnostics: Policy,
     /// The `memory` tool: write a durable fact to `MEMORY.md`, which is loaded into every later
     /// system prompt of the session. `ask` by default: clean writes still run silently, and only
     /// writes carrying a verbatim run from a tool result in the same turn prompt (`#482`).
@@ -1199,6 +1205,9 @@ impl Default for ToolsConfig {
             rewrite_guard_bytes: default_rewrite_guard(),
             patch: Policy::Allow,
             format: crate::format::Mode::Auto,
+            // `#1620`: `allow`, because the tool is the feature and it inherits the gate's consent
+            // rule instead of adding one — `shell` still decides whether the command runs.
+            diagnostics: Policy::Allow,
             memory: Policy::Ask,
             shell: Policy::Ask,
             fetch: Policy::Ask,

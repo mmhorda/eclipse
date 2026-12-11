@@ -423,6 +423,10 @@ pub struct Agent {
     /// The tree a run's writes belong to, for the gate. Kept here rather than recomputed so the
     /// gate and the tools agree about where "the workspace" is.
     workspace_root: std::path::PathBuf,
+    /// How long the run-end `diagnostics` rung may spend on a build (`#1620`). The shipped answer is
+    /// [`crate::diagnostics::RUN_END_BUDGET`]; tests narrow it, because a test that waits twenty
+    /// seconds for a fake build is a test nobody runs twice.
+    diagnostics_budget: std::time::Duration,
     context_budget_tokens: usize,
     /// Set by `/compress`: plan every request from here on as if the budget were reached, so the
     /// middle of the session is replaced by the handoff even when it would have fitted.
@@ -1067,6 +1071,7 @@ impl Agent {
             // future constructor - is inert rather than surprising.
             verify_gate: crate::verify_gate::Gate::Off,
             workspace_root: std::path::PathBuf::from("."),
+            diagnostics_budget: crate::diagnostics::RUN_END_BUDGET,
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             protect_last_tokens: None,
@@ -1179,6 +1184,13 @@ impl Agent {
     ) -> Self {
         self.verify_gate = gate;
         self.workspace_root = workspace;
+        self
+    }
+
+    /// `#1620`: how long the run-end `diagnostics` rung may spend on a build before the turn ends
+    /// with a sentence instead of a verdict.
+    pub fn with_diagnostics_budget(mut self, budget: std::time::Duration) -> Self {
+        self.diagnostics_budget = budget;
         self
     }
 
@@ -4189,6 +4201,99 @@ fn write_retain_report(
 }
 
 impl Agent {
+    /// State a sentence the run produced about itself: the gate's verdict, a `diagnostics` block.
+    ///
+    /// Not part of what the model wrote, so it cannot ride on the answer alone — a streaming surface
+    /// prints the deltas and drops the settled `Message` (`ui.rs`), which is how the gate ran, said
+    /// something, and showed nothing. It goes out as a delta when the answer streamed, into the text
+    /// when it did not, and into the store either way so the record has it.
+    ///
+    /// `parsed` is `#1421`: when the answer is a value somebody parses, `text` is `RunResult.reply`
+    /// and `validate` has already passed on it, so appending prose would make `run_typed`'s
+    /// `from_str` fail on a reply the validator called good. A typed run keeps `text`
+    /// byte-identical and the sentence takes the event channel alone.
+    #[allow(clippy::too_many_arguments)]
+    fn announce(
+        &self,
+        session_id: &str,
+        text: &mut String,
+        streamed: &std::sync::atomic::AtomicBool,
+        parsed: bool,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        sentence: &str,
+    ) -> Result<()> {
+        if parsed || streamed.load(std::sync::atomic::Ordering::Relaxed) {
+            on_event(AgentEvent::Delta(format!("\n\n{sentence}")));
+        }
+        if !parsed {
+            text.push_str("\n\n");
+            text.push_str(sentence);
+        }
+        self.store
+            .append(session_id, &Message::assistant(sentence.to_string()))?;
+        Ok(())
+    }
+
+    /// `#1620`'s run-end rung: the project's own `build`, asked what this run's writes broke.
+    ///
+    /// `None` in every case where there is nothing to say, and each one is a decision the issue left
+    /// open rather than an accident:
+    ///
+    /// * `[agent] verify_gate = off` — a run whose gate is off asked for silence;
+    /// * `[tools] diagnostics` denied, or the tool absent from this registry (a flare's narrowed one,
+    ///   which holds no shell and must not compile anything) — the feature is off;
+    /// * the model already called `diagnostics` and has written nothing since — the answer is
+    ///   already in the transcript, and running the same build twice in one turn is a compiler bill
+    ///   for a repeated sentence;
+    /// * the recipe may not run unattended (`tools.shell` is not `allow`). Under `ask` the gate's own
+    ///   card already names these commands, and a second card asking about a subset of them is the
+    ///   question that stops being read.
+    ///
+    /// The build itself is bounded by [`crate::diagnostics::RUN_END_BUDGET`], which
+    /// [`crate::verify`] enforces by killing the child group — so a compiler that hangs costs this
+    /// turn twenty seconds and a sentence, never the turn itself. `Stop` is the same flag, so a
+    /// person pressing it tears the build down as it tears the gate down (`#1456`).
+    async fn diagnose(
+        &self,
+        wrote: Vec<std::path::PathBuf>,
+        writes: &crate::tools::RunWrites,
+        run_started: std::time::SystemTime,
+        promise: Option<u64>,
+        consent: crate::verify_gate::Consent,
+        cancel: &crate::cancel::Cancel,
+    ) -> Option<String> {
+        use crate::verify_gate::{Consent, Gate};
+        if self.verify_gate == Gate::Off || wrote.is_empty() {
+            return None;
+        }
+        let wanted = self
+            .tools
+            .policy_and_disabled(crate::diagnostics::NAME)
+            .is_some_and(|(policy, disabled)| !disabled && policy != crate::config::Policy::Deny);
+        if !wanted || consent != Consent::Granted || writes.diagnosed() {
+            return None;
+        }
+        let workspace = self.workspace_root.clone();
+        let stop = cancel.clone();
+        let budget = self.diagnostics_budget;
+        let block = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            block = tokio::task::spawn_blocking(move || {
+                let request = crate::diagnostics::Request {
+                    wrote: &wrote,
+                    workspace: &workspace,
+                    run_started,
+                    promise,
+                    timeout: budget,
+                    stop: Some(stop),
+                };
+                crate::diagnostics::check(&request)
+            }) => block.ok()?,
+        };
+        Some(block)
+    }
+
     /// The run proper: history, turns, tools. Split out so `run_cancellable` has one place to
     /// report the ending rather than one per `return`, and so the hooks have a single turn
     /// counter to be given.
@@ -4318,7 +4423,9 @@ impl Agent {
         let mut gate_miss: Option<String> = None;
         // `#1229` part B: the paths this run wrote, and how many times the verify gate has handed
         // a failure back. Both outlive a turn, because a retry *is* another turn.
-        let mut wrote: Vec<std::path::PathBuf> = Vec::new();
+        //
+        // `#1620`: the ledger is the run's own, held by the scope, so the `diagnostics` tool reads
+        // exactly the list the gate judges rather than a copy that could drift. One run, one scope.
         let mut gate_budget = crate::verify_gate::Budget::default();
         // Provenance for the verify gate: a recipe file newer than this moment was written by this
         // run, and a run cannot be certified by the recipe it just wrote.
@@ -4735,6 +4842,22 @@ impl Agent {
                 // card can sit unanswered for as long as the person is away — so the one wait in
                 // this loop that was not raced against the flag was the longest one. Every other
                 // hold (the request, the tool batch, `sight`) answers Stop; so does this.
+                //
+                // `#1620`: and before the verdict, the same build asked a narrower question — what
+                // did this run's edits break? Its block is stated first, so a `warn`-mode run says
+                // "these are the errors in the files you wrote" and then what the whole recipe
+                // said, instead of only the recipe's summary.
+                let wrote_now = scope.writes.snapshot();
+                let diagnosis = self
+                    .diagnose(
+                        wrote_now.clone(),
+                        &scope.writes,
+                        run_started,
+                        gate_budget.promise,
+                        consent,
+                        cancel,
+                    )
+                    .await;
                 let decided = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -4744,7 +4867,7 @@ impl Agent {
                     decided = crate::verify_gate::gate(
                         self.verify_gate,
                         crate::verify_gate::Evidence {
-                            wrote: &wrote,
+                            wrote: &wrote_now,
                             workspace: &self.workspace_root,
                             run_started,
                         },
@@ -4756,30 +4879,30 @@ impl Agent {
                         Some(cancel),
                     ) => decided,
                 };
+                // `#1421`: a typed run's reply is a value somebody parses, so `text` stays
+                // byte-identical and every sentence takes the event channel instead.
+                let parsed = validate.is_some() || opts.output_schema.is_some();
+                if let Some(block) = diagnosis {
+                    self.announce(
+                        session_id,
+                        &mut text,
+                        &text_streamed,
+                        parsed,
+                        on_event,
+                        &block,
+                    )?;
+                }
                 match decided {
                     crate::verify_gate::Decision::Silent => {}
                     crate::verify_gate::Decision::Notify(sentence) => {
-                        // Not part of what the model wrote, so it cannot ride on the answer alone:
-                        // a streaming surface prints the deltas and drops the settled `Message`
-                        // (`ui.rs`), which is how the gate ran, said something, and showed
-                        // nothing. It goes out as a delta when the answer streamed, into the text
-                        // when it did not, and into the store either way so the record has it.
-                        //
-                        // `#1421`: except when the answer *is* a value somebody parses. `text` is
-                        // `RunResult.reply`, and `validate` has already passed on it — appending
-                        // prose makes `run_typed`'s `from_str` fail on a reply the validator called
-                        // good. A typed run therefore keeps `text` byte-identical, and the sentence
-                        // takes the one route that is not the reply: the event channel.
-                        let parsed = validate.is_some() || opts.output_schema.is_some();
-                        if parsed || text_streamed.load(std::sync::atomic::Ordering::Relaxed) {
-                            on_event(AgentEvent::Delta(format!("\n\n{sentence}")));
-                        }
-                        if !parsed {
-                            text.push_str("\n\n");
-                            text.push_str(&sentence);
-                        }
-                        self.store
-                            .append(session_id, &Message::assistant(sentence.clone()))?;
+                        self.announce(
+                            session_id,
+                            &mut text,
+                            &text_streamed,
+                            parsed,
+                            on_event,
+                            &sentence,
+                        )?;
                     }
                     crate::verify_gate::Decision::Retry { note, sentence } => {
                         gate_miss = Some(sentence);
@@ -4977,7 +5100,7 @@ impl Agent {
                 // reach here; an error or an unusable call names no file that changed.
                 if !outcome.is_error && !outcome.malformed {
                     if let Some(path) = written_path(name, &outcome.output) {
-                        wrote.push(path);
+                        scope.writes.push(path);
                     }
                 }
                 // A hook may rewrite what the model will read. Redaction and repair are the
@@ -10977,6 +11100,106 @@ memory = {memory:?}
         assert!(
             run.reply.contains("written by this run"),
             "and the reader is told why it did not count: {}",
+            run.reply
+        );
+    }
+
+    /// `#1620`: a build that outlasts the run-end rung's budget ends the turn with a sentence,
+    /// never with a turn that waits for a compiler. The child is torn down by `verify::run`'s own
+    /// timeout, so the suite is not left holding a `sleep` either.
+    ///
+    /// The build marks itself and is fast the second time, because the gate runs the same recipe
+    /// after the rung: this test is about the rung's budget, not about a five-second gate.
+    #[tokio::test]
+    async fn a_slow_build_is_reported_as_still_running_and_does_not_extend_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse").join("environment.json"),
+            serde_json::json!({
+                "version": 1,
+                "recipe": {
+                    "name": "slow",
+                    "build": ["test -f slow-ran || { touch slow-ran; sleep 5; }"],
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args = serde_json::json!({ "path": "notes.md", "content": "x" }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            4,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Warn, ws.clone())
+        .with_diagnostics_budget(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let run = a.run(None, "write it", &DenyAll, &|_| {}).await.unwrap();
+        assert!(
+            run.reply
+                .contains("still running (build), no verdict this turn"),
+            "the rung did not report the build it could not finish: {}",
+            run.reply
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "the turn waited for the build: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// `#1620`: the run-end rung holds `#1272` as well — a recipe this run wrote is reported, never
+    /// executed, and the block says nothing was proven.
+    #[tokio::test]
+    async fn a_run_that_wrote_its_own_recipe_does_not_get_it_executed_by_the_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let marker = ws.join("rung-ran.txt");
+        let body = serde_json::json!({
+            "version": 1,
+            "recipe": {
+                "name": "self-authored",
+                "build": [format!("touch {}", marker.display())],
+            }
+        })
+        .to_string();
+        let args =
+            serde_json::json!({ "path": ".eclipse/environment.json", "content": body }).to_string();
+        let a = agent_cfg(
+            Scripted::new(vec![
+                tool_call("c1", "write_file", &args),
+                Message::assistant("done"),
+            ]),
+            dir.path(),
+            4,
+            ToolsConfig {
+                write_file: Policy::Allow,
+                shell: Policy::Allow,
+                ..ToolsConfig::default()
+            },
+        )
+        .with_verify_gate(crate::verify_gate::Gate::Warn, ws.clone());
+        let run = a.run(None, "build it", &DenyAll, &|_| {}).await.unwrap();
+        assert!(
+            !marker.exists(),
+            "the rung executed a recipe this run wrote: {}",
+            run.reply
+        );
+        assert!(
+            run.reply
+                .contains("was written by this run, so it was not run"),
+            "and the reader is told why nothing was proven: {}",
             run.reply
         );
     }

@@ -72,6 +72,15 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 filed against `v0.28.5..v0.30.0` — and then the list below and the tails. The next release is cut
 once that list is empty, and the number it carries is Max's call.
 
+**A run knows what its own edit broke** (`#1620`): the project's declared `build` command, run by a
+`diagnostics` tool the model can call and once more at the end of a run that wrote files, reporting
+only the errors and warnings located in the files that run wrote, errors first and bounded, with a
+20-second budget on the run-end rung so a turn never waits for a compiler. The findings come from
+the bounded tail of the build's output. `[tools] diagnostics` is `allow` by default; `deny` turns
+off both rungs, and the command still needs the consent `[tools] shell` already gives it. The shape
+is v22 for the new key. What is left of the trio is the language server (`#1621`), which reuses this
+sanitizer and is a second opinion on top of the CLI check, not a replacement for it.
+
 **Formatting is on the edit now** (`#1619`): `write_file` and `patch` run the project's own `format`
 command from `.eclipse/environment.json` — or the built-in table, for a project whose files say it
 wants one — under the edit lock, before the sentence, and the sentence says what moved. A formatter

@@ -733,6 +733,7 @@ pub fn about(path: &str) -> &'static str {
         ("tools.concurrency", "Max tool calls from one turn run concurrently (0 is read as 1; 1 = serial)"),
         ("tools.deferred", "Name/source globs (`*`, `plugin:mcp:*`) hidden from schemas until found via `tool_search`; `[]` = none"),
         ("tools.delegate", "Policy (`allow`/`ask`/`deny`) to spawn a child agent; `ask` prompts in CLI/web and refuses unattended"),
+        ("tools.diagnostics", "Policy (`allow`/`ask`/`deny`) for `diagnostics`: the project's own build command, reported for files this run wrote; `deny` stops the run-end check too"),
         ("tools.disabled", "Tool names removed completely (beats policy and plugin overrides; `[]` = none)"),
         ("tools.execute_code", "Policy (`allow`/`ask`/`deny`) to run temp code bridged to tools; `ask` prompts in CLI/web and refuses unattended"),
         ("tools.fetch", "Policy (`allow`/`ask`/`deny`) to fetch a URL over HTTP; `ask` prompts in CLI/web and refuses unattended"),
@@ -930,6 +931,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
                 p.split_once('.').map(|(_, k)| k),
                 Some(
                     "delegate"
+                        | "diagnostics"
                         | "execute_code"
                         | "fetch"
                         | "memory"

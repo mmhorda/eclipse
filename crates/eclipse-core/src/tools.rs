@@ -115,6 +115,83 @@ pub struct RunScope {
     /// agent: two runs on the same agent used to clear each other's observations, which approved
     /// a write of untrusted output without a prompt (`#549`).
     pub turn_results: Arc<crate::tools_memory::TurnResults>,
+    /// The paths this run has written, in the order it wrote them (`#1295`).
+    ///
+    /// The same one-ledger rule as `turn_results`, and for the same reason: it was a local `Vec` in
+    /// the run loop until `#1620`, which is fine until a *tool* has to read it. The `diagnostics`
+    /// tool asks "what did this run write", and the only honest answer is the list the verify gate
+    /// already judges — a second copy, or a reconstruction from session history, is a second truth.
+    pub writes: RunWrites,
+}
+
+/// The run's write ledger.
+///
+/// One entry per path, in insertion order — an `IndexSet` without the dependency, because both
+/// readers care about order: the gate's tests assert the order the run wrote in, and the block
+/// `diagnostics` renders names the files as it walked them.
+///
+/// It also remembers whether `diagnostics` has already answered for everything in it, which is how
+/// the run-end rung (`#1620`) avoids running the same build twice in one turn. A write clears the
+/// mark, because after a write the answer is stale by definition.
+#[derive(Debug, Default)]
+pub struct RunWrites {
+    inner: std::sync::Mutex<Writes>,
+}
+
+#[derive(Debug, Default)]
+struct Writes {
+    paths: Vec<PathBuf>,
+    /// The ledger's length when the `diagnostics` tool last answered for it.
+    diagnosed: Option<usize>,
+}
+
+impl RunWrites {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a write that has happened, at the path the tool resolved.
+    pub fn push(&self, path: PathBuf) {
+        let mut inner = self.lock();
+        if !inner.paths.contains(&path) {
+            inner.paths.push(path);
+        }
+        inner.diagnosed = None;
+    }
+
+    /// Every path this run has written, in order.
+    pub fn snapshot(&self) -> Vec<PathBuf> {
+        self.lock().paths.clone()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().paths.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().paths.is_empty()
+    }
+
+    /// `diagnostics` answered for the ledger as it stands — whatever the answer was, including
+    /// "there is no recipe here": what the mark buys is that the run-end rung does not say the same
+    /// thing again, not that anything was proven.
+    pub fn mark_diagnosed(&self) {
+        let mut inner = self.lock();
+        inner.diagnosed = Some(inner.paths.len());
+    }
+
+    /// Whether `diagnostics` has already answered for every file this run has written — so the
+    /// run-end rung would only repeat it.
+    pub fn diagnosed(&self) -> bool {
+        let inner = self.lock();
+        !inner.paths.is_empty() && inner.diagnosed == Some(inner.paths.len())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Writes> {
+        // A panic while holding the ledger is a bug in a tool call, not a reason for every later
+        // write to fail: the list is still the best record of what happened.
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+    }
 }
 
 impl RunScope {
@@ -124,6 +201,7 @@ impl RunScope {
             children: crate::tools_delegate::ChildLedger::default(),
             cancel: crate::cancel::Cancel::new(),
             turn_results: Arc::default(),
+            writes: RunWrites::new(),
         }
     }
 
@@ -708,6 +786,13 @@ impl ToolRegistry {
                 WriteFile::new(root.clone(), scripts_dir.clone()).with_format(format),
             )),
             cfg.patch,
+        );
+        // `#1620`: the project's own build command, filtered to what this run wrote. Registered
+        // beside the two tools that fill its ledger, and built over the same root: a diagnostic
+        // about a file `write_file` could not have written is a diagnostic about another tree.
+        r.register(
+            Arc::new(crate::diagnostics::Diagnostics::new(root.clone())),
+            cfg.diagnostics,
         );
         r.register(
             Arc::new(Shell {
@@ -3045,6 +3130,9 @@ pub fn icon(name: &str) -> &'static str {
         "view_image" => "📷",
         "write_file" => "📝",
         "patch" => "🩹",
+        // `#1620`: what the project's own build says about a run's edits. `🩺` is U+1FA7A, *Wide* —
+        // the same rule as `💻` above; a Neutral glyph sits flush against the name it labels.
+        "diagnostics" => "🩺",
         "search_files" => "🔍",
         "list_dir" | "glob" => "📁",
         "fetch" | "web_fetch" | "web_search" | "research" => "🌐",
@@ -3687,6 +3775,7 @@ mod tests {
         assert_eq!(
             r.names(),
             [
+                "diagnostics",
                 "fetch",
                 "patch",
                 "question",
