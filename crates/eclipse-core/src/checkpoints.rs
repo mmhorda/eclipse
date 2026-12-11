@@ -902,7 +902,12 @@ impl Checkpoints {
         // restore must not read its own work as somebody's hand-edit. A ledger that cannot be
         // written fails the restore, because the next safe restore would read a ledger describing
         // a tree it is not looking at (#932).
-        if !report.restored.is_empty() {
+        //
+        // `#1565`: a deletion is a change to the tree as well. The guard used to name only
+        // `restored`, so a `--all` rollback that deleted and put nothing back left its entries
+        // behind, and the next safe restore read a file the agent had written as one that must
+        // still be on disk.
+        if !report.restored.is_empty() || !report.removed.is_empty() {
             let mut updated = ledger;
             for rel in &remove {
                 updated.remove(rel);
@@ -3192,6 +3197,36 @@ mod tests {
         assert!(
             cp.orphans().is_empty(),
             "the record goes with the ref it named"
+        );
+    }
+
+    /// `#1565`: the ledger was rewritten only when a rollback put something back, so a `--all`
+    /// rollback that only deletes left its entries in the ledger for files that are gone.
+    #[test]
+    fn a_rollback_that_only_deletes_takes_its_entries_out_of_the_ledger() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("restore-ledger");
+        let dir = &work.0;
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        cp.take(dir, "first", now_secs()).expect("first");
+        // Written after the snapshot, and recorded as the agent's — so it is a deletion the
+        // rollback may make, and one the ledger has a row for.
+        fs::write(dir.join("b.txt"), "two\n").unwrap();
+        cp.record_agent_write(&dir.join("b.txt"));
+        assert!(cp.load_ledger(dir).contains_key("b.txt"), "the fixture");
+
+        let report = cp
+            .restore(dir, "1", None, true)
+            .expect("a rollback to the snapshot that predates `b.txt`");
+        assert_eq!(report.removed, vec!["b.txt".to_string()]);
+        assert!(report.restored.is_empty(), "{:?}", report.restored);
+        assert!(!dir.join("b.txt").exists());
+        assert!(
+            !cp.load_ledger(dir).contains_key("b.txt"),
+            "a file the rollback deleted is not one the ledger still holds: {:?}",
+            cp.load_ledger(dir)
         );
     }
 }
