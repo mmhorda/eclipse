@@ -3684,12 +3684,37 @@ async fn lane_command(
     }
 }
 
+/// The `/resume` list each chat was last shown (`#1506`), by `(store, bot, chat)`.
+///
+/// `n → id` is a promise about the message on screen, so it has to be the list that message drew.
+/// Re-reading the store when the number arrives renumbers the rows under the person's thumb: their
+/// own next message, another chat or the CLI appending, or a pin moves every row by one, and the
+/// chat lands on a transcript nobody chose. The same snapshot rule `TECHNICAL.md` states for the
+/// model picker ("re-reading the endpoint between the card and the press could renumber what the
+/// person is looking at").
+type ResumeRows = Mutex<HashMap<(std::path::PathBuf, String, i64), Vec<String>>>;
+
+static RESUME_ROWS: OnceLock<ResumeRows> = OnceLock::new();
+
+fn resume_rows() -> &'static ResumeRows {
+    RESUME_ROWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The key a chat's list lives under: a numbering is a view of *a* store, and two stores in one
+/// process (a test binary, a second front) must not share one (`#1506`).
+fn resume_key(state: &Shared, bot: &str, chat: i64) -> (std::path::PathBuf, String, i64) {
+    (state.store.dir().to_path_buf(), bot.to_string(), chat)
+}
+
 /// `/resume` in the lane (`#1494`): the numbered list, and the move.
 ///
 /// A chat has no picker, so `commands.rs` keeps `/resume` off every front without a screen — this
 /// is the same promise without a keyboard: `1..N` of the store's conversations, and `<n|id>` to
 /// move this chat onto one. The pointer it writes belongs to `(bot, chat)`, which is the key the
 /// standing grants already use, so a group and a DM with the same bot keep separate conversations.
+///
+/// `#1506`: the list is drawn once and remembered, and a number resolves against *that* — see
+/// [`resume_rows`].
 async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> LaneAnswer {
     // `#1494`: the same list a person reads everywhere else — a lane's own conversation is in it,
     // badged, so `/resume` can move this chat back onto one it filed.
@@ -3709,6 +3734,15 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
         // The list is capped: a chat message is not a page, and an id is the precise form for
         // anything this does not reach.
         const SHOWN: usize = 20;
+        // `#1506`: remember the whole list, not just the twenty printed — every number that worked
+        // before still works, and each one now means the row it meant when the message went out.
+        resume_rows()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                resume_key(state, bot, chat),
+                rows.iter().map(|row| row.id.clone()).collect(),
+            );
         let mut text = format!(
             "🗂 {} stored — `/resume <n>` moves this chat onto one\n\n",
             rows.len()
@@ -3725,7 +3759,25 @@ async fn resume_in_lane(state: &Shared, bot: &str, chat: i64, arg: &str) -> Lane
         return LaneAnswer::Text(text);
     }
     let id = match arg.parse::<usize>() {
-        Ok(n) if n >= 1 && n <= rows.len() => rows[n - 1].id.clone(),
+        Ok(n) => {
+            // `#1506`: the number resolves against the list this chat was shown, not against a
+            // fresh read of the store. A chat that has not listed anything since this process
+            // started has no numbers to count from, and guessing would be the same bug with a
+            // different ordering.
+            let listed = resume_rows()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&resume_key(state, bot, chat))
+                .cloned();
+            match listed {
+                Some(ids) if n >= 1 && n <= ids.len() => ids[n - 1].clone(),
+                _ => {
+                    return LaneAnswer::Text(format!(
+                        "no session at `{n}` — `/resume` with no argument lists them"
+                    ))
+                }
+            }
+        }
         _ => {
             // An id is the precise form, and the only way to reach a row the list leaves out —
             // a filed one, which is exactly what `/new`'s read-out names.
@@ -7589,7 +7641,10 @@ mod tests {
     async fn new_on_a_shared_row_drops_the_pointer_and_leaves_the_row_open() {
         let dir = tempfile::tempdir().unwrap();
         let mine = "1796939987426-1677740-6";
+        // `#1506`: a number is only meaningful against the list the chat was shown, so the chat
+        // lists before it picks — which is also what a person does.
         let tg = FakeTelegram::start(vec![
+            serde_json::json!([update_text(719, "/resume", None)]),
             serde_json::json!([update_text(720, "/resume 1", None)]),
             serde_json::json!([update_text(721, "/new", None)]),
         ])
@@ -7597,7 +7652,7 @@ mod tests {
         let st = test_state_with_provider(dir.path(), "nox", &format!("{}/v1", tg.base_url));
         st.store.append(mine, &Message::user("mine")).unwrap();
         let adapters = spawn_test_lane(st.clone(), &tg, &["nox"]);
-        let sent = wait_for_sends(&tg, 2).await;
+        let sent = wait_for_sends(&tg, 3).await;
         adapters.shutdown();
 
         assert!(
@@ -7845,6 +7900,52 @@ mod tests {
         assert!(
             !chat_granted("nox", 92, "shell"),
             "the resumed conversation inherited a standing grant from the one the chat left"
+        );
+    }
+
+    /// `#1506`: a number resolves against the list the chat was *shown*. Re-reading the store when
+    /// the number arrives renumbers the rows under the person's thumb — their own next message, a
+    /// pin, or another front's write moves every row by one — and the chat lands on a transcript
+    /// nobody chose.
+    #[tokio::test]
+    async fn a_number_means_the_row_the_list_showed_even_after_the_store_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state_with_provider(dir.path(), "nox", "http://127.0.0.1:9/v1");
+        // A few milliseconds apart: the listing breaks a tie on `rowid`, and two rows written in
+        // the same millisecond are not the fixture this test is about.
+        let first = st.store.new_id();
+        st.store
+            .append(&first, &Message::user("the older one"))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(3));
+        let second = st.store.new_id();
+        st.store
+            .append(&second, &Message::user("the newer one"))
+            .unwrap();
+
+        // Row 1 of the list this draws is `second`.
+        let listed = resume_in_lane(&st, "nox", 93, "").await;
+        assert!(matches!(&listed, LaneAnswer::Text(t) if t.contains(&second)));
+
+        // Something writes to the older row, so a fresh read would put *it* first.
+        std::thread::sleep(Duration::from_millis(3));
+        st.store
+            .append(&first, &Message::user("and now this is the newest"))
+            .unwrap();
+        assert_eq!(
+            st.store.list().unwrap()[0].id,
+            first,
+            "the fixture did not move the list"
+        );
+
+        let moved = resume_in_lane(&st, "nox", 93, "1").await;
+        assert!(
+            matches!(&moved, LaneAnswer::Text(t) if t.contains(&second)),
+            "`/resume 1` followed the store instead of the list it drew"
+        );
+        assert_eq!(
+            st.store.lane_pointer("nox", 93).unwrap().as_deref(),
+            Some(second.as_str())
         );
     }
 
