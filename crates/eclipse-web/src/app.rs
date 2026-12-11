@@ -11629,6 +11629,74 @@ mod tests {
         );
     }
 
+    /// `#1596`: a row fill is one token, everywhere. The file pane's rows paint what the rail's rows
+    /// paint — `#sessions li.active`, the fill a person already has in their eye — and `--rule`, the
+    /// page's hairline, never stands in for a surface. The assertion reads the sheet's own text
+    /// rather than a constant, so both rules are compared to each other: putting `--rule` back on the
+    /// file row, or picking a third token for the next list, fails here.
+    #[test]
+    fn a_file_row_fills_with_the_token_the_rail_fills_with() {
+        // The declaration block of the one rule whose selector list carries `selector` as an item of
+        // its own, so `…entry:hover` does not answer with `…entry:hover .verbs`, and a comment
+        // between two rules is not read as part of the next one's selector list.
+        fn declared(sheet: &str, selector: &str) -> String {
+            let mut from = 0;
+            while let Some(open) = sheet[from..].find('{').map(|i| i + from) {
+                let close = sheet[open..].find('}').expect("a rule ends") + open;
+                let after_rule = sheet[..open].rfind('}').map(|i| i + 1).unwrap_or(0);
+                let after_comment = sheet[..open].rfind("*/").map(|i| i + 2).unwrap_or(0);
+                let list = sheet[after_rule.max(after_comment)..open].trim();
+                if list.split(',').any(|item| item.trim() == selector) {
+                    return sheet[open + 1..close].to_string();
+                }
+                from = close + 1;
+            }
+            panic!("{selector} is not in the sheet");
+        }
+        // The token a rule paints, read back out of its declaration block.
+        fn fill(selector: &str, body: &str) -> String {
+            let at = body
+                .find("background:var(")
+                .unwrap_or_else(|| panic!("{selector} paints no token"));
+            let rest = &body[at + "background:".len()..];
+            rest[..rest.find(')').expect("a token closes") + 1].to_string()
+        }
+
+        let rail = declared(INDEX_HTML, "#sessions li.active");
+        let entry = declared(INDEX_HTML, "#filestree button.entry:hover");
+        assert_eq!(
+            fill("#filestree button.entry:hover", &entry),
+            fill("#sessions li.active", &rail),
+            "the file row fills with the token the rail's active row fills with"
+        );
+        assert_eq!(
+            fill("#filestree button.entry:hover", &entry),
+            "var(--hover)",
+            "and that token is the page's row fill, not the hairline"
+        );
+        // A row reached by keyboard gets the same fill, and its verbs come with it (`:focus-within`,
+        // `:497`). One selector list, so the two halves cannot drift to different tokens.
+        assert_eq!(
+            fill(
+                "#filestree button.entry:focus-visible",
+                &declared(INDEX_HTML, "#filestree button.entry:focus-visible")
+            ),
+            "var(--hover)",
+            "a focused row paints what a hovered row paints"
+        );
+        assert!(
+            !entry.contains("--rule"),
+            "the hairline is not a surface: the row fill is not --rule"
+        );
+        // The verbs live on that surface, so they carry no fill of their own; the colour change is
+        // the cue, the way the rail's ⋮ marks its own hover.
+        let verbs = declared(INDEX_HTML, "#filestree .verbs button:hover");
+        assert!(
+            !verbs.contains("--rule") && !verbs.contains("background:"),
+            "a verb on the row's fill paints no second surface: {verbs:?}"
+        );
+    }
+
     /// The palette is the table's, not the page's. `:root` is generated from `eclipse_core::palette`
     /// at render time, so a hex literal in `index.html` would be a second definition of the brand —
     /// which is exactly how the terminal and the dashboard ended up in two colours.

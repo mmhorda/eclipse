@@ -497,7 +497,7 @@
   #filestree button.entry:hover .verbs, #filestree button.entry:focus-within .verbs { opacity:1; }
   #filestree .verbs button { background:transparent; border:0; color:var(--faint); cursor:pointer;
     font:12px/1 ui-monospace, monospace; padding:1px 3px; border-radius:3px; }
-  #filestree .verbs button:hover { color:var(--fg); background:var(--rule); }
+  #filestree .verbs button:hover { color:var(--fg); }
   /* The preview sits under the tree, in the pane, so a person can look without losing the listing. */
   #filepreview { border-top:1px solid var(--line); max-height:45%; display:flex; flex-direction:column; }
   #filepreview[hidden] { display:none; }
@@ -518,7 +518,12 @@
   #filestree button.entry { display:grid; grid-template-columns:14px minmax(0,1fr) auto auto auto;
     align-items:baseline; gap:0 8px; width:100%; text-align:left; background:transparent;
     border:0; color:var(--fg); font:inherit; padding:2px 6px; border-radius:4px; cursor:pointer; }
-  #filestree button.entry:hover { background:var(--rule); }
+  /* `#1596`: a row's fill is the rail's row fill — one product, one "this row is the one" colour —
+     and `--rule` is the page's hairline (a fold's spine, a block's edge), not a surface. Painted as a
+     row it is a light grey block on a dark panel, and the size, the date and the mark fall to 1.21:1
+     on it. Keyboard focus paints the same fill, so a reader who never hovers still has a row-level
+     "you are here". Both halves name one token, never a literal. */
+  #filestree button.entry:hover, #filestree button.entry:focus-visible { background:var(--hover); }
   #filestree .mark { color:var(--faint); text-align:center; white-space:nowrap; }
   #filestree .name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #filestree .size, #filestree .when { color:var(--faint); text-align:right; white-space:nowrap; }
