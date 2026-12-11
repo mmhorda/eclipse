@@ -2507,6 +2507,7 @@ mod tests {
             bank: "eclipse".into(),
             url: "http://127.0.0.1:9177".into(),
             items,
+            operation: None,
             error: (!ok).then(|| "the bank did not answer".to_string()),
         };
         a.on_event(AgentEvent::Retain {

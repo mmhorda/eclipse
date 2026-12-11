@@ -173,6 +173,20 @@ impl MemoryTool {
         self
     }
 
+    /// The two spellings of the same edit, and which one this tool reads.
+    ///
+    /// The harness's own `patch` tool takes `old_string` / `new_string` (`tools_patch.rs`); this
+    /// tool has always taken `old` / `text`. A model that has just used `patch` reaches for that
+    /// spelling, and the refusal — `missing string field `old`` — never named the one it wanted:
+    /// in the session that reopened `#1584` the model sent `old_string` four times running, then
+    /// dropped the replacement altogether, which was the documented way to *delete* an entry. It
+    /// removed the line, read the file back, and reported the line corrected. So both spellings
+    /// are read here, the tool's own first.
+    fn edit_arg<'a>(&self, args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+        keys.iter()
+            .find_map(|k| args.get(*k).and_then(Value::as_str))
+    }
+
     /// `patch`, on the file, whichever backend the profile names (`#1584`).
     ///
     /// `add` follows `[memory] backend` — a *new* fact belongs where the archive is — but
@@ -182,17 +196,29 @@ impl MemoryTool {
     /// out), so a wrong line stayed wrong for ever while the correction sat in an archive the
     /// prompt never reads. So this verb edits the file and never calls the bank.
     fn patch_entry(&self, args: &Value) -> Result<String, ToolError> {
-        let old = str_arg(args, "old")?;
-        // `#420`: an absent `text` is the documented way to delete an entry, but a `text` that is
-        // *not a string* collapsed to `""` down the same path — so `{"action": "patch", "old":
-        // "x", "text": 5}` deleted an entry, silently, under a policy that never asks. Absent
-        // still means delete; present-and-wrong is refused.
-        let text = match args.get("text") {
-            None | Some(Value::Null) => "",
+        let old = self.edit_arg(args, &["old", "old_string"]).ok_or_else(|| {
+            ToolError::InvalidArgs(
+                "patch needs the text that identifies the entry: `old` (also read as `old_string`)"
+                    .into(),
+            )
+        })?;
+        // `#420`: a `text` that is *not a string* used to collapse to `""` down the delete path, so
+        // `{"action": "patch", "old": "x", "text": 5}` deleted an entry silently, under a policy
+        // that never asks. A missing replacement is now refused too: it used to be the documented
+        // delete, and a model that had just been refused for `new_string` fell straight into it —
+        // which is a patch that deletes the entry it was asked to correct. `remove` is the verb
+        // that deletes, and the refusal names it.
+        let text = match args.get("text").or_else(|| args.get("new_string")) {
             Some(Value::String(s)) => s.as_str(),
+            None | Some(Value::Null) => return Err(ToolError::InvalidArgs(
+                "patch needs the replacement: `text` (also read as `new_string`). To delete an \
+                     entry, call memory with action `remove`"
+                    .into(),
+            )),
             Some(_) => {
                 return Err(ToolError::InvalidArgs(
-                    "`text` must be a string; omit it to delete the entry".into(),
+                    "`text` must be a string; to delete an entry, call memory with action `remove`"
+                        .into(),
                 ))
             }
         };
@@ -204,10 +230,14 @@ impl MemoryTool {
 
     /// `remove`, on the file, whichever backend the profile names (`#1584`, with [`Self::patch_entry`]).
     fn remove_entry(&self, args: &Value) -> Result<String, ToolError> {
-        let text = args["text"]
-            .as_str()
-            .or_else(|| args["old"].as_str())
-            .ok_or_else(|| ToolError::InvalidArgs("remove needs `text`".into()))?;
+        let text = self
+            .edit_arg(args, &["text", "old", "old_string"])
+            .ok_or_else(|| {
+                ToolError::InvalidArgs(
+                    "remove needs the text that identifies the entry: `text` (also read as `old`)"
+                        .into(),
+                )
+            })?;
         self.memory
             .remove(text)
             .map(|outcome| outcome.describe())
@@ -355,7 +385,9 @@ impl Tool for MemoryTool {
 `recall` searches the memory bank for facts relevant to a query and returns them ranked with \
 their scores; `reflect` asks the bank for a synthesised answer over everything it holds; `add` \
 retains a new fact to the bank; `patch` and `remove` edit MEMORY.md, the identity layer that goes \
-into every prompt, which `list` prints beside the bank's count. Use it for things worth remembering \
+into every prompt, which `list` prints beside the bank's count. `patch` takes `old` (the text that \
+identifies the entry) and `text` (the replacement); `remove` takes the text that identifies the \
+entry and nothing else. Use it for things worth remembering \
 next time (how the user likes to be answered, what their machines are called, a decision already \
 made) — not for anything that belongs in this session's conversation.";
         }
@@ -384,11 +416,11 @@ for anything that belongs in this session's conversation."
                     },
                     "text": {
                         "type": "string",
-                        "description": "For add: the fact to retain. For remove: text that identifies the MEMORY.md entry. For patch: the replacement (omit to delete)."
+                        "description": "For add: the fact to retain. For remove: text that identifies the MEMORY.md entry. For patch: the replacement — required, and also read as `new_string`; deleting is `remove`, not a patch with it left out."
                     },
                     "old": {
                         "type": "string",
-                        "description": "For patch: text that identifies the MEMORY.md entry to change"
+                        "description": "For patch: text that identifies the MEMORY.md entry to change (also read as `old_string`)"
                     }
                 },
                 "required": ["action"]
@@ -404,11 +436,11 @@ for anything that belongs in this session's conversation."
                 },
                 "text": {
                     "type": "string",
-                    "description": "For add: the entry to store. For remove: text that identifies it. For patch: the replacement (omit to delete)."
+                    "description": "For add: the entry to store. For remove: text that identifies it. For patch: the replacement — required, and also read as `new_string`; deleting is `remove`."
                 },
                 "old": {
                     "type": "string",
-                    "description": "For patch: text that identifies the entry to change"
+                    "description": "For patch: text that identifies the entry to change (also read as `old_string`)"
                 }
             },
             "required": ["action"]
@@ -452,9 +484,11 @@ for anything that belongs in this session's conversation."
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let action = str_arg(&args, "action")?;
         let fail = |e: crate::Error| ToolError::Failed(e.to_string());
-        // `#802`: with a bank configured the tool writes and searches there. `MEMORY.md` is not
-        // touched — it stays the identity layer, on disk, injected every turn and hand-editable —
-        // so `list` answers with the bank's own count rather than a file this backend never edits.
+        // `#802`: with a bank configured the tool writes *new* facts to the bank and searches
+        // there. `MEMORY.md` is still the identity layer on disk, injected every turn — `#1584`
+        // gave it back its edit verbs (`patch`, `remove`) and a `list` that prints its entries
+        // beside the bank's count, because the two layers are separate stores and neither answers
+        // for the other.
         if let Some(bank) = &self.bank {
             return match action {
                 "recall" => self.recall(bank, &args).await,
@@ -466,11 +500,22 @@ for anything that belongs in this session's conversation."
                         context: Some("a fact the agent kept about its user".into()),
                         document_id: None,
                     }];
-                    let count = bank.retain(&items).await.map_err(ToolError::Failed)?;
-                    Ok(format!(
-                        "memory: retained {count} item(s) to {} — the bank extracts facts from it",
-                        bank.describe()
-                    ))
+                    let ack = bank.retain(&items).await.map_err(ToolError::Failed)?;
+                    // `#1591`: the tool says what the bank did with the write, because with
+                    // `bank_retain_async` on it is an acceptance and not a finished extraction.
+                    Ok(match ack.operation {
+                        Some(operation) => format!(
+                            "memory: handed {} item(s) to {} — the bank is extracting facts now \
+                             (operation {operation})",
+                            ack.items,
+                            bank.describe()
+                        ),
+                        None => format!(
+                            "memory: retained {} item(s) to {} — the bank extracts facts from it",
+                            ack.items,
+                            bank.describe()
+                        ),
+                    })
                 }
                 // `#1584`: a bank has no edit verb — a fact is an extracted row, not a line in a
                 // file — but `MEMORY.md` does, and it is the file this profile loads every turn.
@@ -585,6 +630,7 @@ mod tests {
                 bank: "hermes-default".into(),
                 budget_tokens: 100,
                 timeout: std::time::Duration::from_secs(5),
+                retain_async: true,
             },
         )
     }
@@ -759,12 +805,78 @@ mod tests {
             "the entry is untouched: {out}"
         );
 
-        // Omitting it is the documented delete, and still works.
-        t.call(json!({"action": "patch", "old": "two servers"}))
+        // Leaving the replacement out used to be the documented delete. It is not one any more:
+        // a model that has just been refused for `new_string` falls into it, so the entry it was
+        // asked to correct disappears and the call still reads as a success (`#1588`).
+        let err = t
+            .call(json!({"action": "patch", "old": "two servers"}))
+            .await
+            .expect_err("a patch with no replacement must not delete the entry");
+        assert!(err.to_string().contains("action `remove`"), "{err}");
+        let out = t.call(json!({"action": "list"})).await.unwrap();
+        assert!(
+            out.contains("Max runs two servers"),
+            "the entry survives the refused patch: {out}"
+        );
+
+        // `remove` is the verb that deletes, and it still does.
+        t.call(json!({"action": "remove", "text": "two servers"}))
             .await
             .unwrap();
         let out = t.call(json!({"action": "list"})).await.unwrap();
         assert!(out.contains("memory is empty"), "{out}");
+    }
+
+    /// The `patch` tool's own spelling, sent to `memory`: read, not refused (`#1588`).
+    ///
+    /// Two tools in one harness named the same idea differently — `old_string` / `new_string` on
+    /// `patch`, `old` / `text` here — and the refusal named neither alternative. A model that had
+    /// just used `patch` burned four calls on it in a real session, then lost the entry to the
+    /// missing-replacement delete.
+    #[tokio::test]
+    async fn a_patch_reads_the_patch_tools_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tool(tmp.path(), 1000);
+        t.call(json!({"action": "add", "text": "Upgraded to Basalt v0.7.2 on 2026-12-12."}))
+            .await
+            .unwrap();
+
+        let out = t
+            .call(json!({
+                "action": "patch",
+                "old_string": "v0.7.2 on 2026-12-12",
+                "new_string": "Upgraded to Basalt v0.7.3 on 2026-12-11."
+            }))
+            .await
+            .expect("`old_string`/`new_string` are the harness's own spelling for the same edit");
+        assert!(out.contains("v0.7.3"), "{out}");
+        let out = t.call(json!({"action": "list"})).await.unwrap();
+        assert!(
+            out.contains("Upgraded to Basalt v0.7.3 on 2026-12-11."),
+            "{out}"
+        );
+        assert!(!out.contains("v0.7.2"), "the stale line went: {out}");
+
+        // A patch that names no entry says which field it wanted, in both spellings.
+        let err = t
+            .call(json!({"action": "patch", "text": "x"}))
+            .await
+            .expect_err("a patch with no `old` is refused");
+        assert!(err.to_string().contains("old_string"), "{err}");
+
+        // `remove` reads the same spellings, so a model mid-flow never has to switch dialect.
+        let out = t
+            .call(json!({"action": "remove", "old_string": "Basalt"}))
+            .await
+            .unwrap();
+        assert!(out.contains("memory:"), "{out}");
+        assert!(
+            t.call(json!({"action": "list"}))
+                .await
+                .unwrap()
+                .contains("memory is empty"),
+            "the entry went"
+        );
     }
 
     #[tokio::test]

@@ -26,7 +26,7 @@ pub const APP_DIR: &str = "eclipse";
 /// added, renamed or given a different shipped default — not for every release. `tests/config_shape.rs`
 /// freezes the shipped key set per version, so a shape change that leaves this number alone fails
 /// the suite (`#702`: `[search]` landed in 0.16.0 with the stamp still at 1).
-pub const CONFIG_VERSION: u32 = 19;
+pub const CONFIG_VERSION: u32 = 20;
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -2121,6 +2121,19 @@ pub struct MemoryConfig {
     pub bank_allow_cloud: bool,
     /// What a finished run does with its own transcript: nothing, or hand it over once.
     pub bank_retain: RetainWhen,
+    /// Whether a retain hands the document over and walks away, or waits for the bank to finish
+    /// extracting it.
+    ///
+    /// `true` by default, because the two halves cost wildly different amounts: a bank accepts a
+    /// document in milliseconds and then spends 10 s–3 min turning it into facts, and the
+    /// synchronous form puts all of that in front of a turn that has already answered. Measured on
+    /// this box: one answered turn accepted in 0.02 s, extracted in 14.1 s.
+    ///
+    /// The price is the count. Asynchronous means [`RetainReport::items`] is *accepted*, not
+    /// *stored*, so the report carries the bank's operation id and [`RetainReport::line`] says so
+    /// rather than claiming the extraction landed. Set `false` to keep the verifying form — the
+    /// run then waits, and `bank_timeout_secs` decides how long it is willing to.
+    pub bank_retain_async: bool,
     /// How long one bank call may take. A bank that is down must cost this much and no more;
     /// `reflect` asks the bank to run a model, so it gets at least 120 s whatever this says.
     pub bank_timeout_secs: u64,
@@ -2151,6 +2164,7 @@ impl Default for MemoryConfig {
             bank_budget_tokens: crate::memory_bank::DEFAULT_BUDGET_TOKENS,
             bank_allow_cloud: false,
             bank_retain: RetainWhen::Off,
+            bank_retain_async: true,
             bank_timeout_secs: crate::memory_bank::DEFAULT_TIMEOUT_SECS,
             bank_recall: false,
             bank_recall_tokens: crate::memory_bank::DEFAULT_RECALL_TOKENS,

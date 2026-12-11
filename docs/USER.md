@@ -1791,6 +1791,7 @@ bank = "hermes-default"
 bank_budget_tokens = 1200                     # what one recall may answer with
 bank_allow_cloud = false                      # a bank off this machine and this LAN is refused
 bank_retain = "off"                           # `settled` also sends each finished run's turn
+bank_retain_async = true                      # hand it over and walk away; `false` waits for extraction
 bank_timeout_secs = 20
 bank_recall = false                           # `true` opens every turn with what the bank found
 bank_recall_tokens = 800                      # what that recall may put in the prompt
@@ -1839,6 +1840,17 @@ off this box is the largest egress the program makes. `bank_retain = "settled"` 
 that sends something without a tool call — the run's own prompt and answer, once, after it finishes
 — and it is off unless you ask. Every retain is passed through the `redact-secrets` patterns first,
 so a key in a transcript does not leave the machine.
+
+**A retain is not the answer, so it does not wait for the bank.** `bank_retain_async = true` (the
+default) posts the finished run's turn and returns as soon as the bank accepts it: measured on this
+box, an acceptance is 0.02 s and the extraction the bank then runs takes 14 s — thirty seconds to
+three minutes on a long turn, because that is a model reading the document and writing facts out of
+it. Waiting for that puts the bank's work in front of every answer, which is what a `settled` retain
+used to do. The price of not waiting is the claim: `memory-retain.json`, `doctor` and `problems` now
+say the bank *took* the document and name the operation it queued, instead of saying it was written.
+Set `bank_retain_async = false` to get the verifying form back — the run then waits, and
+`bank_timeout_secs` decides how long it is willing to, with a long turn able to outlast it while the
+bank keeps working.
 
 **Two refusals at load, not at first use.** `bank_url` is a base address and nothing more: the
 client appends `/v1/default/banks/<bank>` to it, so a URL carrying a query, a fragment or a base
@@ -1949,10 +1961,13 @@ guess. Writes take a lock and replace the file atomically: the CLI and the dashb
 interleave, and a crash cannot leave half a file. Every change shows up in the transcript as
 `memory: …`, so nothing is remembered behind your back.
 
-`patch` needs `old` (the text that identifies the entry) and takes an optional `text`: **omitting
-it deletes the entry**, which is deliberate — and a `text` that is not a string is refused rather
-than read as "omitted", because the two outcomes are an edit and a deletion and only one of them
-can be undone.
+`patch` needs `old` (the text that identifies the entry) and `text` (the replacement), and `remove`
+takes the entry to delete: it is the only verb that deletes. A `patch` with no replacement used to
+delete the entry as a documented shorthand, and that cost a real session its line — a model refused
+for the spelling it had from the `patch` tool (`old_string` / `new_string`) dropped the replacement
+on the next call and was told the edit had succeeded (`#1588`). Both spellings are read now, a
+`patch` with no replacement is refused with `remove` named, and a `text` that is not a string is
+refused for the same reason.
 
 By hand:
 

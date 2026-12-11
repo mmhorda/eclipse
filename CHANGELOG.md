@@ -6,6 +6,42 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.31.1] — 2026-12-11
+
+Two memory fixes, both found by using the thing rather than testing it. One is a wire flag the
+client never sent; the other is a spelling that cost an entry.
+
+### A retain is handed over, not waited for
+
+`bank_retain = "settled"` posted a finished run's prompt and answer and then sat on the whole
+pipeline behind it — chunk, extract with the bank's own model, embed, resolve entities, link,
+store. Measured against the live bank: 0.02 s to accept, 14.1 s to finish, a 28 s median over 134
+real extraction calls in one day and 107 s at the tail. All of it in front of a turn that had
+already answered, which on the Telegram lane is a chat that goes quiet after the answer is
+generated. The endpoint already separates the two — `POST …/memories` takes `async` — and Eclipse
+never sent it, so it took the server default of waiting for completion (`#1591`). The new
+`[memory] bank_retain_async` (default `true`) travels into the body, and `Bank::retain` answers
+`RetainAck { items, operation }` instead of a bare count. The report stops claiming more than it
+saw: with the flag on, `items` is what the bank *accepted*, and the line in
+`state/memory-retain.json`, `doctor` and `problems` says the bank took the document and is
+extracting it. `bank_retain_async = false` restores the verifying form at the cost of the wait. Two
+consequences are documented rather than discovered: a per-turn recall can miss the exchange just
+retained, and `bank_timeout_secs` no longer bounds an extraction the client does not wait for.
+`CONFIG_VERSION` 19 → 20 with the v20 fixture, the catalogue row, `USER.md` and `TECHNICAL.md`.
+
+### An edit wears the harness's own spelling
+
+`memory patch` reads `old` / `text`; the `patch` tool in the same harness reads `old_string` /
+`new_string`. A model that had just used `patch` reached for that spelling, was told it was missing
+`old` — four calls running — and on the fifth dropped the replacement altogether, which was the
+documented way to delete an entry. It removed the entry it had been asked to correct, read the file
+back, and reported the line fixed (`#1590`, refs `#1584`). Both spellings are read now, the tool's
+own first; a `patch` with no replacement is refused and names `remove` rather than deleting what it
+was handed, because that failure is silent and irreversible; and the refusal a memory file gets
+from `write_file`/`patch` names the `memory` tool — the prompt spells that path out, so the model
+arrives there first, and the guess after a dead end is `shell`, which holds neither the lock nor
+the budget.
+
 ## [0.31.0] — 2026-12-11
 
 A release of repairs. Seventy-one findings from a full audit of `v0.28.5..v0.30.0`, fourteen of them
