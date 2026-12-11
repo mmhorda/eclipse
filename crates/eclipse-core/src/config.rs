@@ -5549,13 +5549,16 @@ pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
         .map(|a| a.value);
     match proof {
         Some(got) if got == value => {}
-        Some(got) => {
+        Some(_) => {
+            // `#1558`: this used to print the value and its read-back, which is a secret in a
+            // terminal, a dashboard pane and any bug report pasted from either. The key names the
+            // failure; what the value *is* never leaves here.
             return Err(Error::Config(format!(
-                "{key} would read back as {got:?}, not {value:?}: a `.env` value cannot be written \
-                 raw when it holds an inline `#` or starts with a quote, so nothing was written and \
-                 {} is as it was",
+                "{key} would not read back as the value given, so nothing was written and {} is as \
+                 it was. A `.env` value cannot be written raw when it holds an inline `#` or starts \
+                 with a quote; the value itself is not repeated here because it is a secret",
                 path.display()
-            )))
+            )));
         }
         None => {
             return Err(Error::Config(format!(
@@ -5575,9 +5578,10 @@ pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
         .map(|a| a.value);
     match back {
         Some(got) if got == value => Ok(()),
-        Some(got) => Err(Error::Config(format!(
-            "{}: {key} was written but reads back as {got:?}, not {value:?}; the rest of the file is \
-             intact, so fix that line by hand",
+        Some(_) => Err(Error::Config(format!(
+            "{}: {key} was written but does not read back as the value given; the rest of the file \
+             is intact, so fix that line by hand. The value is not repeated here because it is a \
+             secret",
             path.display()
         ))),
         None => Err(Error::Config(format!(
@@ -7995,6 +7999,35 @@ timeout_secs = 900
             assert!(after.contains(line), "{line:?} did not survive:\n{after}");
         }
         assert!(after.contains("ECLIPSE_WEB_AUTH_TOKEN=tok"), "{after}");
+    }
+
+    /// `#1558`: the refusal quoted the value it refused — `would read back as {got:?}, not
+    /// {value:?}` — so a key that could not be written was printed in full to a terminal, a
+    /// dashboard pane, and any bug report pasted from either.
+    #[test]
+    fn a_refused_dotenv_value_is_named_by_its_key_and_never_quoted_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN=tok\n").unwrap();
+
+        // Each of these reads back as something else: the tail is a comment, the quotes go.
+        for secret in ["sk-live-9f2a #tail", "\"sk-live-9f2a\"", "'sk-live-9f2a'"] {
+            let err = save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", secret).unwrap_err();
+            let said = err.to_string();
+            assert!(
+                said.contains("ECLIPSE_API_KEY"),
+                "{secret:?}: the key is what names the failure: {said}"
+            );
+            assert!(
+                !said.contains("sk-live-9f2a"),
+                "{secret:?}: the value is a secret and is not echoed back: {said}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&dotenv).unwrap(),
+                "ECLIPSE_WEB_AUTH_TOKEN=tok\n",
+                "{secret:?}: and nothing was written"
+            );
+        }
     }
 
     /// `#538`: the reader answered the first duplicate, kept the quotes, and called `KEY=` a value —
