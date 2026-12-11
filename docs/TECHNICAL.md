@@ -2048,13 +2048,17 @@ directory outside the workspace `write_file` may write.
 | `memory(session_id PK, body)` | the compiled handoff (schema v3), one per session, cascaded with it |
 | `messages_fts(session_id, seq, content)` | a plain FTS5 table for search; message rows stay the source of truth |
 
-- **`origin` says what made the row**: `native` (a conversation), `jsonl` (imported from a
-  legacy file) or `subagent:<parent id>:<route>` (the session a `delegate` call ran its child
-  in; see [Subagents](#subagents-the-delegate-tool)). `SessionStore::begin_subagent` creates the
-  row with that origin before the child's first message, so the mark survives `append`'s
-  `ON CONFLICT DO NOTHING`. `SessionInfo::subagent()` parses it; `sessions list`, the
-  dashboard's list and the TUI picker show it, and `--continue` skips it: the child of the last
-  run is newer than the conversation, and reopening it would be reopening a job the user never
+- **`origin` says what made the row**, and nothing more: since `#1494` it is provenance, while the
+  front a turn arrives on decides which agent answers it. The values are `native` (a conversation),
+  `jsonl` (imported from a legacy file), `subagent:<parent id>:<route>` (the session a `delegate`
+  call ran its child in; see [Subagents](#subagents-the-delegate-tool)), `api` (`begin_api`, a
+  session the gateway's `POST /v1/chat/completions` opened), `bot:<name>` (`begin_bot`, a chat
+  lane's conversation) and `flare:<run>:<n>` (`begin_flare`, one child of a flare run).
+  `SessionStore::begin_subagent` creates the row with that origin before the child's first message,
+  so the mark survives `append`'s `ON CONFLICT DO NOTHING`. `SessionInfo::subagent()` parses it, and
+  `SessionInfo::tagged_label` turns every one of those values into the badge a listing draws. The
+  dashboard's list and the TUI picker show it, and `--continue` skips a subagent: the child of the
+  last run is newer than the conversation, and reopening it would be reopening a job the user never
   typed. It stays an ordinary row otherwise: `sessions show`, `export`, `search`, `delete` and
   retention treat it as any session, so `keep_count` counts children too.
 - **Why a database rather than one file per session**: listing, searching, titles and
@@ -5640,8 +5644,10 @@ Deliberately not implemented (the authoritative list is the README TODO):
   Telegram wired as the first long-running gateway adapter (`crates/eclipse-gateway/src/telegram.rs`).
 - Native non-OpenAI-compatible provider APIs.
 - Any plugin execution model other than "run a command" — no WASM, no in-process scripting. MCP is
-  the one other kind (`kind = "mcp"`, stdio JSON-RPC only — no HTTP/SSE transport, resources,
-  prompts, sampling or roots).
+  the one other kind (`kind = "mcp"`; `transport = "stdio"` speaks JSON-RPC over a pipe,
+  `transport = "http"` speaks Streamable HTTP with `Mcp-Session-Id` and an event stream back). What
+  both transports leave unimplemented is the rest of the protocol: resources, prompts, sampling and
+  roots.
 - Plugin signing, a plugin registry, or any sandbox around plugin processes: a plugin is
   trusted local code.
 - Published crates: **done as of 0.13.2** (2026-12-03). All four are on crates.io, published from

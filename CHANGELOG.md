@@ -119,9 +119,10 @@ untrusted manifest's `before_tool` guard executed unasked (`#1385`).
   narrow it: an untrusted `before_tool` hook refuses the call it was guarding, and an untrusted
   `after_tool` hook says on the tool's output that it did not run, because a redactor that quietly
   stops redacting leaves the secret in the text (`#1385`).
-- The `read-only` setup preset denies all eight tool policies rather than four. `patch` was on
-  `allow` and `script`/`execute_code` on `ask`, so a user who chose the preset for its name could
-  still have the tree edited and arbitrary code run with one `y` (`#1439`).
+- The `read-only` setup preset decides all eight tool policies rather than four, and only
+  `read_file` is left on `allow` — the other seven are `deny`. `patch` was on `allow` and
+  `script`/`execute_code` on `ask`, so a user who chose the preset for its name could still have
+  the tree edited and arbitrary code run with one `y` (`#1439`).
 
 ### Verify
 
