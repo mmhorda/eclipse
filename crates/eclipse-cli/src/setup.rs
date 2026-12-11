@@ -131,11 +131,14 @@ impl Preset {
     /// without a prompt is a preset decision whether or not it is written here (#1439).
     fn policies(self) -> [(&'static str, &'static str); 8] {
         match self {
-            // The defaults the starter config ships with.
+            // The defaults the starter config ships with — `patch = "ask"` included, because that
+            // is what `SHIPPED_SPELLING` pins over the struct's own `allow`: a fresh install that
+            // edits an existing file without asking is the regression the question above this
+            // preset offers to prevent (`#1561`). The test compares this table with the file's.
             Preset::Standard => [
                 ("read_file", "allow"),
                 ("write_file", "ask"),
-                ("patch", "allow"),
+                ("patch", "ask"),
                 ("shell", "ask"),
                 ("fetch", "ask"),
                 ("script", "ask"),
@@ -1174,6 +1177,46 @@ mod tests {
                 policy,
                 config::Policy::Allow,
                 "`trusting` allows `{tool}`, and used to leave it at a default"
+            );
+        }
+    }
+
+    /// `#1561`: `standard` claims to write "the defaults the starter config ships with", and it
+    /// wrote `patch = "allow"` while `SHIPPED_SPELLING` pins `ask` — so the preset a first install
+    /// picks let the model edit an existing file with no prompt, which is what the question above it
+    /// offers to prevent. Every tool in the preset's own list is compared with the shipped file, so
+    /// the next drift between the two tables fails here rather than in somebody's workspace.
+    #[test]
+    fn the_standard_preset_writes_what_the_starter_config_ships() {
+        let shipped = config::parse_text(&config::starter_config().unwrap()).unwrap();
+        let mut text = config::starter_config().unwrap();
+        for (name, policy) in Preset::Standard.policies() {
+            text = config::toml_set_string(&text, "tools", name, policy);
+        }
+        let written = config::parse_text(&text).expect("the preset's own config parses");
+
+        fn policy_of(cfg: &config::Config, tool: &str) -> config::Policy {
+            let tools = &cfg.tools;
+            match tool {
+                "read_file" => tools.read_file,
+                "write_file" => tools.write_file,
+                "patch" => tools.patch,
+                "shell" => tools.shell,
+                "fetch" => tools.fetch,
+                "script" => tools.script,
+                "execute_code" => tools.execute_code,
+                "memory" => tools.memory,
+                other => panic!("`{other}` is in the preset but not in this test's table"),
+            }
+        }
+
+        for (name, _) in Preset::Standard.policies() {
+            let want = policy_of(&shipped, name);
+            assert_eq!(
+                policy_of(&written, name),
+                want,
+                "`standard` must write `{name}` as the starter config ships it ({})",
+                policy_word(want)
             );
         }
     }
