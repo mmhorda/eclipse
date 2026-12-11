@@ -14620,6 +14620,27 @@ mod tests {
         );
     }
 
+    /// `#1611`: the row does not draw the same content twice.
+    ///
+    /// A `write_file`'s `arguments` *are* the file, so once the preview is under the row the raw
+    /// JSON is that content again — escaped, and one 10 kB line that made the row it belonged to
+    /// unreadable. The fold body is kept for every call that has no preview (`shell`'s flags are
+    /// how a failed call is understood), which is the `if (!c.preview)` this pins.
+    #[test]
+    fn a_row_with_a_preview_does_not_also_draw_the_raw_arguments() {
+        assert!(
+            INDEX_HTML.contains(
+                "if (!c.preview) {\n      const body = document.createElement('pre');\n      body.className = 'args';"
+            ),
+            "the raw arguments are drawn only for a call with no preview"
+        );
+        assert_eq!(
+            INDEX_HTML.matches("body.className = 'args';").count(),
+            1,
+            "one place appends the fold body"
+        );
+    }
+
     /// Emits a reasoning fragment, then a tool-argument fragment, then a plain reply. No
     /// tool call completes, so the run ends with `stop`.
     struct ThinksAloud;

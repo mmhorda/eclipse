@@ -3675,6 +3675,15 @@ with the store's own unified diff when it does, `Unknown` when there is no snaps
 turn, a disabled store, a path outside the project). Those three are not interchangeable — "nothing
 was there" and "something was there" are different rows, and only the store can tell them apart.
 
+**An empty store is an answer (`#1611`).** `take` stages the *whole project*, so a store with no
+snapshot in it staged nothing when this call's own capture ran — and a file the store would have
+staged, that is not there now, was not there then. Reading that as `Absent` is what lets the first
+write in a fresh project draw `+394 −0` instead of a sentence; the reading it cannot make is a path
+`excluded` skips (a `*.so`, a `.env`), which stays `Unknown` because such a file could have been
+there all along. The test that pinned the old reading asserted the bug for a day: a suite can agree
+with the code and both be wrong, which is why the surfaced behaviour is photographed from a real
+run rather than inferred from green.
+
 **The exclusion that is easy to miss.** The store lives under `state/`, which is inside
 `~/.eclipse` — so a workspace that is the home directory itself would stage the previous snapshot's
 packfiles into the next one and grow by its own size every time. `add_args` adds `:(exclude)` for

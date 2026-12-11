@@ -734,20 +734,26 @@ impl Checkpoints {
     ///
     /// This is the question a surface has to answer before it may draw a write as a diff. A new
     /// file really is all additions — but a *rewrite* shown as all additions is a lie, and the
-    /// difference between the two is a fact only the snapshot can settle:
+    /// difference between the two is a fact only the store can settle:
     ///
-    /// * [`Before::Absent`] — the newest pre-write snapshot has no entry for the path, so there
-    ///   was no file to lose. A caller may draw the content as additions.
+    /// * [`Before::Absent`] — no snapshot of this project holds the path, so there was no file to
+    ///   lose. A caller may draw the content as additions.
     /// * [`Before::Diff`] — the snapshot holds a copy, and this is the store's own unified diff
     ///   between that copy and the file as it is on disk now. Parse it; never count it by hand.
-    /// * [`Before::Unknown`] — the store is off, this project was never snapshotted, or git
+    /// * [`Before::Unknown`] — the store is off, the path is one it deliberately ignores, or git
     ///   refused. Nothing may be claimed about what was there.
     ///
-    /// `reason` is the one the dispatcher writes (`checkpoints::before_call`), so a snapshot taken
-    /// for a `patch` is not mistaken for this call's before-state. Dedup is per turn
-    /// (`first_this_round`), which is why a second write to the same file in one turn diffs
-    /// against the copy taken before the *first*: that is the truth of the store, and a caller says
-    /// so rather than dressing it up.
+    /// An empty store is an answer, not a shrug (`#1611`): `take` stages the *whole project*, so a
+    /// store with no snapshot in it staged nothing — and a file the store would have staged, that
+    /// is not there now, was not there then. Reading that as `Absent` is what lets a first write in
+    /// a fresh project draw its additions instead of falling back to a sentence; the reading it
+    /// cannot make is a path `excluded` skips, which stays `Unknown` rather than becoming a free
+    /// all-green.
+    ///
+    /// Dedup is per turn (`first_this_round`), which is why the newest snapshot is used whatever
+    /// wrote it (a `shell` call earlier in the turn snapshots the same directory) and why a second
+    /// write to one file in a turn diffs against the copy taken before the *first*: that is the
+    /// truth of the store, and a caller says so rather than dressing it up.
     pub fn before_write(&self, file: &Path) -> Before {
         // The path as the tool resolved it: a relative argument is against the workspace, exactly
         // as `before_call` resolves it for the snapshot this is reading back.
@@ -760,19 +766,20 @@ impl Checkpoints {
         let Some(dir) = workdir_for(&absolute) else {
             return Before::Unknown;
         };
-        let Some(entry) = self
-            .list(&dir)
-            .into_iter()
-            .find(|entry| entry.reason == "before write_file")
-        else {
-            return Before::Unknown;
-        };
         // The path as the store knows it: relative to the project root, which is what `git diff`
         // and `git ls-tree` take beside `--work-tree`.
         let Ok(rel) = absolute.strip_prefix(&dir) else {
             return Before::Unknown;
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
+        let Some(entry) = self.list(&dir).into_iter().next() else {
+            let ignored = rel.split('/').any(excluded);
+            return if self.enabled && !ignored {
+                Before::Absent
+            } else {
+                Before::Unknown
+            };
+        };
         match self.copied(&dir, &entry.hash, &rel) {
             // Nothing of this path in the snapshot: the write created it.
             Ok(false) => Before::Absent,
@@ -2350,21 +2357,67 @@ mod tests {
         assert!(added > 0 && removed > 0, "{added} added, {removed} removed");
     }
 
-    /// A project this store has never snapshotted answers `Unknown`, which is what stops a surface
-    /// from claiming a diff it never computed.
+    /// `#1611`: an empty store is an answer, not a shrug.
+    ///
+    /// `take` stages the whole project, so a store with no snapshot in it staged nothing when this
+    /// call's own capture ran — and a file the store would have staged, that is not there now, was
+    /// not there then. The write created the file, and its rows are additions.
+    ///
+    /// This test asserted the *opposite* until a real run happened: the first live `write_file` in
+    /// a fresh workspace drew no diff and a sentence about "what it replaced", with a green suite,
+    /// because the suite was checking the behaviour I had written rather than the one the issue
+    /// asks for. The assertion was the bug.
     #[test]
-    fn a_project_with_no_snapshot_says_it_does_not_know() {
+    fn a_first_write_in_a_fresh_project_is_all_additions() {
         if !git_available() {
             return;
         }
-        let (work, cp) = store_for("before-unknown");
-        let file = work.0.join("c.txt");
+        let (work, cp) = store_for("before-fresh");
+        let file = work.0.join("index.html");
+        fs::write(&file, "<h1>hi</h1>\n").unwrap();
+
+        let before = cp.before_write(&file);
+        assert_eq!(before, Before::Absent, "{before:?}");
+
+        let rows = crate::diff::of_write(
+            r#"{"path":"index.html","content":"<h1>hi</h1>\n"}"#,
+            &before,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, crate::diff::Kind::Add);
+        assert_eq!(crate::diff::label(&rows), "+1 \u{2212}0");
+    }
+
+    /// The reading the empty store cannot make: a path the store deliberately ignores could have
+    /// been there all along, so nothing is claimed about it.
+    #[test]
+    fn a_path_the_store_ignores_stays_unknown() {
+        if !git_available() {
+            return;
+        }
+        let (work, cp) = store_for("before-ignored");
+        let file = work.0.join("lib.so");
+        fs::write(&file, "binary").unwrap();
+        assert_eq!(cp.before_write(&file), Before::Unknown);
+    }
+
+    /// A store that is switched off knows nothing, and says so rather than answering with the
+    /// empty store's "nothing was there".
+    #[test]
+    fn a_store_that_is_off_claims_nothing() {
+        let work = Temp::new("before-off");
+        let cfg = CheckpointsConfig {
+            enabled: false,
+            max_snapshots: 20,
+            max_total_size_mb: 0,
+            max_file_size_mb: 10,
+            retention_days: 0,
+            min_interval_hours: 0,
+        };
+        let cp = Checkpoints::new(&cfg, work.0.join(".store"), work.0.clone());
+        let file = work.0.join("d.txt");
         fs::write(&file, "hello\n").unwrap();
         assert_eq!(cp.before_write(&file), Before::Unknown);
-        assert!(
-            crate::diff::of_write(r#"{"content":"hello\n"}"#, &Before::Unknown).is_empty(),
-            "no rows for a fact nobody established"
-        );
     }
 
     /// One snapshot per directory per model round: five edits in one reply are one checkpoint,
