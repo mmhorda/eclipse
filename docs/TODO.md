@@ -10,20 +10,25 @@ is an archive, not a queue. Nothing in it is open.
 
 ## Where we are
 
-- **0.30.0**, dated **2026-12-11** — **beta**; tagged on `main`, with the crates published through
-  `0.29.0`.
-- **225 940 lines of Rust in four crates** — `eclipse-core` 138 339, `eclipse-cli` 50 453,
-  `eclipse-web` 26 319, `eclipse-gateway` 10 829 — plus the hand-written dashboard
-  (`index.html`, 8 584 lines) and a TOML writer that keeps a file's comments.
-- **3 174 test functions**; `fmt` + `clippy -D warnings` clean; CI green on both jobs — `verify`
-  running `./verify.sh`, and MSRV 1.95 compiling every target — for every push.
-- **93 release sections** in `CHANGELOG.md`; every tag from `v0.1.0` to `v0.30.0` is a GitHub
-  release carrying an x86_64 Linux tarball and `SHA256SUMS`.
-- **Config shape v19** (`CONFIG_VERSION`), so `config migrate` and the stamp in a config file both
-  have something to say, and `doctor` can warn when they disagree.
-- **What is open is the 0.30.0 delta audit's own list**, #1503–#1573: seventy-one findings filed
-  against `v0.28.5..v0.30.0`, being worked in batches. GitHub is the source of truth for how many
-  are left; this file does not keep a count, because a count here is a stale count tomorrow.
+Each number in this block is read off the tree, and each is one command to check again. Everything
+that moves with every commit — Rust line counts and the per-crate split, the dashboard's
+`index.html` length, the test-function count, `CHANGELOG.md`'s section count — is deliberately not
+here: the tree is the source of truth for it, and `wc -l` over `crates/`'s `.rs` files,
+`grep -rc '#\[test\]' crates --include='*.rs'`, `wc -l crates/eclipse-web/src/index.html` and
+`grep -c '^## ' CHANGELOG.md` answer in a second.
+
+- **0.31.5**, dated **2026-12-11** — **beta**; tagged on `main`, with the crates published from the
+  tag (crates.io is the record of what is published).
+- **MSRV 1.95** (`rust-version` in `Cargo.toml`); `fmt` + `clippy -D warnings` clean, and CI green on
+  both jobs — `verify` running `./verify.sh`, and MSRV compiling every target — for every push.
+- **Config shape v23** (`CONFIG_VERSION` in `crates/eclipse-core/src/config.rs`), so `config migrate`
+  and the stamp in a config file both have something to say, and `doctor` can warn when they
+  disagree.
+- **Every tag from `v0.1.0` up is a GitHub release** carrying an x86_64 Linux tarball and
+  `SHA256SUMS`; the newest is whatever `git tag --sort=-v:refname | head -1` prints.
+- **A TOML writer that keeps a file's comments**, so editing a config is a diff and not a rewrite.
+- **The backlog is the open issues on GitHub**, not a range or a count kept here: this file does not
+  count them, because a count here is a stale count tomorrow.
 
 ## What it is now
 
@@ -68,9 +73,9 @@ Everything older is in [CHANGELOG.md](../CHANGELOG.md).
 
 ## What is next
 
-**0.30.0 is released.** What is next is the 0.30.0 delta audit's seventy-one findings — #1503–#1573,
-filed against `v0.28.5..v0.30.0` — and then the list below and the tails. The next release is cut
-once that list is empty, and the number it carries is Max's call.
+**0.31.5 is released.** What is next is the open list on GitHub — the backlog is the open issues, and
+this file names neither a range nor a count of them — then the design notes below and the tails. The
+next release is cut once that list is empty, and the number it carries is Max's call.
 
 **A run knows what its own edit broke** (`#1620`): the project's declared `build` command, run by a
 `diagnostics` tool the model can call and once more at the end of a run that wrote files, reporting
@@ -162,7 +167,14 @@ eclipse-core`, if the change touches `choices()`, `about()` or anything the dash
 
 ## Cutting a release
 
-A version that skips a step is a version that lies. In this order:
+A version that skips a step is a version that lies. **Two numbers on this page are re-read off the
+tree, never edited:** `grep -n '^version' Cargo.toml` and
+`grep -n 'CONFIG_VERSION' crates/eclipse-core/src/config.rs`. The workspace version and the
+`CONFIG_VERSION` line in *Where we are* move in the same commit as the release — editing the previous
+number in a document instead of re-reading it is how this page came to describe 0.30.0 while the tree
+was at 0.31.5.
+
+In this order:
 
 1. `chore(release): X.Y.Z` on a branch off `develop` — the workspace version in `Cargo.toml` with the
    four internal pins (the CLI and the web crate on `eclipse-core`, the gateway on both), `Cargo.lock`,

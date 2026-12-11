@@ -151,8 +151,8 @@ Both are protected — a pull request, a green `verify`, no force pushes — and
 `./verify.sh` is the gate: format, `clippy` with warnings as errors, build, then the whole test
 suite, in the order CI runs them, because CI runs this script. A release is a `chore(release): X.Y.Z`
 pull request, a `develop` → `main` merge commit, and a tag on that commit; the workflow refuses a tag
-that is not on `main` or whose version disagrees with `Cargo.toml`. The long form, including the
-hotfix path, is in [docs/TECHNICAL.md](docs/TECHNICAL.md).
+that is not on `main` or whose version disagrees with `Cargo.toml`. The long form is in
+[docs/TODO.md](docs/TODO.md#cutting-a-release).
 
 ## License
 
