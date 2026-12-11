@@ -173,6 +173,75 @@ impl MemoryTool {
         self
     }
 
+    /// `patch`, on the file, whichever backend the profile names (`#1584`).
+    ///
+    /// `add` follows `[memory] backend` — a *new* fact belongs where the archive is — but
+    /// `MEMORY.md` is the identity layer: it is injected into every prompt under its absolute
+    /// path, and the harness promises the agent owns it. Dropping the edit verbs on a banked
+    /// profile left that file with no writer at all (`write_file` fences the memory directory
+    /// out), so a wrong line stayed wrong for ever while the correction sat in an archive the
+    /// prompt never reads. So this verb edits the file and never calls the bank.
+    fn patch_entry(&self, args: &Value) -> Result<String, ToolError> {
+        let old = str_arg(args, "old")?;
+        // `#420`: an absent `text` is the documented way to delete an entry, but a `text` that is
+        // *not a string* collapsed to `""` down the same path — so `{"action": "patch", "old":
+        // "x", "text": 5}` deleted an entry, silently, under a policy that never asks. Absent
+        // still means delete; present-and-wrong is refused.
+        let text = match args.get("text") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                return Err(ToolError::InvalidArgs(
+                    "`text` must be a string; omit it to delete the entry".into(),
+                ))
+            }
+        };
+        self.memory
+            .patch(old, text)
+            .map(|outcome| outcome.describe())
+            .map_err(|e| ToolError::Failed(e.to_string()))
+    }
+
+    /// `remove`, on the file, whichever backend the profile names (`#1584`, with [`Self::patch_entry`]).
+    fn remove_entry(&self, args: &Value) -> Result<String, ToolError> {
+        let text = args["text"]
+            .as_str()
+            .or_else(|| args["old"].as_str())
+            .ok_or_else(|| ToolError::InvalidArgs("remove needs `text`".into()))?;
+        self.memory
+            .remove(text)
+            .map(|outcome| outcome.describe())
+            .map_err(|e| ToolError::Failed(e.to_string()))
+    }
+
+    /// What `MEMORY.md` holds, in the one block both backends print.
+    ///
+    /// A banked `list` puts the bank's count above this (`#1584`): the two layers are separate
+    /// stores, and a listing that named only the bank left the identity layer's own entries
+    /// unreadable — as well as unpatchable, since `patch` needs the text of the entry to change.
+    fn list_entries(&self) -> Result<String, ToolError> {
+        let fail = |e: crate::Error| ToolError::Failed(e.to_string());
+        let entries = self.memory.read().map_err(fail)?;
+        if entries.is_empty() {
+            return Ok(format!(
+                "memory is empty ({} of {} chars)",
+                self.memory.size().map_err(fail)?,
+                self.memory.budget()
+            ));
+        }
+        let mut out = format!(
+            "{} entries, {} of {} chars, in {}:\n",
+            entries.len(),
+            self.memory.size().map_err(fail)?,
+            self.memory.budget(),
+            self.memory.path().display()
+        );
+        for (i, entry) in entries.iter().enumerate() {
+            out.push_str(&format!("{}. {entry}\n", i + 1));
+        }
+        Ok(out)
+    }
+
     /// `recall`: ranked facts, with the score that ranked them and the date they were mentioned.
     /// A score is what makes two entries that read alike distinguishable, so it is printed rather
     /// than left to the order of a list.
@@ -285,10 +354,10 @@ impl Tool for MemoryTool {
             return "Keep durable knowledge about the user and their setup across sessions. \
 `recall` searches the memory bank for facts relevant to a query and returns them ranked with \
 their scores; `reflect` asks the bank for a synthesised answer over everything it holds; `add` \
-retains a new fact to the bank. `patch` and `remove` do not exist on a bank — retain a correcting \
-fact instead. Use it for things worth remembering next time (how the user likes to be answered, \
-what their machines are called, a decision already made) — not for anything that belongs in this \
-session's conversation.";
+retains a new fact to the bank; `patch` and `remove` edit MEMORY.md, the identity layer that goes \
+into every prompt, which `list` prints beside the bank's count. Use it for things worth remembering \
+next time (how the user likes to be answered, what their machines are called, a decision already \
+made) — not for anything that belongs in this session's conversation.";
         }
         "Keep durable facts about the user and their setup across sessions: add, patch, \
 remove or list entries in MEMORY.md. Use it for things worth remembering next time (how \
@@ -306,8 +375,8 @@ for anything that belongs in this session's conversation."
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["recall", "reflect", "add", "list"],
-                        "description": "recall facts relevant to `query`; reflect a synthesised answer over the whole bank; add a fact to retain; or list what the bank holds"
+                        "enum": ["recall", "reflect", "add", "patch", "remove", "list"],
+                        "description": "recall facts relevant to `query`; reflect a synthesised answer over the whole bank; add a fact to retain to the bank; patch or remove an entry in MEMORY.md; or list both stores"
                     },
                     "query": {
                         "type": "string",
@@ -315,7 +384,11 @@ for anything that belongs in this session's conversation."
                     },
                     "text": {
                         "type": "string",
-                        "description": "For add: the fact to retain"
+                        "description": "For add: the fact to retain. For remove: text that identifies the MEMORY.md entry. For patch: the replacement (omit to delete)."
+                    },
+                    "old": {
+                        "type": "string",
+                        "description": "For patch: text that identifies the MEMORY.md entry to change"
                     }
                 },
                 "required": ["action"]
@@ -399,14 +472,12 @@ for anything that belongs in this session's conversation."
                         bank.describe()
                     ))
                 }
-                // A bank has no edit verb: a fact is an extracted row, not a line in a file, and
-                // pretending to patch one would be a write that silently did nothing.
-                "patch" | "remove" => Err(ToolError::InvalidArgs(format!(
-                    "memory {action}: {} has no edit verb. Retain a correcting fact with `add` — \
-                     the bank consolidates it against what it already holds — or edit MEMORY.md, \
-                     which is still the file this profile loads every turn",
-                    bank.describe()
-                ))),
+                // `#1584`: a bank has no edit verb — a fact is an extracted row, not a line in a
+                // file — but `MEMORY.md` does, and it is the file this profile loads every turn.
+                // These two verbs used to refuse here, which left the identity layer with no
+                // writer on a banked profile; they now edit the file and never touch the bank.
+                "patch" => self.patch_entry(&args),
+                "remove" => self.remove_entry(&args),
                 "list" => {
                     let stats = bank.stats().await.map_err(ToolError::Failed)?;
                     let when = stats
@@ -414,14 +485,19 @@ for anything that belongs in this session's conversation."
                         .as_deref()
                         .map(|w| format!(", last written {w}"))
                         .unwrap_or_default();
+                    // Both layers, and which is which: the bank is searched, `MEMORY.md` is in
+                    // the prompt — so its entries are printed too, or `patch` has no `old` to
+                    // name and the model cannot see what it is told it owns (`#1584`).
                     Ok(format!(
-                        "{} holds {} fact(s){when}; MEMORY.md is still the file loaded from disk",
+                        "{} holds {} fact(s){when}; MEMORY.md is the identity layer, in every \
+                         prompt:\n{}",
                         bank.describe(),
-                        stats.facts
+                        stats.facts,
+                        self.list_entries()?
                     ))
                 }
                 other => Err(ToolError::InvalidArgs(format!(
-                    "unknown action {other:?}: use recall, reflect, add or list"
+                    "unknown action {other:?}: use recall, reflect, add, patch, remove or list"
                 ))),
             };
         }
@@ -437,53 +513,12 @@ for anything that belongs in this session's conversation."
                 let outcome = self.memory.add(text).map_err(fail)?;
                 Ok(outcome.describe())
             }
-            "patch" => {
-                let old = str_arg(&args, "old")?;
-                // `#420`: an absent `text` is the documented way to delete an entry, but a `text`
-                // that is *not a string* collapsed to `""` down the same path — so `{"action":
-                // "patch", "old": "x", "text": 5}` deleted an entry, silently, under a policy that
-                // never asks. Absent still means delete; present-and-wrong is refused.
-                let text = match args.get("text") {
-                    None | Some(Value::Null) => "",
-                    Some(Value::String(s)) => s.as_str(),
-                    Some(_) => {
-                        return Err(ToolError::InvalidArgs(
-                            "`text` must be a string; omit it to delete the entry".into(),
-                        ))
-                    }
-                };
-                let outcome = self.memory.patch(old, text).map_err(fail)?;
-                Ok(outcome.describe())
-            }
-            "remove" => {
-                let text = args["text"]
-                    .as_str()
-                    .or_else(|| args["old"].as_str())
-                    .ok_or_else(|| ToolError::InvalidArgs("remove needs `text`".into()))?;
-                let outcome = self.memory.remove(text).map_err(fail)?;
-                Ok(outcome.describe())
-            }
-            "list" => {
-                let entries = self.memory.read().map_err(fail)?;
-                if entries.is_empty() {
-                    return Ok(format!(
-                        "memory is empty ({} of {} chars)",
-                        self.memory.size().map_err(fail)?,
-                        self.memory.budget()
-                    ));
-                }
-                let mut out = format!(
-                    "{} entries, {} of {} chars, in {}:\n",
-                    entries.len(),
-                    self.memory.size().map_err(fail)?,
-                    self.memory.budget(),
-                    self.memory.path().display()
-                );
-                for (i, entry) in entries.iter().enumerate() {
-                    out.push_str(&format!("{}. {entry}\n", i + 1));
-                }
-                Ok(out)
-            }
+            // The file verbs, on the file: `add` is the one that follows the backend, so these
+            // three stay exactly what they were on a `file` profile (`#1584` moved them into
+            // helpers so a banked profile calls the same implementation).
+            "patch" => self.patch_entry(&args),
+            "remove" => self.remove_entry(&args),
+            "list" => self.list_entries(),
             other => Err(ToolError::InvalidArgs(format!(
                 "unknown action {other:?}: use add, patch, remove or list"
             ))),
@@ -589,7 +624,7 @@ mod tests {
         let t = banked(tmp.path(), &url);
         assert_eq!(
             t.parameters()["properties"]["action"]["enum"],
-            json!(["recall", "reflect", "add", "list"])
+            json!(["recall", "reflect", "add", "patch", "remove", "list"])
         );
         let out = t
             .call(json!({"action": "recall", "query": "compaction budget"}))
@@ -637,20 +672,67 @@ mod tests {
         );
     }
 
-    /// A bank has no edit verb, and a `patch` that quietly did nothing would be the worst answer.
+    /// `#1584`: `add` follows the backend — a new fact belongs in the archive — but the identity
+    /// layer does not get a writer per backend. A banked profile used to refuse `patch` and
+    /// `remove` *and* fence `write_file` out of the memory directory, so a stale line in
+    /// `MEMORY.md` could not be corrected by any tool, while the harness kept injecting it and
+    /// telling the model it owned it. The correction went to the bank, which the prompt never
+    /// reads. These two verbs now edit the file, through the same lock and budget as `file`.
     #[tokio::test]
-    async fn a_banked_patch_or_remove_names_the_verb_that_exists() {
+    async fn a_banked_patch_and_remove_edit_memory_md_and_never_call_the_bank() {
         let tmp = tempfile::tempdir().unwrap();
+        let memory = tmp.path().join("MEMORY.md");
+        std::fs::write(
+            &memory,
+            "Basalt runs 0.7.2 on 2026-12-12\n§\nthe dashboard listens on 8642\n",
+        )
+        .unwrap();
+        // Nothing listens on port 1, so a verb that reached for the bank would fail instead of
+        // quietly reporting success.
         let t = banked(tmp.path(), "http://127.0.0.1:1");
-        for action in ["patch", "remove"] {
-            let err = t
-                .call(json!({"action": action, "old": "x", "text": "y"}))
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("no edit verb"), "{action}: {err}");
-            assert!(err.contains("`add`"), "{action}: {err}");
-        }
+
+        t.call(json!({
+            "action": "patch",
+            "old": "0.7.2 on 2026-12-12",
+            "text": "Basalt runs 0.7.3 on 2026-12-11"
+        }))
+        .await
+        .expect("a banked profile can still correct the file it loads every turn");
+        let after = std::fs::read_to_string(&memory).unwrap();
+        assert!(after.contains("Basalt runs 0.7.3 on 2026-12-11"), "{after}");
+        assert!(!after.contains("0.7.2"), "the wrong line is gone: {after}");
+
+        t.call(json!({"action": "remove", "text": "dashboard listens"}))
+            .await
+            .expect("remove reaches MEMORY.md too");
+        let after = std::fs::read_to_string(&memory).unwrap();
+        assert!(!after.contains("dashboard listens"), "{after}");
+        assert!(after.contains("Basalt runs 0.7.3"), "{after}");
+    }
+
+    /// `#1584`: a banked `list` names both layers. `patch` is only usable if the model can read
+    /// the text of the entry it means to change, and `MEMORY.md` is the half the prompt carries.
+    #[tokio::test]
+    async fn a_banked_list_names_the_bank_and_the_identity_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("MEMORY.md"),
+            "Basalt runs 0.7.3\n§\nthe dashboard listens on 8642\n",
+        )
+        .unwrap();
+        let (url, server) =
+            serve_once(r#"{"total_nodes":12,"last_write":"2026-12-10T22:00:00Z"}"#).await;
+        let t = banked(tmp.path(), &url);
+        let out = t.call(json!({"action": "list"})).await.unwrap();
+        let request = server.await.unwrap();
+        let _ = request;
+        assert!(out.contains("12 fact(s)"), "{out}");
+        assert!(out.contains("identity layer"), "{out}");
+        assert!(
+            out.contains("Basalt runs 0.7.3"),
+            "the file's entries are listed: {out}"
+        );
+        assert!(out.contains("the dashboard listens on 8642"), "{out}");
     }
 
     /// `#420`: a `text` that is not a string used to reach `patch` as `""` — the same value as

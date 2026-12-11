@@ -1813,15 +1813,19 @@ prompt where it competes with the window and the verbatim tail.
 
 **The verbs.** With a bank, the `memory` tool offers `recall` (ranked facts, with the score that
 ranked them and the date each was mentioned), `reflect` (the bank's own synthesised answer over
-everything it holds), `add` (retain a fact), and `list` (how much the bank holds). `patch` and
-`remove` do not exist on a bank — a fact is an extracted row, not a line in a file — so the tool says
-so and suggests retaining a correcting fact instead, or editing `MEMORY.md` by hand.
+everything it holds), `add` (retain a fact to the bank) and `list` (what the bank holds **and** what
+`MEMORY.md` holds). `patch` and `remove` stay on `MEMORY.md` (`#1584`): a fact in the bank is an
+extracted row, not a line in a file, so there is nothing there to edit — but `MEMORY.md` is the layer
+that goes into every prompt, and a wrong line in it has to be correctable by the agent that is told
+it owns the file. `add` is the only verb whose store the backend decides.
 
-**Each verb reads as itself.** Only one of the four writes, so the call line says which one it is —
-`🧠 Recalling facts: "the compaction budget"`, `🧠 Reflecting over memory`, `🧠 Noting it down`,
-`🧠 Listing what the bank holds` — on every front a call line is drawn: the Telegram progress block,
-the dashboard transcript, the terminal and the worker log. A recall used to read as a write, which
-made a bank that was only being searched look like one that was being changed.
+**Each verb reads as itself.** `add` is the one verb that writes to the bank, so the call line says
+which verb it is — `🧠 Recalling facts: "the compaction budget"`, `🧠 Reflecting over memory`,
+`🧠 Noting it down`, `🧠 Listing what the bank holds` — and a `patch` or `remove`, which writes
+`MEMORY.md`, draws `🧠 Updating memory (patch)`, the text `add` used to draw. Every front draws it:
+the Telegram progress block, the dashboard transcript, the terminal and the worker log. A recall used
+to read as a write, which made a bank that was only being searched look like one that was being
+changed.
 
 **Privacy is code.** `bank_allow_cloud = false` refuses a `bank_url` that is not on this machine or
 this LAN at load, with the same sentence `[vision]` gives a picture route: retaining a transcript
@@ -6084,10 +6088,11 @@ the top of this file).
   is never listed or read, and neither is anything under `[tools] shell_isolate_hide`
   (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` by default). A preview is capped at 256 KiB
   and a download at 64 MiB; a binary file says so rather than showing you mojibake. A request may
-  also name a file under the attachments store or a lane's inbox, by its absolute path — the same
-  list of read roots the file tools use, so the picture a turn was handed can be previewed and
-  downloaded here rather than being a path nothing could open. Those roots are read-only: nothing on
-  this page writes, and `.env` inside a store is still a secret.
+  also name a file under the attachments store, the memory directory or a lane's inbox, by its
+  absolute path — the same list of read roots the file tools use, so the picture a turn was handed,
+  or the `MEMORY.md` the agent just edited, can be previewed and downloaded here rather than being a
+  path nothing could open. Those roots are read-only: nothing on this page writes, and `.env` inside
+  a store is still a secret.
 - The page lists your sessions, lets you open one, and starts new chats. An answer is drawn
   as markdown, by the same parse the terminal uses: headings, bullets, quotes, bold and
   italic, links, and fenced code blocks with the language in a header row, a **copy** button,

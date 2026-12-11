@@ -1264,7 +1264,8 @@ request rebuilds the session history.
 Three rules hold this together. A picture a tool produces goes through `ImagePart::from_bytes`,
 which validates with the same function the attach path uses — a tool must not hand the model
 something `eclipse run --image` would have refused. `view_image` reads through `confine_read` over
-the run's read roots — the workspace, the attachments store and a lane's inbox (`#1348`) — and
+the run's read roots — the workspace, the attachments store, the memory directory and a lane's inbox
+(`#1348`, `#1584`) — and
 follows `read_file`'s policy; it judges a file by its bytes, never its extension, and refuses one
 over the wire limit rather than re-encoding it. And the text half still goes through the hooks and
 the output cap, so a redactor sees what the model sees of the words.
@@ -3438,11 +3439,13 @@ ping. On the page the same fact moves two other things: `done` frees the compose
 response closing (the write can keep the stream open), and the end of the stream no longer clears a
 status line the write wrote after the run.
 
-**One verb writes, and the call line says which.** `present::call`'s `memory` arm gives each of the
-four verbs its own phrase — `Recalling facts`, with the query appended and trimmed exactly as the
-`question` arm does it; `Reflecting over memory`; `Noting it down`; `Listing what the bank holds` —
-and only an absent or unknown `action` keeps the older `Updating memory (…)` text, which is what an
-`add` used to draw and what a future verb falls back to. The face is not part of it: `tools::icon`
+**One verb writes to the bank, and the call line says which.** `present::call`'s `memory` arm gives
+each of the four bank verbs its own phrase — `Recalling facts`, with the query appended and trimmed
+exactly as the `question` arm does it; `Reflecting over memory`; `Noting it down`; `Listing what the
+bank holds` — while an absent or unknown `action` keeps the older `Updating memory (…)` text, which
+is what an `add` used to draw and what a future verb falls back to. Since `#1584` `patch` and `remove`
+reach `MEMORY.md` through the same arm on a banked profile, so they draw that fallback rather than
+`Noting it down`: the verb is editing the file, not retaining to the bank. The face is not part of it: `tools::icon`
 already maps `memory | recall` to 🧠, so this is one arm in core and the four surfaces that draw a
 call line (Telegram's progress block, the dashboard transcript through `calls.rs`, the TUI, the
 worker plugin's log) inherit the words without a change of their own. That is the reason the mapping

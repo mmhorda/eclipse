@@ -3454,6 +3454,13 @@ impl Config {
     /// refuse both as "outside the workspace" — including the picture whose path the message had
     /// just given the model.
     ///
+    /// `#1584` adds the memory directory, for the same reason. `MEMORY.md` is injected into every
+    /// prompt under its absolute path and the agent is told it owns the file, but `read_file`
+    /// refused that path — so the one file the harness hands the model was the one file it could
+    /// not open, and a `patch` had no way to check what it had changed. The *write* root is
+    /// unchanged: the `memory` verbs stay the only writer, because they hold the lock and the
+    /// character budget, and `shell` or `write_file` would bypass both.
+    ///
     /// The write root is [`Self::workspace_root`] alone: the first entry of this list is what
     /// `write_file`, `patch` and `speak` are built over, so a photo somebody attached is not the
     /// agent's to replace. That is the other half of the reason the store lives outside the
@@ -3461,6 +3468,9 @@ impl Config {
     pub fn read_roots(&self, env: EnvFn) -> Vec<PathBuf> {
         let mut roots = vec![self.workspace_root(env)];
         if let Some(dir) = self.attachments_dir(env) {
+            roots.push(dir);
+        }
+        if let Some(dir) = self.memory_dir(env) {
             roots.push(dir);
         }
         roots.push(crate::attachments::lane_inbox_root());
@@ -8281,13 +8291,16 @@ output_schema = \"schemas/plan.json\"
         assert!(dir.ends_with("rel/scripts"), "{}", dir.display());
     }
 
-    /// `#1348`: the roots a reader is handed are the workspace, the store, and the lane's inbox —
-    /// and the workspace is first, because the first one is what every writer is built over.
+    /// `#1348`: the roots a reader is handed are the workspace, the store, the memory directory and
+    /// the lane's inbox — and the workspace is first, because the first one is what every writer is
+    /// built over.
     ///
     /// A picture's original lives in the store and a Telegram document lives in the inbox; both are
     /// named in a turn's own text, and both were refused by every reader before this list existed.
+    /// `#1584` added the memory directory on the same rule: `MEMORY.md` is named in every prompt and
+    /// was readable by nothing.
     #[test]
-    fn the_read_roots_name_the_store_and_the_lane_inbox() {
+    fn the_read_roots_name_the_store_the_identity_layer_and_the_lane_inbox() {
         let env = |k: &str| match k {
             "HOME" => Some("/home/m".to_string()),
             _ => None,
@@ -8302,6 +8315,13 @@ output_schema = \"schemas/plan.json\"
         assert!(
             roots.iter().any(|r| r.ends_with("attachments")),
             "the store is readable: {roots:?}"
+        );
+        assert!(
+            roots.contains(
+                &cfg.memory_dir(&env)
+                    .expect("a default profile has a memory dir")
+            ),
+            "the identity layer is readable (`#1584`): {roots:?}"
         );
         assert_eq!(
             roots.last(),
