@@ -502,6 +502,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     // what the bar says while the session is running.
     app.yolo = yolo.clone();
     let agent = Arc::new(agent);
+    // `#1611`: the store this session's writes snapshot into, taken from the registry the run
+    // dispatches through — so a `write_file` row can draw the file it replaced, and not a guess.
+    app.set_checkpoints(agent.tools().checkpoints().cloned());
     // One set for the whole interface session: "allow shell for this session" has to answer
     // the next `shell` without a modal, including the one in the next turn.
     let l = Loop {
@@ -924,13 +927,17 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     }
                     Action::Resume(id) => {
                         let agent = Arc::clone(&l.agent);
+                        // `#1611`: the store is what lets a resumed transcript draw a write's
+                        // diff, exactly as the live run did — a reload is not a second product.
+                        let checkpoints = agent.tools().checkpoints().cloned();
                         let tx = l.tx.clone();
                         l.handle.spawn(async move {
                             let loaded = agent
                                 .store()
                                 .load_records(&id)
                                 .map(|records| {
-                                    let (blocks, interrupted) = app::blocks_from(&records);
+                                    let (blocks, interrupted) =
+                                        app::blocks_from(&records, checkpoints.as_deref());
                                     (id, blocks, interrupted)
                                 })
                                 .map_err(|e| format!("{e:#}"));

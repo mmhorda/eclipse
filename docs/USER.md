@@ -3623,6 +3623,29 @@ The count is the change itself — added lines and removed lines — not the siz
 so ten lines rewritten as ten different lines reads `+10 −10` rather than `· 120 B`. A result that
 is not an edit is still one clipped line in the REPL and one collapsed `<pre>` on the page.
 
+A `write_file` is an edit too, and it now draws like one. The file the model wrote comes from the
+call's own arguments — no result string carries it — and what was *there before* comes from the
+checkpoint store, which snapshots every mutating call before the dispatcher runs it. So a new file
+is a row of additions (nothing existed, and the store is what says so) while an overwrite is a real
+diff, its removed lines in red, against the copy the store kept. When the store is off, or has no
+copy of that path, the row shows the new content as a plain preview with a sentence saying it is
+not a diff: a rewrite drawn as "all green" would be a lie, and a count nobody computed is worse
+than no count. `execute_code` carries the same preview, because `Running Python code, 24 lines` and
+never a line of it was the same blind spot.
+
+The newest such row is open on arrival, and the one before it folds back to its caret — a turn with
+fifteen writes is a transcript, not a wall — and every fold in the transcript (a call, a block of
+reasoning) carries a `▸`/`▾` so it is visible that it opens at all. While the call is still being
+written the row is a clock: `→ working out a tool call… 13.2k chars · 58s`, counting what has
+arrived without showing a byte of it. If the turn ends before that call is dispatched — a cancel, an
+error, a provider that streams arguments and then answers in prose — the clock goes with it instead
+of standing there looking like a wedged agent.
+
+Telegram gets the one line it can use and nothing else: `working out a tool call… 4.1k chars · 18s`
+while the arguments stream, replaced in place by `📝 Writing index.html` when the call lands, with
+the byte count under it as before. The file itself never reaches the chat — a phone is not where
+anyone reads 421 lines, and the preview field is one no text-only lane reads.
+
 ### Finding things
 
 `search_files` answers the question `read_file` cannot — "where does this appear?" — and it is

@@ -97,7 +97,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
 | `auth` | The dashboard's human door: `Stored` (a `pbkdf2-sha256$<iterations>$<salt>$<digest>` hash that carries its own parameters), `hash_password` / `verify_password`, `Credentials::{Password, Token}` with `resolve` / `check` / `mode`, and `write_env_vars` (in-place edit of `.env`, `0600`). `ring::pbkdf2` at 600,000 rounds, `getrandom` salt, hex-encoded. See *The dashboard's sign-in*. |
 | `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`, `Stopped`) and `Result` alias (`thiserror`), plus the provider failure taxonomy: `ProviderFailure`, its `kind()` / `is_retryable()` / `status()` / `body()` / `request_id()` and `HttpFailure` with the body, request id, `Retry-After` and a hint worth acting on. |
-| `diff` | `#656`: one parse of a unified diff into rows (`parse`), the pair of counts (`change`), the words a row carries (`label`, `+A −B`), the rows a tool result should be drawn as (`of_tool`), and a surface-sized `preview`. Three renderers consume it and none re-reads the text: the TUI's tool block, the REPL's stderr printer, and the dashboard's `calls::change`. |
+| `diff` | `#656`: one parse of a unified diff into rows (`parse`), the pair of counts (`change`), the words a row carries (`label`, `+A −B`), the rows a tool result should be drawn as (`of_tool`), the rows a `write_file` should be drawn as from its own arguments and the checkpoint store's copy of what it replaced (`of_write`, `#1611`), and a surface-sized `preview`. Four renderers consume it and none re-reads the text: the TUI's tool block, the REPL's stderr printer, the dashboard's `calls::change`, and the page's own `applyChange`. |
 | `md` | The parse of an assistant reply (`#901`): one `Line` per source line, each a `LineKind` (`body`, `heading`, `fence`, `code`, `fence_end`) and a list of spans (`plain`, `strong`, `em`, `code`, `link`, `image`, `bullet`, `bar`, and the token kinds `keyword`, `str`, `comment`, `number`, `func`, `type`). Line-oriented because a reply streams: `parse_range` slices a character range but always parses from the top, so a chunk that begins inside a fence is still code. Token colour comes from a small table per language, never a grammar, and an unknown language is one colour. The page paints the completed lines and, since `#1020`, draws the fragment after the last newline as an unparsed tail, so the paint rate follows the token rate rather than the line rate. |
 
 **A wrapper owes `ask` too** (`#962`). The loop hands the tool a chain — `SerialApprover` around
@@ -3664,6 +3664,17 @@ exclusion changes, and a stale index stages nothing while reporting success — 
 looks like "the net is on and there is nothing to catch". `read-tree <tip>` into a fresh index also
 makes the no-change comparison honest.
 
+**Reading one file back — and the bug that lived in it (`#1611`).** `Checkpoints::diff` answers
+"what does this snapshot say about this path", for the checkpoints verbs and now for the surfaces.
+Because the store deliberately keeps no index, `git diff <commit>` against an empty one reports
+*every file the commit holds* as deleted; the first rewrite drawn in a chat would have been the whole
+file in red, with the new copy as a second hunk. It `read-tree`s into a throwaway index first now —
+the same trick a snapshot uses, for the same reason. `before_write` is the narrow question built on
+it, asked *before* a write runs: `Absent` when the newest snapshot does not hold the path, `Diff`
+with the store's own unified diff when it does, `Unknown` when there is no snapshot to ask (a first
+turn, a disabled store, a path outside the project). Those three are not interchangeable — "nothing
+was there" and "something was there" are different rows, and only the store can tell them apart.
+
 **The exclusion that is easy to miss.** The store lives under `state/`, which is inside
 `~/.eclipse` — so a workspace that is the home directory itself would stage the previous snapshot's
 packfiles into the next one and grow by its own size every time. `add_args` adds `:(exclude)` for
@@ -5472,9 +5483,27 @@ the dashboard used to print in full are folds now, and neither touches what is s
   is `×N` on one row, and the count is decided in `repeated_calls` before the row is printed —
   collapsing only while the leader is still on screen (`i >= app.printed`), because a terminal
   cannot rewrite a row it has already printed and skipping the second copy there would drop a call
-  nobody would see.
+  nobody would see. `#1611`: when the call draws no rows — it is still running, or the store could
+  not say what it replaced — `phrase.preview` is drawn in its place as a dim `│`-gutter run, so the
+  terminal shows the file while the write is happening and the diff once it has happened; `App`
+  takes the store with `set_checkpoints` (and `blocks_from` takes it too, so a resume draws the rows
+  the live run did).
 - `tool_call_delta` no longer streams argument bytes into a bubble: the row says it is working a
-  call out and is then replaced by the real one.
+  call out and is then replaced by the real one. `#1611` finished that sentence: the row counts what
+  has arrived (`→ working out a tool call… 13.2k chars · 58s`) instead of saying nothing for the
+  length of a large argument stream, and the placeholder has a teardown (`dropComposing`) that its
+  four block boundaries call. Before it, the pointer was nulled and the node left standing, so a
+  turn that streamed arguments and then answered in prose — a cancel, a provider that gives up on the
+  call, `ThinksAloud` in the test module — left `working out a tool call…` on screen forever as if
+  the agent had wedged.
+- **A write's file is its own field, not the command block (`#1611`).** `present::call` answers
+  `block` for "the one argument worth a block" — a command, which Telegram and the terminal draw in a
+  `<pre>` — and a write has no such thing to say: its content is the file, not a command line. So it
+  travels in `Call::preview`, `PREVIEW_LINES` of it with a `… N more lines` tail, and each surface
+  decides: the page and the terminal draw it, Telegram does not read the field at all (a phone is not
+  where 421 lines get read) and its `write_file` line stays one sentence with a byte count. Keeping
+  them one field would have made "show the file" and "show the command" the same decision on three
+  surfaces with different answers.
 - **A written file is a card (`#812`).** `calls::deliverable(name, arguments)` is the one rule
   that decides what a call row may hand over: `write_file` and `patch` answer the `path` they
   wrote, and `read_file`, `shell` and `script` answer nothing — reading a file is not producing

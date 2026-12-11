@@ -27,6 +27,12 @@ pub struct Call {
     /// A command that belongs in its own block, unclipped. The first line of a shell call is
     /// rarely the whole of it, and a block may wrap but must not lie about what ran.
     pub block: Option<String>,
+    /// `#1611`: the first lines of the file a call is writing, or of the code it is running, for a
+    /// surface with a screen to put them on. Clipped by [`PREVIEW_LINES`], and **not** the block:
+    /// `block` is drawn by every lane, Telegram included, and a preview there would drop twelve
+    /// lines of somebody's HTML into a chat. A text-only lane draws the sentence and the count and
+    /// never reads this field.
+    pub preview: Option<String>,
 }
 
 impl Call {
@@ -35,11 +41,18 @@ impl Call {
             icon,
             words: words.into(),
             block: None,
+            preview: None,
         }
     }
 
     fn with_block(mut self, block: Option<String>) -> Self {
         self.block = block;
+        self
+    }
+
+    /// [`preview_of`]'s answer, attached to the call it describes.
+    fn with_preview(mut self, preview: Option<String>) -> Self {
+        self.preview = preview;
         self
     }
 
@@ -57,6 +70,37 @@ pub fn line(icon: &str, words: &str) -> String {
     } else {
         format!("{icon} {words}")
     }
+}
+
+/// How many lines of a file or a program a call's preview carries (`#1611`).
+///
+/// Twelve is enough to recognise what was written — a doctype, an import block, the head of a
+/// function — and short enough that a turn of fifteen writes is still a transcript rather than a
+/// wall. The tail says how much more there is, so the number is never hidden either.
+pub const PREVIEW_LINES: usize = 12;
+
+/// The first [`PREVIEW_LINES`] lines of `text`, then `… N more lines`.
+///
+/// `None` when there is nothing to show, so a caller can tell "no content in this call" from "an
+/// empty file" — a preview of nothing would draw an empty box under every call that has none.
+pub fn preview_of(text: Option<&str>) -> Option<String> {
+    let text = text?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = lines
+        .iter()
+        .take(PREVIEW_LINES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hidden = lines.len().saturating_sub(PREVIEW_LINES);
+    if hidden > 0 {
+        let noun = if hidden == 1 { "line" } else { "lines" };
+        out.push_str(&format!("\n… {hidden} more {noun}"));
+    }
+    Some(out)
 }
 
 /// One call, in the phrase this build uses for it.
@@ -92,11 +136,14 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
                 "sh" | "bash" => "shell",
                 other => other,
             };
-            match lines {
+            // `#1611`: the code itself, for a surface with room. `Running Python code, 24 lines`
+            // and never a line of it was the same blind spot a write had.
+            let call = match lines {
                 0 => Call::new(icon, "Running code"),
                 1 => Call::new(icon, format!("Running {language} code, 1 line")),
                 n => Call::new(icon, format!("Running {language} code, {n} lines")),
-            }
+            };
+            call.with_preview(preview_of(arg(&args, "code")))
         }
         "read_file" => {
             let path = arg(&args, "path").unwrap_or("a file");
@@ -115,7 +162,10 @@ pub fn call(name: &str, arguments: &str, described: Option<&str>) -> Call {
         "write_file" => Call::new(
             icon,
             format!("Writing {}", arg(&args, "path").unwrap_or("a file")),
-        ),
+        )
+        // `#1611`: the file itself, clipped, for a screen. The count on the row is the diff's own
+        // (`· +421 −0`), never a number invented here.
+        .with_preview(preview_of(arg(&args, "content"))),
         "patch" => {
             let path = arg(&args, "path").unwrap_or("a file");
             // `#1461`: this is a presentation path, so there is no call to refuse — but the line has
@@ -756,6 +806,64 @@ mod tests {
                 "{name} has no phrase of its own"
             );
         }
+    }
+
+    /// `#1611`: a write shows its file, a program shows its code — clipped, and in their own field.
+    ///
+    /// The field must not be `block`: every lane draws `block`, Telegram included, and twelve lines
+    /// of somebody's HTML in a chat is the one thing this issue is not asking for.
+    #[test]
+    fn a_write_and_a_program_carry_their_content_as_a_clipped_preview() {
+        let mut content = String::new();
+        for n in 1..=40 {
+            content.push_str(&format!("line {n}\n"));
+        }
+        let args = serde_json::json!({ "path": "index.html", "content": content }).to_string();
+        let drawn = call("write_file", &args, None);
+        assert_eq!(drawn.words, "Writing index.html");
+        assert_eq!(drawn.block, None, "a file is not the command that ran");
+        let preview = drawn.preview.expect("a write previews its file");
+        let lines: Vec<&str> = preview.lines().collect();
+        assert_eq!(
+            lines.len(),
+            PREVIEW_LINES + 1,
+            "twelve lines and the count of the rest"
+        );
+        assert_eq!(lines[0], "line 1");
+        assert_eq!(lines[PREVIEW_LINES - 1], &format!("line {PREVIEW_LINES}"));
+        assert_eq!(*lines.last().unwrap(), "… 28 more lines");
+
+        // Short enough to fit: no tail, because nothing was left out.
+        let small = call(
+            "write_file",
+            r#"{"path":"a.md","content":"one\ntwo\n"}"#,
+            None,
+        );
+        assert_eq!(small.preview.as_deref(), Some("one\ntwo"));
+        assert!(
+            !small.preview.as_deref().unwrap().contains("more"),
+            "a count of nothing left out is noise"
+        );
+
+        // The same clip for `execute_code`, which had the identical blind spot.
+        let code = serde_json::json!({ "language": "python", "code": content }).to_string();
+        let run = call("execute_code", &code, None);
+        assert_eq!(run.words, "Running Python code, 40 lines");
+        assert_eq!(run.block, None);
+        assert!(run
+            .preview
+            .as_deref()
+            .is_some_and(|preview| preview.ends_with("… 28 more lines")));
+
+        // Nothing to show is not a preview of nothing.
+        assert_eq!(call("write_file", r#"{"path":"a.md"}"#, None).preview, None);
+        assert_eq!(
+            call("execute_code", r#"{"code":"   "}"#, None).preview,
+            None
+        );
+        // And a tool that is not writing or running a program carries none either.
+        assert_eq!(call("shell", r#"{"command":"ls -la"}"#, None).preview, None);
+        assert_eq!(call("read_file", r#"{"path":"a.md"}"#, None).preview, None);
     }
 
     /// `#1484`: four verbs, one of which writes. A recall drew `Updating memory (recall)`, so every

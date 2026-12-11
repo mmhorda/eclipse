@@ -30,7 +30,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Production Telegram Bot API root. Tests pass a loopback `http://127.0.0.1:<port>` base URL.
@@ -4168,6 +4168,16 @@ enum Piece {
     /// because it belongs at the *top*: it is the first thing the turn did, and a block that read
     /// the recall last would say the archive was consulted after the answer.
     Recall(String),
+    /// `#1611`: a call being written — the arguments are still arriving and there is no tool name
+    /// yet. One line, in the *call's* slot: the `ToolCall` that follows replaces it, so a call is
+    /// never two lines. The payload itself never reaches a phone (`#166`); the count and the clock
+    /// are what is left to say, and neither of them is a byte of it.
+    Composing {
+        /// Characters of arguments received so far.
+        chars: usize,
+        /// When the first fragment arrived, so the line can say how long this has taken.
+        since: Instant,
+    },
 }
 
 /// Which rendering of the block is being drawn (`#1174`).
@@ -4236,6 +4246,13 @@ impl Progress {
                 name,
                 arguments,
             } => {
+                // `#1611`: the clock line is the call's own slot, so the call takes its place
+                // rather than being pushed under it. Popping (rather than editing in place) also
+                // leaves the repeat check below looking at the *previous* call, which is where a
+                // second identical `📄 Reading` has to land.
+                if matches!(self.pieces.last(), Some(Piece::Composing { .. })) {
+                    self.pieces.pop();
+                }
                 let said = std::mem::take(&mut self.pending);
                 let said = said.trim();
                 if !said.is_empty() {
@@ -4336,9 +4353,25 @@ impl Progress {
                 }
                 true
             }
-            // Reasoning is the model's own thinking and a call typing its arguments is not a
-            // fact yet; everything else (`TurnStats`, `ContextTrimmed`, `Steered`,
-            // `SchemaRejected`) is bookkeeping that belongs in the dashboard, not a phone.
+            // `#1611`: the arguments are arriving and the call does not exist yet, so the block
+            // says that — and only that. One line in the call's own slot, counting characters and
+            // seconds: the payload stays off the phone (`#166`), and `tool_call_delta` carries no
+            // tool name, so the line cannot name one. `PROGRESS_BUDGET_UNITS` is untouched because
+            // this line is replaced by the call, never added beside it.
+            AgentEvent::ToolCallDelta { json, .. } => {
+                let arrived = json.chars().count();
+                match self.pieces.last_mut() {
+                    Some(Piece::Composing { chars, .. }) => *chars += arrived,
+                    _ => self.pieces.push(Piece::Composing {
+                        chars: arrived,
+                        since: Instant::now(),
+                    }),
+                }
+                true
+            }
+            // Reasoning is the model's own thinking; everything else (`TurnStats`, `ContextTrimmed`,
+            // `Steered`, `SchemaRejected`) is bookkeeping that belongs in the dashboard, not a
+            // phone.
             _ => false,
         }
     }
@@ -4493,6 +4526,16 @@ impl Progress {
             (Piece::Verdict { ok, text }, Flavour::Plain) => {
                 out.push_str(&format!("   {} {text}", mark(*ok)));
             }
+            // `#1611`: drawn the way a call is drawn — a bold header through `present::line`, whose
+            // empty face leaves no dangling space (`#1124`) — and never a `<pre>`: there is no
+            // tool to ask for a face, and no code belongs on a phone.
+            (Piece::Composing { chars, since }, Flavour::Html) => {
+                let head = eclipse_core::present::line("", &composing_words(*chars, *since));
+                out.push_str(&format!("<b>{}</b>", escape(&head)));
+            }
+            (Piece::Composing { chars, since }, Flavour::Plain) => {
+                out.push_str(&composing_words(*chars, *since));
+            }
         }
         out
     }
@@ -4566,6 +4609,15 @@ impl Progress {
                 let inner = Self::clip_units(&escape(text), room.saturating_sub(27));
                 format!("<blockquote>{} {inner}</blockquote>", mark(*ok))
             }
+            // `#1611`: the clock line is short enough never to reach here, but a `<b>` cut in half
+            // is a `400`, so the words inside it are what gets clipped if it ever does.
+            (Piece::Composing { chars, since }, Flavour::Html) => {
+                let head = composing_words(*chars, *since);
+                format!(
+                    "<b>{}</b>",
+                    Self::clip_units(&escape(&head), room.saturating_sub(7))
+                )
+            }
             _ => Self::clip_units(&self.piece_text(piece, flavour), room),
         }
     }
@@ -4597,6 +4649,29 @@ fn mark(ok: bool) -> &'static str {
     } else {
         "✖"
     }
+}
+
+/// `#1611`: what a phone is told while a call is being written — the words, a count and a clock,
+/// and never a fragment of the arguments (`#166`).
+///
+/// `present::line("")` puts the same words on every surface's shelf; an unknown tool's face is
+/// already empty, so there is no dangling space to trim (`#1124`). There is no face here at all: a
+/// face comes from the icon table, and during composition there is no tool to ask.
+fn composing_words(chars: usize, since: Instant) -> String {
+    format!(
+        "working out a tool call… {} chars · {}s",
+        count_chars(chars),
+        since.elapsed().as_secs()
+    )
+}
+
+/// `4.1k`, not `4128`: past the first decimal the digits are noise on a line the block rewrites
+/// every two seconds.
+fn count_chars(chars: usize) -> String {
+    if chars < 1000 {
+        return chars.to_string();
+    }
+    format!("{:.1}k", chars as f64 / 1000.0)
 }
 
 /// The three characters Telegram's HTML mode reads as markup (`#1174`).
@@ -9296,6 +9371,13 @@ allowed_chats = []
         }
     }
 
+    fn delta_event(index: u64, json: &str) -> AgentEvent {
+        AgentEvent::ToolCallDelta {
+            index,
+            json: json.into(),
+        }
+    }
+
     fn result_event(call_id: &str, name: &str, output: &str, is_error: bool) -> AgentEvent {
         AgentEvent::ToolResult {
             call_id: call_id.into(),
@@ -9303,6 +9385,109 @@ allowed_chats = []
             output: output.into(),
             is_error,
         }
+    }
+
+    /// `#1611`: a call being written is visible on the phone — one line, in the call's own slot.
+    ///
+    /// The block used to go silent for the whole argument stream and then jump from nothing to
+    /// `✦ Writing index.html`, which is the one surface that is already live saying nothing about
+    /// the only thing happening. The line counts characters and seconds, and it is *replaced* by
+    /// the call rather than stacked under it: one call is one line.
+    #[test]
+    fn a_call_being_written_holds_the_phones_own_line() {
+        let mut block = Progress::default();
+        assert!(block.apply(delta_event(0, "{\"path\":\"index")));
+        assert!(block.apply(delta_event(0, ".html\",\"content\":\"<h1>")));
+
+        let html = block.render(Flavour::Html);
+        assert!(
+            html.contains("<b>working out a tool call… 36 chars · 0s</b>"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("<pre>"),
+            "the arguments are not a block, and nothing on a phone is code: {html}"
+        );
+        assert!(
+            !html.contains("index.html") && !html.contains("content"),
+            "not one fragment of the payload: {html}"
+        );
+        // The plain flavour is the same words with no wrapper, exactly as a call's is.
+        assert_eq!(
+            block.render(Flavour::Plain),
+            "working out a tool call… 36 chars · 0s"
+        );
+
+        // The call lands: the same slot, the clock gone, the verdict still under it.
+        assert!(block.apply(call_event(
+            "c1",
+            "write_file",
+            r#"{"path":"index.html","content":"<h1>x</h1>"}"#
+        )));
+        assert!(block.apply(result_event(
+            "c1",
+            "write_file",
+            "wrote 13 bytes to index.html",
+            false
+        )));
+        let html = block.render(Flavour::Html);
+        assert!(
+            !html.contains("working out a tool call"),
+            "the clock was replaced, not left above the call: {html}"
+        );
+        assert_eq!(
+            html.matches("Writing index.html").count(),
+            1,
+            "one call, one line: {html}"
+        );
+        let lines = html.lines().count();
+        assert_eq!(
+            lines, 2,
+            "the call and its verdict, and nothing else: {html}"
+        );
+    }
+
+    /// `#1611`: the preview stays off the phone, by test and not by intention.
+    ///
+    /// `Call.block` is drawn by every lane — it means "the command that ran" and Telegram wraps it
+    /// in `<pre>`. The write's own content travels in a separate field that this lane never reads,
+    /// so a rendered `write_file` block carries no code at all. Anyone who "helpfully" connects the
+    /// two later fails here.
+    #[test]
+    fn a_rendered_write_carries_no_pre_and_no_code() {
+        let mut content = String::new();
+        for n in 1..=40 {
+            content.push_str(&format!("line {n}<br>\\n"));
+        }
+        let arguments = serde_json::json!({ "path": "index.html", "content": content }).to_string();
+        let mut block = Progress::default();
+        block.apply(call_event("c1", "write_file", &arguments));
+        block.apply(result_event(
+            "c1",
+            "write_file",
+            "wrote 37408 bytes to index.html",
+            false,
+        ));
+        for flavour in [Flavour::Html, Flavour::Plain] {
+            let text = block.render(flavour);
+            assert!(
+                !text.contains("<pre>"),
+                "the file never becomes a code block: {text}"
+            );
+            assert!(
+                !text.contains("line 1") && !text.contains("br"),
+                "not one line of it reaches the chat: {text}"
+            );
+            assert!(
+                text.contains("Writing index.html"),
+                "the sentence and the count are what a phone gets: {text}"
+            );
+        }
+        // And the field the page draws is filled, so this is a lane choosing not to read it rather
+        // than a core that never filled it.
+        let drawn = eclipse_core::present::call("write_file", &arguments, None);
+        assert!(drawn.preview.is_some(), "core does carry the file");
+        assert_eq!(drawn.block, None, "and it is not the command block");
     }
 
     /// The rule the block is written to: a call is a phrase, never its arguments as JSON.

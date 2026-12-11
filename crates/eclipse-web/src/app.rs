@@ -901,6 +901,11 @@ pub struct AppState {
     /// `#1324`: the lanes this process started, each recording its own health where it runs. Empty
     /// on a dashboard with no adapter, which the page draws as "no lanes" rather than as silence.
     pub lanes: Arc<crate::status::Lanes>,
+    /// `#1611`: the checkpoint store the run's own snapshots land in, so a `write_file` row can be
+    /// drawn as the diff it really was. `None` when the config has the net off, in which case a
+    /// write draws its preview and claims no diff — the store is the only thing that can say
+    /// whether a file existed before the call.
+    pub checkpoints: Option<Arc<eclipse_core::checkpoints::Checkpoints>>,
 }
 
 impl AppState {
@@ -915,6 +920,11 @@ impl AppState {
         // `#825`: read before the agent moves into the struct, so the card's ceiling is the one the
         // process runs on rather than a constant the dashboard keeps for itself.
         let approval_timeout = agent.as_ref().and_then(|a| a.approval_timeout());
+        // `#1611`: the same store the run's own snapshots are written into. Read off the agent's
+        // registry so the two cannot be different stores, and `None` when the net is off.
+        let checkpoints = agent
+            .as_ref()
+            .and_then(|agent| agent.tools().checkpoints().cloned());
         let runtime = RwLock::new(Runtime {
             agent: agent.clone(),
             bots: Arc::new(crate::bots::Bots::empty()),
@@ -958,6 +968,7 @@ impl AppState {
             // reports uptime and nothing else — which is true of a test.
             life: Arc::new(crate::status::Life::now()),
             lanes: Arc::new(crate::status::Lanes::default()),
+            checkpoints,
         }
     }
 
@@ -4265,6 +4276,9 @@ async fn get_session(
                                 "phrase": phrase.words,
                                 // The one argument worth its own block (a command), whole.
                                 "block": phrase.block,
+                                // `#1611`: the file a write is writing, or the code a program is
+                                // running, clipped — a screen draws it, a text lane does not.
+                                "preview": phrase.preview,
                                 "state": state.as_str(),
                                 // `#1155`: the placeholder is drawn on no surface — the page reads
                                 // `""` as "no face", which is the terminal's choice too.
@@ -4286,7 +4300,12 @@ async fn get_session(
                                             calls::Outcome::Failed | calls::Outcome::Refused
                                         ),
                                     ));
-                                if let Some(change) = calls::change(&c.function.name, text) {
+                                if let Some(change) = calls::change(
+                                    &c.function.name,
+                                    &c.function.arguments,
+                                    text,
+                                    st.checkpoints.as_deref(),
+                                ) {
                                     row["change"] = serde_json::to_value(change)
                                         .unwrap_or(serde_json::Value::Null);
                                 }
@@ -8215,6 +8234,8 @@ async fn chat(
     let mut ctx = RenderCtx {
         turn: MdTurn::default(),
         files: HashMap::new(),
+        writes: HashMap::new(),
+        checkpoints: st.checkpoints.clone(),
         rail: agent.context_reading(None),
         report: agent.reasoning_report(),
         plan_store: st.store.clone(),
@@ -8283,6 +8304,13 @@ struct RenderCtx {
     /// `#812`: the file each call produced, by call id. The result event carries no arguments, so
     /// the path is remembered when the call arrives and answered with when the result does.
     files: HashMap<String, String>,
+    /// `#1611`: the arguments of each `write_file` that has not reported yet, by call id. Same
+    /// reason as `files`: the result event is the path and the byte count, and the file itself is
+    /// only in the call.
+    writes: HashMap<String, String>,
+    /// `#1611`: the store that can say what a written path held before the call. `None` on a
+    /// dashboard whose config has the net off — then a write draws its preview and no diff.
+    checkpoints: Option<Arc<eclipse_core::checkpoints::Checkpoints>>,
     rail: Reading,
     report: eclipse_core::reasoning::InForce,
     plan_store: eclipse_core::session::SessionStore,
@@ -8294,6 +8322,8 @@ impl RenderCtx {
         let Self {
             turn,
             files,
+            writes,
+            checkpoints,
             rail,
             report,
             plan_store,
@@ -8315,6 +8345,12 @@ impl RenderCtx {
                 if let Some(path) = calls::deliverable(&name, &arguments) {
                     files.insert(call_id.clone(), path);
                 }
+                // `#1611`: the arguments are remembered for a `write_file`, because its result
+                // carries the path and the byte count but not the file itself — and the diff a row
+                // draws is computed from what the model wrote.
+                if name == "write_file" {
+                    writes.insert(call_id.clone(), arguments.clone());
+                }
                 Frame::new(
                     "tool_call",
                     json!({
@@ -8323,6 +8359,7 @@ impl RenderCtx {
                         "arguments": arguments,
                         "phrase": phrase.words,
                         "block": phrase.block,
+                        "preview": phrase.preview,
                         "icon": phrase.icon,
                     }),
                 )
@@ -8358,8 +8395,15 @@ impl RenderCtx {
                     // under the call, so the two surfaces cannot describe one result twice.
                     "verdict": eclipse_core::present::verdict(&name, &output, is_error),
                     // `#656`: the parse, so the live row and the reloaded row draw the same
-                    // rows. `null` for a result that is not an edit.
-                    "change": calls::change(&name, &output),
+                    // rows. `null` for a result that is not an edit. `#1611`: a write's rows come
+                    // from its arguments and the store's before-copy, which is why the arguments
+                    // were remembered when the call arrived.
+                    "change": calls::change(
+                        &name,
+                        writes.get(&call_id).map(String::as_str).unwrap_or_default(),
+                        &output,
+                        checkpoints.as_deref(),
+                    ),
                     // `#812`: the file this call produced, when it produced one and the call
                     // worked. A failed write offers nothing: "here is your file" over a
                     // refusal is a lie told with confidence.
@@ -14509,6 +14553,70 @@ mod tests {
         assert!(
             INDEX_HTML.contains("m.reasoning_content"),
             "a reloaded session shows the reasoning it stored"
+        );
+    }
+
+    /// `#1611`: a fold announces itself, and only the newest previewable row is open.
+    ///
+    /// A `<details>` whose marker this page hides for typography is a row nobody knows they can
+    /// open — and the page's only other hint was a long user turn's `click to read`, which a
+    /// 421-line file never had. Both kinds of fold carry the panel's own caret, and a fold that is
+    /// repainted (the thinking header, on every fragment) keeps it.
+    #[test]
+    fn the_page_marks_its_folds_and_opens_only_the_newest() {
+        for needle in [
+            "function caretSpan",
+            "function syncCaret",
+            "caret.textContent = el.open ? '▾' : '▸'",
+            "line.append(caretSpan(), mark, face, phrase, verdict, count)",
+            "summary.append(caretSpan(), head)",
+            "el.addEventListener('toggle', () => syncCaret(el))",
+            "function openNewest",
+            "openNewest(el);",
+            "const DIFF_ROWS = 24;",
+            "more.textContent = '▾ ' + (rows.length - DIFF_ROWS) + ' more lines'",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page draws {needle}");
+        }
+        assert!(
+            !INDEX_HTML.contains("body.parentElement.querySelector('summary').textContent"),
+            "the thinking header is repainted without erasing its caret"
+        );
+    }
+
+    /// `#1611`: the placeholder is a clock, and it can die.
+    ///
+    /// The clock is a character count and elapsed time — never the arguments (`#166` removed the
+    /// JSON for a reason, and a count is not a reversal of it). The teardown is the half that was
+    /// missing entirely: nulling the pointer left the node standing, so a turn that streamed
+    /// arguments and then ended without dispatching that call left `→ working out a tool call…` on
+    /// screen forever. That is exactly the `ThinksAloud` shape above.
+    #[test]
+    fn the_composing_placeholder_counts_and_is_torn_down() {
+        for needle in [
+            "function composingText",
+            "chars · ' + seconds + 's'",
+            "composingChars += (data.json || '').length;",
+            "function dropComposing",
+            "composing.remove();",
+            // The write's own content is its own field, never the command block.
+            "if (c.preview) el.append(previewBox(c.preview, null));",
+            "function notePreview",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page has {needle}");
+        }
+        assert!(
+            !INDEX_HTML.contains("composing.textContent += data.json"),
+            "the arguments stay off the screen"
+        );
+        assert!(
+            !INDEX_HTML.contains("thinking = null; composing = null;"),
+            "a pointer nulled without removing its node is the placeholder that never dies"
+        );
+        let calls = INDEX_HTML.matches("dropComposing();").count();
+        assert!(
+            calls >= 4,
+            "every block boundary drops it — endBlocks, delta, md, message: {calls}"
         );
     }
 
