@@ -103,7 +103,11 @@ pub struct Finding {
 
 impl Finding {
     /// The one-line form the block shows, already sanitized.
-    fn render(&self) -> String {
+    ///
+    /// Public since `#1621`: a language server's verdict is the same kind of line — a path, a
+    /// 1-indexed position, a severity and untrusted text — and a second renderer for it would be a
+    /// second sanitizer to keep honest.
+    pub fn line(&self) -> String {
         let path = sanitize(&self.path, PATH_CAP);
         let message = sanitize(&self.message, MESSAGE_CAP);
         let at = if self.col == 0 {
@@ -430,7 +434,7 @@ pub fn render(findings: &[Finding], checked: &[PathBuf], truncated: Option<usize
             dropped += 1;
             continue;
         }
-        let line = finding.render();
+        let line = finding.line();
         if used + line.chars().count() + 1 > MAX_BLOCK_CHARS {
             over_cap = true;
             dropped += 1;
@@ -439,19 +443,28 @@ pub fn render(findings: &[Finding], checked: &[PathBuf], truncated: Option<usize
         used += line.chars().count() + 1;
         lines.push(line);
     }
-    let mut body = Vec::with_capacity(lines.len() + 3);
     if ordered.is_empty() {
-        body.push(clean_sentence(checked));
-    } else {
-        body.push(format!(
-            "build: {errors} error{}, {warnings} warning{} in the files this run wrote",
-            if errors == 1 { "" } else { "s" },
-            if warnings == 1 { "" } else { "s" },
-        ));
-        body.extend(lines);
-        if dropped > 0 {
-            body.push(format!("…and {dropped} more"));
-        }
+        return fenced(&[clean_sentence(checked)]);
+    }
+    let header = format!(
+        "build: {errors} error{}, {warnings} warning{} in the files this run wrote",
+        if errors == 1 { "" } else { "s" },
+        if warnings == 1 { "" } else { "s" },
+    );
+    fenced_block(&header, &lines, dropped)
+}
+
+/// The same fence, the same `…and N more`, the same caps — with a caller-supplied header (`#1621`).
+///
+/// `render` above is the build's block; a language server's verdict is one file and two errors, not
+/// a build of every file this run wrote, and it still has to be the *same block*: one fence, one
+/// sanitizer, one place where a hostile message cannot close the fenced region it is rendered in.
+pub fn fenced_block(header: &str, lines: &[String], dropped: usize) -> String {
+    let mut body = Vec::with_capacity(lines.len() + 2);
+    body.push(header.to_string());
+    body.extend(lines.iter().cloned());
+    if dropped > 0 {
+        body.push(format!("…and {dropped} more"));
     }
     fenced(&body)
 }

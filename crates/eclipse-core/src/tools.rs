@@ -624,6 +624,9 @@ pub struct ToolRegistry {
     /// by the registry rather than by each tool: the dispatcher is the one place every call
     /// passes, so no tool can forget it and the model cannot ask for it.
     checkpoints: Option<std::sync::Arc<crate::checkpoints::Checkpoints>>,
+    /// The language server's opinion of an edit (`#1621`), shared with the two write tools so the
+    /// runtime can drain a verdict that missed the write's own budget.
+    lsp: crate::lsp::write::Slot,
 }
 
 /// The three policies that belong to tools which may never be registered.
@@ -658,6 +661,7 @@ impl ToolRegistry {
             hooks: Hooks::default(),
             deferral: DeferralPolicies::default(),
             checkpoints: None,
+            lsp: crate::lsp::write::Slot::default(),
         }
     }
 
@@ -702,6 +706,38 @@ impl ToolRegistry {
     /// hooks — redaction has to see whole tokens (`#414`).
     pub fn max_output_bytes(&self) -> usize {
         self.max_output_bytes
+    }
+
+    /// `#1621`: the language-server hook both write tools share, set from `[lsp]` by the agent.
+    ///
+    /// A builder rather than a constructor argument: `[lsp]` is not in `[tools]`, and the tool table
+    /// is all `from_config` is given.
+    pub fn with_lsp(self, hook: crate::lsp::write::Hook) -> Self {
+        self.lsp.set(hook);
+        self
+    }
+
+    pub fn lsp_hook(&self) -> crate::lsp::write::Hook {
+        self.lsp.get()
+    }
+
+    /// A verdict that missed the write's own budget rides on the next tool result (`#1621`).
+    ///
+    /// The alternative — waiting for it — is the one thing this feature may not do, and the other
+    /// alternative — dropping it — is a verdict nobody ever sees.
+    pub fn lsp_attach(&self, text: String) -> String {
+        let notes = self.lsp.get().take_notes();
+        if notes.is_empty() {
+            text
+        } else {
+            format!("{text}\n\n{}", notes.join("\n\n"))
+        }
+    }
+
+    /// What is still owed when no tool runs again: the turn's closing note, if there is one.
+    pub fn lsp_notes(&self) -> Option<String> {
+        let notes = self.lsp.get().take_notes();
+        (!notes.is_empty()).then(|| notes.join("\n\n"))
     }
 
     /// `#1112`: what a tool says about the paths a call names, for a gate that has to rule on it.
@@ -766,11 +802,16 @@ impl ToolRegistry {
             cfg.search_files,
         );
         let format = crate::format::Step::from_config(cfg);
+        // `#1621`: one slot for the registry and both write tools. The hook inside it is set from
+        // `[lsp]` by whoever builds the registry (`ToolRegistry::with_lsp`), because the tool table
+        // does not carry that section.
+        let lsp_slot = r.lsp.clone();
         r.register(
             Arc::new(
                 WriteFile::new(root.clone(), scripts_dir.clone())
                     .guard_bytes(cfg.rewrite_guard_bytes)
-                    .with_format(format.clone()),
+                    .with_format(format.clone())
+                    .with_lsp_slot(lsp_slot.clone()),
             ),
             cfg.write_file,
         );
@@ -783,7 +824,9 @@ impl ToolRegistry {
         // roots rather than its own set of rules that could drift.
         r.register(
             Arc::new(crate::tools_patch::Patch::new(
-                WriteFile::new(root.clone(), scripts_dir.clone()).with_format(format),
+                WriteFile::new(root.clone(), scripts_dir.clone())
+                    .with_format(format)
+                    .with_lsp_slot(lsp_slot),
             )),
             cfg.patch,
         );
@@ -1077,6 +1120,7 @@ impl ToolRegistry {
             hooks: self.hooks.clone(),
             deferral: self.deferral,
             checkpoints: self.checkpoints.clone(),
+            lsp: self.lsp.clone(),
         };
         for (name, entry) in &self.tools {
             if !names.contains(&name.as_str()) {
@@ -1113,6 +1157,7 @@ impl ToolRegistry {
             hooks: self.hooks.clone(),
             deferral: self.deferral,
             checkpoints: self.checkpoints.clone(),
+            lsp: self.lsp.clone(),
         };
         for (name, entry) in &self.tools {
             if names.contains(&name.as_str()) {
@@ -1747,6 +1792,9 @@ pub struct WriteFile {
     /// in `Patch` because `patch` is built over a `WriteFile`: one implementation of the step, so
     /// the two tools cannot drift on what "formatted" means.
     format: crate::format::Step,
+    /// The language server's opinion of this edit (`#1621`). Shared with the registry, which is what
+    /// lets the runtime drain a verdict that missed the write's own budget.
+    lsp: crate::lsp::write::Slot,
 }
 
 impl WriteFile {
@@ -1778,7 +1826,19 @@ whole file stays in the conversation afterwards.",
             description,
             guard_bytes: 0,
             format: crate::format::Step::default(),
+            lsp: crate::lsp::write::Slot::default(),
         }
+    }
+
+    /// Share one language-server slot with the registry (`#1621`).
+    pub(crate) fn with_lsp_slot(mut self, slot: crate::lsp::write::Slot) -> Self {
+        self.lsp = slot;
+        self
+    }
+
+    /// The language server's handle on a write of this file.
+    pub(crate) fn lsp(&self) -> crate::lsp::write::Hook {
+        self.lsp.get()
     }
 
     /// The formatter this run's `[tools]` table described (`#1619`).
@@ -2050,7 +2110,7 @@ directory ({})",
         // Held from before the stat to after the rename, exactly as `patch` does (#779, #847): a
         // `write_file` and a `patch` of one path in the same turn would otherwise both start from
         // one version of it, and whichever wrote second silently dropped the other's edit.
-        let _edit = lock_for_edit(&path).await;
+        let edit = lock_for_edit(&path).await;
         // A FIFO or a device passes every size check there is — `len()` is 0 — and then
         // `open(O_WRONLY)` waits for a reader that never comes, on a blocking-pool thread that
         // outlives the cancelled call (#847). `patch` refuses the same files.
@@ -2088,6 +2148,15 @@ again with `force: true` if the file really has to be replaced whole.",
                 }
             }
         }
+        // `#1621`: the bytes this write is about to replace, for the language server's baseline.
+        // Only when a server is configured, and only under the snapshot cap — a run with LSP off
+        // pays no read at all, so its writes are byte-identical to what they were.
+        let lsp = self.lsp();
+        let before = if lsp.enabled() {
+            crate::lsp::write::snapshot(&path).await
+        } else {
+            None
+        };
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -2108,13 +2177,32 @@ again with `force: true` if the file really has to be replaced whole.",
                 ))
             })?;
         written?;
-        // Formatted before the sentence and before `_edit` is dropped (`#1619`): the guard covers
+        // Formatted before the sentence and before the guard is dropped (`#1619`): the guard covers
         // the formatter too, so a `patch` racing this write never reads a half-formatted file.
         let note = self.format_after_write(&path).await;
+        // The text this edit left, taken while the guard still holds the path: a formatter may have
+        // moved lines, and by the time a queued check runs another process may have written the
+        // file again — its errors are not this edit's.
+        let after = if lsp.enabled() {
+            crate::lsp::write::snapshot(&path)
+                .await
+                .unwrap_or_else(|| content.to_string())
+        } else {
+            content.to_string()
+        };
+        // `#1621`: the server is asked **after** the lock is released. Inside it, a server round trip
+        // would serialise every edit in the process behind a network-ish wait, and `#1619`'s
+        // formatter already owns that critical section.
+        drop(edit);
+        let verdict = lsp.after_write(&path, before.as_deref(), &after).await;
         let mut sentence = format!("wrote {} bytes to {}", content.len(), path.display());
         if let Some(note) = note {
             sentence.push(' ');
             sentence.push_str(&note);
+        }
+        if let Some(verdict) = verdict {
+            sentence.push(' ');
+            sentence.push_str(&verdict);
         }
         Ok(sentence)
     }

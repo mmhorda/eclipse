@@ -1746,6 +1746,45 @@ extensions, or a name used twice, because each of those is a lifecycle that cann
 `doctor` prints the set — found with its path, absent with the timeout it will cost, broken with the
 one it did cost — and one line saying off is off.
 
+### What a write does with that client (`#1621`, second half)
+
+**The hook runs after the lock is dropped.** `write_file` and `patch` capture the text they are
+replacing (pre-write, under `lock_for_edit`, only when `[lsp] enabled`) and the text they leave (read
+back inside the same guard, because `#1619`'s formatter may have moved lines), then `drop(edit)` and
+call `lsp::write::Hook::after_write`. Inside the guard it would hold the edit lock for the length of
+a server round trip, which is a network-shaped wait serialising every edit in the process.
+
+**A submission, not a call.** `after_write` routes `(server, root)` through the registry, then spawns
+the check as its own task and waits for the result for at most `wait_timeout` (80 ms):
+
+- `inline` (shipped): the verdict rides in the edit's own result when it lands inside the budget;
+- `deferred`: there is no receiver at all, so the task always queues the note;
+- `off`, or `enabled = false`: `after_write` returns before the config is read — no child, no task.
+
+A `SendError` from a closed receiver is the normal deferred path, not an error: the note goes into
+the run's store, which the runtime drains.
+
+**Baseline, and the supersede rule.** `lsp::baseline::Store` holds, per path, the verdict last
+recorded for it and — while a note about it is undelivered — **the baseline that note was diffed
+against**. A check with no note pending diffs against the recorded verdict, which is the previous
+edit's post-write text (nothing else wrote the file: the edit lock held it), so the common case costs
+no extra round trip and can be inline. A check whose predecessor's note is still queued inherits that
+predecessor's baseline instead, and **replaces** the note: this is what keeps an error the first edit
+introduced in the report after the second edit, reported once. A file whose first edit this is has no
+recorded verdict, so the pre-write text is synced to establish one — in the deferred half, where
+nothing waits. A file that did not exist has an empty baseline, correctly.
+
+**Delivery.** The runtime appends any drained note to the next tool result
+(`ToolRegistry::lsp_attach`) and, in the run-end branch, announces what is left as the turn's closing
+note before the verification verdict (`ToolRegistry::lsp_notes`). Every path either returns the text
+to a caller or queues it — a note cannot be silently dropped, which is the whole failure mode.
+
+**Costs, stated as tests.** A verdict past the budget costs the write the budget and no more; a
+deferred mode write against a server that never publishes is within noise of the same write with LSP
+off; a server that cannot start costs nothing and says so once. The inline mode's own 80 ms is the
+documented price of the verdict being in the edit's result — the one number the issue allows this
+feature to spend, and `deferred` is the mode for a person who wants it at zero.
+
 ## Resuming: blocks are rebuilt, not re-run
 
 `tui::app::blocks_from` turns stored records into blocks, and it is the only place that knows the
