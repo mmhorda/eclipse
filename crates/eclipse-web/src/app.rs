@@ -1164,6 +1164,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // the rest of the page, because a lane's name and last error describe what this machine is
         // doing (`#425`'s rule). Anonymous callers keep `/healthz`'s one word.
         .route("/api/status", get(gateway_status))
+        // `#1595`: which sessions a live process holds, read from the kernel. The sidebar and the
+        // `#open` bar ask it every tick; nothing else on the page can answer "is this running".
+        .route("/api/live", get(live_sessions))
         .route("/api/update", get(update_state))
         .route("/api/sessions", get(list_sessions))
         // `#643`: what the dashboard opens on boot — a URL id, the newest row, or a blank one.
@@ -2939,6 +2942,34 @@ struct FlaresQuery {
     limit: Option<usize>,
 }
 
+/// `GET /api/live` — which sessions a live process holds right now (`#1595`).
+///
+/// The answer is the kernel's, not a timestamp's. Every run takes an exclusive `flock` on
+/// `<state>/sessions/<id>.lock` for the whole turn and writes `pid N` into it, so a run started in a
+/// terminal, by `/bg`, by a cron tick, by a bot lane or in another tab is visible the moment its
+/// process exists — and gone the moment it does not, `SIGKILL` included, because the lock goes with
+/// the descriptor. `session::held_locks` is that read, through the kernel; this route only puts it
+/// on the wire. Nothing is written, nothing is added to the hot path, and no schema changes: a lock
+/// the store already takes is the whole feature.
+///
+/// Read on the blocking pool: one `readdir` and one non-blocking `flock` per file, on a directory
+/// that may be a network filesystem — the same reason `list_tasks` is blocking.
+async fn live_sessions(State(st): State<Shared>) -> Response {
+    let dir = st.store.dir().to_path_buf();
+    match blocking(move || eclipse_core::session::held_locks(&dir)).await {
+        Some(held) => Json(json!(held
+            .into_iter()
+            .map(|h| json!({ "id": h.id, "holder": h.holder }))
+            .collect::<Vec<_>>()))
+        .into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the session locks did not answer",
+        )
+        .into_response(),
+    }
+}
+
 /// `GET /api/tasks` — the background runs, as every surface draws them (`#713`).
 ///
 /// The rows come from `Registry::rows`, the same call the interface's panel and the REPL's table
@@ -4035,16 +4066,42 @@ pub(crate) fn apply_reasoning_on(
     Ok(reasoning_json(agent))
 }
 
-async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+/// What `GET /api/sessions/:id` may be asked for beyond the whole transcript: the rows from one a
+/// reader already has on, by the store's own row number (`#1595`). Absent means the transcript,
+/// exactly as it was before this existed.
+#[derive(Deserialize)]
+struct TailQuery {
+    since: Option<u64>,
+}
+
+async fn get_session(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Query(tail): Query<TailQuery>,
+) -> Response {
     if eclipse_core::session::validate_id(&id).is_err() {
         return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
     }
     let store = st.store.clone();
+    let since = tail.since;
     let Some(loaded) = blocking(move || {
         if !store.exists(&id) {
             return Err(None::<eclipse_core::Error>);
         }
-        let msgs = store.load(&id).map_err(Some)?;
+        // `#1595`: `?since=N` is the tail — the rows from one the reader already has on, read by
+        // the store's own row number rather than by loading the transcript and slicing it. A pane
+        // redrawing a session a terminal is running asks this every few seconds, and it asks from
+        // the first row it has not drawn (a bounded window of two or three rows, never the
+        // transcript).
+        let msgs = match since {
+            Some(after) => store
+                .load_records_since(&id, after)
+                .map_err(Some)?
+                .into_iter()
+                .map(|r| r.message)
+                .collect(),
+            None => store.load(&id).map_err(Some)?,
+        };
         // `#447`: how each call ended, recorded beside the message when the result was appended.
         // A session written before that table existed answers with an empty map, which reads as
         // "no verdict on record" and falls back to the text.
@@ -4085,6 +4142,13 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                 .iter()
                 .filter_map(|m| {
                     let mut v = serde_json::to_value(m).ok()?;
+                    // `#1595`: the store's row number, beside the message and not inside it —
+                    // `Message::seq` is `serde(skip)`, because a row's address on disk is not
+                    // something a provider is ever sent. The page needs it for one thing: after
+                    // drawing row N it asks for `seq > N` and appends what a run appended meanwhile.
+                    if let Some(seq) = m.seq {
+                        v["seq"] = serde_json::json!(seq);
+                    }
                     // `#901`: the reply's parse travels with the stored message, so a reloaded
                     // transcript is drawn by the same rule as the live one — a fence in a stored
                     // answer is a fence, not a row of backticks.
@@ -11626,6 +11690,266 @@ mod tests {
         assert!(
             !INDEX_HTML.contains(".k-other .name"),
             "an unclassified file keeps the body colour"
+        );
+    }
+
+    /// `#1596`: a row fill is one token, everywhere. The file pane's rows paint what the rail's rows
+    /// paint — `#sessions li.active`, the fill a person already has in their eye — and `--rule`, the
+    /// page's hairline, never stands in for a surface. The assertion reads the sheet's own text
+    /// rather than a constant, so both rules are compared to each other: putting `--rule` back on the
+    /// file row, or picking a third token for the next list, fails here.
+    #[test]
+    fn a_file_row_fills_with_the_token_the_rail_fills_with() {
+        // The declaration block of the one rule whose selector list carries `selector` as an item of
+        // its own, so `…entry:hover` does not answer with `…entry:hover .verbs`, and a comment
+        // between two rules is not read as part of the next one's selector list.
+        fn declared(sheet: &str, selector: &str) -> String {
+            let mut from = 0;
+            while let Some(open) = sheet[from..].find('{').map(|i| i + from) {
+                let close = sheet[open..].find('}').expect("a rule ends") + open;
+                let after_rule = sheet[..open].rfind('}').map(|i| i + 1).unwrap_or(0);
+                let after_comment = sheet[..open].rfind("*/").map(|i| i + 2).unwrap_or(0);
+                let list = sheet[after_rule.max(after_comment)..open].trim();
+                if list.split(',').any(|item| item.trim() == selector) {
+                    return sheet[open + 1..close].to_string();
+                }
+                from = close + 1;
+            }
+            panic!("{selector} is not in the sheet");
+        }
+        // The token a rule paints, read back out of its declaration block.
+        fn fill(selector: &str, body: &str) -> String {
+            let at = body
+                .find("background:var(")
+                .unwrap_or_else(|| panic!("{selector} paints no token"));
+            let rest = &body[at + "background:".len()..];
+            rest[..rest.find(')').expect("a token closes") + 1].to_string()
+        }
+
+        let rail = declared(INDEX_HTML, "#sessions li.active");
+        let entry = declared(INDEX_HTML, "#filestree button.entry:hover");
+        assert_eq!(
+            fill("#filestree button.entry:hover", &entry),
+            fill("#sessions li.active", &rail),
+            "the file row fills with the token the rail's active row fills with"
+        );
+        assert_eq!(
+            fill("#filestree button.entry:hover", &entry),
+            "var(--hover)",
+            "and that token is the page's row fill, not the hairline"
+        );
+        // A row reached by keyboard gets the same fill, and its verbs come with it (`:focus-within`,
+        // `:497`). One selector list, so the two halves cannot drift to different tokens.
+        assert_eq!(
+            fill(
+                "#filestree button.entry:focus-visible",
+                &declared(INDEX_HTML, "#filestree button.entry:focus-visible")
+            ),
+            "var(--hover)",
+            "a focused row paints what a hovered row paints"
+        );
+        assert!(
+            !entry.contains("--rule"),
+            "the hairline is not a surface: the row fill is not --rule"
+        );
+        // The verbs live on that surface, so they carry no fill of their own; the colour change is
+        // the cue, the way the rail's ⋮ marks its own hover.
+        let verbs = declared(INDEX_HTML, "#filestree .verbs button:hover");
+        assert!(
+            !verbs.contains("--rule") && !verbs.contains("background:"),
+            "a verb on the row's fill paints no second surface: {verbs:?}"
+        );
+    }
+
+    /// `#1595`: "is this session running" is answered by the kernel, not by a timestamp — the route
+    /// reports the sessions a live process holds an `flock` on, and a finished run's leftover lock
+    /// file is not one of them. A `SIGKILL` needs nothing to notice it: the lock goes with the
+    /// descriptor, which is why this route can be asked every three seconds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_is_running_because_the_kernel_holds_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let wait = std::time::Duration::from_millis(0);
+        let live = st.store.lock("live", wait).await.unwrap();
+        // A run that has ended: the file is still there, the lock is not.
+        drop(st.store.lock("finished", wait).await.unwrap());
+
+        let body = text(
+            router(st.clone())
+                .oneshot(get_req("/api/live", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let rows = rows.as_array().expect("a list");
+        assert_eq!(rows.len(), 1, "{body}");
+        assert_eq!(rows[0]["id"], "live");
+        assert!(
+            rows[0]["holder"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("pid "),
+            "the holder is what the run wrote into its lock: {body}"
+        );
+
+        drop(live);
+        let body = text(
+            router(st)
+                .oneshot(get_req("/api/live", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body.trim(), "[]", "nothing is held once the holder is gone");
+    }
+
+    /// `#1595`: the open transcript grows by tail, and the tail is a bound the store answers — the
+    /// page asks for the rows from the first one it has not drawn, and every row carries its number
+    /// so it can ask again. Without the number the choice is a full replay every tick or no growth.
+    #[tokio::test]
+    async fn the_tail_starts_after_the_row_the_page_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        for line in ["one", "two", "three"] {
+            st.store.append("s1", &Message::user(line)).unwrap();
+        }
+        let all = text(
+            router(st.clone())
+                .oneshot(get_req("/api/sessions/s1", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let all: serde_json::Value = serde_json::from_str(&all).unwrap();
+        let all = all.as_array().expect("a list");
+        assert_eq!(
+            all.len(),
+            3,
+            "the whole transcript is still the whole transcript"
+        );
+        assert_eq!(
+            all[2]["seq"], 2,
+            "a row carries the number the page asks by"
+        );
+
+        // The first read of a session with nothing drawn yet: every row, row zero included.
+        let fresh = text(
+            router(st.clone())
+                .oneshot(get_req("/api/sessions/s1?since=0", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(
+            fresh.as_array().map(Vec::len),
+            Some(3),
+            "a pane that has drawn nothing asks from row zero: {fresh}"
+        );
+
+        let tail = text(
+            router(st)
+                .oneshot(get_req("/api/sessions/s1?since=2", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let tail: serde_json::Value = serde_json::from_str(&tail).unwrap();
+        let tail = tail.as_array().expect("a list");
+        assert_eq!(
+            tail.len(),
+            1,
+            "only the rows the page has not drawn: {tail:?}"
+        );
+        assert_eq!(tail[0]["content"], "three");
+        assert_eq!(tail[0]["seq"], 2);
+    }
+
+    /// `#1595`: a hidden tab asks for nothing. The check is `document.hidden` itself, at the top of
+    /// the tick, before any read — not a promise made once at load — and one timer carries the list,
+    /// the locks, the tail and `#723`'s panel, because two timers against related facts drift apart.
+    #[test]
+    fn a_hidden_tab_asks_for_nothing() {
+        let body = function_body(INDEX_HTML, "liveTick").expect("the page has a tick");
+        assert!(
+            body.split('{')
+                .nth(1)
+                .unwrap_or_default()
+                .trim_start()
+                .starts_with("if (document.hidden) return;"),
+            "the hidden check is the tick's first statement: {body:?}"
+        );
+        for poll in ["pollLive()", "pollList()", "pollTail()", "loadPanel("] {
+            assert!(
+                body.contains(poll),
+                "the one tick asks {poll}: a second clock would answer a related fact on its own"
+            );
+        }
+        assert_eq!(
+            INDEX_HTML
+                .matches("setInterval(liveTick, LIVE_TICK_MS)")
+                .count(),
+            1,
+            "one interval, at 3000 ms"
+        );
+        assert!(
+            !INDEX_HTML.contains("PANEL_TICK_MS"),
+            "the panel's clock is this clock"
+        );
+    }
+
+    /// `#1595`: a list that did not change is not repainted. `refreshSessions` rebuilds the sidebar
+    /// through `replaceChildren`, so a blind 3 s rebuild would close an open row menu and jump the
+    /// list — the signature is what keeps the clock from touching a list nobody moved. A write this
+    /// page made still rebuilds, whatever the signature says.
+    #[test]
+    fn an_unchanged_list_repaints_nothing() {
+        let body =
+            function_body(INDEX_HTML, "refreshSessions").expect("the page refreshes the list");
+        assert!(
+            INDEX_HTML.contains("[s.id, s.updated_ms || 0, s.title || '', s.messages || 0]"),
+            "the signature is the four facts a row draws"
+        );
+        let compare = body
+            .lines()
+            .find(|l| l.contains("sig === listSig"))
+            .expect("the list is compared by its signature");
+        assert!(
+            compare.contains("force === false") && compare.contains("return false"),
+            "an unchanged list returns before anything is rebuilt: {compare:?}"
+        );
+        let rebuilt = body
+            .find("master = rows.map(sessionRow)")
+            .expect("the rebuild is still there");
+        assert!(
+            body.find("sig === listSig").unwrap() < rebuilt,
+            "and the comparison comes first"
+        );
+    }
+
+    /// `#1595`: the tail appends only what the pane has not drawn. The bound is the store's own row
+    /// number, and a call the pane already has is updated in place rather than drawn twice — which
+    /// is what makes a resent call (its result landed after it) safe to ask for.
+    #[test]
+    fn the_tail_appends_only_what_the_pane_has_not_drawn() {
+        let body = function_body(INDEX_HTML, "pollTail").expect("the page has a tail");
+        assert!(
+            body.contains("'?since=' + since"),
+            "the read is bounded by the last row drawn: {body:?}"
+        );
+        assert!(
+            body.contains("seq <= tailSeq"),
+            "a row the pane already drew is not appended again"
+        );
+        assert!(
+            body.contains("updateStored(m)"),
+            "a call row the pane already drew is updated, never doubled"
+        );
+        assert!(
+            body.contains("if (!sessionId || busy || tailId !== sessionId) return;"),
+            "a session this page is running is painted by its own events, not by the tail"
         );
     }
 
@@ -21645,14 +21969,21 @@ model = \"small\"
         );
         let replay = loads.find("for (const m of rows)").expect("the replay");
         let painted = loads[replay..]
-            .find("addThinking(")
-            .expect("the replay draws thinking");
+            .find("paintStored(m);")
+            .expect("the replay draws through the stored-record painter");
         let guarded = loads[replay..]
             .find("if (!owner()) return;")
             .expect("the per-message check");
         assert!(
             guarded < painted,
             "the check comes before the first paint in the loop: {loads}"
+        );
+        // `#1595`: the painter is one function, so the tail and the replay cannot draw the same
+        // stored record two ways — and moving the drawing into it moved the guard's subject with it.
+        let painter = function_body(INDEX_HTML, "paintStored").expect("paintStored");
+        assert!(
+            painter.contains("addThinking(m.reasoning_content)"),
+            "the stored-record painter draws thinking: {painter}"
         );
         // `#643` still holds: the URL is written by the owner, after the replay.
         let url_at = loads.find("writeUrl(id)").expect("the URL writer");

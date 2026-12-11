@@ -363,6 +363,13 @@
   #sessions li.group, #sessions li.session { border-bottom:0; }
   #sessions li:hover, #sessions li.active { background:var(--hover); }
   #sessions .meta { color:var(--dim); font-size:11px; }
+  /* `#1595`: a row a live process holds says so before its name — a mark and the word, not a colour
+     on the name: the name already carries `★` for a pin, the subagent and bot brackets and the
+     archive flag, and a sixth meaning in it is noise. The row stays one line; the name gives up the
+     width, which is what its ellipsis is for. */
+  #sessions .live { flex:none; color:var(--ok); font:600 9px/1.6 ui-monospace, monospace;
+    letter-spacing:.06em; text-transform:uppercase; white-space:nowrap; }
+  #sessions .live[hidden] { display:none; }
   /* `#1323`: one line per session, always. A title is a sentence and a session list is a list: a
      row three lines tall while its neighbours are one makes the rail unscannable, and pushes the
      ⋮ three rows away from the name it belongs to. The tail is hidden; `title=` carries the whole
@@ -497,7 +504,7 @@
   #filestree button.entry:hover .verbs, #filestree button.entry:focus-within .verbs { opacity:1; }
   #filestree .verbs button { background:transparent; border:0; color:var(--faint); cursor:pointer;
     font:12px/1 ui-monospace, monospace; padding:1px 3px; border-radius:3px; }
-  #filestree .verbs button:hover { color:var(--fg); background:var(--rule); }
+  #filestree .verbs button:hover { color:var(--fg); }
   /* The preview sits under the tree, in the pane, so a person can look without losing the listing. */
   #filepreview { border-top:1px solid var(--line); max-height:45%; display:flex; flex-direction:column; }
   #filepreview[hidden] { display:none; }
@@ -518,7 +525,12 @@
   #filestree button.entry { display:grid; grid-template-columns:14px minmax(0,1fr) auto auto auto;
     align-items:baseline; gap:0 8px; width:100%; text-align:left; background:transparent;
     border:0; color:var(--fg); font:inherit; padding:2px 6px; border-radius:4px; cursor:pointer; }
-  #filestree button.entry:hover { background:var(--rule); }
+  /* `#1596`: a row's fill is the rail's row fill — one product, one "this row is the one" colour —
+     and `--rule` is the page's hairline (a fold's spine, a block's edge), not a surface. Painted as a
+     row it is a light grey block on a dark panel, and the size, the date and the mark fall to 1.21:1
+     on it. Keyboard focus paints the same fill, so a reader who never hovers still has a row-level
+     "you are here". Both halves name one token, never a literal. */
+  #filestree button.entry:hover, #filestree button.entry:focus-visible { background:var(--hover); }
   #filestree .mark { color:var(--faint); text-align:center; white-space:nowrap; }
   #filestree .name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #filestree .size, #filestree .when { color:var(--faint); text-align:right; white-space:nowrap; }
@@ -795,6 +807,11 @@
   #open[hidden] { display:none; }
   #openname { font-weight:600; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
+  /* `#1595`: the one header left when the rail is collapsed, so it is where "is this still going"
+     has to be answerable — the same word the row carries, with the kernel's own `pid N`. */
+  #openlive { color:var(--ok); font:600 10px/1.4 ui-monospace, monospace; letter-spacing:.08em;
+    text-transform:uppercase; }
+  #openlive[hidden] { display:none; }
   #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   /* `#1332`: the gateway's health as a dot, beside the rail toggle. `#gateway` — the line that used
      to sit over the composer — is gone: it could not wrap, it fought the readout for the row, and
@@ -1150,7 +1167,7 @@
       process you are reading this in on the old binary.</p>
     </div>
   </div>
-  <div id="open" hidden><span id="openname"></span><small id="openid"></small></div>
+  <div id="open" hidden><span id="openname"></span><span id="openlive" hidden></span><small id="openid"></small></div>
   {{BOTS_PANE}}
   {{FLARES_PANE}}
   {{TASKS_PANE}}
@@ -1442,6 +1459,7 @@
   const showarchived = document.getElementById('showarchived');
   const openbar = document.getElementById('open');
   const openname = document.getElementById('openname');
+  const openlive = document.getElementById('openlive');
   const openid = document.getElementById('openid');
 
   const stats = document.getElementById('stats');
@@ -2654,6 +2672,9 @@
       ? (name ? name.textContent.replace(MARKS, '') : '')
       : 'New session';
     openid.textContent = sessionId || '';
+    // `#1595`: the bar says the session is running as well as what it is called — it is the only
+    // header left when the rail is collapsed.
+    paintOpenLive();
   }
 
   // The session list is server-rendered so the sidebar paints with the page; from then on it is
@@ -2877,18 +2898,94 @@
     markActive();
   });
 
-  async function refreshSessions() {
+  // The list's identity (`#1595`): the four facts a row draws, in the store's order. What a
+  // signature buys is the third state — a tick that found the same four facts on every row repaints
+  // nothing at all, because `refreshSessions` rebuilds through `replaceChildren`, and a blind 3 s
+  // rebuild would close an open row menu and lose the list's scroll position.
+  function listSignature(rows) {
+    return (rows || [])
+      .map(s => [s.id, s.updated_ms || 0, s.title || '', s.messages || 0].join('\u001f'))
+      .join('\u001e');
+  }
+  let listSig = null;
+  // The store's message count per session, from the same read: the tail asks for rows only when
+  // this says there are some the pane has not drawn (`#1595`).
+  let counts = new Map();
+
+  async function refreshSessions(force) {
     // One store call on the server either way; `archived=1` is the same list with the filed-away
     // rows back in it (#240). Off is the default, so the request is the same shape it always was.
     const url = '/api/sessions' + (showarchived.checked ? '?archived=1' : '');
     let r;
     try { r = await fetch(url); }
+    catch (e) { return false; }
+    if (r.status === 401) { location.reload(); return false; }
+    if (!r.ok) return false;
+    const rows = await r.json();
+    counts = new Map(rows.map(s => [s.id, s.messages || 0]));
+    const sig = listSignature(rows);
+    // A write this page made, the archive filter and the find box always rebuild (`force`); the
+    // clock only rebuilds for a list that is not the one on screen.
+    if (force === false && sig === listSig) return false;
+    listSig = sig;
+    master = rows.map(sessionRow);
+    groupList();
+    markActive();
+    paintLive();
+    return true;
+  }
+
+  // `#1595`: which sessions a live process holds, and what this page draws from it.
+  //
+  // The fact is the kernel's, not the page's: a run keeps an exclusive `flock` on
+  // `<state>/sessions/<id>.lock` for the whole turn, so `GET /api/live` answers "these are running"
+  // for a run this page never started — a terminal, a `/bg`, a cron tick, a bot lane, another tab —
+  // and answers it again, emptier, within a tick of that process ending. A `SIGKILL` included: the
+  // lock goes with the descriptor, so nothing has to notice a death.
+  let running = new Map();
+
+  async function pollLive() {
+    let r;
+    try { r = await fetch('/api/live'); }
     catch (e) { return; }
     if (r.status === 401) return location.reload();
     if (!r.ok) return;
-    master = (await r.json()).map(sessionRow);
-    groupList();
-    markActive();
+    const rows = await r.json();
+    running = new Map((rows || []).map(h => [h.id, h.holder]));
+    paintLive();
+  }
+
+  // The mark sits before the name; the element is made when a row first needs one and removed when
+  // it stops, so a row nothing is running carries nothing, and a row the server rendered is the
+  // same shape as one this page rebuilt.
+  function paintLive() {
+    for (const li of list.querySelectorAll('li.session')) {
+      const holder = running.get(li.dataset.id);
+      let mark = li.querySelector('.live');
+      if (!holder) {
+        if (mark) mark.remove();
+        continue;
+      }
+      if (!mark) {
+        mark = document.createElement('span');
+        mark.className = 'live';
+        const dot = document.createElement('span');
+        dot.setAttribute('aria-hidden', 'true');
+        dot.textContent = '●';
+        mark.append(dot, 'running');
+        li.insertBefore(mark, li.querySelector('.name'));
+      }
+      mark.title = 'a live process holds this session — ' + holder;
+    }
+    paintOpenLive();
+  }
+
+  // The rail can be collapsed (`#railtoggle`), and what is left above the transcript is this bar —
+  // so it is the one that has to carry the answer, with the holder the lock names.
+  function paintOpenLive() {
+    const holder = sessionId ? running.get(sessionId) : null;
+    openlive.hidden = !holder;
+    openlive.textContent = holder ? 'running · ' + holder : '';
   }
 
   // The archive filter (#240): a checkbox because it filters and does nothing. Turning it on
@@ -2935,6 +3032,122 @@
   // from. One name for the bump, so the next takeover cannot forget it.
   function disownRead() { sessionSeq++; }
 
+  // `#1595`: the open transcript of a session this page is not running grows by tail. A terminal, a
+  // cron tick, a bot lane or another tab appends rows to the store all turn long — a reply per model
+  // iteration and a row per tool result — and this pane drew them once, on click, and never again.
+  //
+  // It appends only what it has not drawn. The store's row numbers (`seq`) travel with every stored
+  // message, the page remembers the last one it drew, and the next read starts after it: replaying a
+  // transcript every 3 s is megabytes a tick on a long session, and it would wipe the reader's
+  // scroll and every fold they opened.
+  let tailId = null;          // the session the rows in the pane came from
+  let tailSeq = -1;           // the last store row drawn from it (-1: nothing yet)
+  let tailCount = 0;          // how many messages this pane has drawn for it
+  const callRows = new Map(); // call id -> {row, seq}, so a resent call updates instead of doubling
+
+  // One stored record, drawn the way both the replay and the tail draw it — a row a terminal
+  // appended has to look like the row a reload would draw, or the page has two transcripts.
+  function paintStored(m) {
+    if (m.reasoning_content) addThinking(m.reasoning_content);
+    const calls = m.calls || [];
+    (m.tool_calls || []).forEach((c, i) => {
+      const info = calls[i] || {};
+      const row = addCall({
+        name: c.function.name, args: c.function.arguments, phrase: info.phrase,
+        block: info.block, state: info.state, icon: info.icon, callId: c.id,
+      });
+      // `#1179`: a reloaded card carries the same count a live one ended with.
+      if (info.verdict) setVerdict(row, info.verdict);
+      // `#656`: an edit's rows come with the call's own record, so replay draws them before the
+      // tool message is reached and the result below does not have to re-read the text.
+      if (info.change) applyChange(row, info.change);
+      if (info.file) applyFile(row, info.file);
+      callRows.set(c.id, { row, seq: m.seq || 0 });
+    });
+    if (m.role === 'tool') {
+      const known = callRows.get(m.tool_call_id);
+      const row = known && known.row;
+      if (row && !row.querySelector('.diff')) attachOutput(row, m.content);
+      return;
+    }
+    // `#346`: a picture the turn carried is shown with it, because the session has to be able to
+    // explain what was sent — and the model's answer is about something the reader can see.
+    const pictures = m.images || [];
+    if (pictures.length) {
+      const box = m.role === 'user' ? userMessage(m.content || '')
+        : (m.role === 'assistant' ? replyBubble(m) : add(m.role, m.content || ''));
+      for (const picture of pictures) {
+        const img = document.createElement('img');
+        img.className = 'sent';
+        img.src = picture.url;
+        img.alt = picture.name || 'attached picture';
+        img.title = (picture.name || 'picture') + ' (' + picture.mime + ')' +
+          (picture.seen ? ' — described: ' + picture.seen : '');
+        box.appendChild(img);
+      }
+    } else if (m.content) {
+      if (m.role === 'user') userMessage(m.content);
+      else if (m.role === 'assistant') drawFiles(replyBubble(m), m.files);
+      else add(m.role, m.content);
+    }
+  }
+
+  // The first call drawn with no result yet: its verdict is written on the call message, so a read
+  // that started after it would leave the row holding an hourglass with its output underneath.
+  function openCallSeq() {
+    let first = null;
+    for (const { row, seq } of callRows.values()) {
+      if (!seq || row.querySelector('.out, .diff')) continue;
+      if (first === null || seq < first) first = seq;
+    }
+    return first;
+  }
+
+  // A call the pane already drew, resent because its result landed after it: it gains what the store
+  // now knows — the mark, the count, the parsed diff — and no second row, and nothing is scrolled.
+  function updateStored(m) {
+    const calls = m.calls || [];
+    (m.tool_calls || []).forEach((c, i) => {
+      const known = callRows.get(c.id);
+      if (!known) return;
+      const info = calls[i] || {};
+      if (info.state) callState(known.row, info.state);
+      if (info.verdict) setVerdict(known.row, info.verdict);
+      if (info.change) applyChange(known.row, info.change);
+      if (info.file) applyFile(known.row, info.file);
+    });
+  }
+
+  async function pollTail() {
+    // A session this page is running is painted by the run's own events, and a pane that was never
+    // loaded from the store has no row to start after.
+    if (!sessionId || busy || tailId !== sessionId) return;
+    // The list said how many rows the store has; nothing new means no request at all.
+    if ((counts.get(sessionId) || 0) <= tailCount) return;
+    // The first row this pane has not drawn — or the oldest call still waiting for its result.
+    const open = openCallSeq();
+    const since = open === null ? tailSeq + 1 : Math.min(tailSeq + 1, open);
+    let r;
+    try { r = await fetch('/api/sessions/' + encodeURIComponent(sessionId) + '?since=' + since); }
+    catch (e) { return; }
+    if (r.status === 401) return location.reload();
+    if (!r.ok) return;
+    const rows = await r.json();
+    // The pane can have moved on while the read was in flight — a click, a run — and the rows are
+    // still the store's, but they belong to a session nobody is looking at any more.
+    if (busy || tailId !== sessionId) return;
+    for (const m of rows || []) {
+      const ids = (m.tool_calls || []).map(c => c.id);
+      // A call row this pane already drew, sent again for its verdict: updated, never doubled.
+      if (ids.length && ids.every(id => callRows.has(id))) { updateStored(m); continue; }
+      const seq = m.seq || 0;
+      if (seq && seq <= tailSeq) continue;
+      paintStored(m);
+      tailCount += 1;
+      if (seq > tailSeq) tailSeq = seq;
+    }
+  }
+
   async function loadSession(id) {
     if (busy) return;
     const seq = ++sessionSeq;
@@ -2968,54 +3181,19 @@
     // A stored result is a message of its own, but it is not a block of its own: it is the answer
     // to the call above it, so it goes behind that row. A turn with three calls is three lines,
     // which is what the terminal prints and what this page is now matching.
-    const byCall = new Map();
+    callRows.clear();
     for (const m of rows) {
       // A newer click can land mid-replay, which is the whole window a long transcript gives it:
       // stop before drawing a row for a session nobody is looking at any more.
       if (!owner()) return;
-      if (m.reasoning_content) addThinking(m.reasoning_content);
-      const calls = m.calls || [];
-      (m.tool_calls || []).forEach((c, i) => {
-        const info = calls[i] || {};
-        const row = addCall({
-          name: c.function.name, args: c.function.arguments, phrase: info.phrase,
-          block: info.block, state: info.state, icon: info.icon,
-        });
-        // `#1179`: a reloaded card carries the same count a live one ended with.
-        if (info.verdict) setVerdict(row, info.verdict);
-        // `#656`: an edit's rows come with the call's own record, so replay draws them before the
-        // tool message is reached and the result below does not have to re-read the text.
-        if (info.change) applyChange(row, info.change);
-        if (info.file) applyFile(row, info.file);
-        byCall.set(c.id, row);
-      });
-      if (m.role === 'tool') {
-        const row = byCall.get(m.tool_call_id);
-        if (row && !row.querySelector('.diff')) attachOutput(row, m.content);
-        continue;
-      }
-      // `#346`: a picture the turn carried is shown with it, because the session has to be able to
-      // explain what was sent — and the model's answer is about something the reader can see.
-      const pictures = m.images || [];
-      if (pictures.length) {
-        const box = m.role === 'user' ? userMessage(m.content || '')
-          : (m.role === 'assistant' ? replyBubble(m) : add(m.role, m.content || ''));
-        for (const picture of pictures) {
-          const img = document.createElement('img');
-          img.className = 'sent';
-          img.src = picture.url;
-          img.alt = picture.name || 'attached picture';
-          img.title = (picture.name || 'picture') + ' (' + picture.mime + ')' +
-            (picture.seen ? ' — described: ' + picture.seen : '');
-          box.appendChild(img);
-        }
-      } else if (m.content) {
-        if (m.role === 'user') userMessage(m.content);
-        else if (m.role === 'assistant') drawFiles(replyBubble(m), m.files);
-        else add(m.role, m.content);
-      }
+      paintStored(m);
     }
     if (!owner()) return;
+    // `#1595`: arm the tail on the store's row numbers. From here on the pane may append what a
+    // run this page is not running appends, and it may ask for exactly that and nothing older.
+    tailId = id;
+    tailCount = rows.length;
+    tailSeq = rows.reduce((last, m) => Math.max(last, m.seq || 0), -1);
     // `#643`: the session that is on screen is the URL's — the same session the next reload,
     // bookmark or second tab lands on. After the replay, so a URL that named a session that was
     // not replayed yet is never written.
@@ -6258,6 +6436,9 @@
     // disowned rather than left to paint a stored transcript over this turn.
     disownRead();
     busy = true;
+    // `#1595`: the pane is now the run's, not a stored transcript — the events paint it, so the
+    // tail stops until this session is opened from the store again.
+    tailId = null;
     retainLine = false;
     runStopped = false;
     endBlocks();
@@ -6629,13 +6810,43 @@
   // the panel is re-read on a slow clock. `#1337`: that clock ran only while *this tab* owned a run
   // (`busy`), which is not when a plan changes: the run that marks a step done may be the gateway's,
   // a bot's, a shell's or another tab's, and between turns the person is looking at a `plan 2/5`
-  // that stopped being true. So it re-reads whenever a session is open — nothing polls with no
-  // session on screen, and nothing polls behind a hidden tab, which comes back to a fresh read.
-  const PANEL_TICK_MS = 3000;
-  setInterval(() => { if (sessionId && !document.hidden) loadPanel(sessionId, true); }, PANEL_TICK_MS);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && sessionId) loadPanel(sessionId, true);
-  });
+  // that stopped being true. So it re-reads whenever a session is open.
+  //
+  // One clock (`#1595`). Four questions ride it: is the list still the list, is anything running,
+  // did the open transcript grow, and — `#723`'s — what does the panel above the composer say now.
+  // One timer and not two, because two timers against related facts drift apart: a page that says
+  // "running" beside a list a minute old is two answers to one question.
+  //
+  // Nothing is asked while the tab is hidden — the reads resume on `visibilitychange`, so a tab
+  // brought forward answers immediately rather than up to a tick later — and a tick still in flight
+  // when the next one fires is skipped, so a slow network filesystem cannot stack requests.
+  const LIVE_TICK_MS = 3000;
+  let tickBusy = false;
+
+  async function liveTick() {
+    if (document.hidden) return;
+    if (tickBusy) return;
+    tickBusy = true;
+    try {
+      await Promise.all([pollLive(), pollList()]);
+      await pollTail();
+      if (sessionId) await loadPanel(sessionId, true);
+    } finally {
+      tickBusy = false;
+    }
+  }
+
+  // The find box holds hits, not sessions (`#240`): the clock leaves it alone rather than replacing
+  // what the reader searched for with the list.
+  async function pollList() {
+    if (find.value.trim()) return;
+    await refreshSessions(false);
+  }
+
+  setInterval(liveTick, LIVE_TICK_MS);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) liveTick(); });
+  // What is running at first paint, without rebuilding the list the server already rendered.
+  pollLive();
 
   // ---------------------------------------------------------------------------------------
   // Scheduled jobs. The pane is a viewer and an editor of the same file the timer reads: every

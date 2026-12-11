@@ -5138,13 +5138,14 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /logout` | – | Revokes the login, `Max-Age=0`, 303 |
 | `GET /healthz` | **none** | `{"status":"ok"}` and nothing else — a probe has no cookie and needs one word (`#425`) |
 | `GET /healthz` | login | the full report: `{"status","version","configured","model_reachable","cron"}` — `model_reachable` is the cached probe (`{reachable, at_secs_ago}`, null until the first probe), `cron` is `{failed_jobs: [name], last_tick_ms}` or null without a root. The detail is behind the cookie because job names describe what the machine is doing and what it holds |
+| `GET /api/live` | login | `#1595`: `[{id, holder}]` — the sessions a live process holds an exclusive `flock` on, read by `session::held_locks` (one `readdir` and one non-blocking `flock` per lock file, on the blocking pool). `holder` is what the run wrote into the file (`pid 2145`, or `another process`); a finished run's leftover file is not reported, and a `SIGKILL` clears within a tick because the kernel drops the lock with the process. The page asks it every 3 s from the same tick as the list and the tail |
 | `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title, pinned, archived, subagent}]`, pinned first; the archived rows are absent unless the query says `?archived=1`, which is `list_with_archived()` — the `--archived` flag the command line has (#240) |
 | `POST /api/sessions/:id/rename` | login + CSRF | `{"title": "…"}` → the store's `rename`; 400 on the store's own refusal (empty, over 200 chars, control characters), 404 unknown id |
 | `POST /api/sessions/:id/pin` | login + CSRF | `{"pinned": bool}` → `set_pinned`; 404 unknown id |
 | `POST /api/sessions/:id/archive` | login + CSRF | `{"archived": bool}` → `set_archived`: the row leaves `GET /api/sessions` and every retention policy, and keeps its transcript, its title and its place in `search`; 404 unknown id (#240) |
 | `POST /api/sessions/:id/delete` | login + CSRF | `delete` — transcript, title, memory and lock file; 404 unknown id |
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
-| `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one `{phrase, block, verdict, state, icon}` per tool call, by index; absent when the message made none) — the messages themselves are unchanged; 400 invalid id, 404 missing |
+| `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one `{phrase, block, verdict, state, icon}` per tool call, by index; absent when the message made none) — the messages themselves are unchanged, plus `seq`, the store's row number (`#1595`: it is what the page asks the tail by, and `Message::seq` is `serde(skip)` because it is not wire payload from a provider's point of view); `?since=N` is the tail — the rows from row N on, read by the store's own `load_records_since` rather than by loading the transcript and slicing it; 400 invalid id, 404 missing |
 | `GET /api/sessions/:id/plan` | login | `#657`: `{revision, summary, done, total, counts, items:[{id, label, content, status, parent, current}]}`, or `null` for a session with no plan. `plan_json` is the one function that builds it, and the live `tool_result` event carries the same object under `plan` — which is what makes a reloaded panel equal the one a run painted |
 | `GET /api/sessions/:id/activity` | login | `#723`: the whole panel — `{counts:{plan, plan_total, background, flares, queued, delegates}, sections:[{kind, header, news, rows:[{cells, text, session, run, stop, bad}]}]}`. Built by `eclipse_core::panel`, the same functions the terminal's region draws from; the queued rows come from the live run's own `Steer` queue, so they disappear when it is drained. `#1166`: `stop` is the id a row can be cancelled by (`Section::stop_of`), `null` for a row that cannot be — plus `run` for the flare run itself. An empty session is `sections: []`, not an error |
 | `GET /api/sessions/:id/children` | login | `#723`: the children one chat run delegated, from `Store::children` — `{children:[{route, session_id, prompt_tokens, completion_tokens, iterations, failed}]}`. A session that delegated nothing is an empty list |
@@ -5495,6 +5496,50 @@ time, so `index.html` contains no colour literal at all (a test asserts that, an
 is gone rather than merely overridden). The page's surfaces are ours to choose, and the accent is
 not: `the_page_is_readable_at_aa` holds text to 4.5:1 and the accent, marks and hairlines to 3:1 —
 measured numbers, so a colour that fails changes the surface instead of the brand.
+
+**One clock, three reads, and nothing on the hot path** (`#1595`). The page had no timer for the
+session list: `refreshSessions` ran after a turn it had started and after its own writes, so a
+session a terminal, a cron tick, a bot lane or another tab created was invisible until a reload, and
+nothing on the page could answer "is this running". Both questions are answered from facts that
+already existed, which is why this adds no writer, no socket, no schema and no `CONFIG_VERSION`:
+
+- **`GET /api/live`** is `session::held_locks(store.dir())` on the blocking pool. Every run takes an
+  exclusive `flock` on `<state>/sessions/<id>.lock` for the whole turn and writes `pid N` into it, so
+  the kernel knows what is running — a `SIGKILL` included, because the lock goes with the descriptor.
+  The read is one `readdir` and one non-blocking shared `flock` per file on a directory that may be a
+  network filesystem, which is the same reason `list_tasks` is blocking.
+- **The list** is polled with a signature — `id, updated_ms, title, messages` in the store's order —
+  and an unchanged signature paints nothing. `refreshSessions` rebuilds through `replaceChildren`, so
+  a blind 3 s rebuild would close an open row menu and jump the list; the signature is the only thing
+  that makes a clock safe on a list a person is using. A write this page made, the archive filter and
+  the find box still rebuild unconditionally, because they know more than the signature does.
+- **The tail** is the same route with `?since=N`: `load_records_since` bounds the read by the store's
+  own row number, so the pane gets the two rows a tick added instead of the whole transcript. The
+  page keeps the last row it drew (and the oldest call still waiting for its result — a call's
+  verdict is written on the call message, so a window that started after it would leave the row
+  holding an hourglass over its own output), and appends through the same painters the replay uses:
+  one stored record has one drawing (`paintStored`). A call row the pane already has is updated in
+  place rather than drawn twice, which is what makes a resent call safe. Appending goes through
+  `add()`, so `#339`'s `follow()` decides whether the pane moves — scrolled up, the reader gets the
+  `↓ N newer` chip they already knew, not a yank.
+
+One interval carries all of it plus `#723`'s panel read. A hidden tab asks nothing (`document.hidden`
+is checked at the top of the tick, and `visibilitychange` runs it again on return), and a tick still in
+flight when the next one fires is skipped, so a slow filesystem cannot stack reads. `running · <tool>`
+is deliberately not here: the lock says a process holds the session, not what it is doing, and that
+needs a status file written on the hot path — its own decision.
+
+**A token has one job, and a row fill is one token** (`#1596`). `--rule` is the page's hairline — the
+spine of a fold, the edge of a block, the line under a heading — and `--hover` is the row under the
+pointer or the row you are on. The workspace pane painted its file rows with `--rule`, which is a
+light grey block on a panel and drops the row's `--faint` size, date and mark to 1.21:1 (the name,
+4.29:1) — a row that erases the columns it exists to carry, and a second answer to "which row is
+this". Every row fill in the page, the rail's active session included, is `--hover`;
+`a_file_row_fills_with_the_token_the_rail_fills_with` reads both declaration blocks back out of the
+sheet and compares the token rather than the colour, so a list added later cannot reach for a third
+one, and the row's own verbs carry no fill of their own (the colour change is the cue, as on the
+rail's `⋮`). `:focus-visible` paints what hover paints, so a keyboard reader has a row-level "you
+are here" and not just the verbs.
 
 **Both pages come from `palette_css()`, and a token nobody emits is silent.** `login.html` is a
 second `include_str!`, and it kept a hand-copied `:root` — `--accent:#5aa2ff`, one character from the

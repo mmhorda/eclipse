@@ -6,6 +6,65 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.31.2] — 2026-12-11
+
+A file row painted with a hairline, and a dashboard that could not see a run it had not started. One
+is two lines of CSS; the other is a read of two facts the store already had.
+
+### A row fill is the row fill, and the hairline stays a hairline
+
+Hovering a file row in the workspace pane painted `--rule`, the palette's `(112, 108, 102)` hairline —
+the colour a fold's spine, a block's edge and the rule under a heading are drawn in. Every other row
+fill in the page is `--hover`, `(34, 42, 52)`: a session row, the active one included, a `⋮` menu
+item, the command menu, a settings section, the model list. Painted across a 26 px row, the hairline
+is a light grey block on a dark panel, and it did not only disagree with the rail beside it — it
+erased what the row exists to carry, dropping the `--faint` size, date and kind mark to 1.21:1 and the
+name to 4.29:1 (on `--hover` they are 2.30:1 and 11.91:1). The row now names `--hover`, and
+`:focus-visible` paints the same fill, so a reader who never hovers still has a row-level "you are
+here" and not only the verbs. The verbs carry no fill of their own — the colour change is the cue, as
+on the rail's `⋮` — so one surface does not hold two tokens, and the five kind colours are untouched.
+`a_file_row_fills_with_the_token_the_rail_fills_with` reads both declaration blocks back out of the
+sheet and compares the token rather than the colour, so putting `--rule` back fails and a list added
+later cannot reach for a third answer (`#1596`).
+
+### The dashboard sees the runs it is not running
+
+The session list was re-read only after a turn this page had started and after its own renames, pins
+and deletes, and nothing on the page could answer "is this session running". So a run started in a
+terminal, by `/bg`, by a cron tick, by a bot lane or in another tab was invisible until a reload, and
+an open transcript never grew while somebody else appended to it. Both answers were already on disk:
+every run keeps an exclusive `flock` on `<state>/sessions/<id>.lock` for the whole turn and writes
+`pid N` into it, and every reply and tool result is appended as it lands. So this adds no writer, no
+socket, no SSE, no schema change and no `CONFIG_VERSION` bump (`#1595`).
+
+`GET /api/live` is `session::held_locks(store.dir())` on the blocking pool — one `readdir` and one
+non-blocking `flock` per file on a directory that may be a network filesystem, the same reason
+`/api/tasks` is blocking. It answers with the holder the run wrote, and it clears when that process
+ends, a `SIGKILL` included, because the lock goes with the descriptor and nothing has to notice a
+death. One 3 s interval carries it, and it is the interval the panel above the composer already ran:
+the list, the lock probe, the tail and `#723`'s panel read ride one clock, because two timers against
+related facts drift apart. A hidden tab asks nothing, and a tick still in flight is skipped.
+
+The list poll compares a signature — `id`, `updated_ms`, `title`, `messages` in the store's order —
+and paints nothing when it is unchanged. That is not an optimisation: `refreshSessions` rebuilds
+through `replaceChildren`, so a blind 3 s rebuild would close an open row menu and jump the list. A
+write this page made, the archive filter and the find box still rebuild unconditionally, because they
+know more than the signature does. A live session says `● running` on its row, and the bar above the
+transcript — the only header left with the rail collapsed — says `running · pid 2145`.
+
+An open transcript of a session this page is not running grows by tail: `GET /api/sessions/:id?since=N`
+is answered by the new `Store::load_records_since`, a SQL bound on the store's own row numbers, so a
+tick reads the two rows it needs and not the transcript. Stored messages now carry `seq` (`Message::seq`
+stays `serde(skip)` — a row's address is not payload a provider is ever sent). The page appends
+through the same painter the replay uses, so a row a terminal wrote looks like the row a reload would
+draw; a call row it already has is updated in place rather than doubled, which is what makes it safe
+to start the read at the oldest call still waiting for its result — a call's verdict is written on the
+call message, and a window that began after it would leave the row holding an hourglass over its own
+output. Appending goes through the transcript's own `add()`, so `#339` decides whether the pane moves:
+at the bottom it follows, scrolled up it keeps the reader's place and the `↓ N newer` chip counts what
+arrived. `running · <tool>` is deliberately not here — the lock says a process holds the session, not
+what it is doing, and that needs a status file written on the hot path, which is its own decision.
+
 ## [0.31.1] — 2026-12-11
 
 Two memory fixes, both found by using the thing rather than testing it. One is a wire flag the

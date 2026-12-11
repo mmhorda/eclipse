@@ -2862,6 +2862,11 @@ names the directory the pane is reading and counts what is in it. There is one s
 directories, then the names — because a sort control is not worth a header row that has to be read
 before the listing is.
 
+**The row you are on is filled like the row you are on in the rail.** Hovering a file row, or
+reaching it with Tab, paints the same fill the active session row wears — one colour for "this is
+the one" across the whole page — and the row's size, date and kind mark stay readable on it, with
+the row's verbs (download, copy path) at the end where they were.
+
 **A name is coloured by its kind**: a directory, a picture, an audio file, a video, and source or
 config code each have their own colour, and everything else keeps the ordinary body colour — a
 colour per extension would be confetti, and a colour that means nothing is worse than none. The
@@ -6278,6 +6283,18 @@ add form ready and its preset picker focused). Everything in the view is backed 
   store keeps, read off the row the list already drew, so a rename and a name that lands a few
   seconds after the first turn both appear without a reload. The list gets one more read five
   seconds after a turn ends for exactly that reason: the naming call runs beside the turn.
+- **The list keeps itself current, and it says what is running.** The rail is re-read every three
+  seconds, so a session a terminal, a cron job, a bot or another tab created appears without a
+  reload, and one that was renamed or deleted elsewhere changes the same way; the page compares the
+  list it fetched with the one on screen and paints only when they differ, so an open row menu and
+  the rail's scroll position survive the clock. A session a live process holds says `● running`
+  before its name, and the bar above the transcript — the only header left when the rail is
+  collapsed — says `running · pid 2145` with the holder the process wrote into its lock. It clears
+  within a tick of the process ending, including a `kill -9`: the answer is the kernel's lock, not a
+  timestamp, so nothing has to notice a death. And an open transcript of a session you are not
+  running here grows as the other process writes: the new rows are appended (never a replay), the
+  pane follows only while you are at the bottom, and scrolled up you get the usual `↓ N newer` chip
+  instead of being yanked away.
 - **A session's name is one line.** A title is a sentence and the rail is a list: a long name was
   allowed to wrap, so one row could be three lines tall while its neighbours were one and the `⋮`
   drifted away from the name it belonged to. The tail is now hidden behind an ellipsis, and the
