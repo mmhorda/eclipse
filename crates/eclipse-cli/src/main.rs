@@ -54,7 +54,7 @@ use eclipse_core::Error;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
-use ui::{clip, format_utc, sanitize, EventPrinter, Style};
+use ui::{cells, clip, format_utc, pad, sanitize, EventPrinter, Style};
 
 #[derive(Parser)]
 #[command(name = "eclipse", version, about = "Self-hosted personal AI assistant")]
@@ -2420,13 +2420,13 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
     println!();
     let width = described
         .iter()
-        .map(|d| d.name.len())
+        .map(|d| cells(&d.name))
         .chain(std::iter::once(4))
         .max()
         .unwrap_or(4);
     let source_width = described
         .iter()
-        .map(|d| d.source.label().len())
+        .map(|d| cells(&d.source.label()))
         .chain(std::iter::once(6))
         .max()
         .unwrap_or(6);
@@ -2456,21 +2456,31 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
         .collect();
     let offered_width = rows
         .iter()
-        .map(|r| r.3.len())
+        .map(|r| cells(&r.3))
         .chain(std::iter::once("OFFERED".len()))
         .max()
         .unwrap_or(7);
+    // Padded in cells, not `char`s: a tool or source whose name is wide would otherwise shift the
+    // columns after it (`#1557`).
     println!(
         "{}",
         style.dim(&format!(
-            "{:<width$}  {:<6}  {:<source_width$}  {:<offered_width$}  {}",
-            "NAME", "POLICY", "SOURCE", "OFFERED", "DESCRIPTION"
+            "{}  {}  {}  {}  {}",
+            pad("NAME", width),
+            pad("POLICY", 6),
+            pad("SOURCE", source_width),
+            pad("OFFERED", offered_width),
+            "DESCRIPTION"
         ))
     );
     for (name, policy, source, offered, description) in &rows {
         println!(
-            "{:<width$}  {:<6}  {:<source_width$}  {:<offered_width$}  {}",
-            name, policy, source, offered, description
+            "{}  {}  {}  {}  {}",
+            pad(name, width),
+            pad(policy, 6),
+            pad(source, source_width),
+            pad(offered, offered_width),
+            description
         );
     }
     // The three reasons a tool is not offered are not the same fact, so the footnote names
@@ -2665,31 +2675,33 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
     println!();
     let width = servers
         .iter()
-        .map(|s| s.name.len())
+        .map(|s| cells(&s.name))
         .max()
         .unwrap_or(4)
         .max(4);
+    // Padded in cells, not `char`s (`#1557`): the name is padded before it is coloured, because a
+    // styled string measures its escape sequences instead of its columns.
     println!(
-        "{:<width$}  {}  {}  {}",
-        style.dim("NAME"),
+        "{}  {}  {}  {}",
+        style.dim(&pad("NAME", width)),
         style.dim("SOURCE"),
-        style.dim("TOOLS"),
+        style.dim(&pad("TOOLS", 6)),
         style.dim("COMMAND"),
-        width = width
     );
     for s in &servers {
-        let tools = match (s.error.is_none(), s.disabled) {
-            (true, true) => "off".to_string(),
-            (false, _) => style.red("failed").to_string(),
-            (true, false) => s.tools.to_string(),
+        let (tools, failed) = match (s.error.is_none(), s.disabled) {
+            (true, true) => ("off".to_string(), false),
+            (false, _) => ("failed".to_string(), true),
+            (true, false) => (s.tools.to_string(), false),
         };
+        let tools = pad(&tools, 6);
+        let tools = if failed { style.red(&tools) } else { tools };
         println!(
-            "{:<width$}  {}  {:<6}  {}",
-            style.cyan(&s.name),
+            "{}  {}  {}  {}",
+            style.cyan(&pad(&s.name, width)),
             s.source.label(),
             tools,
             s.command,
-            width = width
         );
         if let Some(why) = &s.error {
             println!("{} {why}", style.dim("          "));

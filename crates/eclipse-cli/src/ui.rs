@@ -4,6 +4,7 @@ use crate::markdown;
 use eclipse_core::runtime::{AgentEvent, JudgementStatus, MemoryStatus};
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy)]
 pub struct Style {
@@ -382,6 +383,28 @@ pub fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// How many terminal cells `text` occupies.
+///
+/// A `char` is not a column: a CJK glyph and an emoji are two cells, a combining mark is none, and
+/// `{:<width$}` counts all of them as one (`#1557`). A table is aligned only if both sides of the
+/// comparison are measured the way the terminal draws them.
+pub fn cells(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// Pad `text` on the right to `width` cells, and never truncate it.
+///
+/// The companion of [`cells`]: build the column with this instead of `{:<width$}`, or a wide name
+/// shifts every later column on its row (`#1557`).
+pub fn pad(text: &str, width: usize) -> String {
+    let mut out = String::with_capacity(text.len() + width.saturating_sub(cells(text)));
+    out.push_str(text);
+    for _ in cells(text)..width {
+        out.push(' ');
+    }
+    out
+}
+
 pub use eclipse_core::session::format_utc;
 
 #[cfg(test)]
@@ -417,6 +440,22 @@ mod tests {
     fn clip_flattens_and_truncates() {
         assert_eq!(clip("a\n b", 10), "a b");
         assert_eq!(clip("abcdef", 3), "abc…");
+    }
+
+    /// `#1557`: a column is padded in cells. `{:<width$}` counts `char`s, so a CJK name was padded
+    /// to half the columns it is drawn in and every column after it moved left on that row.
+    #[test]
+    fn a_column_is_padded_in_cells_not_chars() {
+        assert_eq!(cells("日本語"), 6, "three glyphs, two columns each");
+        assert_eq!(pad("日本語", 8), "日本語  ");
+        assert_eq!(
+            cells(&pad("日本語", 8)),
+            8,
+            "the padded cell is the width asked for"
+        );
+        assert_eq!(pad("abc", 5), "abc  ");
+        // Already wide enough, or wider: never truncated, never a panic on the subtraction.
+        assert_eq!(pad("日本語", 2), "日本語");
     }
 
     fn render(events: &[AgentEvent]) -> (String, String) {
