@@ -193,10 +193,14 @@ pub fn clean(text: &str, limit: usize) -> String {
     let window = limit * 2 + 64;
     let mut owned;
     let mut text = text;
-    if text.len() > window * 2 {
+    // `#1543`: `window` is a character count like every other budget here, so both the comparison
+    // and the two slice offsets are converted. Handed to `floor_boundary`/`ceil_boundary` as byte
+    // offsets it cut Czech, Cyrillic and CJK text to about a third of the excerpt asked for.
+    let chars = text.chars().count();
+    if chars > window * 2 {
         // Cut on char boundaries; the tail is what a result usually ends with (an exit code).
-        let head = floor_boundary(text, window);
-        let tail = ceil_boundary(text, text.len().saturating_sub(window));
+        let head = byte_at(text, window);
+        let tail = byte_at(text, chars - window);
         owned = String::with_capacity(head + 3 + (text.len() - tail));
         owned.push_str(&text[..head]);
         owned.push_str(" … ");
@@ -251,16 +255,18 @@ pub fn elide(text: &str, limit: usize) -> String {
     let tail = limit.saturating_sub(head + 3);
     let head_end = byte_at(text, head);
     let mut left = text[..head_end].to_string();
-    // A cut within 60 chars of a space snaps back to that space.
+    // A cut within 60 chars of a space snaps back to that space. Both the distance and the search
+    // result are counted in characters: `rfind`/`find` answer byte offsets, and comparing one to a
+    // 60-*character* window in a multi-byte text shrinks the window to a third of itself (`#1543`).
     if let Some(space) = left.rfind(' ') {
-        if space + 60 > left.len() {
+        if left[space..].chars().count() <= 60 {
             left.truncate(space);
         }
     }
     let tail_start = byte_at(text, chars.saturating_sub(tail));
     let mut right = text[tail_start..].to_string();
     if let Some(space) = right.find(' ') {
-        if space < 60 {
+        if right[..space].chars().count() < 60 {
             right = right[space + 1..].to_string();
         }
     }
@@ -2411,13 +2417,29 @@ fn trim_oldest(
     may_drop: impl Fn(usize, &Line) -> bool,
 ) -> (Vec<Line>, usize) {
     let mut gone = vec![false; lines.len()];
+    // `#1542`: a group is the pair id's rows *wherever they sit in the log*, collected once up
+    // front. Pair ids are handed out per message, so an assistant message with two tool calls
+    // answers them interleaved — `Call A, Call B, Result A, Result B` — and a group gathered from
+    // `index` onward lost `Call B` (it sits before `Result A`), which then dropped `Result B` on
+    // its own: an answer to a call that was still in the document.
+    let mut pairs: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for (at, line) in lines.iter().enumerate() {
+        if let Some(id) = line.pair {
+            pairs.entry(id).or_default().push(at);
+        }
+    }
     let mut dropped = 0;
-    let mut index = 0;
-    while index < lines.len() && *overflow > 0 {
+    for index in 0..lines.len() {
+        if *overflow <= 0 {
+            break;
+        }
+        // A member of a group that has already been given up is not a new group's head; without
+        // this the next member of a dropped pair would be counted twice.
+        if gone[index] {
+            continue;
+        }
         let group: Vec<usize> = match lines[index].pair {
-            Some(id) => (index..lines.len())
-                .filter(|at| lines[*at].pair == Some(id))
-                .collect(),
+            Some(id) => pairs.get(&id).cloned().unwrap_or_else(|| vec![index]),
             None => vec![index],
         };
         if group.iter().all(|at| may_drop(*at, &lines[*at])) {
@@ -2430,7 +2452,6 @@ fn trim_oldest(
             }
             dropped += group.len();
         }
-        index = group.last().copied().unwrap_or(index) + 1;
     }
     let kept = lines
         .iter()
