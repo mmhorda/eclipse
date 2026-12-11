@@ -4138,8 +4138,9 @@ leaves a reason behind.
 
 **Commands are answered in the chat.** A message that starts with `/` is resolved against the
 same table the dashboard uses — `/help`, `/new`, `/stop`, `/model`, `/status`, `/id`, `/set`,
-`/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive` — and
-acted on the bot's own `bot:<name>` conversation. The line never reaches the model, so nothing
+`/yolo`, `/goal`, `/loop`, `/cron`, `/reasoning`, `/settings`, `/compress`, `/archive`, `/resume` —
+and acted on the conversation this chat is pointed at (the bot's own `bot:<name>` one until
+something moves it). The line never reaches the model, so nothing
 is spent on it: `/help` lists what the lane serves, `/stop` stops the turn it was sent to stop,
 and `/new` files the conversation the Bots tab shows and opens a new one — asking first, in a card
 that names the conversation it would file and offers `✅ Start a new session` / `⛔ Cancel` on one
@@ -4147,10 +4148,21 @@ row. Answering it leaves a read-out in place of the question — a `🆕` header
 it filed, the provider and model, the context window, effort, approvals and the session it starts —
 and nothing else: no buttons under it, no model picker, and `/model` is how you switch when you
 want to. A command the lane
-does not have says where it lives (`/resume` needs the full-screen interface), and a word the
+does not have says where it lives (`/clear` needs the full-screen interface), and a word the
 table does not know answers `unknown command — /help lists what this lane serves` rather than
 becoming a question about it. On a lane with two or more bots, address a command like any other
 line (`@nox /help`).
+
+**`/resume` moves the chat onto a stored conversation.** A chat has no screen, so there is no
+picker: `/resume` with no argument answers a numbered list of the stored conversations — age,
+size, title and id — and `/resume <n>` or `/resume <id>` points **this chat** at one, so the next
+message continues that transcript instead of the bot's own. The pointer is written down (it
+survives a restart) and it is per conversation, which is the key the standing grants already use:
+a DM and a group with the same bot keep their own, so moving one never moves the other. A
+conversation you filed with `/new` is reachable by id, and resuming it puts it back in the list.
+`/id` answers the session this chat is on. `/new` pointed at somebody else's conversation is
+honest about it: the pointer is dropped, the transcript is left exactly as it was, and nothing is
+filed — only the lane's own `bot:<name>` row gets archived.
 
 **`/model` is a picker, not a sentence.** With no argument it draws one button per model the
 route's endpoint serves, and a provider step first when the configuration declares more than

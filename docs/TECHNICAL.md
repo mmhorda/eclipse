@@ -4602,7 +4602,8 @@ them; the guard is what makes the invariant hold in that window.
 The Telegram adapter runs inside `eclipse-gateway` alongside the dashboard and `/v1`, driven by
 `[bots.<name>]` (`adapter = "telegram"`, `token_env = "<VAR>"`). No second runtime and no second
 session store: every matched message runs on the bot's existing `Arc<Agent>` from `AppState::bots`
-and reuses `SessionStore::bot_session(<name>)` (`origin = "bot:<name>"`).
+and reuses `SessionStore::lane_session(<name>, <chat>)` (`#1494`) — the conversation this chat is
+pointed at, or its own `origin = "bot:<name>"` row when it points at nothing.
 
 **One registry per process, N+1 agents (`#1325`).** A bot agent is a second `Agent`, and the ordinary
 constructor builds a plugin registry — so `Agent::for_bot` used to start every `[[mcp]]` server a
@@ -4655,13 +4656,30 @@ messages to its lone bot, whereas a shared lane routes only when addressed (lead
 **Commands are answered, not prompted (`#1095`).** A line that names a row of
 `eclipse_core::commands` is resolved against `Front::Telegram` before the agent sees it
 (`lane_command`), and served by `eclipse_web::verb::serve` — the dashboard's own handler, so the
-two fronts cannot drift; the table's `Front::Telegram` marks are pinned to `Front::Web` by a
-test. `/help` answers `commands::help(Front::Telegram)`, a command the lane lacks answers
+two fronts cannot drift; the table's `Front::Telegram` marks are pinned to `Front::Web` plus the
+one row the lane answers itself (`/resume`) by a test. `/help` answers
+`commands::help(Front::Telegram)`, a command the lane lacks answers
 `Command::unavailable_in`, and a slash line the table does not know is refused rather than
-forwarded (the dashboard made the same call in `#254`). `/new` acts on the conversation
-`bot_session` finds by filing it, because the lane holds no session id to drop. The address
+forwarded (the dashboard made the same call in `#254`). The address
 parser asks the table before it reads `/word` as a bot name, so a bot called `status` still
 serves `/status`, and `/help@bot_username` loses its target before it is parsed.
+
+**A lane holds a pointer, not a derivation (`#1494`).** `lane_pointers(bot, chat, session, at_ms)`
+is `(bot, chat) → session id` — the key the standing grants already use (`(bot, chat, tool)`), so a
+DM and every group the same bot answers are separate conversations. `SessionStore::lane_session`
+answers it: the pointer when it names a row that is there and not archived, otherwise
+`bot_session(<name>)`, which is what every message got before this existed — so an empty pointer is
+today's behaviour and nothing changes for someone who never resumes anything. It is written by
+`/resume` in the lane (`resume_in_lane`): no screen, so no picker — `1..N` of `SessionStore::list`
+with age, size, label and id, and `<n|id>` to point this chat there. Resuming a filed row un-files
+it, because `filed: <id> — /resume reaches it` is a sentence the lane already writes and a
+conversation nobody can see is not reached.
+
+**`/new` files only what the lane owns (`#1494`).** `SessionStore::owns_bot_row` is the test:
+`origin = bot:<this bot>`. Pointed at a person's `native` row, `/new` drops the pointer and archives
+nothing — no card, because there is nothing to confirm — and the grants for the chat go, since
+"for this session" was answered about a conversation the chat is leaving. Its own row still takes
+the `#1462` card, and the press drops the pointer with the row it filed.
 
 **Membership (`#1095`).** `getUpdates` also subscribes to `my_chat_member`, and every such
 update becomes one log line and never a turn: `membership_note` says whether the chat may be

@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- `(bot, chat) → session id`: the Telegram lane holds a pointer per conversation instead of deriving
+  the bot's one row, so a chat can be moved onto a conversation the CLI or the dashboard wrote and
+  the next message continues that transcript. `/resume` on the lane answers a numbered list (`1..N`
+  of the stored conversations, with age, size and id) and `/resume <n|id>` moves this chat; the
+  pointer is written down, so it survives a restart, and a DM and a group with the same bot keep
+  their own. `/new` pointed at somebody else's conversation drops the pointer and archives nothing —
+  filing is only ever done to the lane's own `bot:<name>` row (`#1494`).
+
 ### Fixed
 
 - `eclipse -s <id>` refuses an id the store does not hold instead of opening an empty session with

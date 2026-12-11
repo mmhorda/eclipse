@@ -121,9 +121,12 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/resume",
         aliases: &["/sessions"],
-        args: Args::None,
-        help: "open a stored session (↑↓, enter)",
-        fronts: &[Tui],
+        // The TUI's way in is the picker, so the table does not teach a positional form there;
+        // the lane has no screen to open one, so it takes `/resume <n|id>` and says so in the
+        // answer (`#1494`). The argument is `Unshown` rather than `Shown` for the picker's sake.
+        args: Args::Unshown,
+        help: "open a stored session",
+        fronts: &[Tui, Telegram],
     },
     Command {
         name: "/retry",
@@ -588,25 +591,39 @@ mod tests {
         assert!(lookup("new").is_none());
     }
 
-    /// `#1095`: the lane serves exactly what the dashboard serves, because it answers with the
-    /// dashboard's own implementation rather than one of its own. A row that gains `Telegram`
-    /// without gaining an arm there would be a command that answers "no implementation — that is a
-    /// bug", so the two lists are pinned to each other here.
+    /// `#1095`, `#1494`: the lane answers with the dashboard's own implementation, so it serves
+    /// every command the dashboard serves; and it serves one more — `/resume` — which it answers
+    /// itself, in the lane's own grammar, because a chat has no screen to open a picker on. A row
+    /// that gains `Telegram` without gaining one of the two would be a command that answers "no
+    /// implementation — that is a bug", so the difference between the two lists is pinned here.
     #[test]
-    fn the_telegram_lane_serves_exactly_what_the_dashboard_serves() {
+    fn the_telegram_lane_serves_the_dashboard_s_commands_and_resume() {
         let web: Vec<&str> = names(&matching("/", Front::Web));
         let lane: Vec<&str> = names(&matching("/", Front::Telegram));
+        for name in &web {
+            assert!(
+                lane.contains(name),
+                "the lane lost a dashboard command: {name} ({lane:?})"
+            );
+        }
+        let own: Vec<&str> = lane.iter().copied().filter(|n| !web.contains(n)).collect();
         assert_eq!(
-            lane, web,
-            "the lane and the dashboard are one implementation"
+            own,
+            ["/resume"],
+            "the lane's one command of its own: a numbered list, not a picker"
         );
+        // The lane's way in is an argument the table does not advertise, because the TUI's way
+        // in is the picker (`commands.rs`: no screen, no picker — the row is not a picker here).
+        let resume = lookup("/resume").expect("in the table");
+        assert!(resume.args.takes(), "the lane answers `/resume <n|id>`");
         assert!(
-            !lane.contains(&"/resume"),
-            "a picker needs a screen: {lane:?}"
+            resume.serves(Front::Telegram) && resume.serves(Front::Tui),
+            "both fronts, neither alone"
         );
         // A command the lane does not have says where it lives, in the front's own name.
-        let resume = lookup("/resume").expect("in the table");
-        let said = resume.unavailable_in(Front::Telegram);
+        let said = lookup("/clear")
+            .expect("in the table")
+            .unavailable_in(Front::Telegram);
         assert!(said.contains("the full-screen interface"), "{said}");
         assert!(
             !said.contains("Telegram lane"),
@@ -615,6 +632,7 @@ mod tests {
         // No bang on a message lane: a `!command` there is prose, and `/help` must not teach it.
         assert!(!help(Front::Telegram).contains("!command"));
         assert!(help(Front::Telegram).contains("/help"));
+        assert!(help(Front::Telegram).contains("/resume"));
     }
 
     #[test]
@@ -731,10 +749,13 @@ mod tests {
 
     #[test]
     fn an_alias_completes_to_the_alias_and_an_argument_command_gets_a_space() {
+        // `/resume` takes an argument on the lane (`#1494`: `/resume <n|id>`), so the completion
+        // leaves the space that argument goes in — the same shape `/model` has, and the picker
+        // still opens on Enter with nothing typed after it.
         let resume = lookup("/resume").unwrap();
-        assert_eq!(resume.fill("/ses"), "/sessions");
-        assert_eq!(resume.fill("/re"), "/resume");
-        assert_eq!(resume.fill("/"), "/resume");
+        assert_eq!(resume.fill("/ses"), "/sessions ");
+        assert_eq!(resume.fill("/re"), "/resume ");
+        assert_eq!(resume.fill("/"), "/resume ");
         assert_eq!(lookup("/model").unwrap().fill("/mo"), "/model ");
         assert_eq!(lookup("/exit").unwrap().fill("/qu"), "/quit");
         assert_eq!(lookup("/new").unwrap().fill("/ne"), "/new");
