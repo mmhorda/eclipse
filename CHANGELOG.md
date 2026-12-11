@@ -6,6 +6,55 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.31.5] — 2026-12-11
+
+### `/restart`: a surface that replaces the process serving it
+
+Every other command is answered by the process it talks to; `eclipse gateway restart` replaces it, so
+from a chat or the dashboard the answer used to be the one thing that could not be delivered. `/restart`
+is that command on all four fronts (TUI, REPL, dashboard, Telegram), and it is built around the
+ordering: the line or the card lands, the turn ends, the session lock is released, and only then does
+`systemd-run --user --unit=eclipse-restart-<short> --collect` do the work. A child of the gateway dies
+with the cgroup it is supposed to replace, so `setsid`/`nohup` are not a detach here — and a box with
+no `systemd-run` or no user manager is told exactly that instead of being promised a line that could
+never come. There is no `--system` fallback: root's decision, not a slash command's.
+
+The card states the cost before it acts, counting the turns that are live and saying they are dropped;
+on the dashboard `verb::serve` only mints a token, and `POST /api/maintenance/:token` is the only thing
+that queues — spent before it acts, so a card cannot be pressed twice. Telegram's press rides
+`Pressed::after`, awaited *after* `editMessageText`, never before. The binary about to restart leaves
+`state/maintenance.last`, and the gateway that comes up spends it once and posts one line to the front
+that asked (`back on 0.31.5 — restarted in 4 s`); a marker from another build, or older than ten
+minutes, is thrown away silently rather than announcing a version this gateway is not running.
+
+The page waits instead of looking dead: it paints `the gateway is restarting`, polls `/healthz`,
+reconnects by itself and names the version it came back on. The run in flight is drawn as interrupted,
+not lost, and the approval and question cards the dead process left have their buttons taken off —
+a card that can only answer `no longer live` is the defect, not the refusal it eventually sends.
+
+### `/upgrade`: the command that holds the lock cannot wait on itself
+
+`eclipse upgrade` refused whenever any session lock was held, and a slash command executes inside a
+turn that holds one — so `/upgrade` would have refused itself on every invocation. The two halves are
+now separate and cost differently. `check` is the read half and takes no card at all: `upgrade --check`
+deliberately does not take the lock, so a chat or a terminal can ask mid-turn and be answered in
+words. The apply half queues `eclipse upgrade --wait-for-idle 300` in a unit of the same shape
+`/restart` uses, and waits for the runs in flight instead of refusing — bounded, and it never overrides
+a lock, because the lock is what keeps a session from being written by two processes. A refusal that
+does happen names the session and its holder.
+
+Each front says the thing only it owes: a terminal keeps the binary it was started with, the dashboard
+keeps the page it was served with until it is reloaded and then reconnects itself, and a chat gets the
+one line on the way back, `back on 0.31.5 — upgraded in 38 s`, because the marker carries the verb.
+
+### A written file is drawn, and a call being written says so
+
+`write_file` on the dashboard showed nothing: the call row named the tool and the file, and the content
+the model had just written appeared only as a tool result. It is drawn now — as a diff, so a first
+write in a fresh project is a `+` block rather than a silent success — through the same
+`diff::of_write` the other three surfaces read, and a call that is still streaming its arguments says
+so instead of waiting for the closing brace.
+
 ## [0.31.4] — 2026-12-11
 
 ### The card's third answer, on every surface, and above the judge
