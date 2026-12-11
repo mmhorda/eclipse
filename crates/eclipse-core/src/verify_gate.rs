@@ -92,6 +92,23 @@ pub enum Consent {
     Refused,
 }
 
+/// The registry's answer for `shell`, read into the one decision the gate needs (`#1519`).
+///
+/// `None` is a registry with no `shell` tool at all — a flare or a subagent narrowed with
+/// `ToolRegistry::only`, which still holds `write_file` and so can still trip the gate. That case
+/// is [`Consent::Refused`], not [`Consent::Ask`]: the rule this module, its header and
+/// `docs/TECHNICAL.md` all state is that a front without the tool cannot run the recipe at all,
+/// and `Ask` handed the decision to an approver that is permissive by default — a run with no way
+/// to type a shell command still executed the project's `build`/`test`.
+pub fn consent(policy: Option<(crate::config::Policy, bool)>) -> Consent {
+    use crate::config::Policy;
+    match policy {
+        Some((Policy::Allow, false)) => Consent::Granted,
+        Some((_, true)) | Some((Policy::Deny, _)) | None => Consent::Refused,
+        Some((Policy::Ask, false)) => Consent::Ask,
+    }
+}
+
 /// `[agent] verify_gate`: what a run does when the workspace recipe does not pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -713,6 +730,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// `#1519`: a registry with no `shell` tool is not a registry that may run the recipe.
+    ///
+    /// The rule is written in this module's header, on [`Consent::Refused`] and in
+    /// `docs/TECHNICAL.md`; the mapping in the runtime read the absence as `ask`, which every
+    /// permissive approver answers with a yes — so a flare narrowed to the readers still ran the
+    /// project's `build`/`test`.
+    #[test]
+    fn a_registry_without_a_shell_tool_refuses_the_recipe() {
+        use crate::config::Policy;
+        assert_eq!(
+            consent(None),
+            Consent::Refused,
+            "no shell tool: nothing runs"
+        );
+        assert_eq!(consent(Some((Policy::Deny, false))), Consent::Refused);
+        assert_eq!(
+            consent(Some((Policy::Allow, true))),
+            Consent::Refused,
+            "a disabled tool is not in the registry in any useful sense"
+        );
+        assert_eq!(
+            consent(Some((Policy::Ask, true))),
+            Consent::Refused,
+            "and disabling it does not turn `ask` into a card"
+        );
+        assert_eq!(
+            consent(Some((Policy::Ask, false))),
+            Consent::Ask,
+            "the permission a typed command needs"
+        );
+        assert_eq!(
+            consent(Some((Policy::Allow, false))),
+            Consent::Granted,
+            "the one answer that runs unattended"
+        );
     }
 
     /// A workspace with a recipe, run for real: the reports below are the ones `verify` produces.

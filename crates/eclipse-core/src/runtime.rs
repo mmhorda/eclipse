@@ -4722,17 +4722,9 @@ impl Agent {
                 // `#1272`: running the recipe is running a shell command the model did not type,
                 // so it needs the permission a typed one needs rather than a path beside it.
                 // `tools.shell = allow` is the one answer that runs it unattended; `ask` puts the
-                // commands on this run's card, and `deny` — or no shell tool at all — leaves the
-                // recipe for a person.
-                let consent = match self.tools.policy_and_disabled("shell") {
-                    Some((crate::config::Policy::Allow, false)) => {
-                        crate::verify_gate::Consent::Granted
-                    }
-                    Some((crate::config::Policy::Deny, _)) | Some((_, true)) => {
-                        crate::verify_gate::Consent::Refused
-                    }
-                    _ => crate::verify_gate::Consent::Ask,
-                };
+                // commands on this run's card, and `deny` — or no shell tool at all, which
+                // `#1519` found read as `ask` — leaves the recipe for a person.
+                let consent = crate::verify_gate::consent(self.tools.policy_and_disabled("shell"));
                 // `#1422`: the gate can spawn a shell command the model did not type, and an `ask`
                 // card can sit unanswered for as long as the person is away — so the one wait in
                 // this loop that was not raced against the flag was the longest one. Every other
