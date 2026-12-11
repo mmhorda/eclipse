@@ -1297,8 +1297,10 @@ async fn run_prompt(
     let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
     // Markdown is on by default only where colour is: in a pipe, `#` and `*` are the
     // characters the reader wants, not italics that were silently dropped.
-    let printer =
-        EventPrinter::new(err_style).with_markdown(markdown_on(cfg.cli.markdown, out_style));
+    let printer = EventPrinter::new(err_style)
+        .with_markdown(markdown_on(cfg.cli.markdown, out_style))
+        // `#1626`: `[cli] tool_display` — the REPL's own rows, on stderr.
+        .with_tool_display(cfg.cli.tool_display);
     // Usage is data for the status line, not output: collect it, print nothing here.
     let samples = std::sync::Mutex::new(Vec::new());
     let sink = |e: AgentEvent| {
@@ -5718,7 +5720,9 @@ async fn real_main() -> Result<()> {
             let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
             // Markdown is for a person reading; `eclipse approve … | …` was getting ANSI escapes on
             // stdout because this printer was built from stderr's style (#591).
-            let printer = EventPrinter::new(out).with_markdown(markdown_on(cfg.cli.markdown, out));
+            let printer = EventPrinter::new(out)
+                .with_markdown(markdown_on(cfg.cli.markdown, out))
+                .with_tool_display(cfg.cli.tool_display);
             let sink = |e: AgentEvent| printer.handle(&e);
             let cancel = Cancel::new();
             let watcher = watch_for_interrupt(cancel.clone());
@@ -6210,6 +6214,8 @@ async fn real_main() -> Result<()> {
                     place: Some(cfg.where_am_i(&process_env, read_from.as_deref())),
                     update: eclipse_core::update::Watch::for_env(&process_env, &cfg.update),
                     clear_on_exit: cfg.cli.clear_on_exit,
+                    // `#1626`: how much of a call the transcript draws, from the file.
+                    tool_display: cfg.cli.tool_display,
                     hook_notes,
                     spawner: spawner.clone(),
                     // The same sandbox the model's `shell` gets: a bang command is the human's,

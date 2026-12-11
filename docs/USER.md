@@ -1014,6 +1014,7 @@ approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux 
 # approval_timeout_secs = 120   # how long a card waits for you before it is a refusal; 0 waits forever
 history_size = 1000   # arrow-up entries the REPL keeps
 # reasoning_display = "folded"  # "full" draws every reasoning block; "hidden" draws none
+# tool_display = "folded"       # "full" adds each call's arguments; "hidden" draws no call row
 # mcp_startup = "lines"         # "summary" is one line when MCP settles; "off" is failures only
 
 [web]
@@ -3506,6 +3507,18 @@ note: this session only — `--global high` writes config.toml and starts the ne
   block already in the terminal's scrollback keeps the shape it was printed at — `/reasoning`
   governs what comes next, for the same reason `^T` prints an old block again instead of reaching
   back into it. The dashboard reads the same key, so the page and the file agree.
+- **The calls have their own display key, in the same three words.** `[cli] tool_display` draws the
+  terminal and the REPL's `→ read_file(…)` lines, `[web] tool_display` the page's call cards, and
+  `[gateway] tool_display` the Telegram lane's progress block. `folded` is the default and is
+  byte-for-byte what every surface drew before the key existed — the call row with its phrase and
+  its preview — because the tool-call display is wanted; the key exists so it can be *quieted*, not
+  replaced. `full` adds the arguments (the JSON the model actually wrote, under the row, or in the
+  card, or in the block's `<pre>`), and `hidden` draws no call at all. Hiding a call is a display
+  choice, never a deletion: every call is still in the session, `eclipse sessions show` prints it,
+  and a lane that hides the call keeps the model's commentary and the answer — and drops the
+  verdict with the call, because a `✔ 12 lines` under nothing is a sentence about something you
+  never saw. Unlike `reasoning_display` there is no per-session key for this one: a call row is not
+  something you ask to see mid-run, and a row already printed cannot be unprinted.
 - `/status` says `effort: high (this session; config.toml says low)` only while the two differ.
 
 ### Where the per-backend knowledge lives

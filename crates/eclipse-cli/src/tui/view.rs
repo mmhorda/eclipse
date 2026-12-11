@@ -986,6 +986,13 @@ fn build_lines_from(
                 // dashboard and here. The view holds no tool registry, so an unfamiliar tool is
                 // named rather than described — `present`'s own fallback for exactly that case.
                 let phrase = eclipse_core::present::call(name, args, None);
+                // `#1626`: `[cli] tool_display = "hidden"` draws no call row at all. Nothing is
+                // lost — every call is in the session store, and `eclipse sessions show` prints
+                // it — and this is the only place a call row is made, so one `continue` covers
+                // the whole transcript.
+                if app.tool_display == eclipse_core::config::ToolDisplay::Hidden {
+                    continue;
+                }
                 // A repeat is drawn by its leader (`repeated_calls`): a row that stands for one of
                 // several identical calls has nothing of its own to say.
                 let repeat = repeats.get(out_block_index).copied().unwrap_or(1);
@@ -1033,6 +1040,25 @@ fn build_lines_from(
                         Style::default().fg(body),
                     ),
                 ]));
+                // `#1626`: `tool_display = "full"` is the call **plus its arguments**. The ones a
+                // call already draws under itself — a command, a written file — are not repeated
+                // here: that would be the same content twice, which is the rule the dashboard
+                // follows for the same key.
+                if app.tool_display == eclipse_core::config::ToolDisplay::Full
+                    && phrase.block.is_none()
+                    && phrase.preview.is_none()
+                    && !args.trim().is_empty()
+                    && args.trim() != "{}"
+                {
+                    let room = width.saturating_sub(indent.len() + 6);
+                    for piece in wrap(&crate::ui::sanitize(args, false), room) {
+                        out.push(Line::from(vec![
+                            Span::styled(format!("{indent}  "), Style::default().fg(FAINT)),
+                            Span::styled("│ ", Style::default().fg(FAINT)),
+                            Span::styled(piece, Style::default().fg(DIM)),
+                        ]));
+                    }
+                }
                 // The one argument worth showing as a block — a command — goes under the call,
                 // whole. A command clipped to fit a row is a row that lies about what ran (`#1179`
                 // makes the same point for the card the dashboard draws).
@@ -3850,6 +3876,60 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    /// `#1626`: the transcript's three ways of drawing a call. `folded` is the row this screen has
+    /// always drawn, `full` puts the arguments under it, and `hidden` draws no row at all — the
+    /// calls are in the session store either way, which is `eclipse sessions show`. Nothing is
+    /// deleted by a display choice, and the default stays the display people said they wanted.
+    #[test]
+    fn the_tool_call_display_has_three_words_and_folded_is_the_default() {
+        let with = |display| {
+            let mut app = App::new(
+                status::Status::new("m", "h:1", 1000, "/w".into()),
+                "m",
+                "/w",
+                None,
+            );
+            app.tool_display = display;
+            app.blocks.clear();
+            app.blocks.push(Block::Tool {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                args: "{\"path\":\"/w/notes.txt\"}".into(),
+                state: ToolState::Ok,
+                output: "one\ntwo".into(),
+                diff: Vec::new(),
+            });
+            rendered(&app).join("\n")
+        };
+
+        // The phrase row names the file (`Reading /w/notes.txt`) — that is `folded`, and it is
+        // what shipped. What it never carries is the *arguments*: the JSON the model wrote.
+        let folded = with(eclipse_core::config::ToolDisplay::Folded);
+        assert!(folded.contains("Reading"), "the phrase row: {folded}");
+        assert!(
+            !folded.contains("\"path\""),
+            "folded is a row, not the arguments: {folded}"
+        );
+
+        let full = with(eclipse_core::config::ToolDisplay::Full);
+        assert!(
+            full.contains("\"path\""),
+            "full puts the arguments under the call: {full}"
+        );
+
+        let hidden = with(eclipse_core::config::ToolDisplay::Hidden);
+        assert!(
+            !hidden.contains("Reading"),
+            "hidden draws no call row: {hidden}"
+        );
+        assert!(!hidden.contains("notes.txt"), "{hidden}");
+        assert_eq!(
+            with(Default::default()),
+            folded,
+            "folded is the default, and it is what shipped before the key"
+        );
     }
 
     /// A turn is framed: a rule above the question and below it, and the answer carries its own

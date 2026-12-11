@@ -6,6 +6,22 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A dial for how much of a tool call a surface draws (`#1626`)
+
+The call row is wanted, so it stays the default — but it was the one part of the transcript with no
+quiet setting at all. `[cli] tool_display`, `[web] tool_display` and `[gateway] tool_display` now
+take the same three words `reasoning_display` takes: `folded` (the default, byte-for-byte what every
+surface drew before), `full` (the call plus the arguments the model actually wrote — under the
+terminal's row, open in the page's card, in the phone's block), and `hidden` (no call row at all).
+Hiding is a display choice and never a deletion: every call is still recorded and `eclipse sessions
+show` still prints it, which is the promise `reasoning_display = hidden` already made. Two details
+matter in practice: a hidden verdict goes with its call, because a `✔ 12 lines` under nothing is a
+sentence about something you never saw; and a lane that hides calls keeps the model's own
+commentary. `full` never repeats an argument the call already draws as a block — a command, a
+written file — and `folded` still sends no arguments to Telegram at all (`#166` stands). There is no
+per-session key, unlike `/reasoning`: a call row is not something you ask to see mid-run, and a row
+already printed cannot be unprinted. The config shape goes to **26**.
+
 ### One card per script execution, naming what it may call (`#1639`)
 
 A call from inside `execute_code` has nowhere to pause, so an `ask` tool met there was not asked

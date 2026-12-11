@@ -5432,6 +5432,22 @@ its source while no session override is in force, and names the session's overri
 value when one is. The dashboard reads the same key through the same catalogue `/settings` writes,
 so the page and the file cannot disagree about the words.
 
+**The tool-call display** (`#1626`) is `config::ToolDisplay` — `Folded` (default), `Full`, `Hidden` —
+read once per surface, and deliberately without a per-session dial: a call row is not something a
+person asks to see mid-run, and a row already in a terminal's scrollback cannot be unprinted. The
+three words are the same three `reasoning_display` uses, and the promise is the same one — a display
+choice is not a deletion, so every call still lands in the session store and `eclipse sessions show`
+still prints it. Each surface applies it where the call is *made* rather than where it is drawn, so a
+hidden call costs no layout either: `tui/view.rs` skips the row (`hidden`) or pushes the arguments
+under it (`full`) at the one place a `Block::Tool` is turned into lines; `ui.rs::EventPrinter` skips
+or widens its `→ name(args)` line (clipped to `FULL_ARGS_CHARS` rather than one row); the page's
+`addCall` builds the card and never appends it, keeping a detached node so a verdict or a diff still
+has somewhere to land, and `full` simply opens what `folded` folds; and the lane's `Progress` drops
+the `Call` piece *and* the `Verdict` under it, while flushing `pending` into a `Said` so the model's
+commentary survives. `full` never repeats an argument a call already draws — a command, a written
+file — because the same content twice is noise, and `#166`'s rule (the payload never reaches the
+phone as JSON) is narrowed by this key rather than repealed: `folded` still sends no arguments.
+
 **The profile sees the model and the endpoint** (#245). `ProviderProfile` carries a
 `RequestPolicy` alongside the reasoning control: `num_ctx` (and `num_ctx_field`, because
 `options.num_ctx` and `n_ctx` are different servers), a `max_output` ceiling (per model, and a
