@@ -66,6 +66,23 @@ The one request it makes that is neither a model call nor yours is a daily updat
 - **Small enough to read.** Four crates (`eclipse-core`, `eclipse-cli`, `eclipse-web`,
   `eclipse-gateway`), no JS build step, no external binaries to install.
 
+## What it looks like
+
+The TUI is one screen: what this install is, what the model was offered, and where to type.
+
+<p align="center">
+  <img src="docs/img/tui-welcome.png" width="900" alt="The Eclipse TUI on start-up: version, endpoint, workspace, the 28 tools and 16 skills offered to the model, and the composer">
+</p>
+
+The dashboard is the same conversation with the things a terminal cannot draw well. Below, a
+`write_file` call is open: the row carries the file it wrote, the lines it added, the count that came
+from the change itself rather than from optimism, and the deliverable you can open, preview or
+download underneath.
+
+<p align="center">
+  <img src="docs/img/dashboard.png" width="900" alt="The Eclipse dashboard mid-run: the session list, the prompt, a thinking fold, a write_file call expanded to the 394 lines it added, and the written file as a deliverable">
+</p>
+
 ## Install
 
 Needs Rust 1.95 or newer. From a checkout:
