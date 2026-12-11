@@ -2417,13 +2417,42 @@ impl Reactor {
             }
         }
     }
+
+    /// Paint the turn's last stage without making anybody wait for it (`#1505`).
+    ///
+    /// The answer is ready the moment the run returns, and a mark explaining that the run is over
+    /// is worth at most one round trip to somebody else's server — not one the person's answer
+    /// queues behind. The stage machine is shared and the clone paints into the same one slot, so
+    /// the ordering rule above still decides what the chat ends up showing: a background retain's
+    /// 🧠 that lands after this cannot walk a finished turn back to busy.
+    fn finish(&self, stage: Stage) {
+        if !self.enabled {
+            return;
+        }
+        let reactor = self.clone();
+        tokio::spawn(async move { reactor.set(stage).await });
+    }
 }
+
+/// How long one mark may cost the turn (`#1505`).
+///
+/// A reaction is a courtesy drawn on somebody else's message: it says what the turn is doing
+/// without costing a message, a notification or a scroll. That is worth one attempt on a short
+/// clock — not the retry policy the card calls share (`#1143`), whose failures lose something.
+/// A mark that fails is already muted for the rest of the turn.
+const REACT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Put one glyph on a message (`#1487`; Bot API 7.0+).
 ///
 /// One call, never remove-then-add: Telegram keeps at most one reaction *per bot per message*, so
 /// a second one replaces the first. (Another agent does remove-then-add because it also speaks
 /// platforms that stack a sender's reactions; this lane speaks Telegram and nothing else.)
+///
+/// `#1505`: one attempt, straight through [`attempt`], never `call_with_retry`. A 429 on a
+/// reaction used to spend three attempts and two `retry_after` sleeps under the reactor's mutex —
+/// up to a minute and a half on the answer's critical path — and the glyph it was drawing is
+/// replaced by the next stage anyway. The ⚡ before `ingest` is the same call, so a throttled
+/// mark also used to hold a 300 s attachment download.
 async fn set_message_reaction(lane: &Lane, message_id: i64, stage: Stage) -> Result<(), String> {
     let payload = serde_json::json!({
         "chat_id": lane.chat_id,
@@ -2432,16 +2461,13 @@ async fn set_message_reaction(lane: &Lane, message_id: i64, stage: Stage) -> Res
         "is_big": stage.big(),
     });
     let url = format!("{}/bot{}/setMessageReaction", lane.api_base, lane.token);
-    call_with_retry(
-        &lane.client,
-        &lane.token,
-        &url,
-        &payload,
-        lane.timeout,
-        "setMessageReaction",
-    )
-    .await
-    .map(|_| ())
+    let clock = lane.timeout.min(REACT_TIMEOUT);
+    match attempt(&lane.client, &lane.token, &url, &payload, clock).await {
+        Attempted::Ok(_) => Ok(()),
+        Attempted::Asked(_, said) | Attempted::Failed(said) => {
+            Err(format!("setMessageReaction answered {said}"))
+        }
+    }
 }
 
 /// Acknowledge a button press (`#1095`).
@@ -3753,13 +3779,16 @@ async fn run_bot_turn(
     .await;
     // `#1487`: the last stage, painted by the frame that knows how the turn really ended. A
     // stopped run keeps the stage it had: 💀 would blame the model for somebody's `/stop`.
+    //
+    // `#1505`: painted *after* the answer, not before it. This used to be `set(stage).await`, so a
+    // reaction Telegram was throttling held a finished reply behind its own `retry_after` sleeps.
     if !stopped {
         let stage = if outcome.is_ok() {
             Stage::Done
         } else {
             Stage::Failed
         };
-        reactor.set(stage).await;
+        reactor.finish(stage);
     }
     outcome
 }
@@ -5201,6 +5230,9 @@ mod tests {
         /// A gate a test can hold `deleteMessage` open with (`#1143`): the press cannot finish
         /// until the test says so.
         held_delete: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// A gate a test can hold the *closing* mark open with (`#1505`): the answer must not wait
+        /// for the stage that only says the turn is over.
+        held_reaction: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
         /// Methods a test has asked to refuse with a 429 once (`#1143`), by method name.
         throttle: Arc<Mutex<HashMap<String, usize>>>,
     }
@@ -5227,6 +5259,8 @@ mod tests {
             let downloads = Arc::new(AtomicUsize::new(0));
             let held_delete: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
                 Arc::new(Mutex::new(None));
+            let held_reaction: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>> =
+                Arc::new(Mutex::new(None));
             let throttle = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
 
             let q = Arc::clone(&queue);
@@ -5245,6 +5279,7 @@ mod tests {
             let hold_dl = Arc::clone(&held_download);
             let fetched = Arc::clone(&downloads);
             let hold_del = Arc::clone(&held_delete);
+            let hold_react = Arc::clone(&held_reaction);
             let thr = Arc::clone(&throttle);
             // The stub answers on a thread and a runtime of its own (`#1138`). A test that holds
             // one route open and then joins the lane blocks its *own* runtime in the join; a stub
@@ -5281,6 +5316,7 @@ mod tests {
                     let hold_dl = Arc::clone(&hold_dl);
                     let fetched = Arc::clone(&fetched);
                     let hold_del = Arc::clone(&hold_del);
+                    let hold_react = Arc::clone(&hold_react);
                     let thr = Arc::clone(&thr);
                     tokio::spawn(async move {
                         let req = read_http_request(&mut sock).await;
@@ -5474,6 +5510,16 @@ mod tests {
                                     v["is_big"].as_bool().unwrap_or(false),
                                 ));
                             }
+                            // `#1505`: a test can hold the *closing* mark open, so "the answer
+                            // did not wait for the stage that only says the turn is over" is a
+                            // fact and not a stopwatch. The first mark of a turn (⚡) is the one
+                            // the lane is allowed to wait for: it precedes the download.
+                            let held = hold_react.lock().unwrap().clone();
+                            if let Some(sem) = held {
+                                if reacted.lock().unwrap().len() >= 2 {
+                                    let _ = sem.acquire().await;
+                                }
+                            }
                             let turned_down = refused
                                 .lock()
                                 .unwrap()
@@ -5560,6 +5606,7 @@ mod tests {
                 held_download,
                 downloads,
                 held_delete,
+                held_reaction,
                 throttle,
             }
         }
@@ -5568,6 +5615,15 @@ mod tests {
         fn hold_delete(&self) -> Arc<tokio::sync::Semaphore> {
             let sem = Arc::new(tokio::sync::Semaphore::new(0));
             *self.held_delete.lock().unwrap() = Some(Arc::clone(&sem));
+            sem
+        }
+
+        /// Make the *second* `setMessageReaction` of a turn wait until the test hands back a
+        /// permit (`#1505`). The first one is ⚡, which the lane may wait for; the second is the
+        /// mark that says the turn is over, and the answer must not queue behind it.
+        fn hold_closing_mark(&self) -> Arc<tokio::sync::Semaphore> {
+            let sem = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.held_reaction.lock().unwrap() = Some(Arc::clone(&sem));
             sem
         }
 
@@ -5777,6 +5833,23 @@ mod tests {
         }
     }
 
+    /// Wait for `n` marks on the stub (`#1505`). The closing mark is painted off the turn's own
+    /// path now, so a test cannot read the list the instant the answer lands.
+    async fn wait_for_marks(tg: &FakeTelegram, n: usize) -> Vec<(i64, String, bool)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let marks = tg.reactions.lock().unwrap().clone();
+            if marks.len() >= n {
+                return marks;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {n} marks; got {marks:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// `#1487`: the lane marks the message it was given — ⚡ the moment it accepts it, 🔥 when the
     /// turn is done — and never more than one mark at a time.
     ///
@@ -5813,7 +5886,7 @@ mod tests {
         wait_for_sends(&tg, 1).await;
         adapters.shutdown();
 
-        let marks = tg.reactions.lock().unwrap().clone();
+        let marks = wait_for_marks(&tg, 2).await;
         let glyphs: Vec<&str> = marks.iter().map(|(_, glyph, _)| glyph.as_str()).collect();
         assert_eq!(
             glyphs,
@@ -5910,6 +5983,70 @@ mod tests {
         let marks = tg.reactions.lock().unwrap().clone();
         assert_eq!(marks.len(), 1, "a refused reaction was retried: {marks:?}");
         assert_eq!(marks[0].1, REACT_ACCEPTED);
+    }
+
+    /// `#1505`: a mark Telegram answers with `429` is asked for once. `call_with_retry` spent three
+    /// attempts and two `retry_after` sleeps on it, and it did that under the reactor's mutex — on
+    /// the path the answer travels, both before `ingest` (⚡) and after the run (🔥).
+    #[tokio::test]
+    async fn a_throttled_mark_costs_the_turn_one_attempt() {
+        let tg = FakeTelegram::start(vec![]).await;
+        tg.throttle_next("setMessageReaction", 3);
+        let reactor = Reactor::new(reaction_lane(&tg, 42), 7, true);
+
+        let started = tokio::time::Instant::now();
+        reactor.set(Stage::Accepted).await;
+        let took = started.elapsed();
+
+        // The stub answers 429 `times` times and then stops; a mark that is asked for once leaves
+        // two of those three on the counter. The glyphs are not recorded on a throttled call — the
+        // 429 is answered before the payload is even looked at.
+        let left = *tg
+            .throttle
+            .lock()
+            .unwrap()
+            .get("setMessageReaction")
+            .unwrap_or(&0);
+        assert_eq!(left, 2, "a 429 on a mark was retried");
+        assert!(
+            took < Duration::from_millis(800),
+            "the turn waited {took:?} on a mark the next stage replaces anyway"
+        );
+    }
+
+    /// `#1505`: the closing mark is painted after the answer, not before it. The stub holds the
+    /// second `setMessageReaction` open, and the reply arrives regardless — the turn used to await
+    /// that mark under the reactor's mutex, so a throttled one held a finished answer behind its
+    /// own `retry_after` sleeps.
+    #[tokio::test]
+    async fn the_answer_does_not_wait_for_the_closing_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let st = test_state_with_bots(dir.path(), vec![("nox", Arc::clone(&calls))]);
+        let tg = FakeTelegram::start(vec![serde_json::json!([update_text(
+            320,
+            "is anyone there?",
+            None
+        )])])
+        .await;
+        let held = tg.hold_closing_mark();
+        let adapters = spawn_test_lane(st, &tg, &["nox"]);
+
+        let sent = wait_for_sends(&tg, 1).await;
+        assert!(
+            !sent.is_empty(),
+            "the answer queued behind the closing mark"
+        );
+        // Let the mark finish so the stub is not left holding a request open.
+        held.add_permits(1);
+        adapters.shutdown();
+
+        let marks = wait_for_marks(&tg, 2).await;
+        assert_eq!(
+            marks.len(),
+            2,
+            "the closing mark still lands, it just lands last: {marks:?}"
+        );
     }
 
     /// `#1487`: the block is what watches the run's events, so it is what turns ⚡ into 🧠 — a
