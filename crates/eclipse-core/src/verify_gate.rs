@@ -270,11 +270,6 @@ pub async fn gate(
             Decision::Notify(sentence)
         };
     }
-    // From here on this run is held to a promise, so one it writes later is a rewrite of it. What
-    // it is held to is these bytes: a recipe restored to exactly them has not been rewritten
-    // (`#1514`).
-    budget.held = true;
-    budget.promise = digest(&loaded.path);
     // And nothing else runs unattended either. `ask` puts the commands on the run's own card, and
     // a refusal is a refusal: the recipe is left for a person, and the report says nothing was
     // proven. Refusing is not a failure to retry — there is nothing the model can do about it.
@@ -291,6 +286,13 @@ pub async fn gate(
     };
     let report = match may_run {
         Ok(()) => {
+            // `#1518`: the run is held to a promise from the moment a promise is *kept*, not from
+            // the moment one was found. A run whose `tools.shell` refused the recipe — or whose card
+            // was declined — never ran it, so a recipe it writes afterwards is a new promise rather
+            // than a replaced check, and diagnosing it as a rewrite is a sentence about something
+            // that never happened (and, in `block`, a retry spent on a promise nobody made).
+            budget.held = true;
+            budget.promise = digest(&loaded.path);
             // `#1456`: the recipe is `std::process` — `try_wait` polling and drain threads — not a
             // future, so running it on this task made the gate a single poll that never yields:
             // `select!`'s cancel arm could not win, Stop looked ignored for the length of a
@@ -1166,6 +1168,82 @@ mod tests {
         };
         assert!(sentence.contains("rewritten by this run"), "{sentence}");
         assert_eq!(budget.attempts, 2, "and does not spend another");
+    }
+
+    /// `#1518`: "held" means the recipe is being kept, not merely that one was found.
+    ///
+    /// A run whose `tools.shell` refused the recipe, or whose card was declined, never ran it — so
+    /// nothing about that run is a promise, and a recipe it writes afterwards is a new promise for
+    /// the next run. Diagnosing that as "you rewrote the check you were held to" told a person the
+    /// run replaced a check that was never executed, and in `block` spent a retry on it.
+    #[tokio::test]
+    async fn a_recipe_that_never_ran_is_not_a_promise_the_run_is_held_to() {
+        let (root, _) = report_for("refused-not-held", Some("true"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let run_started = SystemTime::now();
+        let wrote = vec![root.join("main.c")];
+        let mut budget = Budget::default();
+
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Refused,
+            &AllowAll,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(decision, Decision::Notify(_)),
+            "a refusal is stated, never retried: {decision:?}"
+        );
+        assert!(
+            !budget.held,
+            "the recipe was left for a person, so this run is not being judged by it"
+        );
+
+        // The run writes a recipe of its own after all. That is a promise nobody has broken — the
+        // next run is the one held to it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        verify::save_local(
+            &root,
+            &verify::Recipe {
+                name: "written-later".into(),
+                build: vec!["true".into()],
+                test: vec!["true".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let decision = gate(
+            Gate::Block,
+            Evidence {
+                wrote: &wrote,
+                workspace: &root,
+                run_started,
+            },
+            &mut budget,
+            Consent::Granted,
+            &AllowAll,
+            None,
+        )
+        .await;
+        let Decision::Notify(sentence) = decision else {
+            panic!("a fresh recipe is said, not run and not retried: {decision:?}");
+        };
+        assert!(
+            sentence.contains("From the next run in this directory it counts"),
+            "a new promise rather than a replaced check: {sentence}"
+        );
+        assert!(
+            !sentence.contains("rewritten by this run"),
+            "nothing was rewritten — nothing was run: {sentence}"
+        );
+        assert_eq!(budget.attempts, 0, "and nothing was spent on it");
     }
 
     /// `#1514`: the promise is the recipe's *bytes*, not its path or its timestamp.
